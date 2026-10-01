@@ -46,6 +46,8 @@ except ImportError as exc:  # pragma: no cover - 只在缺少图形依赖时触�
         "缺少 Flet。请先执行：python -m pip install \"flet>=0.86,<0.87\""
     ) from exc
 
+import jimi_modern_ui as modern_design
+
 
 APP_NAME = "基米Talk"
 APP_TASK_TITLE = "JIMI"
@@ -881,6 +883,7 @@ def _with_opacity(opacity: float, color: str) -> str:
 class ThemePalette:
     dark: bool
     accent: str
+    modern: bool = False
     bg: str = field(init=False)
     card: str = field(init=False)
     input: str = field(init=False)
@@ -891,8 +894,12 @@ class ThemePalette:
     active: str = field(init=False)
     danger: str = "#EF4444"
     success: str = "#22C55E"
+    on_accent: str = "#FFFFFF"
 
     def __post_init__(self) -> None:
+        if self.modern:
+            modern_design.apply_palette(self)
+            return
         if self.dark:
             self.bg = "#0E1116"
             self.card = "#181C23"
@@ -968,13 +975,16 @@ class MobileUI:
         self._registration_policy_version = ""
         self._auth_policy_changed: Callable[[], None] | None = None
         self.dark = bool(self.store.settings.get("dark", False))
+        self.ui_version = str(self.store.settings.get("ui_version") or "new")
+        if self.ui_version not in {"new", "legacy"}:
+            self.ui_version = "new"
         self.navigation_style = str(self.store.settings.get("navigation_style") or "dock")
         if self.navigation_style not in {"dock", "orb"}:
             self.navigation_style = "dock"
         accent = str(self.store.settings.get("accent") or ACCENT_CHOICES["海蓝"])
         if accent not in ACCENT_CHOICES.values():
             accent = ACCENT_CHOICES["海蓝"]
-        self.palette = ThemePalette(self.dark, accent)
+        self.palette = ThemePalette(self.dark, accent, modern=self.modern_ui)
 
         self.active_tab = "chat"
         self.contact_mode = "friends"
@@ -1059,6 +1069,21 @@ class MobileUI:
             controls=[self.screen_host, self.bottom_nav],
         )
         self.configure_page()
+
+    @property
+    def modern_ui(self) -> bool:
+        return self.ui_version == "new"
+
+    @property
+    def effective_navigation_style(self) -> str:
+        # Retain the old orb preference without letting it break modern gestures.
+        return "dock" if self.modern_ui else self.navigation_style
+
+    def _make_palette(self) -> ThemePalette:
+        accent = str(self.store.settings.get("accent") or ACCENT_CHOICES["海蓝"])
+        if accent not in ACCENT_CHOICES.values():
+            accent = ACCENT_CHOICES["海蓝"]
+        return ThemePalette(self.dark, accent, modern=self.modern_ui)
 
     @property
     def phone(self) -> str:
@@ -1331,6 +1356,17 @@ class MobileUI:
                 linux=ft.PageTransitionTheme.NONE,
             ),
         )
+        if self.modern_ui:
+            self.page.theme.color_scheme = modern_design.neutral_color_scheme(self.palette)
+            fonts = dict(self.page.fonts or {})
+            fonts["Geist"] = "fonts/Geist-Regular.ttf"
+            self.page.fonts = fonts
+            cjk_font = _preferred_chinese_font(platform_text)
+            self.page.theme.font_family = "Geist"
+            self.page.theme.text_theme = ft.TextTheme(**{
+                key: ft.TextStyle(font_family="Geist", font_family_fallback=[cjk_font, "sans-serif"])
+                for key in ft.TextTheme.__dataclass_fields__
+            })
         self.page.dark_theme = self.page.theme
         if any(name in platform_text for name in ("windows", "linux", "macos")):
             self.page.window.width = 390
@@ -1460,7 +1496,10 @@ class MobileUI:
                     self._startup_access_checking = True
                     self.page.run_task(self._check_startup_account)
         else:
-            self.page.add(self.build_auth_screen())
+            auth = self.build_auth_screen()
+            if self.modern_ui:
+                modern_design.normalize_tree(self, auth)
+            self.page.add(auth)
         self.page.update()
         if not self._startup_policies_requested:
             self._startup_policies_requested = True
@@ -1555,7 +1594,7 @@ class MobileUI:
 
     def show_snack(self, message: str, error: bool = False) -> None:
         bar = ft.SnackBar(
-            content=ft.Text(message, color="#FFFFFF"),
+            content=ft.Text(message, color=self.palette.on_accent),
             bgcolor=self.palette.danger if error else _mix_hex(self.palette.accent, "#111827", 0.20),
             show_close_icon=True,
             duration=3500,
@@ -1587,6 +1626,8 @@ class MobileUI:
             barrier_color=_with_opacity(0.45, "#000000"),
             inset_padding=18,
         )
+        if self.modern_ui:
+            modern_design.normalize_tree(self, dialog)
         self.page.show_dialog(dialog)
         return dialog
 
@@ -2250,7 +2291,8 @@ class MobileUI:
         def release(_: Any = None) -> None:
             # 回弹只发生在按压对象上，整个页面不左右摇晃。
             anchor = getattr(surface.scale, "alignment", None) or ft.Alignment.CENTER
-            surface.animate_scale = ft.Animation(340, ft.AnimationCurve.EASE_OUT_BACK)
+            surface.animate_scale = ft.Animation(300 if self.modern_ui else 340,
+                ft.AnimationCurve.EASE_OUT_CUBIC if self.modern_ui else ft.AnimationCurve.EASE_OUT_BACK)
             surface.scale = ft.Scale(scale=1.0, alignment=anchor)
             surface.update()
 
@@ -2318,6 +2360,11 @@ class MobileUI:
         on_click: Callable[..., Any] | None = None,
         border_color: str | None = None,
     ) -> ft.Container:
+        if self.modern_ui:
+            return modern_design.modern_card(
+                self, content, padding=padding, radius=radius, height=height,
+                on_click=on_click, border_color=border_color,
+            )
         surface = ft.Container(
             content=content,
             bgcolor=self.palette.card,
@@ -2348,6 +2395,11 @@ class MobileUI:
         size: int = 44,
         tooltip: str | None = None,
     ) -> ft.Container:
+        if self.modern_ui:
+            return modern_design.ui_icon_button(
+                self, icon, on_click, color=color, bgcolor=bgcolor,
+                size=size, tooltip=tooltip,
+            )
         surface = ft.Container(
             width=size,
             height=size,
@@ -2374,6 +2426,11 @@ class MobileUI:
         danger: bool = False,
         disabled: bool = False,
     ) -> ft.Container:
+        if self.modern_ui:
+            return modern_design.ui_primary_button(
+                self, label, on_click, icon=icon, expand=expand, height=height,
+                danger=danger, disabled=disabled,
+            )
         color = self.palette.danger if danger else self.palette.accent
         controls: list[ft.Control] = []
         if icon is not None:
@@ -2469,6 +2526,11 @@ class MobileUI:
         subtitle: str | None = None,
         title_control: ft.Text | None = None,
     ) -> ft.Container:
+        if self.modern_ui:
+            return modern_design.ui_header(
+                self, title, back=back, actions=actions, subtitle=subtitle,
+                title_control=title_control,
+            )
         right_controls = actions or [ft.Container(width=44)]
         title_column = ft.Column(
             controls=[
@@ -2765,7 +2827,7 @@ class MobileUI:
         self._nav_gesture_token = getattr(self, "_nav_gesture_token", 0) + 1
         self._nav_selector = None
         self._orb_flow = self._orb_drift = None
-        if self.navigation_style == "orb":
+        if self.effective_navigation_style == "orb":
             return self._build_orb_navigation()
         return self._build_dock_navigation()
 
@@ -2773,7 +2835,7 @@ class MobileUI:
         """磨砂底座 + 唯一可拖动的选中遮罩，不给每个 Tab 单独铺背景。"""
         p = self.palette
         motion = ft.Animation(220, ft.AnimationCurve.EASE_OUT_CUBIC)
-        self._nav_palette_key = (self.dark, p.accent, self.navigation_style)
+        self._nav_palette_key = (self.dark, p.accent, self.effective_navigation_style, self.ui_version)
         self._nav_visuals = {}
         self._nav_semantics = {}
         self._nav_tabs = ("chat", "search", "mine")
@@ -2801,7 +2863,7 @@ class MobileUI:
                         spacing=3,
                         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
-                            ft.Icon(icon, size=22, color=color),
+                            modern_design.line_icon(icon, size=22, color=color) if self.modern_ui else ft.Icon(icon, size=22, color=color),
                             ft.Text(label, size=11.5, color=color,
                                     weight=ft.FontWeight.W_600),
                         ],
@@ -2879,7 +2941,7 @@ class MobileUI:
             on_horizontal_drag_end=self._navigation_drag_end,
             on_horizontal_drag_cancel=self._navigation_drag_cancel,
         )
-        return ft.Container(
+        navigation = ft.Container(
             left=14, right=14, bottom=10, height=70,
             border_radius=28,
             shadow=ft.BoxShadow(
@@ -2896,9 +2958,25 @@ class MobileUI:
                 content=self._nav_gestures,
             ),
         )
+        if self.modern_ui:
+            # The opaque neutral indicator is a background layer. Keep the
+            # icons and labels above it rather than painting over the active tab.
+            self._nav_track.controls = [self._nav_selector, self._nav_track.controls[0]]
+            self._nav_recoil.gradient = None
+            self._nav_recoil.bgcolor = p.active
+            self._nav_recoil.border = None
+            self._nav_recoil.shadow = None
+            self._nav_recoil.offset = ft.Offset(0, 0)
+            self._nav_selector.offset = ft.Offset((4 + slot * self._nav_position) / (slot - 8), 0)
+            self._nav_selector.animate_scale = ft.Animation(300, ft.AnimationCurve.EASE_OUT_CUBIC)
+            navigation.shadow = None
+            navigation.content.bgcolor = _with_opacity(0.90, p.card)
+            navigation.content.border = ft.Border.all(0.5, _with_opacity(0.45, p.border))
+            navigation.content.blur = ft.Blur(18, 18)
+        return navigation
 
     def _set_navigation_selection(self, tab: str) -> None:
-        if self.navigation_style == "orb":
+        if self.effective_navigation_style == "orb":
             self._set_orb_navigation_selection(tab)
         elif self._nav_selector is not None and not self._nav_dragging:
             self._paint_navigation(float(self._nav_tabs.index(tab)))
@@ -2911,7 +2989,7 @@ class MobileUI:
         target = 4 + slot * self._nav_position
         # 回弹幅度固定，不随横跨距离放大；横移与微回弹在客户端同步运行。
         # 同时把按压伸展限制为每侧最多 3px，横屏宽底栏也不会挤出边框。
-        pressed_scale = min(1.075, 1.0 + 6.0 / width)
+        pressed_scale = min(1.025 if self.modern_ui else 1.075, 1.0 + 6.0 / width)
         changed = abs(previous - self._nav_position) > 0.0001
         # Retarget the native paint transform, not AnimatedPositioned (which
         # relayouts the dock each frame). Duplicate selection updates must not
@@ -2925,8 +3003,8 @@ class MobileUI:
             # Two simultaneous client-side transforms form one continuous
             # bounded path. The slow 4px correction supplies the final recoil;
             # no completion event / Python round-trip starts a second tween.
-            recoil = (4.0 if self._nav_position == 0.0 else -4.0) if edge_bounce else 0.0
-            duration = 0 if snap else 90 if follow else 330
+            recoil = (4.0 if self._nav_position == 0.0 else -4.0) if edge_bounce and not self.modern_ui else 0.0
+            duration = 0 if snap or (follow and self.modern_ui) else 90 if follow else 330
             self._nav_selector.animate_offset = ft.Animation(
                 duration,
                 ft.AnimationCurve.EASE_OUT_CUBIC,
@@ -2940,7 +3018,7 @@ class MobileUI:
         self._nav_recoil.width = width
         self._nav_selector.animate_scale = ft.Animation(
             110 if self._nav_pressed else 330,
-            ft.AnimationCurve.EASE_OUT_CUBIC if self._nav_pressed else ft.AnimationCurve.EASE_OUT_BACK,
+            ft.AnimationCurve.EASE_OUT_CUBIC if self._nav_pressed or self.modern_ui else ft.AnimationCurve.EASE_OUT_BACK,
         )
         self._nav_selector.scale = ft.Scale(
             scale_x=pressed_scale if self._nav_pressed else 1.0,
@@ -2967,7 +3045,7 @@ class MobileUI:
             pass
 
     def _navigation_resized(self, event: Any) -> None:
-        if self.navigation_style != "dock":
+        if self.effective_navigation_style != "dock":
             return
         width = float(getattr(event, "width", 0) or 0)
         if width > 0 and abs(width - self._nav_track_width) > 0.5:
@@ -2981,7 +3059,7 @@ class MobileUI:
         return float(local.x) if local is not None else (self._nav_position + 0.5) * self._nav_track_width / 3
 
     def _navigation_press(self, event: Any) -> None:
-        if self.navigation_style != "dock" or self._secondary_stack or self._stopped:
+        if self.effective_navigation_style != "dock" or self._secondary_stack or self._stopped:
             return
         self._nav_gesture_token += 1
         self._nav_pressed = True
@@ -2993,13 +3071,13 @@ class MobileUI:
         self._update_navigation()
 
     async def _navigation_tap(self, event: Any) -> None:
-        if self.navigation_style != "dock" or self._nav_dragging:
+        if self.effective_navigation_style != "dock" or self._nav_dragging:
             return
         index = max(0, min(2, int(self._navigation_touch_x(event) // (self._nav_track_width / 3))))
         await self._commit_navigation(self._nav_tabs[index])
 
     def _navigation_drag_start(self, event: Any) -> None:
-        if self.navigation_style != "dock" or self._secondary_stack or self._stopped:
+        if self.effective_navigation_style != "dock" or self._secondary_stack or self._stopped:
             return
         if not self._nav_pressed:
             self._navigation_press(event)
@@ -3030,7 +3108,7 @@ class MobileUI:
             self._cancel_navigation_gesture()
 
     def _cancel_navigation_gesture(self) -> None:
-        if self.navigation_style != "dock":
+        if self.effective_navigation_style != "dock":
             return
         self._nav_gesture_token += 1
         self._nav_dragging = self._nav_pressed = False
@@ -3038,7 +3116,7 @@ class MobileUI:
         self._update_navigation()
 
     async def _commit_navigation(self, tab: str) -> None:
-        if self.navigation_style != "dock":
+        if self.effective_navigation_style != "dock":
             return
         self._nav_gesture_token += 1
         self._nav_dragging = self._nav_pressed = False
@@ -3053,7 +3131,7 @@ class MobileUI:
         """底栏常驻；手势反馈不使用 Material 墨水层。"""
         p = self.palette
         self._nav_visuals = {}
-        self._nav_palette_key = (self.dark, p.accent, self.navigation_style)
+        self._nav_palette_key = (self.dark, p.accent, self.effective_navigation_style, self.ui_version)
 
         def nav_item(tab: str, label: str, icon: Any) -> ft.Container:
             active = self.active_tab == tab
@@ -3251,7 +3329,7 @@ class MobileUI:
     async def _start_orb_flow(self, flow: ft.Container, drift: ft.Container) -> None:
         # 首次绘制后只发送运动终点；每一帧均由 Flutter 在本地插值。
         await asyncio.sleep(0.06)
-        if (self.navigation_style != "orb" or self._stopped or not self.phone or self.active_tab != "search"
+        if (self.effective_navigation_style != "orb" or self._stopped or not self.phone or self.active_tab != "search"
                 or self._secondary_stack or flow is not getattr(self, "_orb_flow", None)):
             return
         flow.rotate = float(flow.rotate or 0.0) + math.tau
@@ -3261,7 +3339,7 @@ class MobileUI:
 
     def _continue_orb_flow(self, event: Any) -> None:
         control = event.control
-        if self.navigation_style != "orb" or self._stopped or not self.phone or self.active_tab != "search" or self._secondary_stack or not any(
+        if self.effective_navigation_style != "orb" or self._stopped or not self.phone or self.active_tab != "search" or self._secondary_stack or not any(
             control is getattr(self, name, None) for name in ("_orb_flow", "_orb_drift")
         ):
             return
@@ -3313,10 +3391,12 @@ class MobileUI:
         else:
             view = self.build_chat_page()
         view.bgcolor = "#00000000" if self._wallpaper_path() else self.palette.bg
+        if self.modern_ui:
+            modern_design.normalize_tree(self, view)
         return view
 
     def _ensure_primary_scenes(self) -> bool:
-        key = (self._cache_scope(), self.dark, self.palette.accent, self.navigation_style)
+        key = (self._cache_scope(), self.dark, self.palette.accent, self.effective_navigation_style, self.ui_version)
         if self._primary_scene_key == key and self.screen_host.content is self._primary_stack:
             return False
         self._navigation_generation += 1
@@ -3392,7 +3472,7 @@ class MobileUI:
                 if name != tab:
                     self._primary_parked.add(name)
         self._sync_global_wallpaper()
-        if getattr(self, "_nav_palette_key", None) != (self.dark, self.palette.accent, self.navigation_style):
+        if getattr(self, "_nav_palette_key", None) != (self.dark, self.palette.accent, self.effective_navigation_style, self.ui_version):
             self.bottom_nav = self.build_bottom_navigation()
             self.root_stack.controls[1] = self.bottom_nav
         self._set_navigation_selection(tab)
@@ -3491,7 +3571,7 @@ class MobileUI:
             self._update_transition_layer(self._scene_host)
         else:
             self.page.update()
-        if not self._secondary_stack and self.navigation_style == "orb":
+        if not self._secondary_stack and self.effective_navigation_style == "orb":
             self.page.run_task(self._start_orb_flow, self._orb_flow, self._orb_drift)
         return True
 
@@ -3598,7 +3678,8 @@ class MobileUI:
                 landing.offset = ft.Offset(2, 0)
                 preview.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
                 preview.opacity = 0.0
-                preview.animate_scale = ft.Animation(204, ft.AnimationCurve.EASE_OUT_BACK)
+                preview.animate_scale = ft.Animation(204,
+                    ft.AnimationCurve.EASE_OUT_CUBIC if self.modern_ui else ft.AnimationCurve.EASE_OUT_BACK)
                 preview.scale = ft.Scale(scale=0.98)
         else:
             body.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
@@ -3836,6 +3917,8 @@ class MobileUI:
         self._last_exit_back_at = None
         if self._full_account_ban or (self._policy_pending() and kind != "policies"):
             return
+        if self.modern_ui and kind != "image":
+            modern_design.normalize_tree(self, view)
         wallpaper = self._wallpaper_path()
         if wallpaper and not fullscreen and kind not in {"chat", "image", "profile"}:
             if isinstance(view, ft.Container):
@@ -3871,6 +3954,9 @@ class MobileUI:
             else ft.AnimationCurve.EASE_OUT_BACK if spring_reveal
             else ft.AnimationCurve.EASE_OUT_QUART
         )
+        if self.modern_ui and not photo_transition:
+            reveal_ms = 360 if chat_transition else 380
+            reveal_curve = ft.AnimationCurve.EASE_OUT_QUART
         underlay = self._scene_host.controls[-1]
         # 不切换底层 Container.ignore_interactions：Flet 会增删 IgnorePointer
         # 包装，导致聊天 ListView 重新挂载并丢失滚动位置。由本层遮罩挡住触摸。
@@ -3897,7 +3983,7 @@ class MobileUI:
                 scale=(0.965 if animate else 1.0) if chat_transition else 0.78 if spring_reveal else 1.0,
                 alignment=reveal_anchor),
             animate_scale=None if photo_transition else ft.Animation(
-                reveal_ms, ft.AnimationCurve.EASE_OUT_BACK if chat_transition else reveal_curve),
+                reveal_ms, ft.AnimationCurve.EASE_OUT_QUART if self.modern_ui else ft.AnimationCurve.EASE_OUT_BACK if chat_transition else reveal_curve),
             content=wrapped,
         )
         frost = ft.Container(
@@ -3944,7 +4030,8 @@ class MobileUI:
                     opacity=1.0 if animate else 0.0,
                     animate_opacity=ft.Animation(70, ft.AnimationCurve.EASE_OUT_CUBIC),
                     scale=ft.Scale(scale=1.0),
-                    animate_scale=ft.Animation(204, ft.AnimationCurve.EASE_OUT_BACK)),
+                    animate_scale=ft.Animation(204,
+                        ft.AnimationCurve.EASE_OUT_CUBIC if self.modern_ui else ft.AnimationCurve.EASE_OUT_BACK)),
             )
             surface.content.controls.append(chat_landing)
         host = ft.Container(
@@ -4067,9 +4154,10 @@ class MobileUI:
     def friend_request_badge(self) -> ft.Control:
         count = len(self.pending_friend_requests())
         self._friend_request_badge = ft.Container(
-            right=0, top=0, width=22, height=22, border_radius=11, bgcolor="#E5484D",
+            right=0, top=0, width=22, height=22, border_radius=11,
+            bgcolor=self.palette.accent if self.modern_ui else "#E5484D",
             alignment=ft.Alignment.CENTER, visible=count > 0, ignore_interactions=True,
-            content=ft.Text(str(count) if count <= 99 else "99+", size=10, color="#FFFFFF"))
+            content=ft.Text(str(count) if count <= 99 else "99+", size=10, color=self.palette.on_accent))
         return ft.Stack(width=46, height=46, controls=[
             self.round_icon_button(ft.Icons.PERSON_ADD_ALT_1_ROUNDED, self.open_add_friend_dialog, tooltip="添加好友 / 申请入群"),
             self._friend_request_badge])
@@ -4127,7 +4215,7 @@ class MobileUI:
         return ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
-            padding=ft.Padding(0, 0, 0, 132 if self.navigation_style == "orb" else 112),
+            padding=ft.Padding(0, 0, 0, 132 if self.effective_navigation_style == "orb" else 112),
             content=ft.Column(
                 expand=True,
                 spacing=0,
@@ -4401,6 +4489,8 @@ class MobileUI:
     def build_contact_card(
         self, item: dict[str, Any], is_group: bool
     ) -> ft.Container:
+        if self.modern_ui:
+            return modern_design.new_contact_card(self, item, is_group)
         target_id = str(item.get("id") if is_group else item.get("phone") or "")
         name = str(item.get("name") or "群聊") if is_group else self._chat_display_name(item)
         unread = int(item.get("unread_count") or 0)
@@ -5152,7 +5242,7 @@ class MobileUI:
                 self.round_icon_button(
                     ft.Icons.SEND_ROUNDED,
                     self.send_chat_message,
-                    color="#FFFFFF",
+                    color=self.palette.on_accent,
                     bgcolor=self.palette.accent,
                     size=46,
                     tooltip="发送",
@@ -5345,6 +5435,7 @@ class MobileUI:
                 safe_id = re.sub(r"[^0-9A-Za-z_-]", "-", raw_id)
                 anchor_key = f"chat-message-{safe_id}-{index}"
                 signature = json.dumps(message, ensure_ascii=False, sort_keys=True)
+                signature += f"|ui:{self.ui_version}:{self.dark}:{self.palette.accent}"
                 if str(message.get("sender") or "") == AI_ID:
                     signature += "|avatar:" + str(self._message_sender_profile(message).get("avatar") or "")
                 cached = previous.get(anchor_key)
@@ -5565,7 +5656,7 @@ class MobileUI:
                                 size=11.5, color=self.palette.subtext, text_align=ft.TextAlign.CENTER),
             )
         max_bubble_width = max(188, min(274, int((self.page.width or 390) - 106)))
-        text_color = "#FFFFFF" if own else self.palette.text
+        text_color = self.palette.on_accent if own else self.palette.text
         bubble_color = (
             self.palette.accent
             if own
@@ -5789,12 +5880,13 @@ class MobileUI:
             ],
         )
         controls = [side, avatar] if own else [avatar, side]
-        return ft.Row(
+        message_row = ft.Row(
             controls=controls,
             spacing=7,
             alignment=ft.MainAxisAlignment.END if own else ft.MainAxisAlignment.START,
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
+        return modern_design.normalize_tree(self, message_row) if self.modern_ui else message_row
 
     async def open_message_actions(self, message: dict[str, Any], chat: dict[str, Any]) -> None:
         epoch, scope = self.chat_epoch, self._cache_scope()
@@ -7131,6 +7223,8 @@ class MobileUI:
         )
 
     def build_aurora_search_box(self) -> ft.Container:
+        if self.modern_ui:
+            return modern_design.new_search_box(self)
         # A replacement input gets its own loop; keep the previous light phase.
         self.aurora_active = False
         self.aurora_generation += 1
@@ -7295,6 +7389,15 @@ class MobileUI:
         generation = self.aurora_generation
         if self.aurora_border is None:
             return
+        if self.modern_ui:
+            self.aurora_border.border = ft.Border.all(1.3 if active else 0.8,
+                self.palette.text if active else self.palette.border)
+            self.aurora_border.offset = ft.Offset(0, -0.018 if active else 0)
+            try:
+                self.aurora_border.update()
+            except Exception:
+                pass
+            return
         glow = getattr(self, "aurora_color_border", None)
         if glow is None:
             return
@@ -7352,6 +7455,13 @@ class MobileUI:
     def build_thinking_strip(
         self, thin: bool = False
     ) -> tuple[ft.Control, ft.Container]:
+        if self.modern_ui:
+            height = 3 if thin else 4
+            strip = ft.Container(width=96 if thin else 144, height=height,
+                content=ft.ProgressBar(value=None, color=self.palette.text,
+                    bgcolor=self.palette.input, bar_height=height, border_radius=height))
+            return ft.Container(height=20 if thin else 28,
+                alignment=ft.Alignment.CENTER, content=strip), strip
         height = 3 if thin else 5
         strip = ft.Container(
             width=92 if thin else 142,
@@ -7387,6 +7497,8 @@ class MobileUI:
         self, strip: ft.Container, thin: bool = False
     ) -> None:
         self._thinking_animation_generation += 1
+        if self.modern_ui:
+            return  # The native indeterminate bar animates without a Python paint loop.
         generation = self._thinking_animation_generation
         self.page.run_task(
             self.animate_thinking_strip,
@@ -7421,6 +7533,8 @@ class MobileUI:
                 await asyncio.sleep(frame_delay)
 
     def build_search_page(self) -> ft.Control:
+        if self.modern_ui:
+            return modern_design.new_search_page(self)
         self.ai_context = []
         self.current_ai_record = None
         self.announcement_text = ft.Text(
@@ -7484,7 +7598,7 @@ class MobileUI:
         return ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
-            padding=ft.Padding(0, 0, 0, 132 if self.navigation_style == "orb" else 112),
+            padding=ft.Padding(0, 0, 0, 132 if self.effective_navigation_style == "orb" else 112),
             content=ft.Column(
                 expand=True,
                 spacing=0,
@@ -7804,7 +7918,7 @@ class MobileUI:
         role = str(item.get("role") or "")
         user = role == "user"
         label = FOLLOWUP_USER_LABEL if user else AI_NAME
-        color = "#FFFFFF" if user else self.palette.text
+        color = self.palette.on_accent if user else self.palette.text
         message_text = str(item.get("content") or "")
         max_bubble_width = max(
             210,
@@ -7897,7 +8011,7 @@ class MobileUI:
                             self.round_icon_button(
                                 ft.Icons.ARROW_UPWARD_ROUNDED,
                                 self.perform_ai_followup,
-                                color="#FFFFFF",
+                                color=self.palette.on_accent,
                                 bgcolor=self.palette.accent,
                                 size=44,
                             ),
@@ -8077,6 +8191,8 @@ class MobileUI:
 
     # ---------------------------- 我的 ----------------------------
     def build_mine_page(self) -> ft.Control:
+        if self.modern_ui:
+            return modern_design.new_mine_page(self, APP_VERSION)
         profile = self.card(
             ft.Row(
                 spacing=14,
@@ -8153,7 +8269,7 @@ class MobileUI:
         return ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
-            padding=ft.Padding(0, 0, 0, 132 if self.navigation_style == "orb" else 112),
+            padding=ft.Padding(0, 0, 0, 132 if self.effective_navigation_style == "orb" else 112),
             content=ft.Column(
                 expand=True,
                 spacing=0,
@@ -8197,6 +8313,8 @@ class MobileUI:
         icon: Any,
         on_click: Callable[..., Any],
     ) -> ft.Container:
+        if self.modern_ui:
+            return modern_design.new_mine_menu(self, title, subtitle, icon, on_click)
         return self.card(
             ft.Row(
                 controls=[
@@ -8522,7 +8640,39 @@ class MobileUI:
             ],
         )
 
+    def _ui_version_selector(self) -> ft.Control:
+        return modern_design.ui_version_selector(self)
+
+    def change_ui_version(self, version: str) -> None:
+        if version not in {"new", "legacy"} or version == self.ui_version or self._secondary_closing:
+            return
+        self.aurora_generation += 1
+        self.aurora_active = False
+        self.stop_thinking_strip_animation()
+        self.ui_version = version
+        self.store.settings["ui_version"] = version
+        self.store.save_settings()
+        self.palette = self._make_palette()
+        self._last_press_source = None
+        for entry in self._secondary_stack:
+            self._restore_secondary_source(entry)
+            # Detached old-style source cards must not reappear during return.
+            entry["source_control"] = None
+        self.refresh_appearance_in_place()
+
+    def change_dark_mode(self, dark: bool) -> None:
+        if bool(dark) == self.dark:
+            return
+        self.dark = bool(dark)
+        self.store.settings["dark"] = self.dark
+        self.store.save_settings()
+        self.palette = self._make_palette()
+        self.refresh_appearance_in_place()
+
     def open_appearance_page(self, *, replace: bool = False) -> None:
+        if self.modern_ui:
+            modern_design.new_appearance_page(self, replace=replace)
+            return
         navigation_choices: list[ft.Control] = []
         for style, title, icon in (
             ("dock", "悬浮方块", ft.Icons.VIEW_WEEK_ROUNDED),
@@ -8557,7 +8707,7 @@ class MobileUI:
             self.dark = next_dark
             self.store.settings["dark"] = self.dark
             self.store.save_settings()
-            self.palette = ThemePalette(self.dark, self.palette.accent)
+            self.palette = self._make_palette()
             self.refresh_appearance_in_place()
 
         dark_switch.on_change = toggle_dark
@@ -8605,6 +8755,7 @@ class MobileUI:
                             spacing=12,
                             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                             controls=[
+                                self._ui_version_selector(),
                                 self.card(
                                     ft.Row(
                                         controls=[
@@ -8718,7 +8869,7 @@ class MobileUI:
             return
         self.store.settings["accent"] = color
         self.store.save_settings()
-        self.palette = ThemePalette(self.dark, color)
+        self.palette = self._make_palette()
         self.refresh_appearance_in_place()
 
     # ---------------------------- 搜索记录（位于“我的”内） ----------------------------
@@ -8748,7 +8899,7 @@ class MobileUI:
                 self.toggle_favorite(kind, payload)
         button = ft.IconButton(
             icon=ft.Icons.STAR_ROUNDED if saved else ft.Icons.STAR_BORDER_ROUNDED,
-            icon_color="#F2B544" if saved else self.palette.subtext,
+            icon_color=(self.palette.text if self.modern_ui else "#F2B544") if saved else self.palette.subtext,
             icon_size=22, tooltip="取消收藏" if saved else "收藏", on_click=toggle,
         )
         registry_key = scope + key
@@ -8776,7 +8927,7 @@ class MobileUI:
             button = ref()
             if button is not None:
                 button.icon = ft.Icons.STAR_BORDER_ROUNDED if saved else ft.Icons.STAR_ROUNDED
-                button.icon_color = self.palette.subtext if saved else "#F2B544"
+                button.icon_color = self.palette.subtext if saved else self.palette.text if self.modern_ui else "#F2B544"
                 button.tooltip = "收藏" if saved else "取消收藏"
         if self._secondary_stack and self._secondary_stack[-1].get("kind") == "favorites":
             self.open_favorites_page(replace=True)
