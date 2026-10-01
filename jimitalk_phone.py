@@ -51,7 +51,7 @@ import jimi_modern_ui as modern_design
 
 APP_NAME = "基米Talk"
 APP_TASK_TITLE = "JIMI"
-APP_VERSION = "0.4.5-mobile"
+APP_VERSION = "0.5.0-mobile"
 UPDATE_CHANNEL = "mobile"
 DEFAULT_SERVER_URL = os.environ.get(
     "JIMITALK_SERVER_URL", "http://relay.example.invalid:5000"
