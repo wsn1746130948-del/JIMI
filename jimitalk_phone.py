@@ -1,0 +1,9124 @@
+"""
+基米Talk 手机端
+================
+
+这是一个独立的 Flet 手机客户端，界面按 320–430 逻辑像素宽度设计，也可在
+Windows 上以手机尺寸预览。账号和聊天数据通过 123.py 的 REST API 访问；
+AI 搜索、追问和群聊小基米直接复用电脑端的智谱 API 配置与联网逻辑。
+
+运行依赖：Python 3.12+、Flet 0.86+
+开发预览：flet run jimitalk_phone.py
+
+聊天服务器地址由程序内部配置，不在手机端界面中向普通用户显示。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import datetime as _dt
+import hashlib
+import hmac
+import json
+import math
+import mimetypes
+import os
+import re
+import secrets
+import sqlite3
+import sys
+import tempfile
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import weakref
+import zipfile
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+try:
+    import flet as ft
+except ImportError as exc:  # pragma: no cover - 只在缺少图形依赖时触发
+    raise SystemExit(
+        "缺少 Flet。请先执行：python -m pip install \"flet>=0.86,<0.87\""
+    ) from exc
+
+
+APP_NAME = "基米Talk"
+APP_TASK_TITLE = "JIMI"
+APP_VERSION = "0.4.5-mobile"
+UPDATE_CHANNEL = "mobile"
+DEFAULT_SERVER_URL = os.environ.get(
+    "JIMITALK_SERVER_URL", "http://relay.example.invalid:5000"
+).rstrip("/")
+
+AI_NAME = "小基米"
+AI_ID = "__jimi_ai__"
+AI_THINKING_TEXT = "正在哈气中…"
+FOLLOWUP_USER_LABEL = "用户"
+GROUP_AI_PROMPT = (
+    "你是一只可爱的猫娘，群主是你的主人，群友是你的好朋友，"
+    "你要用可爱的语气来回答大家的问题，每句话都要带一个喵字作为你的语气词。"
+)
+
+JIMI_SYSTEM_PROMPT = (
+    "你叫小基米，是一只可爱、呆萌、友善又聪明的猫娘。"
+    "在合法、安全且不伤害他人的前提下，尽力满足主人的合理要求。"
+    "回答时必须保持自然可爱的猫娘语气，每个完整句子的结尾都要加上‘喵’作为语气词。"
+    "代码、网址、专有名词和列表标题可以不加‘喵’，但对它们的解释句仍然要以‘喵’结尾。"
+    "回答必须准确、清晰，不能为了卖萌而影响解决问题。"
+)
+AI_MODEL = "glm-4-flash"
+AI_API_URL = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+# 手机 APK 不依赖带原生扩展的 cryptography。API 配置仍以密文保存，
+# 仅在发起请求时由标准库 HMAC 派生密钥流、校验并解封到内存。
+AI_CONFIG_KEY = b""
+SEALED_AI_CONFIG = b""
+
+
+def _desktop_web_search_tools(query: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "web_search",
+            "web_search": {
+                "enable": True,
+                "search_result": True,
+                "search_query": str(query or "").strip(),
+            },
+        }
+    ]
+
+
+def _desktop_api_key() -> str:
+    """解封内置 AI 配置；只使用 Android Python 运行时自带的标准库。"""
+    try:
+        key = base64.urlsafe_b64decode(AI_CONFIG_KEY)
+        sealed = base64.urlsafe_b64decode(SEALED_AI_CONFIG)
+        if len(key) != 32 or len(sealed) < 34 or sealed[0] != 1:
+            raise ValueError("配置格式错误")
+        nonce = sealed[1:17]
+        ciphertext = sealed[17:-16]
+        expected_tag = sealed[-16:]
+        actual_tag = hmac.new(
+            key, b"JMAI1" + nonce + ciphertext, hashlib.sha256
+        ).digest()[:16]
+        if not hmac.compare_digest(expected_tag, actual_tag):
+            raise ValueError("配置校验失败")
+        stream = bytearray()
+        counter = 0
+        while len(stream) < len(ciphertext):
+            stream.extend(
+                hmac.new(
+                    key,
+                    b"JimiTalkMobileAI" + nonce + counter.to_bytes(4, "big"),
+                    hashlib.sha256,
+                ).digest()
+            )
+            counter += 1
+        plaintext = bytes(
+            value ^ stream[index] for index, value in enumerate(ciphertext)
+        )
+        api_key = plaintext.decode("utf-8").strip()
+        if not api_key or "." not in api_key:
+            raise ValueError("配置内容错误")
+        return api_key
+    except Exception as exc:
+        raise ApiError("电脑端 AI 配置读取失败") from exc
+
+
+def _base64_url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _zhipu_access_token(api_key: str, valid_seconds: int = 3600) -> str:
+    """使用智谱 SDK 相同的 HS256 规则在手机端生成访问令牌。"""
+    try:
+        key_id, secret = api_key.split(".", 1)
+    except ValueError as exc:
+        raise ApiError("电脑端 AI 密钥格式不正确") from exc
+    now = int(time.time() * 1000)
+    header = {"alg": "HS256", "sign_type": "SIGN", "typ": "JWT"}
+    payload = {
+        "api_key": key_id,
+        "exp": now + max(60, valid_seconds) * 1000,
+        "timestamp": now,
+    }
+    header_part = _base64_url(
+        json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    payload_part = _base64_url(
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    )
+    signing_input = f"{header_part}.{payload_part}".encode("ascii")
+    signature = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    return f"{header_part}.{payload_part}.{_base64_url(signature)}"
+
+
+def _direct_zhipu_request(payload: dict[str, Any]) -> dict[str, Any]:
+    """直接访问智谱 HTTPS 接口；这里不会访问基米Talk聊天服务器。"""
+    api_key = _desktop_api_key()
+    try:
+        token = _zhipu_access_token(api_key)
+        request = urllib.request.Request(
+            AI_API_URL,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": "application/json; charset=utf-8",
+                "Authorization": f"Bearer {token}",
+                "User-Agent": f"JimiTalkMobile/{APP_VERSION}",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=90) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.loads(exc.read().decode("utf-8"))
+            error = detail.get("error", {}) if isinstance(detail, dict) else {}
+            message = (
+                error.get("message")
+                if isinstance(error, dict)
+                else ""
+            ) or (detail.get("message") if isinstance(detail, dict) else "")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            message = ""
+        raise ApiError(
+            f"AI 接口请求失败（{exc.code}）{f'：{message}' if message else ''}"
+        ) from exc
+    except urllib.error.URLError as exc:
+        raise ApiError(f"无法直接连接 AI 接口：{getattr(exc, 'reason', exc)}") from exc
+    except TimeoutError as exc:
+        raise ApiError("AI 接口连接超时") from exc
+    finally:
+        del api_key
+        if "token" in locals():
+            del token
+    try:
+        result = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ApiError("AI 接口返回了无法识别的数据") from exc
+    if not isinstance(result, dict):
+        raise ApiError("AI 接口响应格式不正确")
+    return result
+
+
+def run_desktop_ai(
+    query: str,
+    messages: list[dict[str, str]] | None = None,
+    system_prompt: str = JIMI_SYSTEM_PROMPT,
+) -> dict[str, Any]:
+    """完全沿用电脑端的模型、提示词、上下文和联网搜索参数。"""
+    query = str(query or "").strip()
+    history: list[dict[str, str]] = []
+    for item in (messages or [])[-40:]:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip()
+        content = str(item.get("content") or "").strip()
+        if role in {"user", "assistant"} and content:
+            history.append({"role": role, "content": content[:12000]})
+    if query and (
+        not history
+        or history[-1].get("role") != "user"
+        or history[-1].get("content") != query
+    ):
+        history.append({"role": "user", "content": query[:12000]})
+    if not query or not history:
+        raise ApiError("请输入要询问小基米的内容")
+    result = _direct_zhipu_request(
+        {
+            "model": AI_MODEL,
+            "messages": [{"role": "system", "content": system_prompt}] + history,
+            "tools": _desktop_web_search_tools(query),
+            "tool_choice": "auto",
+            "stream": False,
+        }
+    )
+    try:
+        answer = str(result["choices"][0]["message"]["content"] or "").strip()
+    except (KeyError, IndexError, TypeError) as exc:
+        error = result.get("error", {})
+        message = error.get("message") if isinstance(error, dict) else ""
+        raise ApiError(str(message or "AI 接口响应中没有回答内容")) from exc
+    if not answer:
+        raise ApiError("AI 没有返回内容")
+    return {
+        "status": "success",
+        "answer": answer,
+        "messages": history + [{"role": "assistant", "content": answer}],
+        "model": str(result.get("model") or AI_MODEL),
+    }
+
+
+def _preferred_chinese_font(platform: Any) -> str:
+    """优先使用各平台原生的简体中文无衬线字体。"""
+    name = str(platform or "").lower()
+    if "windows" in name:
+        return "Microsoft YaHei UI"
+    if any(value in name for value in ("ios", "macos")):
+        return "PingFang SC"
+    if "android" in name:
+        return "Noto Sans CJK SC"
+    return "Noto Sans CJK SC"
+
+
+class ApiError(RuntimeError):
+    """服务器不可用、响应无效或业务接口返回失败。"""
+
+    def __init__(self, message: str, *, code: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _clean_server_url(value: str) -> str:
+    value = str(value or "").strip().rstrip("/")
+    if not value:
+        raise ApiError("服务器地址不能为空")
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ApiError("服务器地址应以 http:// 或 https:// 开头")
+    return value
+
+
+def _atomic_json_write(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(
+        prefix=f".{path.stem}-", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+
+
+class LocalStore:
+    """将主题、会话和搜索记录保存在应用自己的持久化目录。"""
+
+    def __init__(self) -> None:
+        root = os.environ.get("FLET_APP_STORAGE_DATA")
+        if root:
+            self.root = Path(root)
+        else:
+            local = os.environ.get("LOCALAPPDATA")
+            self.root = (
+                Path(local) / "JimiTalkMobile"
+                if local
+                else Path.home() / ".jimitalk_mobile"
+            )
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.settings_path = self.root / "settings.json"
+        self.history_path = self.root / "search_history.json"
+        self.favorites_path = self.root / "favorites.json"
+        self.settings = self._read(self.settings_path, {})
+        self.history = self._read(self.history_path, [])
+        self.favorites = self._read(self.favorites_path, {})
+        if not isinstance(self.favorites, dict):
+            self.favorites = {}
+        if not isinstance(self.settings, dict):
+            self.settings = {}
+        if not isinstance(self.history, list):
+            self.history = []
+
+    @staticmethod
+    def _read(path: Path, fallback: Any) -> Any:
+        try:
+            with path.open("r", encoding="utf-8") as stream:
+                return json.load(stream)
+        except (OSError, ValueError, TypeError):
+            return fallback
+
+    def save_settings(self) -> None:
+        _atomic_json_write(self.settings_path, self.settings)
+
+    def announcement_path(self, server_url: str) -> Path:
+        key = hashlib.sha256(server_url.rstrip("/").encode("utf-8")).hexdigest()
+        return self.root / "announcements" / (key + ".json")
+
+    def read_announcement(self, server_url: str) -> str | None:
+        value = self._read(self.announcement_path(server_url), {})
+        text = value.get("text") if isinstance(value, dict) else None
+        return text if isinstance(text, str) else None
+
+    def save_announcement(self, server_url: str, text: str) -> None:
+        # 写入临时文件并原子替换：保存失败时旧公告仍然完整，不先删除。
+        _atomic_json_write(self.announcement_path(server_url), {"text": text})
+
+    def policy_path(self, server_url: str) -> Path:
+        key = hashlib.sha256(server_url.rstrip("/").encode("utf-8")).hexdigest()
+        return self.root / "policies" / (key + ".json")
+
+    def read_policies(self, server_url: str) -> dict[str, Any]:
+        value = self._read(self.policy_path(server_url), {})
+        return value if self.valid_policies(value) else {}
+
+    @staticmethod
+    def valid_policies(value: Any) -> bool:
+        return isinstance(value, dict) and all(isinstance(value.get(key), str) and value[key].strip()
+                                               for key in ("version", "agreement", "privacy"))
+
+    def save_policies(self, server_url: str, document: dict[str, Any]) -> None:
+        if not self.valid_policies(document):
+            raise ValueError("协议内容不完整")
+        _atomic_json_write(self.policy_path(server_url), document)
+
+    def save_wallpaper(self, scope: str, content: bytes) -> str:
+        if not content or len(content) > 25 * 1024 * 1024:
+            raise ApiError("背景照片不能为空或超过 25MB")
+        if content.startswith(b"\xff\xd8\xff"):
+            extension = ".jpg"
+        elif content.startswith(b"\x89PNG\r\n\x1a\n"):
+            extension = ".png"
+        elif content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+            extension = ".webp"
+        else:
+            raise ApiError("请选择 JPG、PNG 或 WebP 照片")
+        directory = self.root / "wallpapers" / scope
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / (hashlib.sha256(content).hexdigest() + extension)
+        if not path.exists():
+            fd, temporary = tempfile.mkstemp(prefix=".photo-", suffix=".tmp", dir=str(directory))
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, path)
+            finally:
+                if os.path.exists(temporary):
+                    os.remove(temporary)
+        return str(path)
+
+    def save_history(self) -> None:
+        self.history = self.history[:200]
+        _atomic_json_write(self.history_path, self.history)
+
+    def add_history(self, record: dict[str, Any]) -> None:
+        record = dict(record)
+        record.setdefault("id", secrets.token_hex(8))
+        record.setdefault(
+            "created_at", _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        )
+        self.history.insert(0, record)
+        self.save_history()
+
+    def clear_session(self) -> None:
+        for key in ("phone", "nickname", "avatar", "uid"):
+            self.settings.pop(key, None)
+        self.save_settings()
+
+    def favorite_records(self, scope: str) -> list[dict[str, Any]]:
+        records = self.favorites.get(scope, [])
+        return [item for item in records if isinstance(item, dict)] if isinstance(records, list) else []
+
+    def set_favorite(self, scope: str, key: str, record: dict[str, Any] | None) -> None:
+        records = [item for item in self.favorite_records(scope) if item.get("id") != key]
+        if record is not None:
+            # Snapshot the content so later edits or history deletion do not
+            # silently change the user's saved item.
+            records.insert(0, json.loads(json.dumps(record, ensure_ascii=False)))
+        updated = dict(self.favorites)
+        updated[scope] = records
+        _atomic_json_write(self.favorites_path, updated)
+        self.favorites = updated
+
+    def _cache_db(self) -> sqlite3.Connection:
+        db = sqlite3.connect(str(self.root / "chat_cache.sqlite3"), timeout=10)
+        db.execute("CREATE TABLE IF NOT EXISTS cache "
+                   "(scope TEXT, name TEXT, payload TEXT NOT NULL, revision INTEGER, "
+                   "PRIMARY KEY(scope, name))")
+        return db
+
+    def read_cache(self, scope: str, name: str) -> dict[str, Any]:
+        try:
+            db = self._cache_db()
+            try:
+                row = db.execute("SELECT payload FROM cache WHERE scope=? AND name=?",
+                                 (scope, name)).fetchone()
+                value = json.loads(row[0]) if row else {}
+                return value if isinstance(value, dict) else {}
+            finally:
+                db.close()
+        except (OSError, sqlite3.Error, ValueError, TypeError):
+            return {}
+
+    def write_cache(self, scope: str, name: str, payload: str, revision: int) -> None:
+        db = self._cache_db()
+        try:
+            with db:
+                # 较慢的旧请求不能覆盖新快照；事务提交避免意外关闭损坏缓存。
+                db.execute(
+                    "INSERT INTO cache VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(scope, name) DO UPDATE SET "
+                    "payload=excluded.payload, revision=excluded.revision "
+                    "WHERE excluded.revision >= cache.revision",
+                    (scope, name, payload, revision),
+                )
+        finally:
+            db.close()
+
+    def media_path(self, scope: str, url: str) -> Path:
+        return self.root / "chat_media" / scope / (
+            hashlib.sha256(url.encode("utf-8")).hexdigest() + ".img"
+        )
+
+    def save_media(self, scope: str, url: str) -> None:
+        path = self.media_path(scope, url)
+        if path.is_file():
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with urllib.request.urlopen(url, timeout=12) as response:
+                if not response.headers.get("Content-Type", "").lower().startswith("image/"):
+                    return
+                fd, temporary = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
+                with os.fdopen(fd, "wb") as stream:
+                    size = 0
+                    while chunk := response.read(65536):
+                        size += len(chunk)
+                        if size > 25 * 1024 * 1024:
+                            return  # 大文件仍可在线查看，不无限占用本地空间。
+                        stream.write(chunk)
+                if size:
+                    os.replace(temporary, path)
+        finally:
+            if temporary and os.path.exists(temporary):
+                os.remove(temporary)
+
+
+class ApiClient:
+    """只使用标准库的轻量 API 客户端，便于直接打包到 Android/iOS。"""
+
+    def __init__(self, base_url: str) -> None:
+        self.base_url = _clean_server_url(base_url)
+        self.timeout = 18
+        self.account_phone = ""
+        self.registration_policy_version = ""
+
+    def set_base_url(self, value: str) -> None:
+        self.base_url = _clean_server_url(value)
+
+    def absolute_media_url(self, value: str | None) -> str:
+        value = str(value or "").strip()
+        if not value:
+            return ""
+        if value.startswith(("http://", "https://")):
+            return value
+        return f"{self.base_url}/{value.lstrip('/')}"
+
+    def _decode_response(self, response: Any) -> dict[str, Any]:
+        raw = response.read()
+        if not raw:
+            return {}
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError("服务器返回了无法识别的数据") from exc
+        if not isinstance(value, dict):
+            raise ApiError("服务器响应格式不正确")
+        return value
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        query: dict[str, Any] | None = None,
+        timeout: int | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.base_url}/{path.lstrip('/')}"
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        data = None
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": f"JimiTalkMobile/{APP_VERSION}",
+        }
+        if self.account_phone:
+            headers["X-Jimi-Account"] = self.account_phone
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
+                result = self._decode_response(response)
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = self._decode_response(exc)
+            except ApiError:
+                detail = {}
+            message = detail.get("msg") or detail.get("message") or f"服务器错误（{exc.code}）"
+            raise ApiError(str(message), code=str(detail.get("code") or "")) from exc
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", exc)
+            raise ApiError(f"无法连接服务器：{reason}") from exc
+        except TimeoutError as exc:
+            raise ApiError("连接服务器超时") from exc
+        if result.get("status") == "error":
+            raise ApiError(str(result.get("msg") or "操作失败"), code=str(result.get("code") or ""))
+        return result
+
+    def get(self, path: str, query: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self.request("GET", path, query=query)
+
+    def post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request("POST", path, payload=payload)
+
+    def check_mobile_update(self, handled_release: str = "") -> dict[str, Any]:
+        """查询手机端发布批次；服务端版本文字不参与本地版本判断。"""
+        return self.get(
+            "/api/check_update",
+            {
+                "channel": UPDATE_CHANNEL,
+                "release_tracking": "1",
+                "installed_release": str(handled_release or ""),
+            },
+        )
+
+    def mobile_update_download_url(self, release: dict[str, Any]) -> str:
+        """返回手机更新包地址，兼容服务端直接返回绝对或相对下载地址。"""
+        provided = str(release.get("download_url") or "").strip()
+        download_path = str(release.get("download_path") or "").strip()
+        parsed_provided = urllib.parse.urlparse(provided)
+        points_to_update_api = (
+            bool(provided)
+            and parsed_provided.path.rstrip("/") == "/api/download_update"
+        )
+        # 管理员填写的真正外部地址可以直接交给浏览器；服务端自己的下载
+        # 接口则必须重建查询参数，把本次看到的 release_id 一并锁定。
+        if provided and provided != download_path and not points_to_update_api:
+            return self.absolute_media_url(provided)
+        query = {"channel": UPDATE_CHANNEL, "release_tracking": "1"}
+        release_id = str(release.get("release_id") or "").strip()
+        if release_id:
+            query["release_id"] = release_id
+        filename = str(release.get("filename") or "").strip()
+        if filename:
+            query["filename"] = filename
+        return (
+            f"{self.base_url}/api/download_update?"
+            f"{urllib.parse.urlencode(query)}"
+        )
+
+    def upload_bytes(
+        self,
+        path: str,
+        fields: dict[str, str],
+        filename: str,
+        content: bytes,
+        field_name: str = "image",
+    ) -> dict[str, Any]:
+        boundary = f"----JimiTalk{secrets.token_hex(18)}"
+        chunks: list[bytes] = []
+        for key, value in fields.items():
+            chunks.extend(
+                [
+                    f"--{boundary}\r\n".encode(),
+                    f'Content-Disposition: form-data; name="{key}"\r\n\r\n'.encode(),
+                    str(value).encode("utf-8"),
+                    b"\r\n",
+                ]
+            )
+        safe_name = re.sub(r"[\r\n\"]", "_", Path(filename).name) or "image.jpg"
+        mime = mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+        chunks.extend(
+            [
+                f"--{boundary}\r\n".encode(),
+                (
+                    f'Content-Disposition: form-data; name="{field_name}"; '
+                    f'filename="{safe_name}"\r\n'
+                ).encode("utf-8"),
+                f"Content-Type: {mime}\r\n\r\n".encode(),
+                content,
+                b"\r\n",
+                f"--{boundary}--\r\n".encode(),
+            ]
+        )
+        body = b"".join(chunks)
+        request = urllib.request.Request(
+            f"{self.base_url}/{path.lstrip('/')}",
+            data=body,
+            method="POST",
+            headers={
+                "Accept": "application/json",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Length": str(len(body)),
+                "X-Jimi-Account": self.account_phone,
+                "User-Agent": f"JimiTalkMobile/{APP_VERSION}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=35) as response:
+                result = self._decode_response(response)
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = self._decode_response(exc)
+            except ApiError:
+                detail = {}
+            raise ApiError(str(detail.get("msg") or f"上传失败（{exc.code}）"), code=str(detail.get("code") or "")) from exc
+        except urllib.error.URLError as exc:
+            raise ApiError(f"上传时无法连接服务器：{getattr(exc, 'reason', exc)}") from exc
+        if result.get("status") == "error":
+            raise ApiError(str(result.get("msg") or "上传失败"), code=str(result.get("code") or ""))
+        return result
+
+    # 账号
+    def ping(self) -> dict[str, Any]:
+        return self.get("/api/ping")
+
+    def heartbeat(self, phone: str) -> dict[str, Any]:
+        return self.request("POST", "/api/heartbeat", {"phone": phone}, timeout=8)
+
+    def login(self, phone: str, password: str) -> dict[str, Any]:
+        return self.post("/api/login", {"phone": phone, "password": password})
+
+    def register(self, phone: str, password: str, nickname: str) -> dict[str, Any]:
+        return self.post(
+            "/api/register",
+            {"phone": phone, "password": password, "nickname": nickname,
+             "policy_version": self.registration_policy_version,
+             "policy_agreed": bool(self.registration_policy_version)},
+        )
+
+    def get_policies(self) -> dict[str, Any]:
+        return self.get("/api/policies")
+
+    def accept_policies(self, phone: str, version: str) -> dict[str, Any]:
+        return self.post("/api/policies/accept", {"phone": phone, "version": version, "agreed": True})
+
+    def profile(self, phone: str) -> dict[str, Any]:
+        return self.post("/api/profile", {"phone": phone})
+
+    def change_nickname(self, phone: str, nickname: str) -> dict[str, Any]:
+        return self.post(
+            "/api/change_nickname", {"phone": phone, "new_nickname": nickname}
+        )
+
+    def change_password(
+        self, phone: str, old_password: str, new_password: str
+    ) -> dict[str, Any]:
+        return self.post(
+            "/api/change_password",
+            {
+                "phone": phone,
+                "old_password": old_password,
+                "new_password": new_password,
+            },
+        )
+
+    def delete_account(self, phone: str) -> dict[str, Any]:
+        return self.post("/api/delete_account", {"phone": phone})
+
+    # 社交与聊天
+    def get_contacts(self, phone: str) -> dict[str, Any]:
+        return self.post("/api/get_friends", {"phone": phone})
+
+    def add_friend(self, phone: str, friend_phone: str) -> dict[str, Any]:
+        return self.post(
+            "/api/add_friend", {"my_phone": phone, "friend_phone": friend_phone}
+        )
+
+    def delete_friend(self, phone: str, friend_phone: str) -> dict[str, Any]:
+        return self.post(
+            "/api/delete_friend", {"my_phone": phone, "friend_phone": friend_phone}
+        )
+
+    def create_group(
+        self, owner: str, name: str, members: Iterable[str]
+    ) -> dict[str, Any]:
+        return self.post(
+            "/api/create_group",
+            {"owner": owner, "name": name, "members": list(members)},
+        )
+
+    def group_info(self, phone: str, group_id: str) -> dict[str, Any]:
+        return self.post("/api/group_info", {"phone": phone, "group_id": group_id})
+
+    def search_group(self, phone: str, group_number: str) -> dict[str, Any]:
+        return self.post("/api/search_group", {"phone": phone, "group_number": group_number})
+
+    def request_group_join(self, phone: str, group_number: str) -> dict[str, Any]:
+        return self.post("/api/request_group_join", {"phone": phone, "group_number": group_number})
+
+    def group_invite(
+        self, owner: str, group_id: str, members: Iterable[str]
+    ) -> dict[str, Any]:
+        return self.post(
+            "/api/group_invite",
+            {"owner": owner, "group_id": group_id, "members": list(members)},
+        )
+
+    def group_kick(self, owner: str, group_id: str, member: str) -> dict[str, Any]:
+        return self.post(
+            "/api/group_kick",
+            {"owner": owner, "group_id": group_id, "member": member},
+        )
+
+    def group_disband(self, owner: str, group_id: str) -> dict[str, Any]:
+        return self.post(
+            "/api/group_disband", {"owner": owner, "group_id": group_id}
+        )
+
+    def send_message(
+        self,
+        sender: str,
+        target_id: str,
+        target_type: str,
+        text: str = "",
+        content_type: str = "text",
+        media_url: str = "",
+        share_data: dict[str, Any] | None = None,
+        mentions: Iterable[str] = (),
+        client_message_id: str = "",
+    ) -> dict[str, Any]:
+        return self.post(
+            "/api/send_msg",
+            {
+                "sender": sender,
+                "receiver": target_id,
+                "target_id": target_id,
+                "target_type": target_type,
+                "msg": text,
+                "content_type": content_type,
+                "media_url": media_url,
+                "share_data": share_data,
+                "mentions": list(mentions),
+                "client_message_id": client_message_id,
+            },
+        )
+
+    def get_messages(
+        self,
+        phone: str,
+        target_id: str,
+        target_type: str,
+        after_index: int | None = None,
+        limit: int = 200,
+        tail: bool = False,
+    ) -> tuple[list[dict[str, Any]], int]:
+        payload: dict[str, Any] = {
+            "p1": phone,
+            "p2": target_id,
+            "target_id": target_id,
+            "target_type": target_type,
+        }
+        if tail:
+            payload.update({"tail": True, "limit": limit})
+        elif after_index is not None:
+            payload.update({"after_index": max(0, after_index), "limit": limit})
+        result = self.post("/api/get_msg", payload)
+        messages = result.get("messages", [])
+        if not isinstance(messages, list):
+            messages = []
+        next_index = result.get("next_index")
+        if next_index is None:
+            # 旧服务端会忽略 after_index 并返回完整历史。
+            if after_index and len(messages) >= after_index:
+                messages = messages[after_index:]
+                next_index = after_index + len(messages)
+            else:
+                next_index = len(messages)
+        messages = [m for m in messages if isinstance(m, dict)]
+        ids = {str(m.get("id") or "") for m in messages}
+        recalls = result.get("recalled_messages")
+        for message in recalls if isinstance(recalls, list) else []:
+            if isinstance(message, dict) and message.get("type") == "recalled" and str(message.get("id") or "") not in ids:
+                messages.append(dict(message, _sync_recall=True))
+        return messages, int(next_index)
+
+    def mark_read(self, phone: str, target_id: str, target_type: str) -> None:
+        self.post(
+            "/api/mark_read",
+            {"phone": phone, "target_id": target_id, "target_type": target_type},
+        )
+
+    def group_ai_begin(self, requester: str, group_id: str) -> dict[str, Any]:
+        return self.post(
+            "/api/group_ai_begin",
+            {"requester": requester, "group_id": group_id},
+        )
+
+    def group_ai_complete(
+        self, requester: str, group_id: str, message_id: str, answer: str
+    ) -> dict[str, Any]:
+        return self.post(
+            "/api/group_ai_complete",
+            {
+                "requester": requester,
+                "group_id": group_id,
+                "message_id": message_id,
+                "answer": answer,
+            },
+        )
+
+
+def _mix_hex(a: str, b: str, amount: float) -> str:
+    amount = max(0.0, min(1.0, amount))
+    left = a.lstrip("#")
+    right = b.lstrip("#")
+    values = [
+        round(int(left[i : i + 2], 16) * (1 - amount) + int(right[i : i + 2], 16) * amount)
+        for i in (0, 2, 4)
+    ]
+    return "#" + "".join(f"{value:02X}" for value in values)
+
+
+def _with_opacity(opacity: float, color: str) -> str:
+    return ft.Colors.with_opacity(max(0.0, min(1.0, opacity)), color)
+
+
+@dataclass
+class ThemePalette:
+    dark: bool
+    accent: str
+    bg: str = field(init=False)
+    card: str = field(init=False)
+    input: str = field(init=False)
+    text: str = field(init=False)
+    subtext: str = field(init=False)
+    border: str = field(init=False)
+    pressed: str = field(init=False)
+    active: str = field(init=False)
+    danger: str = "#EF4444"
+    success: str = "#22C55E"
+
+    def __post_init__(self) -> None:
+        if self.dark:
+            self.bg = "#0E1116"
+            self.card = "#181C23"
+            self.input = "#20252E"
+            self.text = "#F5F7FA"
+            self.subtext = "#AAB2C0"
+            self.border = "#2A303A"
+            self.pressed = "#242A34"
+            self.active = _mix_hex("#101B2A", self.accent, 0.22)
+        else:
+            self.bg = "#F1F4F8"
+            self.card = "#FCFDFE"
+            self.input = "#F7F9FC"
+            self.text = "#111827"
+            self.subtext = "#667085"
+            self.border = "#C5D0DF"
+            self.pressed = "#EDF1F7"
+            self.active = _mix_hex("#FFFFFF", self.accent, 0.11)
+
+
+ACCENT_CHOICES = {
+    "海蓝": "#2563EB",
+    "天空蓝": "#0EA5E9",
+    "靛青": "#4F46E5",
+    "青绿": "#0F9D88",
+    "薄荷": "#14B8A6",
+    "翡翠": "#10B981",
+    "紫罗兰": "#7C3AED",
+    "薰衣草": "#A855F7",
+    "樱粉": "#DB4B88",
+    "玫瑰红": "#E11D48",
+    "中国红": "#D7000F",
+    "暖橙": "#EA7B24",
+    "琥珀金": "#D97706",
+}
+
+
+class MobileUI:
+    """Flet 页面控制器。一级页面固定在底栏之上，二级页面覆盖底栏。"""
+
+    def __init__(self, page: ft.Page) -> None:
+        self.page = page
+        self.store = LocalStore()
+        server_url = str(self.store.settings.get("server_url") or DEFAULT_SERVER_URL)
+        try:
+            self.api = ApiClient(server_url)
+        except ApiError:
+            self.api = ApiClient(DEFAULT_SERVER_URL)
+            self.store.settings["server_url"] = DEFAULT_SERVER_URL
+        self.session: dict[str, str] = {
+            "phone": str(self.store.settings.get("phone") or ""),
+            "nickname": str(self.store.settings.get("nickname") or ""),
+            "avatar": str(self.store.settings.get("avatar") or ""),
+            "uid": str(self.store.settings.get("uid") or ""),
+        }
+        saved_bans = self.store.settings.get("full_account_bans", {})
+        saved_ban = saved_bans.get(self._cache_scope()) if isinstance(saved_bans, dict) else None
+        self._full_account_ban = saved_ban if isinstance(saved_ban, dict) and saved_ban.get("mode") == "full" else None
+        self._full_ban_screen = False
+        self._startup_access_ready = False
+        self._startup_access_checking = False
+        self._last_exit_back_at: float | None = None
+        self.api.account_phone = self.phone
+        self.policy_document = self.store.read_policies(self.api.base_url)
+        required = self.store.settings.get("policy_targets", {})
+        self._policy_target_version = (required.get(self._cache_scope(), "") if isinstance(required, dict) else "") or self.policy_document.get("version", "")
+        accepted = self.store.settings.get("policy_acceptances", {})
+        self._policy_accepted_version = accepted.get(self._cache_scope(), "") if isinstance(accepted, dict) else ""
+        self._policy_fetching = False
+        self._startup_policies_requested = False
+        self._policy_gate_visible = False
+        self._policy_prompted_version = ""
+        self._registration_policy_version = ""
+        self._auth_policy_changed: Callable[[], None] | None = None
+        self.dark = bool(self.store.settings.get("dark", False))
+        self.navigation_style = str(self.store.settings.get("navigation_style") or "dock")
+        if self.navigation_style not in {"dock", "orb"}:
+            self.navigation_style = "dock"
+        accent = str(self.store.settings.get("accent") or ACCENT_CHOICES["海蓝"])
+        if accent not in ACCENT_CHOICES.values():
+            accent = ACCENT_CHOICES["海蓝"]
+        self.palette = ThemePalette(self.dark, accent)
+
+        self.active_tab = "chat"
+        self.contact_mode = "friends"
+        self.friends: list[dict[str, Any]] = []
+        self.groups: list[dict[str, Any]] = []
+        self._contacts_scope = ""
+        self._contacts_fetching: set[str] = set()
+        self._contacts_local_revision: dict[str, int] = {}
+        self._chat_fetching: set[int] = set()
+        self._sync_connection: dict[str, bool | None] = {}
+        self._contacts_spinner_scopes: set[str] = set()
+        self._contacts_status: ft.Row | None = None
+        self._chat_status: ft.Row | None = None
+        self._cache_warning_shown = False
+        self._media_attempts: dict[tuple[str, str], float] = {}
+        self._media_download_slots = asyncio.Semaphore(3)
+        self.active_chat: dict[str, Any] | None = None
+        self.chat_messages: list[dict[str, Any]] = []
+        self.chat_next_index = 0
+        self.chat_epoch = 0
+        self.chat_list: ft.ListView | None = None
+        self.chat_input: ft.TextField | None = None
+        self._last_chat_anchor_key = ""
+        self.pending_mentions: set[str] = set()
+        self.active_group_info: dict[str, Any] | None = None
+        self._group_settings_revision = 0
+        self.ai_context: list[dict[str, str]] = []
+        self.current_ai_record: dict[str, Any] | None = None
+        self.search_draft = ""
+        self.ai_request_generation = 0
+        self.aurora_active = False
+        self.aurora_generation = 0
+        self._aurora_phase = 0.0
+        self.aurora_border: ft.Container | None = None
+        self.aurora_input: ft.TextField | None = None
+        self.search_focus_sink: ft.TextButton | None = None
+        self.search_result_host: ft.Container | None = None
+        self.search_thinking: ft.Container | None = None
+        self.followup_input: ft.TextField | None = None
+        self._thinking_animation_generation = 0
+        self.announcement_cache = self.store.read_announcement(self.api.base_url)
+        self._announcement_fetching = False
+        self._announcement_checked = False
+        self._startup_announcement_requested = False
+        self._contacts_poll_started = False
+        self._outgoing_records: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = {}
+        self._sending_ids: set[tuple[str, str, str, str]] = set()
+        self._chat_image_picker_busy = False
+        self._poll_generation = 0
+        self._heartbeat_started = False
+        self._heartbeat_generation = 0
+        self._heartbeat_wakeup: asyncio.Event | None = None
+        self._navigation_generation = 0
+        self._primary_request = 0
+        self._primary_scene_key = None
+        self._primary_stack = None
+        self._search_transitioning = False
+        self._navigation_transitioning = False
+        self._navigation_target: str | None = None
+        self._nav_visuals: dict[str, tuple[Any, ...]] = {}
+        self._last_press_source: dict[str, Any] | None = None
+        self._secondary_closing = False
+        self._secondary_serial = 0
+        self._secondary_stack: list[dict[str, Any]] = []
+        self.contacts_tabs: ft.Tabs | None = None
+        self.friends_list_host: ft.Container | None = None
+        self.groups_list_host: ft.Container | None = None
+        self._startup_update_checked = False
+        self._checking_mobile_update = False
+        self._favorite_stars: dict[str, list[Any]] = {}
+        self._favorites_dirty = False
+        self._recalling_messages: set[tuple[str, str, str, str]] = set()
+        self._contact_removals: set[tuple[str, str, str]] = set()
+        self._last_view_inset_bottom = 0.0
+        self._stopped = False
+
+        self.screen_host = ft.Container(expand=True, bgcolor=self.palette.bg)
+        self.bottom_nav = ft.Container()
+        self.root_stack = ft.Stack(
+            expand=True,
+            clip_behavior=ft.ClipBehavior.NONE,
+            controls=[self.screen_host, self.bottom_nav],
+        )
+        self.configure_page()
+
+    @property
+    def phone(self) -> str:
+        return self.session.get("phone", "")
+
+    def _cache_scope(self) -> str:
+        # 同一手机号在不同服务器也不能共用联系人和消息。
+        return hashlib.sha256(
+            f"{self.api.base_url}\n{self.phone}".encode("utf-8")
+        ).hexdigest()
+
+    def _wallpaper_spec(self, friend_id: str | None = None) -> dict[str, Any]:
+        buckets = self.store.settings.get("wallpapers", {})
+        scope = buckets.get(self._cache_scope(), {}) if isinstance(buckets, dict) else {}
+        if not isinstance(scope, dict):
+            return {}
+        friends = scope.get("friends", {})
+        value = (friends.get(friend_id, {}) if isinstance(friends, dict) else {}) if friend_id is not None else scope.get("app", {})
+        return dict(value) if isinstance(value, dict) else {}
+
+    def _wallpaper_path(self, friend_id: str | None = None) -> str:
+        record = self._wallpaper_spec(friend_id)
+        path = str(record.get("path") or "")
+        return path if record.get("enabled") and path and Path(path).is_file() else ""
+
+    def _set_wallpaper(self, friend_id: str | None, record: dict[str, Any]) -> None:
+        previous = self.store.settings.get("wallpapers")
+        buckets = dict(previous) if isinstance(previous, dict) else {}
+        old_scope = buckets.get(self._cache_scope(), {})
+        scoped = dict(old_scope) if isinstance(old_scope, dict) else {}
+        if friend_id is None:
+            scoped["app"] = dict(record)
+        else:
+            friends = dict(scoped.get("friends") or {})
+            friends[friend_id] = dict(record)
+            scoped["friends"] = friends
+        buckets[self._cache_scope()] = scoped
+        self.store.settings["wallpapers"] = buckets
+        try:
+            self.store.save_settings()
+        except OSError:
+            if previous is None:
+                self.store.settings.pop("wallpapers", None)
+            else:
+                self.store.settings["wallpapers"] = previous
+            raise
+
+    def _wallpaper_art(self, path: str, *, chat: bool = False) -> ft.Control | None:
+        if not path:
+            return None
+        return ft.Stack(fit=ft.StackFit.EXPAND, controls=[
+            ft.Image(src=path, fit=ft.BoxFit.COVER, cache_width=1440, gapless_playback=True,
+                     error_content=ft.Container(bgcolor=self.palette.bg)),
+            ft.Container(bgcolor=_with_opacity(0.30 if chat else 0.55,
+                                              "#000000" if self.dark else "#FFFFFF")),
+        ])
+
+    def _sync_global_wallpaper(self) -> None:
+        path = self._wallpaper_path()
+        layer = getattr(self, "_global_wallpaper_layer", None)
+        if layer is not None:
+            layer.bgcolor = self.palette.bg
+        if layer is not None and layer.data != (path, self.dark):
+            layer.data = (path, self.dark)
+            layer.content = self._wallpaper_art(path)
+        self.screen_host.bgcolor = "#00000000" if path else self.palette.bg
+        for pane in getattr(self, "_primary_panes", {}).values():
+            view = pane.content.content
+            if isinstance(view, ft.Container):
+                view.bgcolor = "#00000000" if path else self.palette.bg
+
+    def _refresh_wallpaper_ui(self, friend_id: str | None) -> None:
+        if friend_id is None:
+            self._sync_global_wallpaper()
+            self.bottom_nav = self.build_bottom_navigation()
+            self.root_stack.controls[1] = self.bottom_nav
+            if self._secondary_stack and self._secondary_stack[-1]["kind"] == "appearance":
+                self.open_appearance_page(replace=True)
+        elif (self.active_chat and self.active_chat.get("type") == "friend"
+              and str(self.active_chat.get("id")) == friend_id):
+            layer = getattr(self, "_chat_wallpaper_layer", None)
+            if layer is not None:
+                layer.content = self._wallpaper_art(self._wallpaper_path(friend_id), chat=True)
+        if friend_id is not None:
+            profile_background = getattr(self, "_profile_chat_wallpaper", None)
+            if profile_background and profile_background[:2] == (self._cache_scope(), friend_id):
+                profile_background[2].content = self._wallpaper_art(self._wallpaper_path(friend_id), chat=True)
+        self.page.update()
+
+    def wallpaper_settings_card(self, friend_id: str | None = None) -> ft.Control:
+        scope = self._cache_scope()
+        setting = self._wallpaper_spec(friend_id)
+        switch = ft.Switch(value=bool(self._wallpaper_path(friend_id)), active_color=self.palette.accent)
+        choose = ft.TextButton("更换照片" if setting.get("path") else "选择照片")
+        picking = False
+
+        async def pick(_: Any = None) -> None:
+            nonlocal picking
+            if picking or scope != self._cache_scope() or self._full_account_ban or self._policy_pending():
+                return
+            picking = True
+            try:
+                files = await ft.FilePicker().pick_files(dialog_title="选择背景照片", allow_multiple=False,
+                    with_data=True, compression_quality=0, file_type=ft.FilePickerFileType.CUSTOM,
+                    allowed_extensions=["jpg", "jpeg", "png", "webp"])
+                if not files or scope != self._cache_scope():
+                    return
+                selected = files[0]
+                content = selected.bytes
+                if content is None and selected.path:
+                    content = await asyncio.to_thread(Path(selected.path).read_bytes)
+                path = await asyncio.to_thread(self.store.save_wallpaper, scope, content or b"")
+                if scope != self._cache_scope() or self._full_account_ban or self._policy_pending():
+                    return
+                self._set_wallpaper(friend_id, {"path": path, "enabled": True})
+                choose.content = "更换照片"
+                self._refresh_wallpaper_ui(friend_id)
+            except (ApiError, OSError) as exc:
+                self.show_snack(str(exc), True)
+            finally:
+                picking = False
+                switch.value = bool(self._wallpaper_path(friend_id))
+                self.page.update()
+
+        async def toggle(event: Any) -> None:
+            if scope != self._cache_scope() or self._full_account_ban or self._policy_pending():
+                return
+            record = self._wallpaper_spec(friend_id)
+            if event.control.value and not (record.get("path") and Path(record["path"]).is_file()):
+                await pick()
+                return
+            try:
+                record["enabled"] = bool(event.control.value)
+                self._set_wallpaper(friend_id, record)
+                self._refresh_wallpaper_ui(friend_id)
+            except OSError as exc:
+                switch.value = bool(self._wallpaper_path(friend_id))
+                self.show_snack(str(exc), True)
+
+        switch.on_change = toggle
+        choose.on_click = pick
+        return self.card(ft.Column(tight=True, spacing=6, controls=[
+            ft.Row(controls=[ft.Icon(ft.Icons.IMAGE_OUTLINED, color=self.palette.accent),
+                ft.Text("设置当前聊天背景" if friend_id is not None else "应用照片背景",
+                        expand=True, size=15, weight=ft.FontWeight.W_600, color=self.palette.text), switch]),
+            choose,
+        ]), padding=14)
+
+    @staticmethod
+    def _chat_cache_key(chat: dict[str, Any]) -> str:
+        return f"chat:{chat['type']}:{chat['id']}"
+
+    @staticmethod
+    def _cached_records(value: Any) -> list[dict[str, Any]]:
+        return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+    def _restore_contacts_cache(self) -> None:
+        scope = self._cache_scope()
+        if scope != self._contacts_scope:
+            cached = self.store.read_cache(scope, "contacts") if self.phone else {}
+            self.friends = self._cached_records(cached.get("friends"))
+            self.groups = self._cached_records(cached.get("groups"))
+            self._contacts_scope = scope
+
+    def _queue_cache(self, name: str, value: dict[str, Any]) -> None:
+        # 在调度前冻结账号和数据，退出会话/切换账号不影响已确认消息的落盘。
+        self.page.run_task(self._write_local_cache, self._cache_scope(), name,
+                           json.dumps(value, ensure_ascii=False), time.time_ns())
+
+    async def _write_local_cache(self, scope: str, name: str, payload: str, revision: int) -> None:
+        try:
+            await asyncio.to_thread(self.store.write_cache, scope, name, payload, revision)
+        except (OSError, sqlite3.Error):
+            if not self._cache_warning_shown:
+                self._cache_warning_shown = True
+                self.show_snack("本地记录保存失败，请检查存储空间", True)
+
+    def _save_current_chat(self) -> None:
+        if self.active_chat:
+            self._queue_cache(self._chat_cache_key(self.active_chat), {
+                "messages": self.chat_messages, "next_index": self.chat_next_index,
+            })
+
+    def _media_source(self, url: str) -> str:
+        if not url or urllib.parse.urlparse(url).scheme not in {"http", "https"}:
+            return url
+        scope = self._cache_scope()
+        path = self.store.media_path(scope, url)
+        if path.is_file():
+            return str(path)
+        key = (scope, url)
+        now = time.monotonic()
+        if self.phone and now - self._media_attempts.get(key, float("-inf")) > 60:
+            self._media_attempts[key] = now
+            self.page.run_task(self._download_cached_media, scope, url)
+        return url
+
+    async def _download_cached_media(self, scope: str, url: str) -> None:
+        try:
+            async with self._media_download_slots:
+                await asyncio.to_thread(self.store.save_media, scope, url)
+        except (OSError, ValueError):
+            pass  # 媒体下载失败不影响文字记录，也不刷屏提示。
+
+    def _sync_status(self) -> ft.Row:
+        return ft.Row(
+            height=24, spacing=6, alignment=ft.MainAxisAlignment.CENTER,
+            controls=[
+                ft.ProgressRing(width=13, height=13, stroke_width=1.6,
+                                color=self.palette.accent, visible=False),
+                ft.Text("", size=11, color=self.palette.subtext),
+            ],
+        )
+
+    def _set_sync_status(self, status: ft.Row | None, busy: bool, text: str = "") -> None:
+        if status is not None:
+            if status.controls[0].visible == busy and status.controls[1].value == text:
+                return
+            status.controls[0].visible = busy
+            status.controls[1].value = text
+            try:
+                status.update()
+            except Exception:
+                pass
+
+    def _begin_sync_notice(self, scope: str, status: ft.Row | None, text: str) -> dict[str, Any]:
+        # 一次程序会话只提示首次同步，不因打开另一个聊天/返回首页重复提示。
+        first = scope not in self._sync_connection
+        if first:
+            self._sync_connection[scope] = None
+        notice = dict(scope=scope, status=status, text=text,
+                      started=time.monotonic() if first else None)
+        if first:
+            self._set_sync_status(status, True, text)
+        return notice
+
+    def _received_sync_notice(self, notice: dict[str, Any]) -> None:
+        scope = notice["scope"]
+        recovered = self._sync_connection.get(scope) is False
+        self._sync_connection[scope] = True
+        # 失败期间的定时重试保持安静，收到成功响应才确认已恢复连接。
+        if recovered and notice["started"] is None:
+            notice["started"] = time.monotonic()
+            self._set_sync_status(notice["status"], True, notice["text"])
+
+    async def _finish_sync_notice(self, notice: dict[str, Any], *, failed: bool) -> None:
+        if notice["started"] is not None and not failed:
+            await asyncio.sleep(max(0.0, 0.25 - (time.monotonic() - notice["started"])))
+        if not failed:
+            self._set_sync_status(notice["status"], False)
+
+    def configure_page(self) -> None:
+        # Android 最近任务和系统后台界面只显示简洁的产品名。
+        self.page.title = APP_TASK_TITLE
+        self.page.padding = 0
+        self.page.spacing = 0
+        self.page.bgcolor = self.palette.bg
+        self.page.theme_mode = ft.ThemeMode.DARK if self.dark else ft.ThemeMode.LIGHT
+        platform_text = str(self.page.platform or "").lower()
+        self.page.theme = ft.Theme(
+            color_scheme_seed=self.palette.accent,
+            use_material3=True,
+            font_family=_preferred_chinese_font(platform_text),
+            # 自绘卡片展开是唯一的路由转场，不能再叠加平台默认的向上滑入。
+            page_transitions=ft.PageTransitionsTheme(
+                android=ft.PageTransitionTheme.NONE,
+                ios=ft.PageTransitionTheme.NONE,
+                windows=ft.PageTransitionTheme.NONE,
+                macos=ft.PageTransitionTheme.NONE,
+                linux=ft.PageTransitionTheme.NONE,
+            ),
+        )
+        self.page.dark_theme = self.page.theme
+        if any(name in platform_text for name in ("windows", "linux", "macos")):
+            self.page.window.width = 390
+            self.page.window.height = 844
+            self.page.window.min_width = 320
+            self.page.window.min_height = 640
+        self.page.on_disconnect = lambda _: self.stop()
+        self.page.on_close = lambda _: self.stop()
+        self.page.on_connect = self._resume_online_tasks
+        self.page.on_app_lifecycle_state_change = self._handle_online_lifecycle
+        self.page.on_view_pop = self._handle_system_view_pop
+        self.page.on_media_change = self._handle_page_media_change
+        if self.page.views:
+            root_view = self.page.views[0]
+            root_view.can_pop = False
+            root_view.on_confirm_pop = self._handle_root_confirm_pop
+
+    async def _handle_root_confirm_pop(self, event: Any) -> None:
+        """二级页先返回；一级页两秒内连续两次系统返回才退出。"""
+        root_view = event.control
+        if self._secondary_stack:
+            self._last_exit_back_at = None
+            await root_view.confirm_pop(False)
+            self.go_back()
+            return
+        if self.active_tab == "search" and self.aurora_active:
+            self._last_exit_back_at = None
+            await self.dismiss_search_input()
+            await root_view.confirm_pop(False)
+            return
+        now = time.monotonic()
+        previous = self._last_exit_back_at
+        if previous is not None and 0 <= now - previous <= 2.0:
+            self._last_exit_back_at = None
+            await root_view.confirm_pop(True)
+            return
+        self._last_exit_back_at = now
+        await root_view.confirm_pop(False)
+        self.show_snack("再侧滑返回一次退出程序")
+
+    def _handle_page_media_change(self, media: Any) -> None:
+        """覆盖 Android 返回手势先收起软键盘、未触发 View pop 的情况。"""
+        try:
+            bottom = float(media.view_insets.bottom or 0.0)
+        except (AttributeError, TypeError, ValueError):
+            return
+        was_open = self._last_view_inset_bottom > 0.5
+        is_open = bottom > 0.5
+        self._last_view_inset_bottom = bottom
+        if (
+            was_open
+            and not is_open
+            and self.active_tab == "search"
+            and self.aurora_active
+        ):
+            self.page.run_task(self.dismiss_search_input)
+
+    def stop(self) -> None:
+        self._last_exit_back_at = None
+        self._stopped = True
+        self._contacts_poll_started = False
+        self._heartbeat_started = False
+        self._heartbeat_generation += 1
+        self._navigation_generation += 1
+        self._primary_request += 1
+        self._poll_generation += 1
+        self.chat_epoch += 1
+        self.aurora_generation += 1
+
+    def _start_heartbeat(self) -> None:
+        if self._stopped or not self.phone or self._heartbeat_started:
+            return
+        self._heartbeat_started = True
+        self._heartbeat_generation += 1
+        self._heartbeat_wakeup = asyncio.Event()
+        self.page.run_task(self.heartbeat_loop, self._heartbeat_generation, self._heartbeat_wakeup)
+
+    async def _resume_online_tasks(self, _: Any = None) -> None:
+        self._last_exit_back_at = None
+        if not self.phone:
+            return
+        was_stopped = self._stopped
+        self._stopped = False
+        if not self._contacts_poll_started and not self._full_account_ban and not self._policy_pending():
+            self._contacts_poll_started = True
+            self._poll_generation += 1
+            self.page.run_task(self.contacts_poll_loop, self._poll_generation)
+        self._start_heartbeat()
+        if self._heartbeat_wakeup is not None:
+            self._heartbeat_wakeup.set()
+        if was_stopped and self.active_chat is not None:
+            self.page.run_task(self.chat_poll_loop, self.chat_epoch)
+
+    async def _handle_online_lifecycle(self, event: Any) -> None:
+        if event.state in (ft.AppLifecycleState.RESUME, ft.AppLifecycleState.SHOW):
+            await self._resume_online_tasks()
+
+    async def heartbeat_loop(self, generation: int, wakeup: asyncio.Event) -> None:
+        try:
+            while not self._stopped and generation == self._heartbeat_generation and self.phone:
+                wakeup.clear()
+                try:
+                    await self.call_api(self.api.heartbeat, self.phone)
+                except ApiError:
+                    pass  # 自动重试，不弹提示、不转圈，也不将业务缓存误标为已同步。
+                if self._stopped or generation != self._heartbeat_generation:
+                    break
+                try:
+                    await asyncio.wait_for(wakeup.wait(), timeout=10)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            if generation == self._heartbeat_generation:
+                self._heartbeat_started = False
+
+    def mount(self) -> None:
+        self._clear_secondary_views(update=False)
+        self.page.clean()
+        self._full_ban_screen = False
+        self._policy_gate_visible = False
+        if self.phone:
+            if self._startup_access_ready or self._full_account_ban:
+                self.mount_shell()
+            else:
+                self.page.add(ft.Container(expand=True, bgcolor=self.palette.bg))
+                if not self._startup_access_checking:
+                    self._startup_access_checking = True
+                    self.page.run_task(self._check_startup_account)
+        else:
+            self.page.add(self.build_auth_screen())
+        self.page.update()
+        if not self._startup_policies_requested:
+            self._startup_policies_requested = True
+            self.page.run_task(self.refresh_policies)
+        if not self._startup_update_checked:
+            self._startup_update_checked = True
+            self.page.run_task(self.check_mobile_update, True)
+        if not self._startup_announcement_requested:
+            self._startup_announcement_requested = True
+            self.page.run_task(self.refresh_announcement)
+
+    def mount_shell(self) -> None:
+        if self._full_account_ban:
+            self._show_full_ban_page()
+            self._start_heartbeat()
+            return
+        if self._policy_pending():
+            self._show_policy_gate()
+            self._start_heartbeat()
+            return
+        self._auth_policy_changed = None
+        self._policy_gate_visible = False
+        self._full_ban_screen = False
+        self._clear_secondary_views(update=False)
+        self.page.clean()
+        self.page.bgcolor = self.palette.bg
+        self.screen_host = ft.Container(expand=True, bgcolor=self.palette.bg)
+        self.bottom_nav = self.build_bottom_navigation()
+        self.root_stack = ft.Stack(
+            expand=True,
+            clip_behavior=ft.ClipBehavior.NONE,
+            controls=[self.screen_host, self.bottom_nav],
+        )
+        self._mount_scene_host()
+        self.show_primary("chat", animate=False)
+        self.page.run_task(self._allow_system_orientation)
+        if not self._contacts_poll_started:
+            self._contacts_poll_started = True
+            self._poll_generation += 1
+            self.page.run_task(self.contacts_poll_loop, self._poll_generation)
+
+        self._start_heartbeat()
+
+    def rebuild_shell(self) -> None:
+        if self._full_account_ban:
+            self._show_full_ban_page()
+            return
+        if self._policy_pending():
+            self._show_policy_gate()
+            return
+        current = self.active_tab
+        self.configure_page()
+        self._clear_secondary_views(update=False)
+        self.page.clean()
+        self.screen_host = ft.Container(expand=True, bgcolor=self.palette.bg)
+        self.bottom_nav = self.build_bottom_navigation()
+        self.root_stack = ft.Stack(
+            expand=True,
+            clip_behavior=ft.ClipBehavior.NONE,
+            controls=[self.screen_host, self.bottom_nav],
+        )
+        self._mount_scene_host()
+        self.show_primary(current, animate=False)
+
+    def _mount_scene_host(self) -> None:
+        # 一级页面与所有二级页面共用一个稳定的场景树，不跨 View 搬运控件。
+        self._global_wallpaper_layer = ft.Container(
+            left=0, top=0, right=0, bottom=0, ignore_interactions=True,
+            bgcolor=self.palette.bg,
+        )
+        self._sync_global_wallpaper()
+        self._root_scene = ft.Container(
+            left=0, top=0, right=0, bottom=0,
+            content=ft.Stack(fit=ft.StackFit.EXPAND, controls=[
+                self._global_wallpaper_layer,
+                ft.SafeArea(content=self.root_stack, expand=True),
+            ]),
+        )
+        self._scene_host = ft.Stack(
+            expand=True, clip_behavior=ft.ClipBehavior.HARD_EDGE,
+            controls=[self._root_scene],
+        )
+        self.page.add(self._scene_host)
+
+    async def _allow_system_orientation(self) -> None:
+        """手机旋转时让布局跟随系统，图片查看页也能自然横屏。"""
+        try:
+            await self.page.set_allowed_device_orientations([])
+        except Exception:
+            # 桌面预览和不支持此能力的平台无需处理。
+            pass
+
+    def show_snack(self, message: str, error: bool = False) -> None:
+        bar = ft.SnackBar(
+            content=ft.Text(message, color="#FFFFFF"),
+            bgcolor=self.palette.danger if error else _mix_hex(self.palette.accent, "#111827", 0.20),
+            show_close_icon=True,
+            duration=3500,
+            margin=16,
+        )
+        self.page.show_dialog(bar)
+
+    def close_dialog(self) -> None:
+        self._refresh_friend_requests_dialog = None
+        try:
+            self.page.pop_dialog()
+        except Exception:
+            pass
+
+    def show_dialog(
+        self,
+        title: str,
+        content: ft.Control,
+        actions: list[ft.Control] | None = None,
+        scrollable: bool = False,
+    ) -> ft.AlertDialog:
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text(title, size=20, weight=ft.FontWeight.W_700),
+            content=content,
+            actions=actions or [],
+            scrollable=scrollable,
+            bgcolor=self.palette.card,
+            barrier_color=_with_opacity(0.45, "#000000"),
+            inset_padding=18,
+        )
+        self.page.show_dialog(dialog)
+        return dialog
+
+    def _policy_pending(self) -> bool:
+        return bool(self.phone and self._policy_target_version and
+                    self._policy_accepted_version != self._policy_target_version)
+
+    def _show_removal_progress(self, message: str) -> ft.AlertDialog:
+        self.close_dialog()
+        return self.show_dialog("请稍候", ft.Row(tight=True, spacing=16, controls=[
+            ft.ProgressRing(width=26, height=26, stroke_width=2.5, color=self.palette.accent),
+            ft.Text(message, size=15, color=self.palette.text),
+        ]))
+
+    def _close_removal_progress(self, dialog: ft.AlertDialog) -> None:
+        # 只关闭本次等待弹窗，保留请求过程中可能出现的封禁/协议提示。
+        dialog.open = False
+        try:
+            dialog.update()
+        except Exception:
+            pass
+
+    def _save_policy_state(self) -> None:
+        if not self.phone:
+            return
+        for key, value in (("policy_targets", self._policy_target_version),
+                           ("policy_acceptances", self._policy_accepted_version)):
+            mapping = self.store.settings.get(key, {})
+            mapping = dict(mapping) if isinstance(mapping, dict) else {}
+            mapping[self._cache_scope()] = value
+            self.store.settings[key] = mapping
+        self.store.save_settings()
+
+    def _apply_policy_status(self, result: dict[str, Any], *, render: bool = True) -> None:
+        version = result.get("policy_version")
+        if not self.phone or not isinstance(version, str) or not version:
+            return
+        before = (self._policy_target_version, self._policy_accepted_version)
+        self._policy_target_version = version
+        if result.get("policy_required") is False:
+            self._policy_accepted_version = version
+        elif result.get("policy_required") is True:
+            self._policy_accepted_version = ""
+        if before != (self._policy_target_version, self._policy_accepted_version):
+            try:
+                self._save_policy_state()
+            except OSError:
+                pass
+        if self.policy_document.get("version") != version and not self._policy_fetching:
+            self.page.run_task(self.refresh_policies)
+        if render and self._policy_pending():
+            self._show_policy_gate()
+        elif render and self._policy_gate_visible:
+            self.close_dialog()
+            self._policy_gate_visible = False
+            self.mount_shell()
+
+    async def refresh_policies(self) -> None:
+        if self._policy_fetching:
+            return
+        self._policy_fetching = True
+        server_url = self.api.base_url
+        target_at_start = self._policy_target_version
+        try:
+            result = await self.call_api(self.api.get_policies)
+            document = result.get("published")
+            if document is None:
+                return  # 未发布不覆盖旧缓存，更不能把草稿变成正式协议。
+            if not self.store.valid_policies(document):
+                raise ApiError("服务器协议内容不完整")
+            if server_url != self.api.base_url:
+                return
+            if self._policy_target_version != target_at_start and document["version"] != self._policy_target_version:
+                # 心跳已获知更晚的发布版本，不能用较慢的旧请求覆盖它。
+                self.page.run_task(self._refresh_policies_again)
+                return
+            if document["version"] != self.policy_document.get("version"):
+                await asyncio.to_thread(self.store.save_policies, server_url, document)
+                if server_url != self.api.base_url:
+                    return
+                self.policy_document = dict(document)
+                self._registration_policy_version = ""
+            if self._policy_target_version != document["version"]:
+                self._policy_target_version = document["version"]
+                self._save_policy_state()
+        except (ApiError, OSError, ValueError) as exc:
+            if self._policy_gate_visible:
+                self.show_snack("新版协议暂未获取，已保留本地协议，请联网后重试", True)
+        finally:
+            self._policy_fetching = False
+            if self._auth_policy_changed:
+                self._auth_policy_changed()
+        if self._policy_pending():
+            self._show_policy_gate()
+
+    async def _refresh_policies_again(self) -> None:
+        # 让旧请求的 finally 先释放单飞标记。
+        await asyncio.sleep(0)
+        await self.refresh_policies()
+
+    def _policy_contents(self, document: dict[str, Any]) -> list[ft.Control]:
+        return [
+            ft.Text("发布时间：" + str(document.get("published_at") or "—"), size=11, color=self.palette.subtext),
+            *[self.card(ft.Column(tight=True, spacing=12, controls=[
+                ft.Text(title, size=18, weight=ft.FontWeight.W_700, color=self.palette.text),
+                ft.Text(document.get(key) or "管理员尚未发布此内容", size=14, selectable=True, color=self.palette.text),
+            ]), padding=16) for key, title in (("agreement", "用户协议"), ("privacy", "隐私政策"))],
+        ]
+
+    def open_policies_page(self, _: Any = None) -> None:
+        document = dict(self.policy_document)
+        content = ft.Column(scroll=ft.ScrollMode.AUTO, spacing=14, controls=self._policy_contents(document))
+        if self._policy_pending() or not self.phone or self._full_account_ban:
+            content.height = min(460, max(220, int((self.page.height or 800) * 0.55)))
+            self.show_dialog("用户协议与隐私政策", content,
+                             [ft.TextButton("关闭", on_click=lambda _: self.close_dialog())])
+            return
+        self.show_secondary(ft.Container(expand=True, bgcolor=self.palette.bg,
+            content=ft.Column(expand=True, spacing=0, controls=[
+                self.page_header("用户协议与隐私政策", back=self.go_back),
+                ft.Container(expand=True, padding=16, content=ft.Column(
+                    expand=True, scroll=ft.ScrollMode.AUTO, spacing=14, controls=self._policy_contents(document))),
+            ])), kind="policies")
+
+    def _show_policy_gate(self) -> None:
+        if not self._policy_pending() or self._full_account_ban:
+            return
+        if not self._policy_gate_visible:
+            self._policy_gate_visible = True
+            self.chat_epoch += 1
+            self.active_chat = None
+            self.chat_list = None
+            self.ai_request_generation += 1
+            self.aurora_generation += 1
+            self._thinking_animation_generation += 1
+            self._navigation_generation += 1
+            self._primary_request += 1
+            self._poll_generation += 1
+            self._contacts_poll_started = False
+            self.close_dialog()
+            self._clear_secondary_views(update=False)
+            self.page.clean()
+            async def review(_: Any = None) -> None:
+                # 心跳已确定发布版本；匹配的本地正文可立即阅读，不再等待网络。
+                if (self.store.valid_policies(self.policy_document)
+                        and self.policy_document.get("version") == self._policy_target_version):
+                    self.show_policy_consent()
+                    return
+                if self._policy_fetching:
+                    self.show_snack("正在获取新版协议，下载完成后会自动打开")
+                    return
+                review_button.disabled = True
+                review_button.content = "正在获取新版协议…"
+                self.page.update()
+                try:
+                    # refresh_policies 在正文就绪后统一打开弹窗，避免重复打开。
+                    await self.refresh_policies()
+                finally:
+                    review_button.disabled = False
+                    review_button.content = "阅读并选择"
+                    if self._policy_gate_visible:
+                        self.page.update()
+            review_button = ft.FilledButton("阅读并选择", on_click=review)
+            self.page.add(ft.Container(expand=True, padding=24, bgcolor=self.palette.bg,
+                alignment=ft.Alignment.CENTER, content=ft.Column(tight=True, spacing=18, controls=[
+                    ft.Text("用户协议与隐私政策已更新", size=21, weight=ft.FontWeight.W_700),
+                    ft.Text("请阅读并同意已发布的最新协议后继续使用。不同意可退出登录或注销账号。"),
+                    review_button,
+                    ft.TextButton("查看本地协议", on_click=self.open_policies_page),
+                    ft.TextButton("退出登录", on_click=lambda _: self.logout()),
+                    ft.TextButton("注销账号", on_click=lambda _: self.confirm_delete_account()),
+                ])))
+            self.page.update()
+        version = self.policy_document.get("version")
+        if version == self._policy_target_version and self._policy_prompted_version != version:
+            self._policy_prompted_version = version
+            self.show_policy_consent()
+
+    def show_policy_consent(self, *, registration: bool = False) -> None:
+        document = dict(self.policy_document)
+        version = document.get("version", "")
+        if not version or (not registration and version != self._policy_target_version):
+            self.show_snack("暂无可同意的最新协议，请联网获取或等待管理员发布", True)
+            return
+        self.close_dialog()
+        read = False
+        busy = False
+        accept = ft.FilledButton("请滑动到底部继续", disabled=True)
+
+        def reached_bottom(_: Any = None) -> None:
+            nonlocal read
+            read = True
+            accept.disabled = False
+            accept.content = "我已仔细阅读并同意"
+            self.page.update()
+
+        def scrolled(event: Any) -> None:
+            if float(event.max_scroll_extent or 0) > 0 and event.pixels >= event.max_scroll_extent - 4:
+                reached_bottom()
+
+        async def agree(_: Any = None) -> None:
+            nonlocal busy
+            if busy or not read:
+                return
+            if version != self.policy_document.get("version") or (not registration and version != self._policy_target_version):
+                self.close_dialog()
+                self.show_snack("协议已有新版本，请重新阅读", True)
+                self.show_policy_consent(registration=registration)
+                return
+            busy = True
+            accept.disabled = True
+            self.page.update()
+            try:
+                if registration:
+                    self._registration_policy_version = version
+                else:
+                    scope = self._cache_scope()
+                    await self.call_api(self.api.accept_policies, self.phone, version)
+                    if scope != self._cache_scope() or not self.phone:
+                        return
+                    if self._policy_target_version != version:
+                        self.show_snack("协议已有新版本，请重新阅读", True)
+                        await self.refresh_policies()
+                        return
+                    self._policy_accepted_version = version
+                    self._save_policy_state()
+                self.close_dialog()
+                if registration:
+                    if self._auth_policy_changed:
+                        self._auth_policy_changed()
+                else:
+                    self._policy_gate_visible = False
+                    self.mount_shell()
+            except (ApiError, OSError) as exc:
+                self.show_snack(str(exc), True)
+                if getattr(exc, "code", "") == "POLICY_REQUIRED":
+                    await self.refresh_policies()
+            finally:
+                busy = False
+                accept.disabled = False
+
+        def refuse(_: Any = None) -> None:
+            self.close_dialog()
+            if registration:
+                self._registration_policy_version = ""
+                if self._auth_policy_changed:
+                    self._auth_policy_changed()
+
+        accept.on_click = agree
+        body = ft.Column(height=min(460, max(220, int((self.page.height or 800) * 0.55))),
+                         scroll=ft.ScrollMode.AUTO, on_scroll=scrolled, spacing=12,
+                         controls=[*self._policy_contents(document),
+                                   ft.TextButton("已阅读到底部", on_click=reached_bottom)])
+        self.show_dialog("注册须知" if registration else "协议更新提示", body,
+                         [accept, ft.TextButton("不同意", on_click=refuse)])
+
+    async def call_api(self, function: Callable[..., Any], *args: Any) -> Any:
+        name = getattr(function, "__name__", "")
+        allowed = name in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies"}
+        if self._policy_pending() and not allowed:
+            raise ApiError("请先阅读并同意新版用户协议与隐私政策", code="POLICY_REQUIRED")
+        if self._full_account_ban and not allowed:
+            raise ApiError(self._full_account_ban["message"], code="ACCOUNT_FULL_BANNED")
+        phone = self.phone
+        self.api.account_phone = phone
+        try:
+            result = await asyncio.to_thread(function, *args)
+        except ApiError as exc:
+            if exc.code == "POLICY_REQUIRED":
+                self._registration_policy_version = ""
+                if self._auth_policy_changed:
+                    self._auth_policy_changed()
+                if phone and phone == self.phone:
+                    self._policy_accepted_version = ""
+                    # 若尚无本地协议版本，也先锁住业务入口再获取正式版本。
+                    self._policy_target_version = "pending"
+                    try:
+                        self._save_policy_state()
+                    except OSError:
+                        pass
+                    self._show_policy_gate()
+                self.page.run_task(self.refresh_policies)
+            if exc.code in {"ACCOUNT_FULL_BANNED", "CONTENT_FULL_BANNED"} and phone and phone == self.phone:
+                self._apply_account_ban({"mode": "full", "message": str(exc)})
+                if exc.code == "CONTENT_FULL_BANNED":
+                    self.show_dialog("违规处理", ft.Text(str(exc), color=self.palette.text),
+                                     [ft.TextButton("我知道了", on_click=lambda _: self.close_dialog())])
+            raise
+        if name == "heartbeat" and phone and phone == self.phone and isinstance(result, dict) and "account_ban" in result:
+            self._apply_account_ban(result["account_ban"])
+        if name == "heartbeat" and phone and phone == self.phone and isinstance(result, dict):
+            self._apply_policy_status(result)
+        # 在途业务返回时若已被封禁，不让其重新填充界面或显示 AI 回答。
+        if self._full_account_ban and not allowed:
+            raise ApiError(self._full_account_ban["message"], code="ACCOUNT_FULL_BANNED")
+        if self._policy_pending() and not allowed:
+            raise ApiError("请先阅读并同意新版协议", code="POLICY_REQUIRED")
+        return result
+
+    async def _check_startup_account(self) -> None:
+        phone = self.phone
+        try:
+            await self.call_api(self.api.heartbeat, phone)
+        except ApiError:
+            pass  # 离线时沿用本机已知状态，已知完全封禁绝不能因断网解除。
+        finally:
+            self._startup_access_checking = False
+        if phone == self.phone:
+            self._startup_access_ready = True
+            self.mount_shell()
+
+    def _apply_account_ban(self, status: Any, *, render: bool = True) -> None:
+        if status is not None and (not isinstance(status, dict) or status.get("mode") not in {"chat", "full"}):
+            return  # 无效状态不能解除已知封禁。
+        ban = dict(status) if isinstance(status, dict) and status.get("mode") == "full" else None
+        if ban is not None:
+            ban.setdefault("message", "您已被完全封禁，仅可登录和注销账号。")
+        previous = self._full_account_ban
+        self._full_account_ban = ban
+        if previous != ban:
+            saved = self.store.settings.get("full_account_bans", {})
+            saved = dict(saved) if isinstance(saved, dict) else {}
+            if ban:
+                saved[self._cache_scope()] = ban
+            else:
+                saved.pop(self._cache_scope(), None)
+            self.store.settings["full_account_bans"] = saved
+            try:
+                self.store.save_settings()
+            except OSError:
+                pass
+        if render and ban:
+            self._show_full_ban_page()
+        elif render and previous and not ban:
+            self._full_ban_screen = False
+            self.mount_shell()
+
+    def _show_full_ban_page(self) -> None:
+        if not self._full_account_ban:
+            return
+        message = self._full_account_ban["message"]
+        if self._full_ban_screen and getattr(self, "_full_ban_label", None) is not None:
+            self._full_ban_label.value = message
+            self.page.update()
+            return
+        self._full_ban_screen = True
+        self._policy_gate_visible = False
+        self.chat_epoch += 1
+        self.active_chat = None
+        self.chat_list = None
+        self.ai_request_generation += 1
+        self.aurora_generation += 1
+        self._thinking_animation_generation += 1
+        self._navigation_generation += 1
+        self._primary_request += 1
+        self._poll_generation += 1
+        self._contacts_poll_started = False
+        self.close_dialog()
+        self._clear_secondary_views(update=False)
+        self.page.clean()
+        self._full_ban_label = ft.Text(message, size=15, color=self.palette.text)
+        self.page.add(ft.Container(
+            expand=True, padding=28, bgcolor=self.palette.bg, alignment=ft.Alignment.CENTER,
+            content=ft.Column(tight=True, spacing=24, controls=[
+                ft.Icon(ft.Icons.LOCK_OUTLINED, size=48, color=self.palette.danger),
+                ft.Text("账号已完全封禁", size=24, weight=ft.FontWeight.W_700),
+                self._full_ban_label,
+                ft.Text("到期或管理员解除后自动恢复。", color=self.palette.subtext),
+                ft.OutlinedButton("注销账号", on_click=lambda _: self.confirm_delete_account()),
+            ])))
+        self.page.update()
+
+    @staticmethod
+    def _update_flag(value: Any) -> bool:
+        if isinstance(value, str):
+            return value.strip().lower() in {"1", "true", "yes", "on"}
+        return bool(value)
+
+    @staticmethod
+    def _running_mobile_bundle_fingerprint() -> str:
+        """Return the running Flet app.zip identity when launched from an APK."""
+        archive = getattr(globals().get("__loader__"), "archive", None)
+        candidates = [archive, *sys.path]
+        for candidate in candidates:
+            if not candidate:
+                continue
+            bundle = Path(str(candidate))
+            if bundle.name.lower() != "app.zip" or not bundle.is_file():
+                continue
+            try:
+                digest = hashlib.sha256()
+                with bundle.open("rb") as source:
+                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                return digest.hexdigest()
+            except OSError:
+                continue
+        # 新版 serious_python 会解压 app.zip，sys.path 不再保留压缩包。
+        # 从当前进程映射找到实际安装的 base.apk，而非依赖可被清除的设置。
+        try:
+            maps = Path("/proc/self/maps").read_text(encoding="utf-8")
+        except OSError:
+            return ""
+        apk_paths = set()
+        for line in maps.splitlines():
+            fields = line.split(None, 5)
+            if len(fields) != 6:
+                continue
+            mapped = fields[5].removesuffix(" (deleted)")
+            if mapped.startswith("/data/app/"):
+                if ".apk" in mapped:
+                    apk_paths.add(mapped.split(".apk", 1)[0] + ".apk")
+                elif "/lib/" in mapped:
+                    apk_paths.add(mapped.split("/lib/", 1)[0] + "/base.apk")
+        for apk_path in sorted(apk_paths):
+            try:
+                with zipfile.ZipFile(apk_path) as apk, apk.open("assets/app.zip") as source:
+                    digest = hashlib.sha256()
+                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                    return digest.hexdigest()
+            except (OSError, KeyError, zipfile.BadZipFile):
+                continue
+        return ""
+
+    async def check_mobile_update(
+        self, silent: bool = False, _: Any = None
+    ) -> None:
+        """查询手机发布批次；自动检查只提示尚未打开过下载页的批次。"""
+        if self._checking_mobile_update:
+            if not silent:
+                self.show_snack("正在检查更新，请稍候")
+            return
+        self._checking_mobile_update = True
+        try:
+            handled_release_id = str(
+                self.store.settings.get("opened_mobile_release")
+                or self.store.settings.get("installed_mobile_release") or ""
+            ).strip()
+            release = await self.call_api(
+                self.api.check_mobile_update, handled_release_id
+            )
+            response_channel = str(
+                release.get("channel") or release.get("platform") or ""
+            ).strip().lower()
+            # 旧服务端只有电脑端单渠道且会忽略 channel 参数；没有明确回传
+            # mobile 时不可把桌面 EXE 当成手机更新包。
+            if response_channel != UPDATE_CHANNEL:
+                if not silent:
+                    self.show_snack("服务端暂未启用更新渠道")
+                return
+            release_id = str(release.get("release_id") or "").strip()
+            same_release = bool(release_id and release_id == handled_release_id)
+
+            # If the server hosts the very same Flet program as this installed
+            # APK, a newer publication ID alone must not trigger an update.
+            published_bundle = str(release.get("bundle_fingerprint") or "").strip().lower()
+            running_bundle = (await asyncio.to_thread(self._running_mobile_bundle_fingerprint)
+                              if published_bundle else "")
+            if published_bundle and running_bundle == published_bundle:
+                if release_id and release_id != handled_release_id:
+                    self.store.settings["opened_mobile_release"] = release_id
+                    self.store.save_settings()
+                if not silent:
+                    self.show_snack("已经是最新版本")
+                return
+
+            # 打开过下载页不代表 APK 已安装。自动检查不重复打扰用户；
+            # 手动检查仍提供重新下载入口，避免误报“已经是最新版本”。
+            if same_release:
+                if not silent:
+                    has_package = bool(
+                        release.get("filename")
+                        or (
+                            release.get("download_url")
+                            and release.get("download_url") != release.get("download_path")
+                        )
+                    )
+                    if self._update_flag(release.get("enabled", True)) and has_package:
+                        self.show_mobile_update_dialog(release, same_release=True)
+                    else:
+                        self.show_snack("当前没有可下载的更新包")
+                return
+
+            available_value = release.get("update_available")
+            if available_value is None:
+                available_value = release.get("available", release.get("enabled", False))
+            available = self._update_flag(available_value)
+
+            if not available:
+                if not silent:
+                    self.show_snack("已经是最新版本")
+                return
+            self.show_mobile_update_dialog(release)
+        except ApiError as exc:
+            if not silent:
+                self.show_snack(f"检查更新失败：{exc}", True)
+        except Exception as exc:
+            if not silent:
+                self.show_snack(f"检查更新失败：{exc}", True)
+        finally:
+            self._checking_mobile_update = False
+
+    def show_mobile_update_dialog(
+        self, release: dict[str, Any], *, same_release: bool = False
+    ) -> None:
+        release_id = str(release.get("release_id") or "").strip()
+        display_version = str(
+            release.get("display_version")
+            or release.get("version")
+            or "新版本"
+        ).strip()
+        raw_notes = release.get("notes", release.get("description", ""))
+        if isinstance(raw_notes, list):
+            notes = "\n".join(str(item).strip() for item in raw_notes if str(item).strip())
+        else:
+            notes = str(raw_notes or "").strip()
+        if not notes:
+            notes = "更新包已经准备好，点击后将由系统浏览器下载安装。"
+
+        async def open_download(_: Any = None) -> None:
+            download_url = self.api.mobile_update_download_url(release)
+            self.close_dialog()
+            opened = False
+            first_error: Exception | None = None
+            try:
+                await ft.UrlLauncher().launch_url(
+                    download_url,
+                    mode=ft.LaunchMode.EXTERNAL_APPLICATION,
+                )
+                opened = True
+            except Exception as exc:
+                first_error = exc
+                # 兼容仍提供 Page.launch_url() 的旧版 Flet 运行环境。
+                fallback = getattr(self.page, "launch_url", None)
+                if callable(fallback):
+                    try:
+                        fallback_result = fallback(download_url)
+                        if asyncio.iscoroutine(fallback_result):
+                            await fallback_result
+                        opened = True
+                    except Exception as fallback_exc:
+                        first_error = fallback_exc
+            if not opened:
+                self.show_snack(
+                    f"无法打开更新下载：{first_error or '系统没有可用的浏览器'}",
+                    True,
+                )
+                return
+
+            # 这里只记录下载页已打开，不能据此宣称 APK 已安装。
+            # 服务端显示版本也不能写成应用自身版本。
+            if release_id:
+                self.store.settings["opened_mobile_release"] = release_id
+                self.store.save_settings()
+            self.show_snack("已打开更新下载页面")
+
+        status_text = (
+            "这个更新包曾打开过下载页；无法确认安装是否完成，可以重新下载。"
+            if same_release
+            else "发现新的手机端发布批次。"
+        )
+        self.show_dialog(
+            "当前发布批次" if same_release else "发现更新",
+            ft.Column(
+                tight=True,
+                spacing=10,
+                controls=[
+                    ft.Container(
+                        padding=ft.Padding(12, 10, 12, 10),
+                        border_radius=14,
+                        bgcolor=_with_opacity(0.10, self.palette.accent),
+                        content=ft.Row(
+                            spacing=10,
+                            controls=[
+                                ft.Icon(
+                                    ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
+                                    color=self.palette.accent,
+                                    size=24,
+                                ),
+                                ft.Column(
+                                    expand=True,
+                                    tight=True,
+                                    spacing=2,
+                                    controls=[
+                                        ft.Text(
+                                            f"发布版本  {display_version}",
+                                            size=16,
+                                            weight=ft.FontWeight.W_700,
+                                            color=self.palette.text,
+                                        ),
+                                        ft.Text(
+                                            f"本机版本  {APP_VERSION}",
+                                            size=11.5,
+                                            color=self.palette.subtext,
+                                        ),
+                                    ],
+                                ),
+                            ],
+                        ),
+                    ),
+                    ft.Text(status_text, size=12.5, color=self.palette.subtext),
+                    ft.Text(notes, size=13.5, color=self.palette.text),
+                ],
+            ),
+            [
+                ft.TextButton("稍后", on_click=lambda _: self.close_dialog()),
+                ft.TextButton(
+                    "重新下载" if same_release else "立即更新",
+                    on_click=open_download,
+                ),
+            ],
+            scrollable=True,
+        )
+
+    # ---------------------------- 通用 UI 组件 ----------------------------
+    def _press_feedback(
+        self, surface: ft.Container, action: Callable[..., Any], *, source: bool = True
+    ) -> ft.Container:
+        """按下压缩、松开轻回弹；记录真实触点供下一级展开使用。"""
+        frame = ft.Container(
+            width=surface.width, height=surface.height, expand=surface.expand,
+            on_click=action, ink=False,
+        )
+        surface.expand = None
+        surface.on_click = None
+        surface.ink = False
+        surface.scale = 1.0
+        surface.animate_scale = ft.Animation(140, ft.AnimationCurve.EASE_OUT_CUBIC)
+        # 常驻 AnimatedOpacity，返回时只改目标值，不临时更换卡片的控件层级。
+        surface.animate_opacity = ft.Animation(420, ft.AnimationCurve.EASE_OUT_CUBIC)
+        press: dict[str, Any] = {}
+        measured: dict[str, float] = {}
+
+        def resized(event: Any) -> None:
+            for key in ("width", "height"):
+                value = getattr(event, key, None)
+                if value and value > 0:
+                    measured[key] = float(value)
+
+        frame.on_size_change = resized if source else None
+
+        def down(event: Any) -> None:
+            width = float(measured.get("width") or frame.width or max(240, (self.page.width or 390) - 32))
+            height = float(measured.get("height") or frame.height or 76)
+            local = getattr(event, "local_position", None)
+            global_pos = getattr(event, "global_position", None)
+            if local is not None and global_pos is not None:
+                press.update(left=global_pos.x - local.x, top=global_pos.y - local.y,
+                             width=width, height=height, radius=surface.border_radius or 17)
+                anchor = ft.Alignment(
+                    max(-1, min(1, 2 * local.x / width - 1)),
+                    max(-1, min(1, 2 * local.y / height - 1)),
+                )
+            else:
+                anchor = ft.Alignment.CENTER
+            surface.animate_scale = ft.Animation(110, ft.AnimationCurve.EASE_OUT_CUBIC)
+            surface.scale = ft.Scale(scale=0.965, alignment=anchor)
+            surface.update()
+
+        def release(_: Any = None) -> None:
+            # 回弹只发生在按压对象上，整个页面不左右摇晃。
+            anchor = getattr(surface.scale, "alignment", None) or ft.Alignment.CENTER
+            surface.animate_scale = ft.Animation(340, ft.AnimationCurve.EASE_OUT_BACK)
+            surface.scale = ft.Scale(scale=1.0, alignment=anchor)
+            surface.update()
+
+        async def activate(event: Any) -> None:
+            release()
+            if source and not press:
+                # 某些设备只上报 tap、漏掉 tap_down；仍可用触点还原入口矩形。
+                local = getattr(event, "local_position", None)
+                global_pos = getattr(event, "global_position", None)
+                if local is not None and global_pos is not None:
+                    width = float(measured.get("width") or frame.width or max(240, (self.page.width or 390) - 32))
+                    height = float(measured.get("height") or frame.height or 76)
+                    press.update(left=global_pos.x - local.x, top=global_pos.y - local.y,
+                                 width=width, height=height, radius=surface.border_radius or 17)
+            if source and press:
+                self._last_press_source = dict(
+                    press, timestamp=time.monotonic(), control=surface
+                )
+            if frame.url:
+                await ft.UrlLauncher().launch_url(str(frame.url))
+            elif callable(frame.on_click):
+                result = frame.on_click(event)
+                if asyncio.iscoroutine(result):
+                    await result
+
+        frame.content = ft.GestureDetector(
+            content=surface, mouse_cursor=ft.MouseCursor.CLICK,
+            on_tap_down=down, on_tap_up=release, on_tap_cancel=release,
+            on_tap=activate,
+        )
+        return frame
+
+    def _photo_thumbnail_source(self, surface: ft.Container) -> ft.GestureDetector:
+        action = surface.on_click
+        measured: dict[str, float] = {}
+        press: dict[str, Any] = {}
+        def resized(event: Any) -> None:
+            for key in ("width", "height"):
+                value = getattr(event, key, None)
+                if value and value > 0:
+                    measured[key] = float(value)
+        def down(event: Any) -> None:
+            press.clear()
+            local, position = getattr(event, "local_position", None), getattr(event, "global_position", None)
+            if local is not None and position is not None:
+                press.update(left=position.x - local.x, top=position.y - local.y,
+                             width=measured.get("width") or surface.width,
+                             height=measured.get("height") or surface.height,
+                             radius=surface.border_radius or 13)
+        def activate(event: Any) -> None:
+            self._last_press_source = dict(press, control=surface, timestamp=time.monotonic()) if press else None
+            if action:
+                action(event)
+        surface.on_size_change = resized
+        surface.on_click = None
+        return ft.GestureDetector(content=surface, on_tap_down=down, on_tap=activate)
+
+    def card(
+        self,
+        content: ft.Control,
+        *,
+        padding: int | ft.Padding = 16,
+        radius: int = 18,
+        height: int | None = None,
+        on_click: Callable[..., Any] | None = None,
+        border_color: str | None = None,
+    ) -> ft.Container:
+        surface = ft.Container(
+            content=content,
+            bgcolor=self.palette.card,
+            padding=padding,
+            height=height,
+            border_radius=radius,
+            border=ft.Border.all(0.7, border_color or _with_opacity(0.65, self.palette.border)),
+            shadow=ft.BoxShadow(
+                color=_with_opacity(0.075 if not self.dark else 0.20, "#0F172A"),
+                blur_radius=24,
+                spread_radius=-7,
+                offset=ft.Offset(0, 6),
+            ),
+            ink=False,
+            ink_color=_with_opacity(0.09, self.palette.accent),
+            on_click=on_click,
+            animate_scale=ft.Animation(180, ft.AnimationCurve.EASE_OUT_CUBIC),
+        )
+        return self._press_feedback(surface, on_click) if on_click else surface
+
+    def round_icon_button(
+        self,
+        icon: Any,
+        on_click: Callable[..., Any],
+        *,
+        color: str | None = None,
+        bgcolor: str | None = None,
+        size: int = 44,
+        tooltip: str | None = None,
+    ) -> ft.Container:
+        surface = ft.Container(
+            width=size,
+            height=size,
+            border_radius=14,
+            bgcolor=bgcolor or self.palette.input,
+            border=ft.Border.all(1, self.palette.border),
+            alignment=ft.Alignment.CENTER,
+            content=ft.Icon(icon, size=21, color=color or self.palette.text),
+            on_click=on_click,
+            ink=False,
+            ink_color=_with_opacity(0.12, self.palette.accent),
+            tooltip=tooltip,
+        )
+        return self._press_feedback(surface, on_click)
+
+    def primary_button(
+        self,
+        label: str,
+        on_click: Callable[..., Any],
+        *,
+        icon: Any | None = None,
+        expand: bool = False,
+        height: int = 46,
+        danger: bool = False,
+        disabled: bool = False,
+    ) -> ft.Container:
+        color = self.palette.danger if danger else self.palette.accent
+        controls: list[ft.Control] = []
+        if icon is not None:
+            controls.append(ft.Icon(icon, color="#FFFFFF", size=19))
+        controls.append(
+            ft.Text(label, color="#FFFFFF", size=14, weight=ft.FontWeight.W_600)
+        )
+        surface = ft.Container(
+            expand=expand,
+            height=height,
+            border_radius=14,
+            bgcolor=_with_opacity(0.42, self.palette.subtext) if disabled else color,
+            alignment=ft.Alignment.CENTER,
+            content=ft.Row(
+                controls=controls,
+                alignment=ft.MainAxisAlignment.CENTER,
+                spacing=7,
+            ),
+            ink=False,
+            ink_color=_with_opacity(0.18, "#FFFFFF"),
+            on_click=None if disabled else on_click,
+        )
+        return surface if disabled else self._press_feedback(surface, on_click)
+
+    def input_field(
+        self,
+        hint: str,
+        *,
+        value: str = "",
+        password: bool = False,
+        multiline: bool = False,
+        prefix_icon: Any | None = None,
+        on_submit: Callable[..., Any] | None = None,
+    ) -> ft.TextField:
+        return ft.TextField(
+            value=value,
+            hint_text=hint,
+            password=password,
+            can_reveal_password=password,
+            multiline=multiline,
+            min_lines=1 if multiline else None,
+            max_lines=5 if multiline else None,
+            shift_enter=multiline,
+            border=ft.InputBorder.OUTLINE,
+            border_radius=16,
+            border_width=1,
+            border_color=self.palette.border,
+            focused_border_width=2,
+            focused_border_color=self.palette.accent,
+            bgcolor=self.palette.input,
+            color=self.palette.text,
+            cursor_color=self.palette.accent,
+            hint_style=ft.TextStyle(color=self.palette.subtext, size=14),
+            prefix_icon=prefix_icon,
+            content_padding=ft.Padding(16, 13, 16, 13),
+            on_submit=on_submit,
+        )
+
+    def avatar(
+        self,
+        name: str,
+        avatar_url: str = "",
+        *,
+        radius: int = 24,
+        is_group: bool = False,
+    ) -> ft.CircleAvatar:
+        absolute = self.api.absolute_media_url(avatar_url)
+        initial = (str(name).strip() or "?")[:1]
+        return ft.CircleAvatar(
+            radius=radius,
+            bgcolor=_with_opacity(0.14, self.palette.accent),
+            foreground_image_src=self._media_source(absolute) or None,
+            content=ft.Icon(
+                ft.Icons.GROUPS_ROUNDED if is_group else ft.Icons.PERSON_ROUNDED,
+                color=self.palette.accent,
+                size=radius,
+            )
+            if not initial.strip()
+            else ft.Text(
+                initial,
+                size=max(13, radius * 0.72),
+                weight=ft.FontWeight.W_700,
+                color=self.palette.accent,
+            ),
+        )
+
+    def page_header(
+        self,
+        title: str,
+        *,
+        back: Callable[..., Any] | None = None,
+        actions: list[ft.Control] | None = None,
+        subtitle: str | None = None,
+        title_control: ft.Text | None = None,
+    ) -> ft.Container:
+        right_controls = actions or [ft.Container(width=44)]
+        title_column = ft.Column(
+            controls=[
+                title_control or ft.Text(
+                    title,
+                    size=27 if not back else 20,
+                    weight=ft.FontWeight.W_800,
+                    color=self.palette.text,
+                    max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS,
+                ),
+                *(
+                    [
+                        ft.Text(
+                            subtitle,
+                            size=12,
+                            color=self.palette.subtext,
+                            max_lines=1,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                        )
+                    ]
+                    if subtitle
+                    else []
+                ),
+            ],
+            spacing=1,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER if back else ft.CrossAxisAlignment.START,
+        )
+        if back:
+            row_controls: list[ft.Control] = [
+                self.round_icon_button(
+                    ft.Icons.ARROW_BACK_IOS_NEW_ROUNDED,
+                    back,
+                    size=44,
+                    tooltip="返回",
+                ),
+                ft.Container(
+                    content=title_column,
+                    expand=True,
+                    alignment=ft.Alignment.CENTER,
+                ),
+                ft.Row(controls=right_controls, spacing=8),
+            ]
+        else:
+            row_controls = [
+                ft.Container(
+                    content=title_column,
+                    expand=True,
+                    alignment=ft.Alignment.CENTER_LEFT,
+                ),
+                ft.Row(controls=right_controls, spacing=8),
+            ]
+        return ft.Container(
+            padding=ft.Padding(16, 10, 16, 8),
+            content=ft.Row(
+                controls=row_controls,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+        )
+
+    def empty_state(
+        self,
+        icon: Any,
+        title: str,
+        subtitle: str,
+        *,
+        expand: bool = True,
+    ) -> ft.Container:
+        return ft.Container(
+            expand=expand,
+            height=None if expand else 230,
+            alignment=ft.Alignment.CENTER,
+            padding=32,
+            content=ft.Column(
+                tight=True,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.Container(
+                        width=70,
+                        height=70,
+                        border_radius=24,
+                        bgcolor=_with_opacity(0.11, self.palette.accent),
+                        alignment=ft.Alignment.CENTER,
+                        content=ft.Icon(icon, size=34, color=self.palette.accent),
+                    ),
+                    ft.Text(title, size=18, weight=ft.FontWeight.W_700, color=self.palette.text),
+                    ft.Text(subtitle, size=13, color=self.palette.subtext, text_align=ft.TextAlign.CENTER),
+                ],
+            ),
+        )
+
+    # ---------------------------- 登录 / 注册 ----------------------------
+    def build_auth_screen(self) -> ft.Control:
+        phone = self.input_field("手机号", prefix_icon=ft.Icons.PHONE_ANDROID_ROUNDED)
+        password = self.input_field(
+            "密码", password=True, prefix_icon=ft.Icons.LOCK_OUTLINE_ROUNDED
+        )
+        nickname = self.input_field(
+            "昵称（注册时填写）", prefix_icon=ft.Icons.BADGE_OUTLINED
+        )
+        nickname.visible = False
+        status = ft.Text("", size=13, color=self.palette.danger)
+        auth_mode = {"register": False}
+        submit_holder = ft.Container()
+        toggle_text = ft.TextButton()
+        consent = ft.Checkbox(label="我已阅读并同意用户协议与隐私政策", value=False)
+        policy_link = ft.TextButton(content=ft.Text("阅读用户协议与隐私政策", size=12, color="#3478C8"))
+        consent_area = ft.Column(visible=False, tight=True, spacing=0, controls=[consent, policy_link])
+
+        def update_consent() -> None:
+            agreed = bool(self.policy_document.get("version") and
+                          self._registration_policy_version == self.policy_document.get("version"))
+            consent.value = agreed
+            if auth_mode["register"]:
+                submit_holder.content = self.primary_button("注册账号", submit,
+                    icon=ft.Icons.PERSON_ADD_ALT_1_ROUNDED, expand=True, height=50, disabled=not agreed)
+            self.page.update()
+
+        self._auth_policy_changed = update_consent
+
+        async def review_policy(_: Any = None) -> None:
+            await self.refresh_policies()
+            if auth_mode["register"]:
+                self.show_policy_consent(registration=True)
+
+        async def consent_changed(event: Any) -> None:
+            if not event.control.value:
+                self._registration_policy_version = ""
+                update_consent()
+                return
+            consent.value = False
+            update_consent()
+            await review_policy()
+
+        consent.on_change = consent_changed
+        policy_link.on_click = review_policy
+
+        def apply_mode(registering: bool) -> None:
+            auth_mode["register"] = registering
+            nickname.visible = registering
+            consent_area.visible = registering
+            submit_holder.content = self.primary_button(
+                "注册账号" if registering else "登录",
+                submit,
+                icon=ft.Icons.PERSON_ADD_ALT_1_ROUNDED
+                if registering
+                else ft.Icons.LOGIN_ROUNDED,
+                expand=True,
+                height=50,
+                disabled=registering and not bool(self._registration_policy_version and
+                    self._registration_policy_version == self.policy_document.get("version")),
+            )
+            toggle_text.content = (
+                "已有账号，返回登录" if registering else "还没有账号？立即注册"
+            )
+            self.page.update()
+            if registering:
+                update_consent()
+                self.page.run_task(review_policy)
+
+        async def submit(_: Any = None) -> None:
+            status.value = ""
+            raw_phone = phone.value.strip()
+            raw_password = password.value
+            if not raw_phone or not raw_password:
+                status.value = "请完整填写手机号和密码"
+                self.page.update()
+                return
+            try:
+                if auth_mode["register"]:
+                    if not self._registration_policy_version or self._registration_policy_version != self.policy_document.get("version"):
+                        raise ApiError("请先阅读并同意用户协议与隐私政策")
+                    if not nickname.value.strip():
+                        raise ApiError("注册时请填写昵称")
+                    self.api.registration_policy_version = self._registration_policy_version
+                    await self.call_api(
+                        self.api.register,
+                        raw_phone,
+                        raw_password,
+                        nickname.value.strip(),
+                    )
+                    self.show_snack("注册成功，请登录")
+                    apply_mode(False)
+                    password.value = ""
+                    self.page.update()
+                    return
+                result = await self.call_api(self.api.login, raw_phone, raw_password)
+                self.session = {
+                    "phone": str(result.get("phone") or raw_phone),
+                    "nickname": str(result.get("nickname") or raw_phone),
+                    "avatar": str(result.get("avatar") or ""),
+                    "uid": str(result.get("uid") or ""),
+                }
+                self.store.settings.update(self.session)
+                self.store.save_settings()
+                self._startup_access_ready = True
+                self.api.account_phone = self.phone
+                self._apply_account_ban(result.get("account_ban"), render=False)
+                self._auth_policy_changed = None
+                self._apply_policy_status(result, render=False)
+                self.mount_shell()
+            except ApiError as exc:
+                status.value = str(exc)
+                self.page.update()
+
+        def toggle(_: Any = None) -> None:
+            apply_mode(not auth_mode["register"])
+
+        toggle_text.content = "还没有账号？立即注册"
+        toggle_text.on_click = toggle
+        submit_holder.content = self.primary_button(
+            "登录",
+            submit,
+            icon=ft.Icons.LOGIN_ROUNDED,
+            expand=True,
+            height=50,
+        )
+        return ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            padding=18,
+            alignment=ft.Alignment.CENTER,
+            content=ft.Column(
+                scroll=ft.ScrollMode.AUTO,
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                controls=[
+                    ft.Container(
+                        alignment=ft.Alignment.CENTER,
+                        content=ft.Column(
+                            tight=True,
+                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                ft.Container(
+                                    width=86,
+                                    height=86,
+                                    border_radius=30,
+                                    gradient=ft.RadialGradient(
+                                        center=ft.Alignment(-0.45, -0.55),
+                                        radius=1.15,
+                                        colors=[
+                                            _mix_hex(self.palette.accent, "#FFFFFF", 0.60),
+                                            self.palette.accent,
+                                            _mix_hex(self.palette.accent, "#081226", 0.42),
+                                        ],
+                                        stops=[0.0, 0.54, 1.0],
+                                    ),
+                                    shadow=ft.BoxShadow(
+                                        color=_with_opacity(0.35, self.palette.accent),
+                                        blur_radius=32,
+                                        spread_radius=2,
+                                    ),
+                                    alignment=ft.Alignment.CENTER,
+                                    content=ft.Icon(ft.Icons.CHAT_BUBBLE_ROUNDED, color="#FFFFFF", size=40),
+                                ),
+                                ft.Text(APP_NAME, size=30, weight=ft.FontWeight.W_800, color=self.palette.text),
+                                ft.Text("把朋友、搜索和小基米装进口袋", size=13, color=self.palette.subtext),
+                            ],
+                        ),
+                    ),
+                    self.card(
+                        ft.Column(
+                            tight=True,
+                            spacing=12,
+                            controls=[
+                                phone,
+                                password,
+                                nickname,
+                                consent_area,
+                                status,
+                                submit_holder,
+                                ft.Container(content=toggle_text, alignment=ft.Alignment.CENTER),
+                            ],
+                        ),
+                        padding=18,
+                        radius=24,
+                    ),
+                    ft.Text(
+                        "注册前请阅读用户协议与隐私政策",
+                        size=11,
+                        color=self.palette.subtext,
+                        text_align=ft.TextAlign.CENTER,
+                    ),
+                ],
+            ),
+        )
+
+    # ---------------------------- 底栏与转场 ----------------------------
+    def build_bottom_navigation(self) -> ft.Container:
+        # Invalidate detached controls before swapping styles; stale callbacks
+        # must never animate the new style or revive an old orb loop.
+        self._nav_dragging = self._nav_pressed = False
+        self._nav_bounce_pending = False
+        self._nav_gesture_token = getattr(self, "_nav_gesture_token", 0) + 1
+        self._nav_selector = None
+        self._orb_flow = self._orb_drift = None
+        if self.navigation_style == "orb":
+            return self._build_orb_navigation()
+        return self._build_dock_navigation()
+
+    def _build_dock_navigation(self) -> ft.Container:
+        """磨砂底座 + 唯一可拖动的选中遮罩，不给每个 Tab 单独铺背景。"""
+        p = self.palette
+        motion = ft.Animation(220, ft.AnimationCurve.EASE_OUT_CUBIC)
+        self._nav_palette_key = (self.dark, p.accent, self.navigation_style)
+        self._nav_visuals = {}
+        self._nav_semantics = {}
+        self._nav_tabs = ("chat", "search", "mine")
+        self._nav_track_width = max(180.0, float(self.page.width or 390) - 38)
+        self._nav_position = float(self._nav_tabs.index(self.active_tab))
+        self._nav_dragging = False
+        self._nav_pressed = False
+        self._nav_grab_offset = 0.0
+        self._nav_bounce_serial = getattr(self, "_nav_bounce_serial", 0) + 1
+        self._nav_bounce_pending = False
+        self._nav_following = False
+        self._nav_bounce_started = 0.0
+        self._nav_gesture_token = getattr(self, "_nav_gesture_token", 0) + 1
+
+        def item(tab: str, label: str, icon: Any) -> ft.Container:
+            selected = tab == self.active_tab
+
+            def layer(color: str, opacity: float) -> ft.Container:
+                return ft.Container(
+                    alignment=ft.Alignment.CENTER,
+                    opacity=opacity,
+                    animate_opacity=motion,
+                    content=ft.Column(
+                        tight=True,
+                        spacing=3,
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            ft.Icon(icon, size=22, color=color),
+                            ft.Text(label, size=11.5, color=color,
+                                    weight=ft.FontWeight.W_600),
+                        ],
+                    ),
+                )
+
+            inactive = layer(p.subtext, 0.0 if selected else 1.0)
+            active = layer(p.accent, 1.0 if selected else 0.0)
+
+            async def select(_: Any) -> None:
+                await self._commit_navigation(tab)
+
+            semantics = ft.Semantics(
+                label=label, button=True, selected=selected, on_tap=select,
+                content=ft.Stack(expand=True, alignment=ft.Alignment.CENTER,
+                                 controls=[inactive, active]),
+            )
+            self._nav_semantics[tab] = semantics
+            surface = ft.Container(
+                expand=True,
+                height=60,
+                scale=1.0 if selected else 0.96,
+                animate_scale=motion,
+                ink=False,
+                content=semantics,
+            )
+            self._nav_visuals[tab] = (surface, inactive, active)
+            return surface
+
+        slot = self._nav_track_width / 3
+        recoil = 4.0 if self._nav_position == 0 else -4.0 if self._nav_position == 2 else 0.0
+        self._nav_recoil = ft.Container(
+            width=slot - 8, height=54,
+            offset=ft.Offset(recoil / (slot - 8), 0),
+            animate_offset=ft.Animation(330, ft.AnimationCurve.EASE_IN_CUBIC),
+            border_radius=22, ignore_interactions=True,
+            bgcolor=_with_opacity(0.12 if self.dark else 0.085, p.accent),
+            gradient=ft.LinearGradient(
+                begin=ft.Alignment.TOP_LEFT, end=ft.Alignment.BOTTOM_RIGHT,
+                colors=[_with_opacity(0.14 if self.dark else 0.32, "#FFFFFF"),
+                        _with_opacity(0.06, p.accent)],
+            ),
+            border=ft.Border.all(0.8, _with_opacity(0.26, p.accent)),
+            shadow=ft.BoxShadow(color=_with_opacity(0.12, p.accent), blur_radius=12,
+                                spread_radius=-3, offset=ft.Offset(0, 3)),
+        )
+        self._nav_selector = ft.Container(
+            left=0, top=3, width=slot - 8, height=54,
+            offset=ft.Offset((4 + slot * self._nav_position - recoil) / (slot - 8), 0),
+            content=self._nav_recoil, ignore_interactions=True,
+            scale=ft.Scale(scale_x=1.0, scale_y=1.0),
+            animate_offset=ft.Animation(330, ft.AnimationCurve.EASE_OUT_CUBIC),
+            animate_scale=ft.Animation(330, ft.AnimationCurve.EASE_OUT_BACK),
+        )
+        self._nav_track = ft.Stack(
+            expand=True, clip_behavior=ft.ClipBehavior.NONE,
+            controls=[
+                ft.Row(spacing=0, controls=[
+                    item("chat", "聊天", ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED),
+                    item("search", "搜索", ft.Icons.SEARCH_ROUNDED),
+                    item("mine", "我的", ft.Icons.PERSON_OUTLINE_ROUNDED),
+                ]),
+                self._nav_selector,
+            ],
+        )
+        self._nav_gestures = ft.GestureDetector(
+            content=self._nav_track, drag_interval=16,
+            mouse_cursor=ft.MouseCursor.CLICK, exclude_from_semantics=True,
+            on_size_change=self._navigation_resized,
+            on_tap_down=self._navigation_press,
+            on_tap=self._navigation_tap,
+            on_tap_cancel=self._navigation_tap_cancel,
+            on_horizontal_drag_start=self._navigation_drag_start,
+            on_horizontal_drag_update=self._navigation_drag_update,
+            on_horizontal_drag_end=self._navigation_drag_end,
+            on_horizontal_drag_cancel=self._navigation_drag_cancel,
+        )
+        return ft.Container(
+            left=14, right=14, bottom=10, height=70,
+            border_radius=28,
+            shadow=ft.BoxShadow(
+                color=_with_opacity(0.25 if self.dark else 0.11, "#142238"),
+                blur_radius=24, spread_radius=-6, offset=ft.Offset(0, 6),
+            ),
+            content=ft.Container(
+                border_radius=28,
+                clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                blur=ft.Blur(24, 24),
+                bgcolor=_with_opacity(0.66 if self.dark else 0.60, p.card),
+                border=ft.Border.all(0.7, _with_opacity(0.55, p.border)),
+                padding=5,
+                content=self._nav_gestures,
+            ),
+        )
+
+    def _set_navigation_selection(self, tab: str) -> None:
+        if self.navigation_style == "orb":
+            self._set_orb_navigation_selection(tab)
+        elif self._nav_selector is not None and not self._nav_dragging:
+            self._paint_navigation(float(self._nav_tabs.index(tab)))
+
+    def _paint_navigation(self, position: float, *, follow: bool = False, snap: bool = False) -> None:
+        previous = self._nav_position
+        self._nav_position = max(0.0, min(2.0, position))
+        slot = self._nav_track_width / 3
+        width = slot - 8
+        target = 4 + slot * self._nav_position
+        # 回弹幅度固定，不随横跨距离放大；横移与微回弹在客户端同步运行。
+        # 同时把按压伸展限制为每侧最多 3px，横屏宽底栏也不会挤出边框。
+        pressed_scale = min(1.075, 1.0 + 6.0 / width)
+        changed = abs(previous - self._nav_position) > 0.0001
+        # Retarget the native paint transform, not AnimatedPositioned (which
+        # relayouts the dock each frame). Duplicate selection updates must not
+        # restart the running tween when the primary page is built.
+        retarget = changed or follow or snap or self._nav_following
+        self._nav_following = follow
+        if retarget:
+            self._nav_bounce_serial += 1
+            self._nav_bounce_pending = False
+            edge_bounce = not follow and not snap and changed and self._nav_position in (0.0, 2.0)
+            # Two simultaneous client-side transforms form one continuous
+            # bounded path. The slow 4px correction supplies the final recoil;
+            # no completion event / Python round-trip starts a second tween.
+            recoil = (4.0 if self._nav_position == 0.0 else -4.0) if edge_bounce else 0.0
+            duration = 0 if snap else 90 if follow else 330
+            self._nav_selector.animate_offset = ft.Animation(
+                duration,
+                ft.AnimationCurve.EASE_OUT_CUBIC,
+            )
+            self._nav_recoil.animate_offset = ft.Animation(
+                duration, ft.AnimationCurve.EASE_IN_CUBIC if edge_bounce else ft.AnimationCurve.EASE_OUT_CUBIC,
+            )
+            self._nav_selector.offset = ft.Offset((target - recoil) / width, 0)
+            self._nav_recoil.offset = ft.Offset(recoil / width, 0)
+        self._nav_selector.width = width
+        self._nav_recoil.width = width
+        self._nav_selector.animate_scale = ft.Animation(
+            110 if self._nav_pressed else 330,
+            ft.AnimationCurve.EASE_OUT_CUBIC if self._nav_pressed else ft.AnimationCurve.EASE_OUT_BACK,
+        )
+        self._nav_selector.scale = ft.Scale(
+            scale_x=pressed_scale if self._nav_pressed else 1.0,
+            scale_y=0.92 if self._nav_pressed else 1.0,
+        )
+        for index, tab in enumerate(self._nav_tabs):
+            surface, inactive, active = self._nav_visuals[tab]
+            strength = max(0.0, 1.0 - abs(self._nav_position - index))
+            blend = ft.Animation(110 if follow else 220, ft.AnimationCurve.EASE_OUT_CUBIC)
+            inactive.animate_opacity = active.animate_opacity = blend
+            inactive.opacity, active.opacity = 1.0 - strength, strength
+            surface.animate_scale = blend
+            surface.scale = 0.96 + 0.04 * strength
+            self._nav_semantics[tab].selected = tab == self.active_tab
+
+    def _navigation_animation_end(self, event: Any) -> None:
+        # Ignore a completion notification queued by an older dock instance.
+        pass
+
+    def _update_navigation(self) -> None:
+        try:
+            self._nav_track.update()
+        except Exception:
+            pass
+
+    def _navigation_resized(self, event: Any) -> None:
+        if self.navigation_style != "dock":
+            return
+        width = float(getattr(event, "width", 0) or 0)
+        if width > 0 and abs(width - self._nav_track_width) > 0.5:
+            self._nav_track_width = width
+            self._paint_navigation(self._nav_position, snap=True)
+            self._nav_selector.animate_scale = ft.Animation(0, ft.AnimationCurve.LINEAR)
+            self._update_navigation()
+
+    def _navigation_touch_x(self, event: Any) -> float:
+        local = getattr(event, "local_position", None)
+        return float(local.x) if local is not None else (self._nav_position + 0.5) * self._nav_track_width / 3
+
+    def _navigation_press(self, event: Any) -> None:
+        if self.navigation_style != "dock" or self._secondary_stack or self._stopped:
+            return
+        self._nav_gesture_token += 1
+        self._nav_pressed = True
+        slot = self._nav_track_width / 3
+        x = self._navigation_touch_x(event)
+        index = max(0, min(2, int(x // slot)))
+        self._nav_grab_offset = x / slot - 0.5 - index
+        self._paint_navigation(float(index))
+        self._update_navigation()
+
+    async def _navigation_tap(self, event: Any) -> None:
+        if self.navigation_style != "dock" or self._nav_dragging:
+            return
+        index = max(0, min(2, int(self._navigation_touch_x(event) // (self._nav_track_width / 3))))
+        await self._commit_navigation(self._nav_tabs[index])
+
+    def _navigation_drag_start(self, event: Any) -> None:
+        if self.navigation_style != "dock" or self._secondary_stack or self._stopped:
+            return
+        if not self._nav_pressed:
+            self._navigation_press(event)
+        self._nav_dragging = True
+        self._navigation_drag_update(event)
+
+    def _navigation_drag_update(self, event: Any) -> None:
+        if not self._nav_dragging:
+            return
+        position = self._navigation_touch_x(event) / (self._nav_track_width / 3) - 0.5 - self._nav_grab_offset
+        self._paint_navigation(position, follow=True)
+        self._update_navigation()
+
+    async def _navigation_drag_end(self, _: Any = None) -> None:
+        if self._nav_dragging:
+            index = max(0, min(2, int(math.floor(self._nav_position + 0.5))))
+            await self._commit_navigation(self._nav_tabs[index])
+
+    async def _navigation_tap_cancel(self, _: Any = None) -> None:
+        token = self._nav_gesture_token
+        # tap_cancel 也会在横向拖动赢得手势竞争时触发，不能把拖动中的遮罩拉回。
+        await asyncio.sleep(0.025)
+        if token == self._nav_gesture_token and not self._nav_dragging:
+            self._cancel_navigation_gesture()
+
+    def _navigation_drag_cancel(self, _: Any = None) -> None:
+        if self._nav_dragging:
+            self._cancel_navigation_gesture()
+
+    def _cancel_navigation_gesture(self) -> None:
+        if self.navigation_style != "dock":
+            return
+        self._nav_gesture_token += 1
+        self._nav_dragging = self._nav_pressed = False
+        self._paint_navigation(float(self._nav_tabs.index(self.active_tab)))
+        self._update_navigation()
+
+    async def _commit_navigation(self, tab: str) -> None:
+        if self.navigation_style != "dock":
+            return
+        self._nav_gesture_token += 1
+        self._nav_dragging = self._nav_pressed = False
+        if self._secondary_stack or self._stopped:
+            self._cancel_navigation_gesture()
+            return
+        self._paint_navigation(float(self._nav_tabs.index(tab)))
+        self._update_navigation()
+        await self.navigate_primary(tab)
+
+    def _build_orb_navigation(self) -> ft.Container:
+        """底栏常驻；手势反馈不使用 Material 墨水层。"""
+        p = self.palette
+        self._nav_visuals = {}
+        self._nav_palette_key = (self.dark, p.accent, self.navigation_style)
+
+        def nav_item(tab: str, label: str, icon: Any) -> ft.Container:
+            active = self.active_tab == tab
+            icon_control = ft.Icon(icon, size=25, color=p.accent if active else p.subtext)
+            label_control = ft.Text(
+                label, size=12, weight=ft.FontWeight.W_600,
+                color=p.accent if active else p.subtext,
+                animate_opacity=ft.Animation(260, ft.AnimationCurve.EASE_OUT_CUBIC),
+            )
+            highlight = ft.Container(
+                width=62, height=34, border_radius=17, alignment=ft.Alignment.CENTER,
+                bgcolor=_with_opacity(0.13 if active else 0.0, p.accent),
+                animate=ft.Animation(360, ft.AnimationCurve.EASE_OUT_CUBIC),
+                content=icon_control,
+            )
+            surface = ft.Container(
+                expand=True, height=66, alignment=ft.Alignment.CENTER,
+                content=ft.Column(
+                    tight=True, spacing=3,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[highlight, label_control],
+                ),
+            )
+            self._nav_visuals[tab] = (highlight, icon_control, label_control)
+            return self._press_feedback(
+                surface, lambda _, target=tab: self.navigate_primary(target), source=False,
+            )
+
+        selected = self.active_tab == "search"
+        # 大于圆形裁切区域的整面色场，旋转时也不会露出未填色的边角。
+        # 两层以不同速度流动，外壳、阴影、图标保持静止，不做液态玻璃折射。
+        self._orb_flow = ft.Container(
+            left=-36, top=-36, width=144, height=144, rotate=0.0,
+            animate_rotation=ft.Animation(7400, ft.AnimationCurve.LINEAR),
+            on_animation_end=self._continue_orb_flow,
+            gradient=ft.SweepGradient(
+                center=ft.Alignment(0.20, 0.24),
+                colors=["#36BADB", "#5A78E8", "#9562E0", "#E68DB8",
+                        "#E7BC89", "#65D3BD", "#36BADB"],
+                stops=[0.0, 0.17, 0.34, 0.51, 0.67, 0.83, 1.0],
+            ),
+        )
+        self._orb_drift = ft.Container(
+            left=-36, top=-36, width=144, height=144, rotate=0.65,
+            animate_rotation=ft.Animation(9800, ft.AnimationCurve.LINEAR),
+            on_animation_end=self._continue_orb_flow,
+            gradient=ft.RadialGradient(
+                center=ft.Alignment(-0.42, 0.30), radius=0.90,
+                colors=[_with_opacity(0.50, "#AAF3E8"),
+                        _with_opacity(0.25, "#D5B4F8"),
+                        _with_opacity(0, "#D5B4F8")],
+                stops=[0.0, 0.44, 1.0],
+            ),
+        )
+        self._orb_vivid = ft.Container(
+            left=0, right=0, top=0, bottom=0,
+            opacity=1.0 if selected else 0.0,
+            animate_opacity=ft.Animation(560, ft.AnimationCurve.EASE_OUT_CUBIC),
+            content=ft.Stack(
+                expand=True, clip_behavior=ft.ClipBehavior.NONE,
+                controls=[self._orb_flow, self._orb_drift],
+            ),
+        )
+        self._orb_band = ft.Container(
+            left=-22, top=39, width=116, height=48, rotate=-0.48,
+            border_radius=28,
+            offset=ft.Offset(0.08, -0.56) if selected else ft.Offset(-0.13, 0.68),
+            opacity=0.58 if selected else 0.0,
+            animate_offset=ft.Animation(560, ft.AnimationCurve.EASE_OUT_CUBIC),
+            animate_opacity=ft.Animation(560, ft.AnimationCurve.EASE_OUT_CUBIC),
+            gradient=ft.LinearGradient(
+                begin=ft.Alignment.CENTER_LEFT, end=ft.Alignment.CENTER_RIGHT,
+                stops=[0, 0.23, 0.52, 0.78, 1],
+                colors=[_with_opacity(0, "#72D9EB"), "#83DDEB", "#B4A3FF",
+                        "#E4AFD4", _with_opacity(0, "#E4AFD4")],
+            ),
+        )
+        self._orb_icon = ft.Icon(
+            ft.Icons.SEARCH_ROUNDED, size=28,
+            color="#FFFFFF" if selected or self.dark else _mix_hex(p.accent, "#24354D", 0.5),
+        )
+        self._search_orb = ft.Container(
+            width=72, height=72, border_radius=36,
+            offset=ft.Offset(0, -0.12) if selected else ft.Offset(0, 0),
+            scale=1.035 if selected else 1.0,
+            animate_offset=ft.Animation(560, ft.AnimationCurve.EASE_OUT_BACK),
+            animate_scale=ft.Animation(560, ft.AnimationCurve.EASE_OUT_BACK),
+            animate=ft.Animation(560, ft.AnimationCurve.EASE_OUT_CUBIC),
+            shadow=[
+                ft.BoxShadow(
+                    color=_with_opacity(0.24 if selected else 0.12, p.accent),
+                    blur_radius=24, spread_radius=-1, offset=ft.Offset(0, 9),
+                ),
+                ft.BoxShadow(
+                    color=_with_opacity(0.22 if self.dark else 0.09, "#142238"),
+                    blur_radius=12, spread_radius=-3, offset=ft.Offset(0, 5),
+                ),
+            ],
+            # 阴影在裁切层外，磨砂和彩带在圆形裁切层内。
+            content=ft.Container(
+                width=72, height=72,
+                border_radius=36, clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                # 圆形外缘也属于色场，不用白色边框盖住彩光。
+                gradient=ft.RadialGradient(
+                    center=ft.Alignment(-0.45, -0.60), radius=1.4,
+                    colors=(["#7A8DAF", "#4A5C7B", "#283951"] if self.dark
+                            else ["#EDF4FB", "#C2D1E5", "#849ABD"]),
+                    stops=[0.0, 0.58, 1.0],
+                ),
+                content=ft.Stack(
+                    expand=True,
+                    alignment=ft.Alignment.CENTER,
+                    clip_behavior=ft.ClipBehavior.NONE,
+                    controls=[
+                        self._orb_vivid, self._orb_band,
+                        ft.Container(
+                            left=0, right=0, top=0, bottom=0,
+                            # 轻磨砂仅柔化色场，不用强模糊洗白圆形边缘。
+                            blur=ft.Blur(3, 3),
+                            bgcolor=_with_opacity(0.06 if self.dark else 0.10, "#FFFFFF"),
+                        ),
+                        ft.Container(
+                            left=0, right=0, top=0, bottom=0,
+                            gradient=ft.LinearGradient(
+                                begin=ft.Alignment.TOP_LEFT, end=ft.Alignment.BOTTOM_RIGHT,
+                                colors=[_with_opacity(0.16, "#FFFFFF"),
+                                        _with_opacity(0, "#FFFFFF"),
+                                        _with_opacity(0.09, "#182B45")],
+                                stops=[0, 0.55, 1],
+                            ),
+                        ),
+                        self._orb_icon,
+                    ],
+                ),
+            ),
+        )
+        self._orb_label = ft.Text(
+            "搜索", size=12, weight=ft.FontWeight.W_600,
+            color=p.accent if selected else p.subtext,
+        )
+        async def search_press(_: Any) -> None:
+            await self.navigate_primary("search")
+
+        # 绝对定位的入口使用单一点击层，不再套测量/手势外壳。
+        orb_hit = ft.Container(
+            width=102, height=98, top=5, alignment=ft.Alignment.TOP_CENTER,
+            on_click=search_press, ink=False,
+            content=ft.Column(
+                tight=True, spacing=4,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[self._search_orb, self._orb_label],
+            ),
+        )
+        # 与圆球同心并同步位移，始终留出约 9 像素的间隔。
+        self._orb_notch = ft.Container(
+            width=90, height=90, top=-4, border_radius=45,
+            bgcolor=_with_opacity(0.30, p.card) if self._wallpaper_path() else p.bg,
+            blur=ft.Blur(18, 18) if self._wallpaper_path() else None,
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            offset=ft.Offset(0, -0.096) if selected else ft.Offset(0, 0),
+            animate_offset=ft.Animation(560, ft.AnimationCurve.EASE_OUT_BACK),
+        )
+        bar_body = ft.Container(
+            left=12, right=12, top=35, height=74, border_radius=26,
+            shadow=ft.BoxShadow(
+                color=_with_opacity(0.30 if self.dark else 0.10, "#122034"),
+                blur_radius=26, spread_radius=-5, offset=ft.Offset(0, 7),
+            ),
+            content=ft.Container(
+                border_radius=26, clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                blur=ft.Blur(16, 16),
+                bgcolor=_with_opacity((0.70 if self.dark else 0.62) if self._wallpaper_path()
+                                      else (0.91 if self.dark else 0.86), p.card),
+                border=ft.Border.all(0.7, _with_opacity(0.65, p.border)),
+            ),
+        )
+        items = ft.Container(
+            left=18, right=18, top=40, height=66,
+            content=ft.Row(
+                spacing=0,
+                controls=[nav_item("chat", "聊天", ft.Icons.CHAT_BUBBLE_ROUNDED),
+                          ft.Container(width=102),
+                          nav_item("mine", "我的", ft.Icons.PERSON_OUTLINE_ROUNDED)],
+            ),
+        )
+        self.page.run_task(self._start_orb_flow, self._orb_flow, self._orb_drift)
+        return ft.Container(
+            left=0, right=0, bottom=0, height=118,
+            content=ft.Stack(
+                alignment=ft.Alignment.TOP_CENTER, clip_behavior=ft.ClipBehavior.NONE,
+                controls=[bar_body, self._orb_notch, items, orb_hit],
+            ),
+        )
+
+    async def _start_orb_flow(self, flow: ft.Container, drift: ft.Container) -> None:
+        # 首次绘制后只发送运动终点；每一帧均由 Flutter 在本地插值。
+        await asyncio.sleep(0.06)
+        if (self.navigation_style != "orb" or self._stopped or not self.phone or self.active_tab != "search"
+                or self._secondary_stack or flow is not getattr(self, "_orb_flow", None)):
+            return
+        flow.rotate = float(flow.rotate or 0.0) + math.tau
+        drift.rotate = float(drift.rotate or 0.0) - math.tau
+        flow.update()
+        drift.update()
+
+    def _continue_orb_flow(self, event: Any) -> None:
+        control = event.control
+        if self.navigation_style != "orb" or self._stopped or not self.phone or self.active_tab != "search" or self._secondary_stack or not any(
+            control is getattr(self, name, None) for name in ("_orb_flow", "_orb_drift")
+        ):
+            return
+        # 角度持续累加，既不归零跳帧，也不重建圆球打断选中/取消动画。
+        direction = 1 if control is self._orb_flow else -1
+        control.rotate = float(control.rotate or 0.0) + direction * math.tau
+        control.update()
+
+    def _set_orb_navigation_selection(self, tab: str) -> None:
+        for name, (highlight, icon, label) in self._nav_visuals.items():
+            active = name == tab
+            highlight.bgcolor = _with_opacity(0.13 if active else 0.0, self.palette.accent)
+            icon.color = label.color = self.palette.accent if active else self.palette.subtext
+        selected = tab == "search"
+        self._search_orb.offset = ft.Offset(0, -0.12 if selected else 0)
+        self._search_orb.scale = 1.035 if selected else 1.0
+        self._orb_notch.offset = ft.Offset(0, -0.096 if selected else 0)
+        self._orb_band.offset = ft.Offset(0.08, -0.56) if selected else ft.Offset(-0.13, 0.68)
+        self._orb_band.opacity = 0.58 if selected else 0.0
+        was_selected = self._orb_vivid.opacity > 0.0
+        self._orb_vivid.opacity = 1.0 if selected else 0.0
+        if selected and not was_selected:
+            self.page.run_task(self._start_orb_flow, self._orb_flow, self._orb_drift)
+        self._orb_icon.color = (
+            "#FFFFFF" if selected or self.dark
+            else _mix_hex(self.palette.accent, "#24354D", 0.5)
+        )
+        self._orb_label.color = self.palette.accent if selected else self.palette.subtext
+
+    async def navigate_primary(self, tab: str) -> None:
+        if tab not in {"chat", "search", "mine"} or self._stopped or self._secondary_stack:
+            return
+        self._primary_request += 1
+        request = self._primary_request
+        if tab == self.active_tab:
+            return
+        if self.active_tab == "search" and self.aurora_active:
+            await self.dismiss_search_input()
+        if request != self._primary_request or self._stopped or self._secondary_stack:
+            return
+        self._last_press_source = None
+        self.show_primary(tab, animate=True)
+
+    def _primary_view(self, tab: str) -> ft.Control:
+        if tab == "search":
+            view = self.build_search_page()
+        elif tab == "mine":
+            view = self.build_mine_page()
+        else:
+            view = self.build_chat_page()
+        view.bgcolor = "#00000000" if self._wallpaper_path() else self.palette.bg
+        return view
+
+    def _ensure_primary_scenes(self) -> bool:
+        key = (self._cache_scope(), self.dark, self.palette.accent, self.navigation_style)
+        if self._primary_scene_key == key and self.screen_host.content is self._primary_stack:
+            return False
+        self._navigation_generation += 1
+        self._primary_scene_key = key
+        self._primary_panes = {
+            tab: ft.Container(
+                expand=True, opacity=0.0, offset=ft.Offset(2, 0),
+                animate_opacity=ft.Animation(330, ft.AnimationCurve.EASE_OUT_QUART),
+                animate_offset=ft.Animation(330, ft.AnimationCurve.EASE_OUT_QUART),
+                content=ft.Semantics(hidden=True),
+            ) for tab in ("chat", "search", "mine")
+        }
+        self._primary_parked = set(self._primary_panes)
+        self._primary_blocker = ft.Container(
+            left=0, top=0, right=0, bottom=0, visible=False,
+            bgcolor="#00000000", on_click=lambda _: None,
+        )
+        # Fixed child order and wrapper identities keep Flutter scroll/focus
+        # state mounted. Never toggle IgnorePointer around a retained page.
+        self._primary_stack = ft.Stack(
+            expand=True, fit=ft.StackFit.EXPAND, clip_behavior=ft.ClipBehavior.HARD_EDGE,
+            controls=[*self._primary_panes.values(), self._primary_blocker],
+        )
+        self.screen_host.content = self._primary_stack
+        self._primary_current = None
+        self._primary_mine_key = None
+        return True
+
+    def show_primary(self, tab: str, animate: bool = True) -> None:
+        self._last_exit_back_at = None
+        if self._full_account_ban or self._policy_pending():
+            return
+        if tab not in {"chat", "search", "mine"}:
+            tab = "chat"
+        reset = self._ensure_primary_scenes()
+        previous = self.active_tab
+        old = self._primary_current
+        self._navigation_generation += 1
+        generation = self._navigation_generation
+        self.active_tab = tab
+        if tab != "chat":
+            self.chat_epoch += 1
+        wrapper = self._primary_panes[tab]
+        mine_key = (self.phone, self.session.get("nickname"), self.session.get("avatar"))
+        rebuild = wrapper.content.content is None
+        rebuild |= tab == "mine" and self._primary_mine_key != mine_key
+        # Keep the existing search-entry behavior; only chat/mine are cached.
+        rebuild |= tab == "search" and (previous != tab or not animate)
+        if rebuild:
+            wrapper.content.content = self._primary_view(tab)
+            if tab == "mine":
+                self._primary_mine_key = mine_key
+        elif tab == "chat":
+            self.contacts_tabs.selected_index = 0 if self.contact_mode == "friends" else 1
+            self.render_contact_list()
+        direction = 1 if ("chat", "search", "mine").index(tab) >= ("chat", "search", "mine").index(previous) else -1
+        animate = animate and not reset and old is not None and old is not wrapper
+        if animate and tab in self._primary_parked:
+            wrapper.animate_offset = ft.Animation(0, ft.AnimationCurve.LINEAR)
+            wrapper.offset = ft.Offset(0.045 * direction, 0)
+            wrapper.opacity = 0.0
+        self._primary_parked.discard(tab)
+        self._primary_current = wrapper
+        self._primary_blocker.visible = animate
+        self._navigation_transitioning = animate
+        for name, pane in self._primary_panes.items():
+            pane.content.hidden = name != tab
+            if not animate:
+                pane.animate_offset = ft.Animation(0, ft.AnimationCurve.LINEAR)
+                pane.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
+                pane.offset = ft.Offset(0 if name == tab else 2, 0)
+                pane.opacity = 1.0 if name == tab else 0.0
+                if name != tab:
+                    self._primary_parked.add(name)
+        self._sync_global_wallpaper()
+        if getattr(self, "_nav_palette_key", None) != (self.dark, self.palette.accent, self.navigation_style):
+            self.bottom_nav = self.build_bottom_navigation()
+            self.root_stack.controls[1] = self.bottom_nav
+        self._set_navigation_selection(tab)
+        self.bottom_nav.visible = True
+        self.page.update()
+        if animate:
+            self.page.run_task(self._animate_primary_in, wrapper, old, direction, generation)
+        if tab == "chat":
+            self.page.run_task(self.refresh_contacts, False)
+
+    async def _animate_primary_in(
+        self, wrapper: ft.Container, old: ft.Container | None,
+        direction: int, generation: int,
+    ) -> None:
+        await asyncio.sleep(0.018)
+        if generation != self._navigation_generation or self._stopped:
+            return
+        for name, pane in self._primary_panes.items():
+            if name in self._primary_parked:
+                continue
+            pane.animate_opacity = ft.Animation(330, ft.AnimationCurve.EASE_OUT_QUART)
+            pane.animate_offset = ft.Animation(330, ft.AnimationCurve.EASE_OUT_QUART)
+            pane.opacity = 1.0 if pane is wrapper else 0.0
+            pane.offset = ft.Offset(0 if pane is wrapper else -0.026 * direction, 0)
+        self.screen_host.update()
+        await asyncio.sleep(0.35)
+        if generation != self._navigation_generation or self._stopped:
+            return
+        for name, pane in self._primary_panes.items():
+            if pane is not wrapper:
+                pane.animate_offset = ft.Animation(0, ft.AnimationCurve.LINEAR)
+                pane.offset = ft.Offset(2, 0)
+                self._primary_parked.add(name)
+        self._primary_blocker.visible = False
+        self._navigation_transitioning = False
+        self.screen_host.update()
+
+    def _clear_secondary_views(self, *, update: bool = True) -> None:
+        for entry in self._secondary_stack:
+            self._restore_secondary_source(entry)
+            entry["closing"] = True
+            entry["ready"].set()
+        if hasattr(self, "_scene_host"):
+            self._scene_host.controls = [self._root_scene]
+        self._secondary_stack.clear()
+        self._secondary_closing = False
+        if update:
+            self.page.update()
+
+    def _after_secondary_pop(self, entry: dict[str, Any] | None) -> None:
+        if not entry:
+            return
+        kind = str(entry.get("kind") or "")
+        if kind == "chat":
+            self.chat_epoch += 1
+            self.active_chat = None
+            self.chat_messages = []
+            self._chat_bubble_cache = {}
+            self.chat_next_index = 0
+            self.chat_list = None
+            self.chat_input = None
+            self.page.run_task(self.refresh_contacts, True)
+        elif kind == "ai":
+            self.ai_request_generation += 1
+            self.stop_thinking_strip_animation()
+        if self._favorites_dirty and self._secondary_stack and self._secondary_stack[-1].get("kind") == "favorites":
+            self.open_favorites_page(replace=True)
+
+    def _pop_secondary_now(self) -> bool:
+        if not self._secondary_stack:
+            return False
+        entry = self._secondary_stack.pop()
+        self._restore_secondary_source(entry)
+        entry["closing"] = True
+        entry["ready"].set()
+        self._scene_host.controls.remove(entry["wrapper"])
+        if self._secondary_stack and not self._secondary_stack[-1]["ready"].is_set():
+            # 在父页面展开途中进入更深一层时，恢复父页面的弹性布局。
+            parent = self._secondary_stack[-1]
+            parent["body"].width = parent["body"].height = None
+            parent["body"].left = parent["body"].top = 0
+            parent["body"].right = parent["body"].bottom = 0
+            parent["body"].opacity = 1.0
+            parent["surface"].left = parent["surface"].top = 0
+            parent["surface"].right = parent["surface"].bottom = 0
+            parent["surface"].border_radius = 0
+            if parent["kind"] == "chat":
+                self._settle_chat_transition(parent)
+            parent["ready"].set()
+        self._after_secondary_pop(entry)
+        if entry["kind"] == "image":
+            # Only remove the photo overlay. Do not diff the whole page and
+            # its retained conversation at the end of this animation.
+            self._scene_host.update()
+        elif entry["kind"] == "chat":
+            self._update_transition_layer(self._scene_host)
+        else:
+            self.page.update()
+        if not self._secondary_stack and self.navigation_style == "orb":
+            self.page.run_task(self._start_orb_flow, self._orb_flow, self._orb_drift)
+        return True
+
+    def _handle_system_view_pop(self, _: Any = None) -> None:
+        if not self._secondary_stack and self.active_tab == "search" and self.aurora_active:
+            self.page.run_task(self.dismiss_search_input)
+        else:
+            self.go_back()
+
+    async def _confirm_secondary_pop(self, event: Any) -> None:
+        # 系统返回与屏幕返回按钮使用相同的收回轨迹，只处理一次 pop。
+        await event.control.confirm_pop(False)
+        self.go_back()
+
+    def go_back(self, _: Any = None) -> None:
+        if self._full_account_ban:
+            return
+        if self._secondary_stack and not self._secondary_closing:
+            self._last_press_source = None
+            self._secondary_closing = True
+            if self._secondary_stack:
+                self._secondary_stack[-1]["closing"] = True
+            self.page.run_task(self._animate_secondary_out)
+
+    def _restore_secondary_source(self, entry: dict[str, Any]) -> None:
+        state = entry.pop("source_fade", None)
+        if state:
+            control, opacity, animation = state
+            control.opacity = opacity
+            control.animate_opacity = animation
+
+    def _update_transition_layer(self, control: ft.Control) -> None:
+        # Diff only the moving layer, not unrelated contacts, navigation or photos.
+        try:
+            control.update()
+        except (AssertionError, RuntimeError):
+            # Also supports the initial mount and the offline preview/test page.
+            self.page.update()
+
+    def _chat_return_bounds(self, entry: dict[str, Any]) -> tuple[float, float, float, float]:
+        width, height = float(self.page.width or 390), float(self.page.height or 844)
+        old_width, old_height = entry["photo_viewport"]
+        left, top, right, bottom = entry["bounds"]
+        if (width, height) == (old_width, old_height):
+            return left, top, right, bottom
+        # Keep the card's insets/height rather than shrinking its text on rotation.
+        left = max(0.0, min(left, width - 1))
+        right = max(0.0, min(right, width - left - 1))
+        card_height = max(1.0, min(old_height - top - bottom, height))
+        top = max(0.0, min(top, height - card_height))
+        return left, top, right, height - top - card_height
+
+    def _settle_chat_transition(self, entry: dict[str, Any]) -> None:
+        """交接完成后保留正文的原生动画层，不重新挂载消息列表。"""
+        body = entry["body"]
+        body.width = body.height = None
+        body.left = body.top = body.right = body.bottom = 0
+        body.animate_position = ft.Animation(0, ft.AnimationCurve.LINEAR)
+        body.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
+        body.opacity = 1.0
+        body.scale = ft.Scale(scale=1.0, alignment=entry["reveal_anchor"])
+        landing = entry.get("chat_landing")
+        if landing is not None:
+            landing.offset = ft.Offset(2, 0)
+            landing.content.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
+            landing.content.opacity = 0.0
+        entry["chat_content"] = "body"
+
+    async def _animate_chat_out(self, entry: dict[str, Any]) -> None:
+        surface, body = entry["surface"], entry["body"]
+        width, height = float(self.page.width or 390), float(self.page.height or 844)
+        bounds = self._chat_return_bounds(entry)
+        duration = 380
+        motion = ft.Animation(duration, ft.AnimationCurve.EASE_IN_OUT_CUBIC)
+        landing = entry.get("chat_landing")
+        source_only = entry.get("chat_content") == "source"
+
+        def current() -> bool:
+            return bool(self._secondary_stack) and self._secondary_stack[-1] is entry and not self._stopped
+
+        # Position and its inverse share one native curve: the full-size canvas
+        # stays in screen coordinates while the rounded frame closes around it.
+        # Its contents never relayout into a narrow strip or enter diagonally.
+        body.width, body.height = width, height
+        body.right = body.bottom = None
+        body.animate_position = motion
+        body.left, body.top = -bounds[0], -bounds[1]
+        body.animate_scale = motion
+        body.scale = ft.Scale(scale=1.0, alignment=entry["reveal_anchor"])
+        if landing is not None:
+            preview = landing.content
+            preview.width = width - bounds[0] - bounds[2]
+            preview.height = height - bounds[1] - bounds[3]
+            if source_only:
+                # A quick back before the chat appears simply returns its card.
+                body.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
+                body.opacity = 0.0
+                landing.offset = ft.Offset(0, 0)
+                preview.animate_opacity = ft.Animation(160, ft.AnimationCurve.EASE_OUT_CUBIC)
+                preview.opacity = 1.0
+            else:
+                body.animate_opacity = ft.Animation(160, ft.AnimationCurve.EASE_IN_QUAD)
+                body.opacity = 0.0
+                landing.offset = ft.Offset(2, 0)
+                preview.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
+                preview.opacity = 0.0
+                preview.animate_scale = ft.Animation(204, ft.AnimationCurve.EASE_OUT_BACK)
+                preview.scale = ft.Scale(scale=0.98)
+        else:
+            body.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
+            body.opacity = 1.0
+        surface.animate_position = surface.animate = motion
+        surface.left, surface.top, surface.right, surface.bottom = bounds
+        surface.border_radius = entry["radius"]
+        surface.bgcolor = self.palette.card
+        surface.opacity = 1.0
+        entry["scrim"].animate_opacity = motion
+        entry["scrim"].opacity = 0.0
+        self._update_transition_layer(entry["wrapper"])
+        if landing is not None and not source_only:
+            await asyncio.sleep(0.176)
+            if not current():
+                return
+            # Enforce exclusivity in this SAME client commit, even if a busy
+            # device has not finished the preceding fade. No two text trees
+            # ever crossfade over each other; the outer frame stays opaque.
+            body.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
+            body.opacity = 0.0
+            # An opaque cover, not another translucent text layer. It also
+            # masks a delayed native body fade on a heavily loaded device.
+            landing.offset = ft.Offset(0, 0)
+            preview.animate_opacity = ft.Animation(204, ft.AnimationCurve.EASE_OUT_CUBIC)
+            preview.opacity = 1.0
+            preview.scale = ft.Scale(scale=1.0)
+            entry["chat_content"] = "source"
+            self._update_transition_layer(entry["wrapper"])
+            await asyncio.sleep(0.220)
+        else:
+            await asyncio.sleep((duration + 16) / 1000)
+        if current():
+            self._pop_secondary_now()
+
+    @staticmethod
+    def _copy_transition_visual(value: Any) -> Any:
+        """复制入口的展示树，不复用已挂载控件、事件或内部客户端标识。"""
+        if isinstance(value, ft.BaseControl):
+            return type(value)(**{
+                item.name: MobileUI._copy_transition_visual(getattr(value, item.name))
+                for item in fields(value)
+                if item.init and not item.name.startswith(("_", "on_"))
+                and item.name != "data"
+            })
+        if isinstance(value, list):
+            return [MobileUI._copy_transition_visual(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(MobileUI._copy_transition_visual(item) for item in value)
+        if isinstance(value, dict):
+            return {key: MobileUI._copy_transition_visual(item) for key, item in value.items()}
+        return value
+
+    async def _animate_secondary_out(self) -> None:
+        if not self._secondary_stack:
+            self._secondary_closing = False
+            return
+        entry = self._secondary_stack[-1]
+        entry["closing"] = True
+        if entry["kind"] == "image":
+            try:
+                await self._animate_photo_out(entry)
+            finally:
+                self._restore_secondary_source(entry)
+                self._secondary_closing = False
+            return
+        if entry["kind"] == "chat":
+            try:
+                await self._animate_chat_out(entry)
+            finally:
+                self._restore_secondary_source(entry)
+                self._secondary_closing = False
+            return
+        surface, body = entry["surface"], entry["body"]
+
+        def current() -> bool:
+            return bool(self._secondary_stack) and self._secondary_stack[-1] is entry
+
+        try:
+            width = float(self.page.width or 390)
+            body.width = width
+            body.height = float(self.page.height or 844)
+            body.right = body.bottom = None
+            # 快速返回时仍沿入场支点收敛，不能突然改为左上角支点。
+            body.animate_scale = ft.Animation(420, ft.AnimationCurve.EASE_IN_OUT_CUBIC)
+            body.scale = ft.Scale(scale=1.0, alignment=entry.get("reveal_anchor", ft.Alignment.TOP_LEFT))
+            source = entry.get("source_control")
+            landing = None
+            if source is not None:
+                # 原卡片始终保留；不透明外框内用独立展示副本完成内容交接。
+                left, top, right, bottom = entry["bounds"]
+                visual = self._copy_transition_visual(source)
+                visual.scale = ft.Scale(scale=1.0)
+                visual.animate_scale = None
+                visual.animate_opacity = None
+                if entry["kind"] == "chat":
+                    # 聊天收回时，头像/文字依附正在收缩的面板中心移动。
+                    # 不再反向抵消位移、提前固定在列表卡片的最终坐标。
+                    landing = ft.Container(
+                        left=0, top=0, right=0, bottom=0,
+                        alignment=ft.Alignment.CENTER,
+                        content=ft.Container(
+                            width=width - left - right,
+                            height=float(self.page.height or 844) - top - bottom,
+                            content=visual,
+                        ),
+                        opacity=0.0, ignore_interactions=True,
+                        animate_opacity=ft.Animation(420, ft.AnimationCurve.EASE_IN_QUART),
+                    )
+                else:
+                    landing = ft.Container(
+                        left=left - surface.left, top=top - surface.top,
+                        width=width - left - right,
+                        height=float(self.page.height or 844) - top - bottom,
+                        content=visual, opacity=0.0, ignore_interactions=True,
+                        animate_position=ft.Animation(420, ft.AnimationCurve.EASE_IN_OUT_CUBIC),
+                        animate_opacity=ft.Animation(420, ft.AnimationCurve.EASE_IN_CUBIC),
+                    )
+                entry["landing"] = landing
+                surface.content.controls.append(landing)
+            # 全屏仍遮住入口时提交初态；下一帧的所有终态由客户端同时插值。
+            if entry["kind"] == "image":
+                entry["wrapper"].update()
+            else:
+                self.page.update()
+            await asyncio.sleep(0.018)
+            if not current():
+                return
+
+            duration = 420
+            motion = ft.Animation(duration, ft.AnimationCurve.EASE_IN_OUT_CUBIC)
+            outgoing = ft.Animation(duration, ft.AnimationCurve.EASE_IN_CUBIC)
+            surface.animate_position = motion
+            surface.animate = motion
+            surface.left, surface.top, surface.right, surface.bottom = entry["bounds"]
+            surface.border_radius = entry["radius"]
+            surface.bgcolor = self.palette.card
+            # 回缩外框全程不透明，清楚显示缩回入口的完整轨迹。
+            surface.opacity = 1.0
+
+            # 抵消外框的移动：正文保持屏幕坐标，只做裁切与渐隐。
+            body.animate_position = motion
+            body.left = -entry["bounds"][0]
+            body.top = -entry["bounds"][1]
+            body.animate_opacity = outgoing
+            body.opacity = 0.0
+            entry["frost"].animate_opacity = outgoing
+            # A full-resolution photo already fades inside the shrinking
+            # frame; an additional animated backdrop blur is expensive and
+            # contributes no useful handoff to a source card here.
+            entry["frost"].opacity = 0.0 if entry["kind"] == "image" else 0.75
+            entry["scrim"].animate_opacity = motion
+            entry["scrim"].opacity = 0.0
+            if landing is not None:
+                # 聊天入口由父面板带回原位；其他二级入口沿用已有交接方式。
+                landing.left = landing.top = 0
+                landing.opacity = 1.0
+            if entry["kind"] == "image":
+                entry["wrapper"].update()
+            else:
+                self.page.update()
+
+            # 到达原卡片后交还显示，避免停留在空白外框上。
+            await asyncio.sleep((duration + 16) / 1000)
+            if current():
+                self._pop_secondary_now()
+        finally:
+            self._restore_secondary_source(entry)
+            self._secondary_closing = False
+
+    async def _animate_photo_out(self, entry: dict[str, Any]) -> None:
+        def current() -> bool:
+            return bool(self._secondary_stack) and self._secondary_stack[-1] is entry
+        surface = entry["surface"]
+        for control in entry.get("image_chrome", []):
+            control.opacity = 0.0
+            control.ignore_interactions = True
+        entry["wrapper"].update()
+        await asyncio.sleep(0.018)
+        if not current():
+            return
+        # 照片本身跟随边界缩小，正文不做反向位移、透明化或模糊交接。
+        width, height = float(self.page.width or 390), float(self.page.height or 844)
+        original = entry.get("photo_viewport", (width, height))
+        left, top, right, bottom = entry["bounds"]
+        surface.left, surface.right = left * width / original[0], right * width / original[0]
+        surface.top, surface.bottom = top * height / original[1], bottom * height / original[1]
+        motion = ft.Animation(entry["reveal_ms"], ft.AnimationCurve.EASE_IN_OUT_CUBIC)
+        surface.animate_position = surface.animate = motion
+        surface.border_radius = entry["radius"]
+        surface.bgcolor = "#000000"
+        surface.opacity = entry["body"].opacity = 1.0
+        entry["wrapper"].update()
+        await asyncio.sleep((entry["reveal_ms"] + 16) / 1000)
+        if current():
+            self._pop_secondary_now()
+
+
+    def return_to_primary(self, tab: str = "chat", *, animate: bool = False) -> None:
+        self.chat_epoch += 1
+        self.active_chat = None
+        self.chat_messages = []
+        self.chat_next_index = 0
+        self.pending_mentions.clear()
+        self._clear_secondary_views(update=False)
+        self.show_primary(tab, animate=animate)
+
+    def _transition_source(self, origin: ft.Alignment, fullscreen: bool) -> tuple[Any, ...]:
+        width, height = float(self.page.width or 390), float(self.page.height or 844)
+        source = self._last_press_source
+        self._last_press_source = None
+        valid_source = source is not None and time.monotonic() - source["timestamp"] < 0.85
+        if valid_source:
+            sw = min(width, float(source["width"]))
+            sh = min(height, float(source["height"]))
+            left = max(0.0, min(width - sw, float(source["left"])))
+            top = max(0.0, min(height - sh, float(source["top"])))
+            radius = source["radius"]
+        else:
+            # 非卡片入口沿已有页面定义的入口方向展开。
+            sw = width * (0.84 if fullscreen else 0.74)
+            sh = height * 0.72 if fullscreen else 76.0
+            left = max(0.0, min(width - sw, (origin.x + 1) * width / 2 - sw / 2))
+            top = max(0.0, min(height - sh, (origin.y + 1) * height / 2 - sh / 2))
+            radius = 22
+        control = source.get("control") if valid_source else None
+        return (left, top, width - left - sw, height - top - sh), radius, control
+
+    def show_secondary(
+        self, view: ft.Control, *, origin: ft.Alignment = ft.Alignment.CENTER,
+        kind: str = "secondary", replace: bool = False,
+        fullscreen: bool = False, animate: bool = True,
+    ) -> None:
+        """卡片外形展开，内容单独渐显；用已有页面承接边缘和返回动画。"""
+        self._last_exit_back_at = None
+        if self._full_account_ban or (self._policy_pending() and kind != "policies"):
+            return
+        wallpaper = self._wallpaper_path()
+        if wallpaper and not fullscreen and kind not in {"chat", "image", "profile"}:
+            if isinstance(view, ft.Container):
+                view.bgcolor = "#00000000"
+            view = ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[
+                ft.Container(ignore_interactions=True, content=self._wallpaper_art(wallpaper)), view,
+            ])
+        wrapped = view if fullscreen else ft.SafeArea(content=view, expand=True)
+        if replace and self._secondary_stack:
+            # 换肤、AI 回答和资料加载都只更新原页面，不再重复播放入场。
+            entry = self._secondary_stack[-1]
+            entry["body"].content = wrapped
+            entry["surface"].bgcolor = self.palette.bg
+            self.page.update()
+            return
+        if self._secondary_closing:
+            return
+        self._secondary_serial += 1
+        width, height = float(self.page.width or 390), float(self.page.height or 844)
+        bounds, radius, source_control = self._transition_source(origin, fullscreen)
+        photo_transition = kind == "image"
+        chat_transition = kind == "chat"
+        # 以真实入口区域的中心作为内容缩放支点，而非从页面中心/右下角滑入。
+        reveal_anchor = ft.Alignment(
+            (bounds[0] - bounds[2]) / width,
+            (bounds[1] - bounds[3]) / height,
+        )
+        spring_reveal = animate and not fullscreen
+        reveal_ms = 460 if chat_transition else 340 if photo_transition else (620 if spring_reveal else 560)
+        reveal_curve = (
+            ft.AnimationCurve.EASE_OUT_QUART if chat_transition
+            else ft.AnimationCurve.EASE_IN_OUT_CUBIC if photo_transition
+            else ft.AnimationCurve.EASE_OUT_BACK if spring_reveal
+            else ft.AnimationCurve.EASE_OUT_QUART
+        )
+        underlay = self._scene_host.controls[-1]
+        # 不切换底层 Container.ignore_interactions：Flet 会增删 IgnorePointer
+        # 包装，导致聊天 ListView 重新挂载并丢失滚动位置。由本层遮罩挡住触摸。
+        scrim = ft.Container(
+            left=0, top=0, right=0, bottom=0, bgcolor="#152033",
+            opacity=0.0, ignore_interactions=False,
+            on_click=lambda _: None,
+            animate_opacity=None if photo_transition else ft.Animation(420, ft.AnimationCurve.EASE_OUT_CUBIC),
+        )
+        body = ft.Container(
+            # 外框从入口展开，正文反向补偿相同位移，避免从右下角滑入。
+            left=-bounds[0] if animate and not photo_transition else 0,
+            top=-bounds[1] if animate and not photo_transition else 0,
+            width=width if animate and not photo_transition else None,
+            height=height if animate and not photo_transition else None,
+            right=None if animate and not photo_transition else 0,
+            bottom=None if animate and not photo_transition else 0,
+            animate_position=None if photo_transition else ft.Animation(reveal_ms, reveal_curve),
+            opacity=0.0 if animate and not photo_transition else 1.0,
+            animate_opacity=None if photo_transition else ft.Animation(180 if chat_transition else 420, ft.AnimationCurve.EASE_OUT_CUBIC),
+            # Chat uses a restrained, uniform transform; spring overshoot never
+            # drives layout insets/radii negative or squashes message text.
+            scale=None if photo_transition else ft.Scale(
+                scale=(0.965 if animate else 1.0) if chat_transition else 0.78 if spring_reveal else 1.0,
+                alignment=reveal_anchor),
+            animate_scale=None if photo_transition else ft.Animation(
+                reveal_ms, ft.AnimationCurve.EASE_OUT_BACK if chat_transition else reveal_curve),
+            content=wrapped,
+        )
+        frost = ft.Container(
+            left=0, top=0, right=0, bottom=0,
+            bgcolor=_with_opacity(0.04, self.palette.card),
+            blur=None if photo_transition or chat_transition else ft.Blur(3, 3),
+            opacity=0.0, ignore_interactions=True,
+            animate_opacity=None if photo_transition else ft.Animation(420, ft.AnimationCurve.EASE_IN_CUBIC),
+        )
+        surface = ft.Container(
+            left=bounds[0] if animate else 0, top=bounds[1] if animate else 0,
+            right=bounds[2] if animate else 0, bottom=bounds[3] if animate else 0,
+            # 必须在首次挂载时创建动画层；退出时新建会直接以 opacity=0 起步。
+            opacity=1.0,
+            animate_opacity=None if photo_transition else ft.Animation(420, ft.AnimationCurve.EASE_IN_CUBIC),
+            border_radius=radius if animate else 0,
+            bgcolor="#000000" if photo_transition else self.palette.card if animate else self.palette.bg,
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            # 边界与正文使用同一条回弹轨迹；圆角单独单调收敛，避免负半径。
+            animate_position=ft.Animation(reveal_ms, reveal_curve),
+            animate=ft.Animation(reveal_ms, reveal_curve if photo_transition else ft.AnimationCurve.EASE_OUT_CUBIC),
+            content=ft.Stack(expand=True, clip_behavior=ft.ClipBehavior.NONE,
+                             controls=[body, frost]),
+        )
+        chat_landing = None
+        if chat_transition and source_control is not None:
+            visual = self._copy_transition_visual(source_control)
+            visual.scale = ft.Scale(scale=1.0)
+            visual.animate_scale = visual.animate_opacity = None
+            # Reuse the card on return, but NEVER crossfade it over chat text.
+            # The real source stays mounted and painted underneath the frame.
+            chat_landing = ft.Container(
+                left=0, top=0, right=0, bottom=0, alignment=ft.Alignment.CENTER,
+                bgcolor=self.palette.card, opacity=1.0, ignore_interactions=False,
+                # The visible cover also blocks taps into the fading chat.
+                # Offset moves its hit region out with it when parked.
+                on_click=lambda _: None,
+                # Park outside the enclosing clip instead of toggling visible:
+                # both the preview and message list keep their native state.
+                offset=ft.Offset(0 if animate else 2, 0),
+                content=ft.Container(
+                    width=width - bounds[0] - bounds[2],
+                    height=height - bounds[1] - bounds[3], content=visual,
+                    opacity=1.0 if animate else 0.0,
+                    animate_opacity=ft.Animation(70, ft.AnimationCurve.EASE_OUT_CUBIC),
+                    scale=ft.Scale(scale=1.0),
+                    animate_scale=ft.Animation(204, ft.AnimationCurve.EASE_OUT_BACK)),
+            )
+            surface.content.controls.append(chat_landing)
+        host = ft.Container(
+            left=0, top=0, right=0, bottom=0,
+            clip_behavior=ft.ClipBehavior.HARD_EDGE,
+            content=ft.Stack(expand=True, controls=[scrim, surface]),
+        )
+        entry = dict(
+            kind=kind, origin=origin, wrapper=host,
+            fullscreen=fullscreen, surface=surface, body=body, frost=frost,
+            reveal_ms=reveal_ms, reveal_anchor=reveal_anchor,
+            underlay=underlay, source_control=source_control,
+            scrim=scrim, bounds=bounds, radius=radius, closing=False, ready=asyncio.Event(),
+            photo_viewport=(width, height),
+            chat_landing=chat_landing,
+            chat_content="source" if chat_landing is not None and animate else "body",
+        )
+        self._scene_host.controls.append(host)
+        self._secondary_stack.append(entry)
+        if chat_transition:
+            self._update_transition_layer(self._scene_host)
+        else:
+            self.page.update()
+        if animate:
+            self.page.run_task(self._animate_secondary_in, entry)
+        else:
+            entry["ready"].set()
+
+    async def _animate_secondary_in(self, entry: dict[str, Any]) -> None:
+        def current() -> bool:
+            return (
+                bool(self._secondary_stack) and self._secondary_stack[-1] is entry
+                and not entry["closing"] and not self._stopped
+            )
+        await asyncio.sleep(0.018)
+        if not current():
+            return
+        surface, body = entry["surface"], entry["body"]
+        if entry["kind"] == "image":
+            surface.left = surface.top = surface.right = surface.bottom = 0
+            surface.border_radius = 0
+            entry["wrapper"].update()
+            await asyncio.sleep((entry["reveal_ms"] + 16) / 1000)
+            if current():
+                for control in entry.get("image_chrome", []):
+                    control.opacity = 1.0
+                    control.ignore_interactions = False
+                entry["wrapper"].update()
+                entry["ready"].set()
+            return
+        if entry["kind"] == "chat":
+            surface.left = surface.top = surface.right = surface.bottom = 0
+            surface.border_radius = 0
+            surface.bgcolor = self.palette.bg
+            body.left = body.top = 0
+            body.scale = ft.Scale(scale=1.0, alignment=entry["reveal_anchor"])
+            landing = entry["chat_landing"]
+            if landing is not None:
+                landing.content.opacity = 0.0
+            else:
+                body.opacity = 1.0
+                entry["chat_content"] = "body"
+            entry["scrim"].opacity = 0.12 if self.dark else 0.055
+            self._update_transition_layer(entry["wrapper"])
+            if landing is not None:
+                await asyncio.sleep(0.086)
+                if not current():
+                    return
+                # Finish the outgoing preview first. A zero-duration opacity
+                # target prevents ghosting even when native frames run late.
+                landing.content.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
+                landing.content.opacity = 0.0
+                landing.offset = ft.Offset(2, 0)
+                body.opacity = 1.0
+                entry["chat_content"] = "body"
+                self._update_transition_layer(entry["wrapper"])
+            await asyncio.sleep((entry["reveal_ms"] + 16) / 1000 - (0.086 if landing is not None else 0))
+            if current():
+                self._settle_chat_transition(entry)
+                self._update_transition_layer(entry["wrapper"])
+                entry["ready"].set()
+            return
+        surface.left = surface.top = surface.right = surface.bottom = 0
+        body.left = body.top = 0
+        body.scale = ft.Scale(scale=1.0, alignment=entry["reveal_anchor"])
+        body.opacity = 1.0
+        surface.border_radius = 0
+        surface.bgcolor = self.palette.bg
+        entry["scrim"].opacity = 0.12 if self.dark else 0.055
+        self.page.update()
+        # 外框展开、内容缩放和渐显在同一客户端帧启动，不串行播放。
+        await asyncio.sleep((entry["reveal_ms"] + 16) / 1000)
+        if not current():
+            return
+        # 稳定后恢复弹性布局，键盘和横竖屏变化仍能正常调整内容尺寸。
+        body.width = body.height = None
+        body.right = body.bottom = 0
+        self.page.update()
+        entry["ready"].set()
+
+    async def _wait_chat_transition(self, epoch: int) -> bool:
+        # 请求可以并发发出，批量控件提交避开进入/返回转场的关键帧。
+        while self._secondary_stack:
+            entry = self._secondary_stack[-1]
+            if entry["closing"] or not entry["ready"].is_set():
+                await asyncio.sleep(0.025)
+            else:
+                break
+            if self._stopped or epoch != self.chat_epoch or self.active_chat is None:
+                return False
+        return not self._stopped and epoch == self.chat_epoch and self.active_chat is not None
+
+    # ---------------------------- 聊天首页 ----------------------------
+    def pending_friend_requests(self) -> list[dict[str, Any]]:
+        if getattr(self, "_friend_requests_scope", None) != self._cache_scope():
+            self._friend_requests_scope = self._cache_scope()
+            self._friend_requests = self._cached_records(self.store.read_cache(self._cache_scope(), "friend_requests").get("items"))
+        return self._friend_requests
+
+    def friend_request_badge(self) -> ft.Control:
+        count = len(self.pending_friend_requests())
+        self._friend_request_badge = ft.Container(
+            right=0, top=0, width=22, height=22, border_radius=11, bgcolor="#E5484D",
+            alignment=ft.Alignment.CENTER, visible=count > 0, ignore_interactions=True,
+            content=ft.Text(str(count) if count <= 99 else "99+", size=10, color="#FFFFFF"))
+        return ft.Stack(width=46, height=46, controls=[
+            self.round_icon_button(ft.Icons.PERSON_ADD_ALT_1_ROUNDED, self.open_add_friend_dialog, tooltip="添加好友 / 申请入群"),
+            self._friend_request_badge])
+
+    def _update_friend_request_badge(self) -> None:
+        badge = getattr(self, "_friend_request_badge", None)
+        if badge is not None:
+            count = len(self.pending_friend_requests())
+            badge.visible = count > 0
+            badge.content.value = str(count) if count <= 99 else "99+"
+
+    def build_chat_page(self) -> ft.Control:
+        self._restore_contacts_cache()
+        self._contacts_status = self._sync_status()
+        if self._cache_scope() in self._contacts_spinner_scopes:
+            self._contacts_status.controls[0].visible = True
+            self._contacts_status.controls[1].value = "正在获取最新列表…"
+        self.active_chat = None
+        self.chat_messages = []
+        self.chat_next_index = 0
+        self.pending_mentions.clear()
+        self.friends_list_host = ft.Container(expand=True)
+        self.groups_list_host = ft.Container(expand=True)
+        header = self.page_header(
+            "聊天",
+            actions=[
+                self.friend_request_badge(),
+                self.round_icon_button(
+                    ft.Icons.GROUP_ADD_ROUNDED,
+                    self.open_create_group_dialog,
+                    tooltip="创建群聊",
+                ),
+            ],
+        )
+        self.contacts_tabs = ft.Tabs(
+            expand=True,
+            length=2,
+            selected_index=0 if self.contact_mode == "friends" else 1,
+            animation_duration=ft.Duration(milliseconds=330),
+            on_change=self._contact_tab_changed,
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    self.build_contact_segment(),
+                    ft.TabBarView(
+                        expand=True,
+                        clip_behavior=ft.ClipBehavior.HARD_EDGE,
+                        controls=[self.friends_list_host, self.groups_list_host],
+                    ),
+                ],
+            ),
+        )
+        self.render_contact_list()
+        return ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            padding=ft.Padding(0, 0, 0, 132 if self.navigation_style == "orb" else 112),
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[header, self._contacts_status, self.contacts_tabs],
+            ),
+        )
+
+    def build_contact_segment(self) -> ft.Container:
+        def tab_label(label: str, icon: Any) -> ft.Row:
+            # 不给子控件写死颜色，交给 TabBar 的原生动画按滑动进度插值。
+            return ft.Row(
+                tight=True,
+                spacing=6,
+                alignment=ft.MainAxisAlignment.CENTER,
+                controls=[
+                    ft.Icon(icon, size=18),
+                    ft.Text(label, size=13.5),
+                ],
+            )
+
+        return ft.Container(
+            margin=ft.Margin(16, 0, 16, 10),
+            height=46,
+            border_radius=16,
+            bgcolor=self.palette.input,
+            border=ft.Border.all(1, self.palette.border),
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            content=ft.GestureDetector(
+                drag_interval=16,
+                on_horizontal_drag_start=self._contact_segment_drag_start,
+                on_horizontal_drag_update=self._contact_segment_drag_update,
+                on_horizontal_drag_end=self._contact_segment_drag_end,
+                on_horizontal_drag_cancel=self._contact_segment_drag_cancel,
+                content=ft.TabBar(
+                    scrollable=False,
+                    tabs=[
+                        ft.Tab(label=tab_label("好友", ft.Icons.PERSON_OUTLINE_ROUNDED)),
+                        ft.Tab(label=tab_label("群聊", ft.Icons.GROUPS_OUTLINED)),
+                    ],
+                    label_color=self.palette.accent,
+                    unselected_label_color=self.palette.subtext,
+                    label_text_style=ft.TextStyle(
+                        size=13.5,
+                        weight=ft.FontWeight.W_700,
+                    ),
+                    unselected_label_text_style=ft.TextStyle(
+                        size=13.5,
+                        weight=ft.FontWeight.W_500,
+                    ),
+                    divider_height=0,
+                    indicator=ft.UnderlineTabIndicator(
+                        border_side=ft.BorderSide(40, self.palette.card),
+                        insets=ft.Padding(3, 0, 3, 3),
+                        border_radius=13,
+                    ),
+                    indicator_size=ft.TabBarIndicatorSize.TAB,
+                    indicator_animation=ft.TabIndicatorAnimation.LINEAR,
+                    splash_border_radius=13,
+                ),
+            ),
+        )
+
+    def _contact_segment_drag_start(self, event: Any) -> None:
+        position = getattr(event, "local_position", None)
+        self._contact_segment_drag_x = float(position.x) if position is not None else None
+        self._contact_segment_drag_dx = 0.0
+
+    def _contact_segment_drag_update(self, event: Any) -> None:
+        position = getattr(event, "local_position", None)
+        start = getattr(self, "_contact_segment_drag_x", None)
+        if position is not None and start is not None:
+            self._contact_segment_drag_dx = float(position.x) - start
+        else:
+            self._contact_segment_drag_dx += float(
+                getattr(event, "primary_delta", 0.0) or 0.0
+            )
+
+    def _contact_segment_drag_end(self, event: Any) -> None:
+        self._contact_segment_drag_update(event)
+        distance = getattr(self, "_contact_segment_drag_dx", 0.0)
+        # 移过单个按钮的一半才切页，避免与普通点击和细小手抖冲突。
+        threshold = max(52.0, ((self.page.width or 390) - 32) / 4)
+        if distance <= -threshold:
+            self.set_contact_mode("groups")
+        elif distance >= threshold:
+            self.set_contact_mode("friends")
+        self._contact_segment_drag_cancel()
+
+    def _contact_segment_drag_cancel(self, _: Any = None) -> None:
+        self._contact_segment_drag_x = None
+        self._contact_segment_drag_dx = 0.0
+
+    def set_contact_mode(self, mode: str) -> None:
+        if mode not in {"friends", "groups"} or mode == self.contact_mode:
+            return
+        self.page.run_task(self._animate_contact_page, mode)
+
+    async def _animate_contact_page(self, mode: str) -> None:
+        tabs = self.contacts_tabs
+        if tabs is None:
+            return
+        try:
+            await tabs.move_to(
+                0 if mode == "friends" else 1,
+                animation_duration=ft.Duration(milliseconds=330),
+                animation_curve=ft.AnimationCurve.EASE_OUT_CUBIC,
+            )
+        except Exception:
+            tabs.selected_index = 0 if mode == "friends" else 1
+            try:
+                tabs.update()
+            except Exception:
+                pass
+            self.contact_mode = mode
+
+    def _contact_tab_changed(self, event: Any) -> None:
+        try:
+            index = int(getattr(event, "data", 0) or 0)
+        except (TypeError, ValueError):
+            index = 0
+        self.contact_mode = "groups" if index == 1 else "friends"
+
+    async def refresh_announcement(self) -> None:
+        if self._announcement_fetching:
+            return
+        self._announcement_fetching = True
+        server_url = self.api.base_url
+        try:
+            data = await self.call_api(self.api.get, "/api/announcement")
+            if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+                raise ApiError("公告响应无效")
+            text = data["text"]
+            if server_url != self.api.base_url:
+                return
+            if text != self.announcement_cache:
+                await asyncio.to_thread(self.store.save_announcement, server_url, text)
+                if server_url == self.api.base_url:
+                    self.announcement_cache = text
+        except (ApiError, RuntimeError, OSError):
+            pass  # 断网、无效响应或保存失败都不能清除之前的有效公告。
+        finally:
+            self._announcement_fetching = False
+            self._announcement_checked = True
+        announcement_text = getattr(self, "announcement_text", None)
+        display = self._announcement_display_text()
+        if announcement_text is not None and announcement_text.value != display:
+            announcement_text.value = display
+            try:
+                announcement_text.update()
+            except Exception:
+                pass
+
+    def _announcement_display_text(self) -> str:
+        if self.announcement_cache is not None:
+            return self.announcement_cache or "暂无公告"
+        return "暂无本地公告，请联网后重新打开程序" if self._announcement_checked else "正在获取公告…"
+
+    async def contacts_poll_loop(self, generation: int) -> None:
+        while not self._stopped and generation == self._poll_generation:
+            if self.phone and self.active_tab == "chat" and self.active_chat is None:
+                await self.refresh_contacts(True)
+            await asyncio.sleep(5)
+
+    async def refresh_contacts(self, silent: bool = True) -> None:
+        if not self.phone:
+            return
+        scope, phone = self._cache_scope(), self.phone
+        if scope in self._contacts_fetching:
+            return
+        self._contacts_fetching.add(scope)
+        revision = self._contacts_local_revision.get(scope, 0)
+        retry_stale = False
+        notice = self._begin_sync_notice(scope, self._contacts_status, "正在获取最新列表…")
+        failed = False
+        if notice["started"] is not None:
+            self._contacts_spinner_scopes.add(scope)
+        try:
+            result = await self.call_api(self.api.get_contacts, phone)
+            if scope != self._cache_scope() or not self.phone:
+                return
+            if revision != self._contacts_local_revision.get(scope, 0):
+                # 接受/拒绝申请后先显示确认结果，丢弃操作前发出的旧列表。
+                retry_stale = True
+                return
+            notice["status"] = self._contacts_status
+            self._received_sync_notice(notice)
+            if notice["started"] is not None:
+                self._contacts_spinner_scopes.add(scope)
+            friends = self._cached_records(result.get("friends"))
+            groups = self._cached_records(result.get("groups"))
+            changed = friends != self.friends or groups != self.groups
+            self.friends, self.groups = friends, groups
+            requests = self._cached_records(result.get("friend_requests"))
+            requests.extend(dict(record, kind="group") for record in self._cached_records(result.get("group_requests")))
+            requests_changed = requests != self.pending_friend_requests()
+            self._friend_requests = requests
+            if requests_changed:
+                self._queue_cache("friend_requests", {"items": requests})
+            self._update_friend_request_badge()
+            refresh_requests = getattr(self, "_refresh_friend_requests_dialog", None)
+            if requests_changed and refresh_requests:
+                refresh_requests()
+            if requests_changed:
+                self.page.update()
+            if changed:
+                self._queue_cache("contacts", {"friends": friends, "groups": groups})
+            if self.active_tab == "chat" and self.active_chat is None:
+                self.render_contact_list(update=True)
+        except ApiError as exc:
+            failed = True
+            self._sync_connection[scope] = False
+            if scope == self._cache_scope():
+                self._set_sync_status(self._contacts_status, False,
+                                      "暂时无法连接到服务器")
+        finally:
+            await self._finish_sync_notice(notice, failed=failed)
+            self._contacts_spinner_scopes.discard(scope)
+            if not failed and scope == self._cache_scope():
+                self._set_sync_status(self._contacts_status, False)
+            self._contacts_fetching.discard(scope)
+            if retry_stale and scope == self._cache_scope() and self.phone:
+                self.page.run_task(self.refresh_contacts, True)
+
+    def render_contact_list(self, update: bool = False) -> None:
+        def content_for(mode: str) -> ft.Control:
+            items = self.friends if mode == "friends" else self.groups
+            is_group = mode == "groups"
+            if not items:
+                return self.empty_state(
+                    ft.Icons.GROUPS_OUTLINED
+                    if is_group
+                    else ft.Icons.PERSON_SEARCH_ROUNDED,
+                    "还没有群聊" if is_group else "还没有好友",
+                    "点右上角创建一个群聊"
+                    if is_group
+                    else "点右上角添加一位好友",
+                )
+            return ft.ListView(
+                expand=True,
+                spacing=9,
+                padding=ft.Padding(16, 0, 16, 16),
+                controls=[self.build_contact_card(item, is_group) for item in items],
+            )
+
+        if self.friends_list_host is None or self.groups_list_host is None:
+            return
+        for mode, host, items in (
+            ("friends", self.friends_list_host, self.friends),
+            ("groups", self.groups_list_host, self.groups),
+        ):
+            signature = json.dumps(items, ensure_ascii=False, sort_keys=True)
+            if host.content is not None and host.data == signature:
+                continue
+            host.data = signature
+            host.content = content_for(mode)
+            if update:
+                try:
+                    host.update()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _chat_display_name(profile: dict[str, Any]) -> str:
+        phone = str(profile.get("phone") or "").strip()
+        name = str(profile.get("nickname") or "").strip()
+        if phone == AI_ID:
+            return AI_NAME
+        # 旧资料可能把手机号当默认昵称，聊天展示不回退到号码。
+        return name if name and name != phone else "用户"
+
+    def build_contact_card(
+        self, item: dict[str, Any], is_group: bool
+    ) -> ft.Container:
+        target_id = str(item.get("id") if is_group else item.get("phone") or "")
+        name = str(item.get("name") or "群聊") if is_group else self._chat_display_name(item)
+        unread = int(item.get("unread_count") or 0)
+        mention = int(item.get("mention_count") or 0)
+        subtitle = (
+            f"{int(item.get('member_count') or len(item.get('members', [])))} 位成员"
+            if is_group
+            else ""
+        )
+        badge_text = f"@ {mention}" if mention else (str(min(unread, 99)) if unread else "")
+        right_controls: list[ft.Control] = [
+            ft.Icon(ft.Icons.CHEVRON_RIGHT_ROUNDED, color=self.palette.subtext, size=22)
+        ]
+        if badge_text:
+            right_controls.insert(
+                0,
+                ft.Container(
+                    width=40 if mention else 24,
+                    height=24,
+                    padding=ft.Padding(7, 0, 7, 0),
+                    border_radius=12,
+                    bgcolor=self.palette.danger if mention else self.palette.accent,
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Text(
+                        badge_text, size=11, weight=ft.FontWeight.W_700, color="#FFFFFF"
+                    ),
+                ),
+            )
+        avatar_control = ft.Container(
+            width=50,
+            height=50,
+            # 整张会话卡片处理点击，头像不再截断按压位置和卡片展开的手势。
+            content=self.avatar(
+                name,
+                str(item.get("avatar") or ""),
+                radius=25,
+                is_group=is_group,
+            ),
+        )
+        return self.card(
+            ft.Row(
+                controls=[
+                    avatar_control,
+                    ft.Container(
+                        expand=True,
+                        content=ft.Column(
+                            tight=True,
+                            spacing=3,
+                            controls=[
+                                ft.Text(
+                                    name,
+                                    size=16,
+                                    weight=ft.FontWeight.W_700,
+                                    color=self.palette.text,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                                ft.Text(
+                                    subtitle,
+                                    visible=bool(subtitle),
+                                    size=12.5,
+                                    color=self.palette.subtext,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                            ],
+                        ),
+                    ),
+                    ft.Row(tight=True, spacing=5, controls=right_controls),
+                ],
+                spacing=12,
+            ),
+            padding=ft.Padding(12, 10, 10, 10),
+            radius=17,
+            height=72,
+            on_click=lambda _, target=dict(item), group=is_group: self.open_chat(
+                target, group
+            ),
+        )
+
+    def open_add_friend_dialog(self, _: Any = None) -> None:
+        scope = self._cache_scope()
+        field = self.input_field(
+            "好友手机号", prefix_icon=ft.Icons.PERSON_SEARCH_ROUNDED
+        )
+        status = ft.Text("", size=12, color=self.palette.danger)
+        sending_indicator = ft.ProgressRing(width=18, height=18, stroke_width=2, visible=False,
+                                            color=self.palette.accent)
+        group_preview = ft.Container(visible=False, padding=12, border_radius=16, bgcolor=self.palette.input)
+        mode = "friend"
+        submitting = False
+        group_requesting = False
+        sent_targets: set[str] = set()
+        sent_groups: set[str] = set()
+        pending_list = ft.Column(spacing=8, scroll=ft.ScrollMode.AUTO, height=220)
+
+        def request_key(record: dict[str, Any]) -> tuple[str, str]:
+            return str(record.get("kind") or "friend"), str(record.get("id") or "")
+
+        def render_requests() -> None:
+            if scope != self._cache_scope():
+                return
+            pending_list.controls = []
+            for item in self.pending_friend_requests():
+                key = request_key(item)
+                waiting = row_busy.get(key)
+                visuals = {"spinner": ft.ProgressRing(width=18, height=18, stroke_width=2,
+                                                       color=self.palette.accent, visible=bool(waiting))}
+                async def respond(event: Any, record=dict(item), controls=visuals) -> None:
+                    key = request_key(record)
+                    is_group_request = record.get("kind") == "group"
+                    if (row_busy.get(key) or scope != self._cache_scope()
+                            or not any(request_key(r) == key for r in self.pending_friend_requests())):
+                        return
+                    decision = event.control.data
+                    row_busy[key] = decision
+                    for button in controls['buttons']:
+                        button.disabled = True
+                    controls['spinner'].visible = True
+                    status.value = ("正在同意入群…" if is_group_request else "正在添加好友…") if decision == "accept" else "正在处理申请…"
+                    status.color = self.palette.subtext
+                    self.page.update()
+                    try:
+                        endpoint = "/api/respond_group_request" if is_group_request else "/api/respond_friend_request"
+                        result = await self.call_api(self.api.post, endpoint,
+                            {"phone": self.phone, "request_id": record['id'], "decision": decision})
+                        if scope != self._cache_scope():
+                            return
+                        state = result.get('state') or ('accepted' if decision == 'accept' else 'rejected')
+                        if state == 'accepted':
+                            if is_group_request:
+                                group = result.get("group")
+                                if isinstance(group, dict) and group.get("id"):
+                                    self.groups = [dict(group) if str(g.get("id")) == str(group["id"]) else g for g in self.groups]
+                                    if not any(str(g.get("id")) == str(group["id"]) for g in self.groups):
+                                        self.groups.append(dict(group))
+                                    self._queue_cache("contacts", {"friends": self.friends, "groups": self.groups})
+                            else:
+                                profile = result.get('friend')
+                                profile = dict(profile) if isinstance(profile, dict) else {
+                                    key: record.get(key) for key in ('phone', 'nickname', 'avatar', 'uid')}
+                                if profile.get('phone') and not any(str(f.get('phone')) == str(profile['phone']) for f in self.friends):
+                                    self.friends.append(profile)
+                                    self._queue_cache("contacts", {"friends": self.friends, "groups": self.groups})
+                            if self.active_tab == "chat" and self.active_chat is None:
+                                self.render_contact_list(update=False)
+                        self._friend_requests = [r for r in self.pending_friend_requests() if request_key(r) != key]
+                        self._contacts_local_revision[scope] = self._contacts_local_revision.get(scope, 0) + 1
+                        self._queue_cache("friend_requests", {"items": self._friend_requests})
+                        self._update_friend_request_badge()
+                        status.value = str(result.get("msg") or "已处理")
+                        status.color = self.palette.accent
+                        self.page.update()
+                        self.page.run_task(self.refresh_contacts, True)
+                    except ApiError as exc:
+                        status.value = str(exc)
+                        status.color = self.palette.danger
+                    finally:
+                        row_busy.pop(key, None)
+                        if scope == self._cache_scope():
+                            if getattr(self, "_refresh_friend_requests_dialog", None) is render_requests:
+                                render_requests()
+                            self.page.update()
+                visuals['buttons'] = [ft.TextButton("同意", data="accept", on_click=respond, disabled=bool(waiting)),
+                                      ft.TextButton("拒绝", data="reject", on_click=respond, disabled=bool(waiting))]
+                description = (
+                    f"{self._chat_display_name(item)} 申请加入 {item.get('group_name') or '群聊'}（{item.get('group_number') or ''}）"
+                    if item.get("kind") == "group" else
+                    f"{item.get('nickname') or item.get('phone')} · {item.get('phone')}"
+                )
+                pending_list.controls.append(ft.Column(tight=True, spacing=2, controls=[
+                    ft.Text(description, size=13, color=self.palette.text),
+                    ft.Row(controls=[*visuals['buttons'], visuals['spinner']])]))
+            if not pending_list.controls:
+                pending_list.controls = [ft.Text("暂无待处理的好友或入群申请", size=13, color=self.palette.subtext)]
+        row_busy = {}
+        self._refresh_friend_requests_dialog = render_requests
+        render_requests()
+
+        def current_dialog() -> bool:
+            return scope == self._cache_scope() and getattr(self, "_refresh_friend_requests_dialog", None) is render_requests
+
+        def search_changed(_: Any = None) -> None:
+            if mode == "group":
+                group_preview.visible = False
+                group_preview.content = None
+                self.page.update()
+
+        field.on_change = search_changed
+
+        def show_group_preview(group: dict[str, Any]) -> None:
+            number = str(group.get("group_number") or "")
+            member = bool(group.get("is_member"))
+            already_sent = number in sent_groups
+
+            async def apply(event: Any) -> None:
+                nonlocal group_requesting
+                if (submitting or group_requesting or not current_dialog() or mode != "group"
+                        or not group_preview.visible or group_preview.content is not preview_content):
+                    return
+                button = event.control
+                if button.disabled or member or number in sent_groups:
+                    return
+                group_requesting = True
+                button.disabled = True
+                button.content = "发送中…"
+                sending_indicator.visible = True
+                status.value = "正在发送入群申请…"
+                status.color = self.palette.subtext
+                self.page.update()
+                try:
+                    result = await self.call_api(self.api.request_group_join, self.phone, number)
+                    if not current_dialog():
+                        return
+                    sent_groups.add(number)
+                    button.content = "已在群内" if result.get("state") == "member" else "已申请"
+                    status.value = str(result.get("msg") or "入群申请已发送，等待群主处理")
+                    status.color = self.palette.accent
+                    self.page.update()
+                    self.page.run_task(self.refresh_contacts, True)
+                except ApiError as exc:
+                    if current_dialog():
+                        status.value = str(exc)
+                        status.color = self.palette.danger
+                        button.disabled = False
+                        button.content = "申请入群"
+                finally:
+                    group_requesting = False
+                    sending_indicator.visible = False
+                    if current_dialog():
+                        self.page.update()
+
+            join_button = ft.TextButton("已在群内" if member else "已申请" if already_sent else "申请入群",
+                                        disabled=member or already_sent, on_click=apply)
+            preview_content = ft.Row(spacing=10, controls=[
+                self.avatar(str(group.get("name") or "群聊"), str(group.get("avatar") or ""), radius=23, is_group=True),
+                ft.Container(expand=True, content=ft.Column(tight=True, spacing=4, controls=[
+                    ft.Text(str(group.get("name") or "群聊"), size=14, color=self.palette.text,
+                            weight=ft.FontWeight.W_600, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
+                    ft.Text(f"群号 {number} · {group.get('member_count', 0)}人", size=11, color=self.palette.subtext),
+                ])), join_button,
+            ])
+            group_preview.content = preview_content
+            group_preview.visible = True
+
+        def switch_mode(event: Any) -> None:
+            nonlocal mode
+            if submitting or group_requesting or not current_dialog():
+                return
+            mode = str(event.control.data)
+            field.hint_text = "7位群号" if mode == "group" else "好友手机号"
+            field.value = ""
+            status.value = ""
+            group_preview.visible = False
+            group_preview.content = None
+            add_button.content = "搜索" if mode == "group" else "添加"
+            for button in mode_row.controls:
+                button.style = ft.ButtonStyle(color=self.palette.accent if button.data == mode else self.palette.subtext)
+            self.page.update()
+
+        mode_row = ft.Row(spacing=8, controls=[
+            ft.TextButton("添加好友", data="friend", on_click=switch_mode, style=ft.ButtonStyle(color=self.palette.accent)),
+            ft.TextButton("搜索群聊", data="group", on_click=switch_mode, style=ft.ButtonStyle(color=self.palette.subtext)),
+        ])
+
+        async def confirm(_: Any = None) -> None:
+            nonlocal submitting
+            if submitting or group_requesting or not current_dialog():
+                return
+            target = str(field.value or "").strip()
+            if not target:
+                status.value = "请输入群号" if mode == "group" else "请输入手机号"
+                self.page.update()
+                return
+            if mode == "group" and not re.fullmatch(r"[1-9][0-9]{6}", target):
+                status.value = "请输入7位数字群号"
+                status.color = self.palette.danger
+                self.page.update()
+                return
+            if mode == "friend" and target in sent_targets:
+                status.value = "好友申请已发送，等待对方同意"
+                status.color = self.palette.accent
+                self.page.update()
+                return
+            try:
+                submitting = True
+                add_button.disabled = True
+                add_button.content = "搜索中…" if mode == "group" else "发送中…"
+                sending_indicator.visible = True
+                status.value = "正在搜索群聊…" if mode == "group" else "正在发送好友申请…"
+                status.color = self.palette.subtext
+                group_preview.visible = False
+                self.page.update()
+                if mode == "group":
+                    result = await self.call_api(self.api.search_group, self.phone, target)
+                    if not current_dialog() or str(field.value or "").strip() != target:
+                        return
+                    group = result.get("group")
+                    if not isinstance(group, dict) or not group.get("group_number"):
+                        raise ApiError("未找到该群聊")
+                    show_group_preview(group)
+                    status.value = "你已在该群聊中" if group.get("is_member") else "找到群聊，点击申请入群"
+                    status.color = self.palette.accent
+                    self.page.update()
+                    return
+                result = await self.call_api(self.api.add_friend, self.phone, target)
+                if scope != self._cache_scope():
+                    return
+                sent_targets.add(target)
+                status.value = str(result.get("msg") or "好友申请已发送，等待对方同意")
+                status.color = self.palette.accent
+                self.page.update()
+                self.page.run_task(self.refresh_contacts, True)
+            except ApiError as exc:
+                if current_dialog() and (mode != "group" or str(field.value or "").strip() == target):
+                    status.value = str(exc)
+                    status.color = self.palette.danger
+            finally:
+                submitting = False
+                add_button.disabled = False
+                add_button.content = "搜索" if mode == "group" else "添加"
+                sending_indicator.visible = False
+                if scope == self._cache_scope():
+                    self.page.update()
+
+        add_button = ft.TextButton("添加", on_click=confirm)
+        self.show_dialog(
+            "添加好友与群聊",
+            ft.Column(tight=True, spacing=10, controls=[mode_row, field, status, group_preview,
+                ft.Text("好友申请 / 入群申请", weight=ft.FontWeight.W_700), pending_list, sending_indicator]),
+            [
+                ft.TextButton("取消", on_click=lambda _: self.close_dialog()),
+                add_button,
+            ],
+            scrollable=True,
+        )
+        self.page.run_task(self.refresh_contacts, True)
+
+    def open_create_group_dialog(self, _: Any = None) -> None:
+        if getattr(self, "_creating_group", False):
+            return
+        if not self.friends:
+            self.show_snack("请先添加好友，再创建群聊", True)
+            return
+        group_name = self.input_field(
+            "群聊名称", prefix_icon=ft.Icons.DRIVE_FILE_RENAME_OUTLINE_ROUNDED
+        )
+        checks: list[tuple[str, ft.Checkbox]] = []
+        chooser_controls: list[ft.Control] = []
+        for friend in self.friends:
+            phone = str(friend.get("phone") or "")
+            name = self._chat_display_name(friend)
+            checkbox = ft.Checkbox(
+                value=False,
+                active_color=self.palette.accent,
+                label=ft.Row(
+                    controls=[
+                        self.avatar(name, str(friend.get("avatar") or ""), radius=19),
+                        ft.Column(
+                            tight=True,
+                            spacing=0,
+                            controls=[
+                                ft.Text(name, size=14, color=self.palette.text),
+                            ],
+                        ),
+                    ],
+                    spacing=9,
+                ),
+            )
+            checks.append((phone, checkbox))
+            choice = ft.Container(
+                height=60,
+                padding=ft.Padding(6, 4, 10, 4),
+                border_radius=12,
+                bgcolor="#00000000",
+                # 整行统一接收点击，方框本身不再重复切换一次。
+                content=ft.Container(ignore_interactions=True, content=checkbox),
+            )
+
+            def toggle_member(_: Any, box=checkbox, row=choice) -> None:
+                box.value = not bool(box.value)
+                row.bgcolor = _with_opacity(0.10, self.palette.accent) if box.value else "#00000000"
+                row.update()
+
+            choice.on_click = toggle_member
+            chooser_controls.append(choice)
+        status = ft.Text("", size=12, color=self.palette.danger)
+
+        submitted = False
+        async def confirm(_: Any = None) -> None:
+            nonlocal submitted
+            if submitted or getattr(self, "_creating_group", False):
+                return
+            selected = [phone for phone, checkbox in checks if checkbox.value]
+            if not selected:
+                status.value = "请至少选择一位好友"
+                status.update()
+                return
+            submitted = True
+            self._creating_group = True
+            create_button.disabled = True
+            create_button.content = "正在创建…"
+            cancel_button.disabled = True
+            self.page.update()
+            created = False
+            try:
+                await self.call_api(
+                    self.api.create_group,
+                    self.phone,
+                    group_name.value.strip() or "群聊",
+                    selected,
+                )
+                created = True
+                self.close_dialog()
+                self.contact_mode = "groups"
+                self.show_snack("群聊创建成功")
+                await self.refresh_contacts(False)
+                self.show_primary("chat", animate=False)
+            except ApiError as exc:
+                status.value = str(exc)
+                if not created:
+                    status.update()
+            finally:
+                self._creating_group = False
+                # 成功后旧弹窗排队中的点击也不能再次提交。
+                if not created:
+                    submitted = False
+                    create_button.disabled = False
+                    create_button.content = "创建"
+                    cancel_button.disabled = False
+                    self.page.update()
+
+        create_button = ft.TextButton("创建", on_click=confirm)
+        cancel_button = ft.TextButton("取消", on_click=lambda _: self.close_dialog())
+        self.show_dialog(
+            "创建群聊",
+            ft.Column(
+                tight=True,
+                spacing=10,
+                controls=[
+                    group_name,
+                    ft.Text("选择群成员", size=13, color=self.palette.subtext),
+                    ft.Container(
+                        height=min(300, 64 * len(chooser_controls)),
+                        content=ft.ListView(spacing=4, controls=chooser_controls),
+                    ),
+                    status,
+                ],
+            ),
+            [
+                cancel_button,
+                create_button,
+            ],
+            scrollable=True,
+        )
+
+    def open_user_profile(self, friend: dict[str, Any]) -> None:
+        phone = str(friend.get("phone") or "")
+        profile_scope = self._cache_scope()
+        ban_label = ft.Text("", size=13, color=self.palette.danger, visible=False)
+        name = str(friend.get("nickname") or phone)
+        is_friend = any(
+            str(item.get("phone") or "") == phone for item in self.friends
+        )
+
+        def start_private_chat(_: Any = None) -> None:
+            if (
+                self.active_chat
+                and self.active_chat.get("type") == "friend"
+                and str(self.active_chat.get("id") or "") == phone
+            ):
+                self.go_back()
+                return
+            self.return_to_primary("chat", animate=False)
+            self.open_chat(friend, False)
+
+        deleted = False
+        async def delete_friend(_: Any = None) -> None:
+            nonlocal deleted
+            token = (profile_scope, "friend", phone)
+            if deleted or token in self._contact_removals or profile_scope != self._cache_scope():
+                return
+            self._contact_removals.add(token)
+            progress = None
+            error = None
+            try:
+                progress = self._show_removal_progress("好友删除中")
+                await asyncio.sleep(0)
+                await self.call_api(self.api.delete_friend, self.phone, phone)
+                deleted = True
+                if profile_scope != self._cache_scope():
+                    return
+                await self.refresh_contacts(True)
+            except ApiError as exc:
+                error = exc
+            finally:
+                if progress is not None:
+                    self._close_removal_progress(progress)
+                self._contact_removals.discard(token)
+            if profile_scope == self._cache_scope():
+                if error is not None:
+                    self.show_snack(str(error), True)
+                elif deleted:
+                    self.return_to_primary("chat", animate=False)
+                    self.show_snack("已删除好友")
+
+        def confirm_delete(_: Any = None) -> None:
+            self.show_dialog(
+                "删除好友",
+                ft.Text(f"确定从好友列表中删除“{name}”吗？", color=self.palette.text),
+                [
+                    ft.TextButton("取消", on_click=lambda __: self.close_dialog()),
+                    ft.TextButton("删除", on_click=delete_friend),
+                ],
+            )
+
+        actions: list[ft.Control] = []
+        if phone and phone not in {self.phone, AI_ID}:
+            actions.append(
+                self.primary_button(
+                    "发送消息",
+                    start_private_chat,
+                    icon=ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED,
+                    expand=True,
+                )
+            )
+        if is_friend and phone not in {self.phone, AI_ID}:
+            actions.append(
+                self.card(
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.CENTER, spacing=8,
+                        controls=[
+                            ft.Icon(ft.Icons.PERSON_REMOVE_OUTLINED, size=19, color=self.palette.danger),
+                            ft.Text("删除好友", size=14, color=self.palette.danger),
+                        ],
+                    ),
+                    on_click=confirm_delete, height=48, padding=12, radius=16,
+                    border_color=_with_opacity(0.20, self.palette.danger),
+                )
+            )
+
+        async def preview_avatar(_: Any = None) -> None:
+            await self.preview_avatar_photo(self.api.absolute_media_url(friend.get("avatar")))
+
+        identity = self.card(
+            ft.Column(
+                tight=True, spacing=12,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.GestureDetector(
+                        on_long_press=preview_avatar,
+                        content=self.avatar(name, str(friend.get("avatar") or ""), radius=44),
+                    ),
+                    ft.Text(
+                        name, size=23, weight=ft.FontWeight.W_700,
+                        color=self.palette.text, text_align=ft.TextAlign.CENTER,
+                        max_lines=2, overflow=ft.TextOverflow.ELLIPSIS,
+                    ),
+                    ft.Text(f"账号  {phone}", size=13, color=self.palette.subtext),
+                ],
+            ),
+            padding=26, radius=24,
+        )
+        identity.gradient = ft.LinearGradient(
+            begin=ft.Alignment.TOP_LEFT, end=ft.Alignment.BOTTOM_RIGHT,
+            colors=[_mix_hex(self.palette.card, self.palette.accent, 0.075), self.palette.card],
+        )
+        view = ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    self.page_header("用户详情", back=self.go_back),
+                    ft.Container(
+                        expand=True,
+                        padding=16,
+                        content=ft.Column(
+                            scroll=ft.ScrollMode.AUTO,
+                            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                            controls=[
+                                identity,
+                                ban_label,
+                                *([self.wallpaper_settings_card(phone)] if phone and phone != self.phone and phone != AI_ID
+                                  and (is_friend or (self.active_chat and self.active_chat.get("type") == "friend"
+                                       and str(self.active_chat.get("id")) == phone)) else []),
+                                *actions,
+                            ],
+                        ),
+                    ),
+                ],
+            ),
+        )
+        # 用户详情展示本机为该好友设置的聊天背景，不继承首页照片。
+        profile_background = ft.Container(
+            expand=True, bgcolor=self.palette.bg, ignore_interactions=True,
+            content=self._wallpaper_art(self._wallpaper_path(phone), chat=True) if phone else None,
+        )
+        self._profile_chat_wallpaper = (profile_scope, phone, profile_background)
+        view.bgcolor = "#00000000"
+        self.show_secondary(
+            ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[profile_background, view]),
+            origin=ft.Alignment(0.78, -0.88),
+            kind="profile",
+        )
+        profile_entry = self._secondary_stack[-1] if self._secondary_stack else None
+        async def refresh_public_ban() -> None:
+            try:
+                result = await self.call_api(self.api.profile, phone)
+                if (profile_scope != self._cache_scope() or not self._secondary_stack
+                        or self._secondary_stack[-1] is not profile_entry or profile_entry.get("closing")):
+                    return
+                ban = result.get("public_ban")
+                ban_label.value = str(ban.get("message") or "该用户已被封禁") if isinstance(ban, dict) else ""
+                ban_label.visible = bool(ban_label.value)
+                ban_label.update()
+            except ApiError:
+                pass
+        if phone and phone not in {self.phone, AI_ID}:
+            self.page.run_task(refresh_public_ban)
+
+    # ---------------------------- 聊天详情 ----------------------------
+    def open_chat(self, item: dict[str, Any], is_group: bool | None = None) -> None:
+        if is_group is None:
+            is_group = bool(item.get("id") and not item.get("phone"))
+        target_id = str(item.get("id") if is_group else item.get("phone") or "")
+        name = str(item.get("name") or "群聊") if is_group else self._chat_display_name(item)
+        self.active_chat = {
+            "id": target_id,
+            "name": name,
+            "type": "group" if is_group else "friend",
+            "avatar": str(item.get("avatar") or ""),
+            "raw": dict(item),
+        }
+        self.active_group_info = dict(item) if is_group else None
+        cached = self.store.read_cache(self._cache_scope(), self._chat_cache_key(self.active_chat))
+        self.chat_messages = self._cached_records(cached.get("messages"))
+        room = self._outgoing_room(self.active_chat, self._cache_scope())
+        live = self._outgoing_records.get(room, {})
+        for message in self.chat_messages:
+            if message.get("_send_state") == "sending" and message.get("client_message_id") not in live:
+                message.update(_send_state="failed", _send_error="发送未确认，点击重试")
+        for outgoing in live.values():
+            self.chat_messages = self._merge_outgoing(self.chat_messages, outgoing)
+        try:
+            self.chat_next_index = max(0, int(cached.get("next_index") or 0))
+        except (TypeError, ValueError):
+            self.chat_next_index = 0
+        self._last_chat_anchor_key = ""
+        self._chat_bubble_cache = {}
+        self.pending_mentions.clear()
+        self.chat_epoch += 1
+        view = self.build_chat_detail()
+        self.render_chat_messages()
+        self.show_secondary(
+            view,
+            origin=ft.Alignment(-0.72, -0.18),
+            kind="chat",
+        )
+        epoch = self.chat_epoch
+        self.page.run_task(self.chat_poll_loop, epoch)
+
+    def build_chat_detail(self) -> ft.Control:
+        chat = self.active_chat or {}
+        self._chat_status = self._sync_status()
+        is_group = chat.get("type") == "group"
+        self._chat_wallpaper_layer = ft.Container(
+            left=0, top=0, right=0, bottom=0, ignore_interactions=True,
+            content=self._wallpaper_art(self._wallpaper_path(str(chat.get("id") or "")), chat=True) if not is_group else None,
+        )
+        info_callback = (
+            (lambda _: self.open_group_settings(dict(chat.get("raw") or {})))
+            if is_group
+            else (lambda _: self.open_user_profile(dict(chat.get("raw") or {})))
+        )
+        self._chat_title = ft.Text(str(chat.get("name") or "聊天"), size=20,
+                                   weight=ft.FontWeight.W_800, color=self.palette.text,
+                                   max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
+        actions = [
+            self.round_icon_button(
+                ft.Icons.GROUPS_OUTLINED if is_group else ft.Icons.PERSON_OUTLINE_ROUNDED,
+                info_callback,
+                tooltip="群设置" if is_group else "好友详情",
+            )
+        ]
+
+        self.chat_list = ft.ListView(
+            expand=True,
+            # 从消息底部建立懒布局，首次挂载直接显示最新消息，
+            # 不依赖长列表尚未测量完整时的 maxScrollExtent。
+            reverse=True,
+            spacing=8,
+            padding=ft.Padding(12, 10, 12, 12),
+            auto_scroll=False,
+            build_controls_on_demand=True,
+            controls=[
+                self.empty_state(
+                    ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED,
+                    "正在连接会话",
+                    "消息马上就来",
+                    expand=False,
+                )
+            ],
+        )
+        self.chat_input = ft.TextField(
+            hint_text="输入消息…",
+            multiline=True,
+            min_lines=1,
+            max_lines=5,
+            shift_enter=True,
+            border=ft.InputBorder.NONE,
+            border_radius=18,
+            bgcolor="#00000000",
+            color=self.palette.text,
+            cursor_color=self.palette.accent,
+            hint_style=ft.TextStyle(color=self.palette.subtext, size=14),
+            content_padding=ft.Padding(14, 11, 14, 11),
+            on_submit=self.send_chat_message,
+            expand=True,
+        )
+        composer_buttons: list[ft.Control] = [
+            self.round_icon_button(
+                ft.Icons.IMAGE_OUTLINED,
+                self.open_chat_image_options,
+                size=46,
+                tooltip="发送图片",
+            )
+        ]
+        if is_group:
+            composer_buttons.append(
+                self.round_icon_button(
+                    ft.Icons.ALTERNATE_EMAIL_ROUNDED,
+                    self.open_mention_dialog,
+                    size=46,
+                    tooltip="@ 群成员",
+                )
+            )
+        composer_buttons.extend(
+            [
+                ft.Container(
+                    expand=True,
+                    border_radius=18,
+                    bgcolor=self.palette.input,
+                    border=ft.Border.all(1, self.palette.border),
+                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                    content=self.chat_input,
+                ),
+                self.round_icon_button(
+                    ft.Icons.SEND_ROUNDED,
+                    self.send_chat_message,
+                    color="#FFFFFF",
+                    bgcolor=self.palette.accent,
+                    size=46,
+                    tooltip="发送",
+                ),
+            ]
+        )
+        composer = ft.Container(
+            padding=ft.Padding(12, 9, 12, 10),
+            bgcolor=self.palette.card,
+            border=ft.Border(top=ft.BorderSide(1, self.palette.border)),
+            content=ft.Row(
+                controls=composer_buttons,
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.END,
+            ),
+        )
+        return ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    self.page_header(
+                        str(chat.get("name") or "聊天"),
+                        title_control=self._chat_title,
+                        subtitle="群聊" if is_group else None,
+                        back=self.go_back,
+                        actions=actions,
+                    ),
+                    self._chat_status,
+                    ft.Container(
+                        expand=True,
+                        bgcolor=self.palette.bg,
+                        content=ft.Stack(expand=True, fit=ft.StackFit.EXPAND,
+                                         controls=[self._chat_wallpaper_layer, self.chat_list]),
+                    ),
+                    composer,
+                ],
+            ),
+        )
+
+    async def chat_poll_loop(self, epoch: int) -> None:
+        # 本地记录先呈现并定位末尾，不等网络超时。
+        if self.chat_messages and await self._wait_chat_transition(epoch):
+            await self._scroll_chat_to_latest(instant=True)
+        self._chat_has_more = False
+        await self.load_chat_messages(
+            epoch, initial=self.chat_next_index == 0, force_bottom=True,
+        )
+        while (
+            not self._stopped
+            and self.active_chat is not None
+            and epoch == self.chat_epoch
+        ):
+            await asyncio.sleep(2.2)
+            # AI 占位消息是在原记录上就地改写的，不会增加 next_index。
+            # 只要仍有“正在哈气中”，就刷新尾部记录以拿到完成后的同 ID 消息。
+            has_ai_placeholder = any(
+                str(item.get("type") or "") == "ai_typing"
+                for item in self.chat_messages
+            )
+            await self.load_chat_messages(
+                epoch, initial=has_ai_placeholder and not self._chat_has_more,
+                force_bottom=False
+            )
+
+    async def load_chat_messages(
+        self, epoch: int, *, initial: bool, force_bottom: bool
+    ) -> None:
+        chat = self.active_chat
+        if not chat or epoch != self.chat_epoch or epoch in self._chat_fetching:
+            return
+        self._chat_fetching.add(epoch)
+        status = self._chat_status
+        scope, phone = self._cache_scope(), self.phone
+        notice = self._begin_sync_notice(scope, status, "正在获取最新消息…")
+        failed = False
+        try:
+            messages, next_index = await self.call_api(
+                self.api.get_messages,
+                phone,
+                str(chat["id"]),
+                str(chat["type"]),
+                None if initial else self.chat_next_index,
+                300,
+                initial,
+            )
+            if not await self._wait_chat_transition(epoch):
+                return
+            if scope != self._cache_scope():
+                return
+            self._received_sync_notice(notice)
+            # 刷新尾部用于替换同 ID 的 AI 占位消息，绝不删除较早的本地历史。
+            old_messages = list(self.chat_messages)
+            known = {self._message_cache_id(m): i for i, m in enumerate(self.chat_messages)}
+            appended: list[dict[str, Any]] = []
+            for message in messages:
+                message = dict(message)
+                recall_only = message.pop("_sync_recall", False)
+                key = self._message_cache_id(message)
+                if key in known:
+                    if self.chat_messages[known[key]].get("type") == "recalled" and message.get("type") != "recalled":
+                        continue
+                    self.chat_messages[known[key]] = message
+                elif not recall_only:
+                    known[key] = len(self.chat_messages)
+                    self.chat_messages.append(message)
+                    appended.append(message)
+                client_id = message.get("client_message_id")
+                room = self._outgoing_room(chat, scope)
+                if (str(message.get("sender")) == phone and client_id
+                        and client_id in self._outgoing_records.get(room, {})):
+                    self._outgoing_records[room][client_id] = dict(message)
+            previous_index = self.chat_next_index
+            # 服务端重置历史后游标可能缩短；从头重新合并而非漏掉新历史。
+            self.chat_next_index = 0 if not initial and next_index < previous_index else next_index
+            self._chat_has_more = not initial and sum(not m.get("_sync_recall") for m in messages) >= 300
+            if old_messages != self.chat_messages or previous_index != next_index:
+                self._save_current_chat()
+            self.render_chat_messages()
+            self.page.run_task(
+                self.mark_chat_read_safely,
+                self.phone,
+                str(chat["id"]),
+                str(chat["type"]),
+            )
+            own_message_arrived = (not initial) and any(
+                str(item.get("sender") or "") == self.phone for item in appended
+            )
+            if (force_bottom or own_message_arrived) and self.chat_list is not None:
+                await self._scroll_chat_to_latest(
+                    instant=False, expected_epoch=epoch,
+                )
+        except ApiError as exc:
+            failed = True
+            self._sync_connection[scope] = False
+            if epoch == self.chat_epoch and scope == self._cache_scope():
+                self._set_sync_status(status, False, "暂时无法联网 · 显示本地消息")
+            if not self.chat_messages and await self._wait_chat_transition(epoch):
+                self.chat_list.controls = [
+                    self.empty_state(
+                        ft.Icons.CLOUD_OFF_ROUNDED,
+                        "暂无本地聊天记录",
+                        "联网后会自动获取消息并保存到本机",
+                        expand=False,
+                    )
+                ]
+                self.chat_list.update()
+        finally:
+            await self._finish_sync_notice(notice, failed=failed)
+            self._chat_fetching.discard(epoch)
+
+    @staticmethod
+    def _message_cache_id(message: dict[str, Any]) -> str:
+        if message.get("client_message_id"):
+            return "client:" + str(message.get("sender")) + ":" + str(message["client_message_id"])
+        if message.get("id"):
+            return "id:" + str(message["id"])
+        return "legacy:" + json.dumps(message, ensure_ascii=False, sort_keys=True)
+
+    async def mark_chat_read_safely(
+        self, phone: str, target_id: str, target_type: str
+    ) -> None:
+        try:
+            await self.call_api(
+                self.api.mark_read, phone, target_id, target_type
+            )
+        except ApiError:
+            pass
+
+    def render_chat_messages(self) -> None:
+        if self.chat_list is None:
+            return
+        if not self.chat_messages:
+            controls = [
+                self.empty_state(
+                    ft.Icons.WAVING_HAND_OUTLINED,
+                    "从一句问候开始吧",
+                    "长消息会自动换行，内容不会被裁掉",
+                    expand=False,
+                )
+            ]
+        else:
+            controls = []
+            previous = getattr(self, "_chat_bubble_cache", {})
+            cache = {}
+            for index, message in enumerate(self.chat_messages):
+                raw_id = str(message.get("id") or f"index-{index}")
+                safe_id = re.sub(r"[^0-9A-Za-z_-]", "-", raw_id)
+                anchor_key = f"chat-message-{safe_id}-{index}"
+                signature = json.dumps(message, ensure_ascii=False, sort_keys=True)
+                if str(message.get("sender") or "") == AI_ID:
+                    signature += "|avatar:" + str(self._message_sender_profile(message).get("avatar") or "")
+                cached = previous.get(anchor_key)
+                bubble = (
+                    cached[1] if cached and cached[0] == signature else ft.Container(
+                        key=anchor_key,
+                        content=self.build_message_bubble(message),
+                    )
+                )
+                controls.append(bubble)
+                cache[anchor_key] = (signature, bubble)
+            self._chat_bubble_cache = cache
+            self._last_chat_anchor_key = str(controls[-1].key)
+            # 数据仍按时间正序保存；倒序交给 reverse ListView，
+            # 屏幕上依然是旧消息在上、新消息在下。
+            controls.reverse()
+        if len(controls) == len(self.chat_list.controls) and all(
+            new is old for new, old in zip(controls, self.chat_list.controls)
+        ):
+            return
+        self.chat_list.controls = controls
+        try:
+            self.chat_list.update()
+        except Exception:
+            pass
+
+    async def _scroll_chat_to_latest(
+        self, *, instant: bool = False, expected_epoch: int | None = None,
+    ) -> None:
+        # 发送消息只做一次快速缓动；反向列表的底部始终是 0，
+        # 不需要再用瞬移校正，也不让确认回包/轮询打断正在进行的滚动。
+        chat_list, epoch = self.chat_list, self.chat_epoch
+        if expected_epoch is not None and epoch != expected_epoch:
+            return
+        token = (id(chat_list), epoch)
+        if getattr(self, "_chat_scroll_in_progress", None) == token:
+            return
+        self._chat_scroll_in_progress = token
+        try:
+            for delay, duration in (((0.025, 0), (0.11, 0)) if instant else ((0.025, 280),)):
+                await asyncio.sleep(delay)
+                if (
+                    chat_list is None or self.chat_list is not chat_list
+                    or epoch != self.chat_epoch
+                    or not self._secondary_stack
+                    or self._secondary_stack[-1]["kind"] != "chat"
+                    or self._secondary_stack[-1]["closing"]
+                ):
+                    return
+                # 反向列表的 0 就是最新一条，和历史长度/图片高度无关。
+                await chat_list.scroll_to(
+                    offset=0, duration=duration,
+                    curve=ft.AnimationCurve.EASE_OUT_CUBIC,
+                )
+        except Exception:
+            pass
+        finally:
+            if getattr(self, "_chat_scroll_in_progress", None) == token:
+                self._chat_scroll_in_progress = None
+
+    @staticmethod
+    def _outgoing_room(chat: dict[str, Any], scope: str) -> tuple[str, str, str]:
+        return scope, str(chat.get("type") or "friend"), str(chat.get("id") or "")
+
+    def _merge_outgoing(self, records: list[dict[str, Any]], outgoing: dict[str, Any]) -> list[dict[str, Any]]:
+        key = self._message_cache_id(outgoing)
+        merged, found = [], False
+        for record in records:
+            same = self._message_cache_id(record) == key or (record.get("id") and record.get("id") == outgoing.get("id"))
+            if same:
+                if not found:
+                    # 已确认或已撤回的消息不能被迟到的失败响应恢复为待发送状态。
+                    keep = record.get("type") == "recalled" or (not record.get("_send_state") and outgoing.get("_send_state"))
+                    merged.append(record if keep else dict(outgoing))
+                found = True
+            else:
+                merged.append(record)
+        if not found:
+            merged.append(dict(outgoing))
+        return merged
+
+    def _publish_outgoing(self, chat: dict[str, Any], scope: str, message: dict[str, Any]) -> None:
+        room = self._outgoing_room(chat, scope)
+        registry = self._outgoing_records.setdefault(room, {})
+        client_id = message["client_message_id"]
+        previous = registry.get(client_id)
+        if previous and (previous.get("type") == "recalled" or (not previous.get("_send_state") and message.get("_send_state"))):
+            message = previous
+        registry[client_id] = dict(message)
+        if self.active_chat and self._outgoing_room(self.active_chat, self._cache_scope()) == room:
+            self.chat_messages = self._merge_outgoing(self.chat_messages, message)
+            self.render_chat_messages()
+            self._save_current_chat()
+        else:
+            name = self._chat_cache_key(chat)
+            cached = self.store.read_cache(scope, name)
+            records = self._cached_records(cached.get("messages"))
+            for record in registry.values():
+                records = self._merge_outgoing(records, record)
+            self.page.run_task(self._write_local_cache, scope, name,
+                               json.dumps({"messages": records, "next_index": cached.get("next_index", 0)}, ensure_ascii=False), time.time_ns())
+
+    def _new_outgoing(self, text: str, kind: str = "text", **extra: Any) -> dict[str, Any]:
+        client_id = secrets.token_hex(16)
+        return {"id": "local-" + client_id, "client_message_id": client_id,
+                "sender": self.phone, "sender_name": self.session.get("nickname") or self.phone,
+                "msg": text, "type": kind, "time": time.strftime("%H:%M:%S"),
+                "created_at": int(time.time() * 1000), "_send_state": "sending", **extra}
+
+    async def _scroll_outgoing_latest(self, epoch: int) -> None:
+        await self._scroll_chat_to_latest(instant=False, expected_epoch=epoch)
+
+    def _confirm_outgoing(self, result: Any, message: dict[str, Any], chat: dict[str, Any], scope: str) -> None:
+        confirmed = result.get("message") if isinstance(result, dict) else None
+        if not isinstance(confirmed, dict) or not confirmed.get("id"):
+            raise ApiError("服务端未确认发送，请更新服务端后重试")
+        confirmed = dict(confirmed)
+        confirmed.setdefault("sender", message["sender"])
+        confirmed["client_message_id"] = message["client_message_id"]
+        self._publish_outgoing(chat, scope, confirmed)
+        ban = result.get("recipient_ban")
+        if isinstance(ban, dict) and scope == self._cache_scope():
+            self.show_dialog("该用户已被封禁",
+                             ft.Text(str(ban.get("message") or "该用户暂时无法回复") + "\n\n消息已发送。"),
+                             [ft.TextButton("知道了", on_click=lambda _: self.close_dialog())])
+
+    async def retry_outgoing(self, message: dict[str, Any], chat: dict[str, Any]) -> None:
+        if not self.active_chat or self._outgoing_room(chat, self._cache_scope()) != self._outgoing_room(self.active_chat, self._cache_scope()):
+            return
+        if message.get("type") == "image":
+            await self._send_outgoing_image(dict(message), dict(chat), self._cache_scope(), self.chat_epoch)
+        elif message.get("type") == "share":
+            await self._send_outgoing_share(dict(message), dict(chat), self._cache_scope())
+        else:
+            await self.send_chat_message(retry_message=dict(message))
+
+    async def _send_outgoing_share(self, outgoing: dict[str, Any], chat: dict[str, Any], scope: str) -> bool:
+        token = (*self._outgoing_room(chat, scope), outgoing["client_message_id"])
+        if token in self._sending_ids:
+            return False
+        self._sending_ids.add(token)
+        outgoing["_send_state"] = "sending"
+        self._publish_outgoing(chat, scope, outgoing)
+        if self.active_chat and self._outgoing_room(self.active_chat, self._cache_scope()) == self._outgoing_room(chat, scope):
+            self.page.run_task(self._scroll_outgoing_latest, self.chat_epoch)
+        try:
+            result = await self.call_api(self.api.send_message, outgoing["sender"], str(chat["id"]),
+                                         str(chat["type"]), "", "share", "", outgoing["share_data"], [],
+                                         outgoing["client_message_id"])
+            self._confirm_outgoing(result, outgoing, chat, scope)
+            return True
+        except ApiError as exc:
+            outgoing.update(_send_state="failed", _send_error=str(exc))
+            self._publish_outgoing(chat, scope, outgoing)
+            if scope == self._cache_scope():
+                self.show_chat_error(exc)
+            return False
+        finally:
+            self._sending_ids.discard(token)
+
+    def _append_sent_message(self, result: Any, epoch: int) -> None:
+        """立即显示服务端确认的本人消息，不等待下一次轮询。"""
+        if epoch != self.chat_epoch or self.active_chat is None:
+            return
+        message = result.get("message") if isinstance(result, dict) else None
+        if not isinstance(message, dict):
+            return
+        sent = dict(message)
+        sent.setdefault("sender", self.phone)
+        sent.setdefault("sender_name", self.session.get("nickname") or self.phone)
+        message_id = str(sent.get("id") or "")
+        if message_id and any(
+            str(item.get("id") or "") == message_id for item in self.chat_messages
+        ):
+            return
+        self.chat_messages.append(sent)
+        self._save_current_chat()
+        self.render_chat_messages()
+
+    def _message_sender_profile(self, message: dict[str, Any]) -> dict[str, Any]:
+        sender = str(message.get("sender") or "")
+        sender_name = str(message.get("sender_name") or sender)
+        if sender == self.phone:
+            return {
+                "phone": self.phone,
+                "nickname": self.session.get("nickname") or sender_name or self.phone,
+                "avatar": self.session.get("avatar") or "",
+            }
+        candidates: list[dict[str, Any]] = []
+        candidates.extend(self._group_member_details())
+        candidates.extend(self.friends)
+        if self.active_chat and self.active_chat.get("type") == "friend":
+            raw = self.active_chat.get("raw")
+            if isinstance(raw, dict):
+                candidates.append(raw)
+        for candidate in candidates:
+            if str(candidate.get("phone") or "") == sender:
+                result = dict(candidate)
+                result.setdefault("nickname", sender_name)
+                return result
+        return {
+            "phone": sender,
+            "nickname": sender_name,
+            "avatar": str(message.get("avatar") or message.get("sender_avatar") or ""),
+        }
+
+    def build_message_bubble(self, message: dict[str, Any]) -> ft.Control:
+        sender = str(message.get("sender") or "")
+        own = sender == self.phone
+        ai = sender == AI_ID
+        sender_profile = self._message_sender_profile(message)
+        sender_name = AI_NAME if ai else self._chat_display_name(sender_profile)
+        message_type = str(message.get("type") or "text")
+        if message_type == "recalled":
+            return ft.Container(
+                alignment=ft.Alignment.CENTER, padding=8,
+                content=ft.Text(f"{'你' if own else sender_name}撤回了一条消息",
+                                size=11.5, color=self.palette.subtext, text_align=ft.TextAlign.CENTER),
+            )
+        max_bubble_width = max(188, min(274, int((self.page.width or 390) - 106)))
+        text_color = "#FFFFFF" if own else self.palette.text
+        bubble_color = (
+            self.palette.accent
+            if own
+            else _with_opacity(0.13, self.palette.accent)
+            if ai
+            else self.palette.card
+        )
+        if message_type == "ai_typing":
+            bubble_width = min(max_bubble_width, 152)
+            body: ft.Control = ft.Row(
+                tight=True,
+                spacing=8,
+                controls=[
+                    ft.ProgressRing(
+                        width=18,
+                        height=18,
+                        stroke_width=2.2,
+                        color=self.palette.accent,
+                    ),
+                    ft.Text(
+                        AI_THINKING_TEXT,
+                        size=13,
+                        italic=True,
+                        color=self.palette.accent,
+                    ),
+                ],
+            )
+        elif message_type == "image" and (message.get("media_url") or message.get("_local_image")):
+            bubble_width = max_bubble_width
+            image_url = str(message.get("_local_image") or "") or self.api.absolute_media_url(str(message.get("media_url")))
+            body = ft.Container(
+                width=bubble_width - 18,
+                height=180,
+                border_radius=13,
+                clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                on_click=lambda _, item=dict(message): self.open_chat_image_viewer(item),
+                content=ft.Image(
+                    src=self._media_source(image_url),
+                    width=bubble_width - 18,
+                    height=180,
+                    fit=ft.BoxFit.COVER,
+                ),
+            )
+            body = self._photo_thumbnail_source(body)
+        elif message_type == "share" and isinstance(message.get("share_data"), dict):
+            bubble_width = max_bubble_width
+            shared = message["share_data"]
+            body = ft.Container(
+                url=str(shared.get("url") or ""),
+                padding=10,
+                border_radius=12,
+                bgcolor=_with_opacity(0.10, "#FFFFFF")
+                if own
+                else self.palette.input,
+                content=ft.Column(
+                    tight=True,
+                    spacing=5,
+                    controls=[
+                        ft.Row(
+                            controls=[
+                                ft.Icon(
+                                    ft.Icons.LINK_ROUNDED,
+                                    size=18,
+                                    color=text_color,
+                                ),
+                                ft.Text(
+                                    "分享记录",
+                                    size=11,
+                                    weight=ft.FontWeight.W_700,
+                                    color=text_color,
+                                ),
+                            ],
+                            spacing=6,
+                        ),
+                        ft.Text(
+                            str(shared.get("title") or shared.get("query") or "搜索结果"),
+                            size=14,
+                            weight=ft.FontWeight.W_600,
+                            color=text_color,
+                            max_lines=2,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                        ),
+                        ft.Text(
+                            str(shared.get("url") or ""),
+                            size=10.5,
+                            color=_with_opacity(0.78, text_color),
+                            max_lines=1,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                        ),
+                    ],
+                ),
+            )
+        else:
+            raw_text = str(message.get("msg") or "")
+            # Let Flutter measure the actual font (including system text scaling).
+            # The bounded side column still makes long messages wrap; guessing
+            # character widths here can squeeze even three Chinese characters.
+            bubble_width = None
+            body = ft.Text(
+                raw_text,
+                size=14,
+                color=text_color,
+                selectable=False,
+                no_wrap=False,
+            )
+        bubble = ft.Container(
+            width=bubble_width,
+            padding=10 if message_type != "image" else 6,
+            border_radius=ft.BorderRadius(
+                17,
+                7 if own else 17,
+                17,
+                17 if own else 7,
+            ),
+            bgcolor=bubble_color,
+            border=None
+            if own
+            else ft.Border.all(
+                1,
+                _with_opacity(0.28, self.palette.accent)
+                if ai
+                else self.palette.border,
+            ),
+            content=ft.Column(
+                tight=True,
+                intrinsic_width=bubble_width is None,
+                spacing=6,
+                horizontal_alignment=ft.CrossAxisAlignment.END if own else ft.CrossAxisAlignment.START,
+                controls=[
+                    body,
+                    ft.Text(
+                        str(message.get("time") or ""),
+                        size=9.5,
+                        # The timestamp must contribute its full single-line
+                        # width to the bubble, even for a one-character message.
+                        no_wrap=True,
+                        color=_with_opacity(0.70, text_color),
+                    ),
+                ],
+            ),
+        )
+        if message_type != "ai_typing" and message.get("_send_state") != "sending":
+            chat_snapshot = dict(self.active_chat or {})
+            async def long_press(_: Any) -> None:
+                await self.open_message_actions(dict(message), chat_snapshot)
+            bubble = ft.GestureDetector(content=bubble, on_long_press=long_press)
+        avatar = ft.Container(
+            width=36,
+            height=36,
+            border_radius=18,
+            on_click=(
+                None
+                if ai or not sender
+                else lambda _, profile=dict(sender_profile): self.open_user_profile(
+                    profile
+                )
+            ),
+            content=self.avatar(
+                sender_name,
+                str(sender_profile.get("avatar") or ""),
+                radius=18,
+                is_group=False,
+            ),
+        )
+        if avatar.on_click:
+            avatar = self._press_feedback(avatar, avatar.on_click)
+        if sender and not own and (self.active_chat or {}).get("type") == "group":
+            mention_epoch, mention_scope = self.chat_epoch, self._cache_scope()
+            mention_input = self.chat_input
+
+            def same_group_input() -> bool:
+                return (
+                    mention_epoch == self.chat_epoch
+                    and mention_scope == self._cache_scope()
+                    and mention_input is self.chat_input
+                    and (self.active_chat or {}).get("type") == "group"
+                    and bool(self._secondary_stack)
+                    and self._secondary_stack[-1]["kind"] == "chat"
+                )
+
+            async def mention_sender(_: Any) -> None:
+                if not same_group_input():
+                    return
+                await self._avatar_press_feedback()
+                # A delayed haptic response must not write into a different chat.
+                if same_group_input():
+                    await self._insert_group_mention(dict(sender_profile))
+
+            if isinstance(avatar.content, ft.GestureDetector):
+                avatar.content.on_long_press = mention_sender
+            else:
+                avatar = ft.GestureDetector(content=avatar, on_long_press=mention_sender)
+        send_state = message.get("_send_state") if own else None
+        if send_state:
+            if send_state == "sending":
+                indicator = ft.Container(width=18, height=18, content=ft.ProgressRing(
+                    width=18, height=18, stroke_width=2, color=self.palette.subtext))
+            else:
+                async def retry(_: Any, saved=dict(message), chat=dict(self.active_chat or {})) -> None:
+                    await self.retry_outgoing(saved, chat)
+                indicator = ft.Container(
+                    width=18, height=24, alignment=ft.Alignment.CENTER,
+                    tooltip="发送失败，点击重试", on_click=retry,
+                    content=ft.Icon(ft.Icons.ERROR_OUTLINE_ROUNDED, color=self.palette.danger, size=18))
+            bubble.expand = True
+            bubble.expand_loose = True
+            bubble = ft.Row(tight=True, spacing=6, alignment=ft.MainAxisAlignment.END,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[indicator, bubble])
+        side = ft.Column(
+            width=max_bubble_width + (24 if send_state else 0),
+            tight=True,
+            spacing=3,
+            horizontal_alignment=ft.CrossAxisAlignment.END if own else ft.CrossAxisAlignment.START,
+            controls=[
+                ft.Text(
+                    "我" if own else sender_name,
+                    size=10.5,
+                    color=self.palette.subtext,
+                ),
+                bubble,
+            ],
+        )
+        controls = [side, avatar] if own else [avatar, side]
+        return ft.Row(
+            controls=controls,
+            spacing=7,
+            alignment=ft.MainAxisAlignment.END if own else ft.MainAxisAlignment.START,
+            vertical_alignment=ft.CrossAxisAlignment.START,
+        )
+
+    async def open_message_actions(self, message: dict[str, Any], chat: dict[str, Any]) -> None:
+        epoch, scope = self.chat_epoch, self._cache_scope()
+        try:
+            await asyncio.wait_for(ft.HapticFeedback().medium_impact(), timeout=0.35)
+        except Exception:
+            pass
+        if epoch != self.chat_epoch or scope != self._cache_scope() or not self.active_chat:
+            return
+        if message.get("type") in {"recalled", "ai_typing"}:
+            return
+        payload = {"message": message, "chat": {
+            key: chat.get(key) for key in ("id", "type", "name")}}
+        saved = self.is_favorite("message", payload)
+
+        def favorite(_: Any) -> None:
+            self.close_dialog()
+            if scope == self._cache_scope():
+                self.toggle_favorite("message", payload)
+
+        async def recall(_: Any) -> None:
+            self.close_dialog()
+            if scope == self._cache_scope():
+                await self.recall_chat_message(message, chat)
+
+        def delete_failed(_: Any) -> None:
+            self.close_dialog()
+            if (scope != self._cache_scope() or epoch != self.chat_epoch
+                    or not self.active_chat
+                    or self._outgoing_room(self.active_chat, scope) != self._outgoing_room(chat, scope)):
+                return
+            key = self._message_cache_id(message)
+            current = next((m for m in self.chat_messages if self._message_cache_id(m) == key), None)
+            # 菜单打开后可能已经重试或收到确认，只允许删除仍然失败的本地消息。
+            if not current or current.get("_send_state") != "failed" or str(current.get("sender")) != self.phone:
+                return
+            room = self._outgoing_room(chat, scope)
+            client_id = current.get("client_message_id")
+            if (*room, client_id) in self._sending_ids:
+                return
+            self._outgoing_records.get(room, {}).pop(client_id, None)
+            self.chat_messages = [m for m in self.chat_messages if self._message_cache_id(m) != key]
+            self._save_current_chat()
+            self.render_chat_messages()
+
+        actions = []
+        if str(message.get("sender") or "") == self.phone and message.get("id"):
+            if message.get("_send_state") == "failed":
+                actions.append(ft.ListTile(
+                    leading=ft.Icon(ft.Icons.DELETE_OUTLINE_ROUNDED, color=self.palette.danger),
+                    title=ft.Text("删除", color=self.palette.danger), on_click=delete_failed))
+            elif not message.get("_send_state"):
+                actions.append(ft.ListTile(
+                    leading=ft.Icon(ft.Icons.UNDO_ROUNDED, color=self.palette.danger),
+                    title=ft.Text("撤回", color=self.palette.danger), on_click=recall))
+        actions.append(ft.ListTile(
+            leading=ft.Icon(ft.Icons.STAR_ROUNDED if saved else ft.Icons.STAR_BORDER_ROUNDED,
+                            color="#F2B544" if saved else self.palette.accent),
+            title=ft.Text("取消收藏" if saved else "收藏", color=self.palette.text), on_click=favorite))
+        # Text selection used to own the long-press gesture. Keep copying
+        # available after handing that gesture to the message menu.
+        if message.get("type", "text") != "image" and message.get("msg"):
+            async def copy_text(_: Any) -> None:
+                self.close_dialog()
+                try:
+                    await ft.Clipboard().set(str(message["msg"]))
+                    self.show_snack("已复制")
+                except Exception:
+                    self.show_snack("暂时无法复制", True)
+            actions.append(ft.ListTile(
+                leading=ft.Icon(ft.Icons.CONTENT_COPY_ROUNDED, color=self.palette.subtext),
+                title=ft.Text("复制", color=self.palette.text), on_click=copy_text))
+        actions.append(ft.TextButton("取消", on_click=lambda _: self.close_dialog()))
+        self.page.show_dialog(ft.BottomSheet(
+            bgcolor=self.palette.card, show_drag_handle=True, draggable=True,
+            shape=ft.RoundedRectangleBorder(radius=24),
+            content=ft.SafeArea(content=ft.Container(
+                padding=ft.Padding(12, 0, 12, 12),
+                content=ft.Column(tight=True, spacing=4, controls=actions))),
+        ))
+
+    async def recall_chat_message(self, message: dict[str, Any], chat: dict[str, Any]) -> None:
+        scope, phone = self._cache_scope(), self.phone
+        target, kind = str(chat.get("id") or ""), str(chat.get("type") or "friend")
+        message_id = str(message.get("id") or "")
+        if not target or not message_id or str(message.get("sender") or "") != phone:
+            return
+        token = (scope, kind, target, message_id)
+        if token in self._recalling_messages:
+            return
+        self._recalling_messages.add(token)
+        snapshot = list(self.chat_messages)
+        try:
+            result = await self.call_api(self.api.post, "/api/recall_message", {
+                "phone": phone, "target_id": target, "target_type": kind, "message_id": message_id})
+            recalled = result.get("message")
+            if not isinstance(recalled, dict) or recalled.get("type") != "recalled":
+                raise ApiError("撤回未完成，请确认服务端已更新")
+            active = self.active_chat or {}
+            if scope == self._cache_scope() and str(active.get("id")) == target and active.get("type") == kind:
+                self.chat_messages = [dict(recalled) if str(m.get("id")) == message_id else m for m in self.chat_messages]
+                self._save_current_chat()
+                self.render_chat_messages()
+            else:
+                cache_key = self._chat_cache_key(chat)
+                cached = self.store.read_cache(scope, cache_key)
+                records = self._cached_records(cached.get("messages")) or snapshot
+                cached["messages"] = [dict(recalled) if str(m.get("id")) == message_id else m for m in records]
+                await self._write_local_cache(scope, cache_key, json.dumps(cached, ensure_ascii=False), time.time_ns())
+            if scope == self._cache_scope():
+                self.show_snack("消息已撤回")
+        except ApiError as exc:
+            if scope == self._cache_scope():
+                self.show_snack(str(exc), True)
+        finally:
+            self._recalling_messages.discard(token)
+
+    async def _avatar_press_feedback(self) -> None:
+        try:
+            await asyncio.wait_for(ft.HapticFeedback().medium_impact(), timeout=0.35)
+        except Exception:
+            pass  # 不支持震动的设备仍然可以查看和保存。
+
+    async def preview_avatar_photo(self, image_url: str) -> None:
+        if getattr(self, "_avatar_preview_pending", False):
+            return
+        self._avatar_preview_pending = True
+        entry = self._secondary_stack[-1] if self._secondary_stack else None
+        scope = self._cache_scope()
+        try:
+            await self._avatar_press_feedback()
+            if (scope != self._cache_scope() or not entry or entry.get("closing")
+                    or not self._secondary_stack or self._secondary_stack[-1] is not entry):
+                return
+            if not image_url:
+                self.show_snack("对方暂未上传头像照片")
+                return
+            self.open_image_viewer(image_url, allow_save=True, save_label="头像照片")
+        finally:
+            self._avatar_preview_pending = False
+
+    async def confirm_photo_save(self, image_url: str, label: str = "头像照片") -> None:
+        if getattr(self, "_avatar_save_prompt_pending", False):
+            return
+        self._avatar_save_prompt_pending = True
+        entry = self._secondary_stack[-1] if self._secondary_stack else None
+        scope = self._cache_scope()
+        try:
+            await self._avatar_press_feedback()
+            if (scope != self._cache_scope() or not entry or entry.get("kind") != "image"
+                    or entry.get("closing") or not self._secondary_stack
+                    or self._secondary_stack[-1] is not entry):
+                return
+
+            async def save(_: Any = None) -> None:
+                self.close_dialog()
+                if (scope == self._cache_scope() and self._secondary_stack
+                        and self._secondary_stack[-1] is entry and not entry.get("closing")):
+                    await self.save_photo(image_url, scope, label=label)
+
+            self.show_dialog(
+                f"保存{label}",
+                ft.Text(f"是否保存这张完整的{label}？", color=self.palette.text),
+                [ft.TextButton("取消", on_click=lambda _: self.close_dialog()),
+                 ft.TextButton("保存", on_click=save)],
+            )
+        finally:
+            self._avatar_save_prompt_pending = False
+
+    def _read_photo(self, image_url: str, scope: str) -> tuple[bytes, str]:
+        path = self.store.media_path(scope, image_url)
+        if not path.is_file():
+            self.store.save_media(scope, image_url)
+        if not path.is_file():
+            raise ApiError("未能获取图片，请检查网络后重试")
+        with path.open("rb") as file:
+            content = file.read(25 * 1024 * 1024 + 1)
+        if len(content) > 25 * 1024 * 1024:
+            raise ApiError("图片过大，无法保存")
+        if content.startswith(b"\x89PNG\r\n\x1a\n"):
+            extension = "png"
+        elif content.startswith(b"\xff\xd8\xff"):
+            extension = "jpg"
+        elif content.startswith((b"GIF87a", b"GIF89a")):
+            extension = "gif"
+        elif content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+            extension = "webp"
+        else:
+            raise ApiError("图片格式无法识别")
+        return content, extension
+
+    async def save_photo(self, image_url: str, scope: str, *, label: str = "头像照片") -> None:
+        if getattr(self, "_saving_avatar_photo", False) or scope != self._cache_scope():
+            return
+        self._saving_avatar_photo = True
+        try:
+            content, extension = await asyncio.to_thread(self._read_photo, image_url, scope)
+            if scope != self._cache_scope():
+                return
+            saved = await ft.FilePicker().save_file(
+                dialog_title=f"保存{label}",
+                file_name=f"JIMI_{label}_{time.strftime('%Y%m%d_%H%M%S')}.{extension}",
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=[extension],
+                src_bytes=content,
+            )
+            if saved and scope == self._cache_scope():
+                self.show_snack(f"{label}已保存到所选位置")
+        except Exception as exc:
+            if scope == self._cache_scope():
+                self.show_snack(f"保存失败：{exc}", True)
+        finally:
+            self._saving_avatar_photo = False
+
+    def open_chat_image_viewer(self, message: dict[str, Any]) -> None:
+        gallery = []
+        selected = None
+        key = self._message_cache_id(message)
+        for item in self.chat_messages:
+            if item.get("type") != "image":
+                continue
+            url = str(item.get("_local_image") or "") or self.api.absolute_media_url(str(item.get("media_url") or ""))
+            if not url:
+                continue
+            if self._message_cache_id(item) == key:
+                selected = len(gallery)
+            gallery.append((url, not bool(item.get("_send_state"))))
+        if selected is None:
+            url = str(message.get("_local_image") or "") or self.api.absolute_media_url(str(message.get("media_url") or ""))
+            if not url:
+                return
+            selected = len(gallery)
+            gallery.append((url, not bool(message.get("_send_state"))))
+        self.open_image_viewer(gallery[selected][0], allow_save=gallery[selected][1],
+                               gallery=gallery, selected_index=selected)
+
+    def open_image_viewer(self, image_url: str, *, allow_save: bool = True, save_label: str = "图片",
+                          gallery: list[tuple[str, bool]] | None = None, selected_index: int = 0) -> None:
+        image_url = str(image_url or "").strip()
+        if not image_url:
+            return
+        photo: ft.Control = ft.Image(
+            src=self._media_source(image_url), fit=ft.BoxFit.CONTAIN, expand=True,
+        )
+        if allow_save:
+            async def save_on_long_press(_: Any = None) -> None:
+                await self.confirm_photo_save(image_url, save_label)
+            photo = ft.GestureDetector(expand=True, content=photo, on_long_press=save_on_long_press)
+        viewer = ft.InteractiveViewer(
+            expand=True,
+            min_scale=1.0,
+            max_scale=5.0,
+            pan_enabled=True,
+            scale_enabled=True,
+            constrained=True,
+            boundary_margin=ft.Margin.all(120),
+            interaction_update_interval=40,
+            content=ft.Container(
+                expand=True,
+                alignment=ft.Alignment.CENTER,
+                content=photo,
+            ),
+        )
+        photos = list(gallery or [(image_url, allow_save)])
+        current_index = selected_index if 0 <= selected_index < len(photos) else 0
+        download_container = None
+        if gallery:
+            pages = []
+            for url, can_save in photos:
+                async def long_press(_: Any = None, source=url, enabled=can_save) -> None:
+                    if enabled:
+                        await self.confirm_photo_save(source, save_label)
+                picture = ft.Image(src=self._media_source(url), fit=ft.BoxFit.CONTAIN, expand=True)
+                zoom = ft.InteractiveViewer(expand=True, min_scale=1, max_scale=5,
+                    pan_enabled=False, scale_enabled=True, boundary_margin=ft.Margin.all(0),
+                    content=ft.Container(expand=True, alignment=ft.Alignment.CENTER,
+                        content=ft.GestureDetector(expand=True, content=picture, on_long_press=long_press)))
+                # 原始尺寸时将横向拖动留给分页，放大后可拖动查看图片细节。
+                zoom_state = {"scale": 1.0, "start": 1.0}
+                def start_zoom(event: Any, state=zoom_state) -> None:
+                    state["start"] = state["scale"]
+                def update_zoom(event: Any, state=zoom_state, control=zoom) -> None:
+                    state["scale"] = max(1.0, min(5.0, state["start"] * float(event.scale)))
+                    enabled = state["scale"] > 1.01
+                    if control.pan_enabled != enabled:
+                        control.pan_enabled = enabled
+                        control.update()
+                zoom.on_interaction_start = start_zoom
+                zoom.on_interaction_update = update_zoom
+                pages.append(zoom)
+            def changed(event: Any) -> None:
+                nonlocal current_index
+                index = int(event.data)
+                if not 0 <= index < len(photos):
+                    return
+                current_index = index
+                if download_container is not None:
+                    download_container.visible = photos[index][1]
+                self.page.update()
+            viewer = ft.PageView(expand=True, controls=pages, selected_index=current_index,
+                                 horizontal=True, on_change=changed)
+        close_button = ft.Container(
+            width=44,
+            height=44,
+            border_radius=22,
+            bgcolor=_with_opacity(0.58, "#000000"),
+            alignment=ft.Alignment.CENTER,
+            on_click=self.go_back,
+            content=ft.Icon(
+                ft.Icons.ARROW_BACK_IOS_NEW_ROUNDED,
+                color="#FFFFFF",
+                size=21,
+            ),
+        )
+        view = ft.Stack(
+            expand=True,
+            clip_behavior=ft.ClipBehavior.HARD_EDGE,
+            controls=[
+                ft.Container(expand=True, bgcolor="#000000", content=viewer),
+                ft.Container(
+                    left=0,
+                    right=0,
+                    top=0,
+                    content=ft.SafeArea(
+                        content=ft.Container(
+                            padding=ft.Padding(12, 8, 12, 0),
+                            alignment=ft.Alignment.TOP_LEFT,
+                            content=close_button,
+                        )
+                    ),
+                ),
+            ],
+        )
+        if allow_save or gallery:
+            scope = self._cache_scope()
+
+            async def download_photo(_: Any = None) -> None:
+                # 下载按钮直接保存，不再多弹一层确认；长按仍保留确认弹窗。
+                url, enabled = photos[current_index]
+                if enabled:
+                    await self.save_photo(url, scope, label=save_label)
+
+            download_container = ft.Container(
+                left=0, bottom=0,
+                visible=photos[current_index][1],
+                content=ft.SafeArea(content=ft.Container(
+                    padding=ft.Padding(16, 0, 0, 16),
+                    content=ft.Container(
+                        width=48, height=48, border_radius=24,
+                        bgcolor=_with_opacity(0.78, "#62626A"),
+                        alignment=ft.Alignment.CENTER,
+                        tooltip=f"保存{save_label}", on_click=download_photo,
+                        content=ft.Icon(ft.Icons.DOWNLOAD_ROUNDED, color="#FFFFFF", size=24),
+                    ),
+                )),
+            )
+            view.controls.append(download_container)
+        chrome = view.controls[1:]
+        for control in chrome:
+            control.opacity = 0.0
+            control.ignore_interactions = True
+            control.animate_opacity = ft.Animation(120, ft.AnimationCurve.EASE_OUT_CUBIC)
+        self.show_secondary(
+            view,
+            origin=ft.Alignment.CENTER,
+            kind="image",
+            fullscreen=True,
+        )
+        if self._secondary_stack and self._secondary_stack[-1]["body"].content is view:
+            self._secondary_stack[-1]["image_chrome"] = chrome
+
+    def _group_member_details(self) -> list[dict[str, Any]]:
+        info = self.active_group_info or {}
+        details = info.get("member_details", [])
+        if isinstance(details, list):
+            return [item for item in details if isinstance(item, dict)]
+        return []
+
+    def resolve_mentions(self, text: str) -> tuple[list[str], str | None]:
+        mentions = set(self.pending_mentions)
+        ai_prompt: str | None = None
+        for member in self._group_member_details():
+            phone = str(member.get("phone") or "")
+            # 无昵称成员从选择器记录 pending_mentions，不把“用户”匹配为所有人。
+            name = AI_NAME if phone == AI_ID else str(member.get("nickname") or "").strip()
+            if name == phone:
+                continue
+            if not name:
+                continue
+            mentioned = (
+                f"@{name}" in text
+                if phone == AI_ID
+                else bool(re.search(rf"@{re.escape(name)}(?:\s|$|[，,:：])", text))
+            )
+            if mentioned:
+                if phone == AI_ID:
+                    match = re.search(
+                        rf"@{re.escape(name)}[\s，,:：]*(.*)",
+                        text,
+                        flags=re.S,
+                    )
+                    ai_prompt = (match.group(1).strip() if match else "") or text.strip()
+                else:
+                    mentions.add(phone)
+        actual = [phone for phone in mentions if phone and phone != AI_ID]
+        if AI_ID in self.pending_mentions and ai_prompt is None:
+            match = re.search(r"@小基米[\s，,:：]*(.*)", text, flags=re.S)
+            ai_prompt = (match.group(1).strip() if match else "") or text.strip()
+        return actual, ai_prompt
+
+    def show_chat_error(self, exc: Exception) -> None:
+        code = getattr(exc, "code", "")
+        if code in {"ACCOUNT_BANNED", "CONTENT_WARNING", "CONTENT_BANNED", "CONTENT_REJECTED", "MODERATION_UNAVAILABLE"}:
+            title = {"ACCOUNT_BANNED": "聊天功能已被封禁", "CONTENT_WARNING": "违规警告",
+                     "CONTENT_BANNED": "违规处理", "CONTENT_REJECTED": "消息未发送",
+                     "MODERATION_UNAVAILABLE": "消息未发送"}[code]
+            self.show_dialog(
+                title,
+                ft.Text(str(exc), color=self.palette.text),
+                actions=[ft.TextButton("我知道了", on_click=lambda _: self.close_dialog())],
+            )
+        else:
+            self.show_snack(str(exc), True)
+
+    async def send_chat_message(self, _: Any = None, *, retry_message: dict[str, Any] | None = None) -> None:
+        chat = self.active_chat
+        if not chat or self.chat_input is None:
+            return
+        text = str(retry_message.get("msg") or "") if retry_message else self.chat_input.value.strip()
+        if not text:
+            return
+        mentions: list[str] = []
+        ai_prompt: str | None = None
+        if chat["type"] == "group":
+            mentions, ai_prompt = self.resolve_mentions(text)
+        if not retry_message:
+            self.chat_input.value = ""
+            self.chat_input.update()
+            self.pending_mentions.clear()
+        epoch = self.chat_epoch
+        scope, phone, chat = self._cache_scope(), self.phone, dict(chat)
+        outgoing = dict(retry_message) if retry_message else self._new_outgoing(text, mentions=mentions)
+        token = (*self._outgoing_room(chat, scope), outgoing["client_message_id"])
+        if token in self._sending_ids:
+            return
+        self._sending_ids.add(token)
+        outgoing.update(_send_state="sending")
+        self._publish_outgoing(chat, scope, outgoing)
+        self.page.run_task(self._scroll_outgoing_latest, epoch)
+        try:
+            sent_result = await self.call_api(
+                self.api.send_message,
+                phone,
+                str(chat["id"]),
+                str(chat["type"]),
+                text,
+                "text",
+                "",
+                None,
+                mentions,
+                outgoing["client_message_id"],
+            )
+            self._confirm_outgoing(sent_result, outgoing, chat, scope)
+            if epoch != self.chat_epoch or scope != self._cache_scope():
+                return
+            # 自己发言是明确的定位意图：直接到底，再在布局稳定后校正，
+            # 不受原先阅读位置或正在进行的滚动动画影响。
+            await self._scroll_chat_to_latest(instant=False, expected_epoch=epoch)
+            await self.load_chat_messages(epoch, initial=False, force_bottom=True)
+            if ai_prompt and chat["type"] == "group":
+                # 服务端只保存占位与回答；AI 推理与联网搜索由手机端直接完成。
+                try:
+                    begin = await self.call_api(
+                        self.api.group_ai_begin,
+                        self.phone,
+                        str(chat["id"]),
+                    )
+                    message_id = str(begin.get("message_id") or "")
+                    await self.load_chat_messages(
+                        epoch, initial=False, force_bottom=True
+                    )
+                    try:
+                        result = await self.call_api(
+                            run_desktop_ai,
+                            ai_prompt,
+                            [],
+                            GROUP_AI_PROMPT,
+                        )
+                        answer = str(result.get("answer") or "").strip()
+                    except Exception:
+                        answer = "小基米这次没有成功回答，请稍后再试喵"
+                    if not message_id:
+                        raise ApiError("服务端没有返回小基米临时消息编号")
+                    complete_error: ApiError | None = None
+                    for attempt in range(3):
+                        try:
+                            await self.call_api(
+                                self.api.group_ai_complete,
+                                self.phone,
+                                str(chat["id"]),
+                                message_id,
+                                answer,
+                            )
+                            complete_error = None
+                            break
+                        except ApiError as exc:
+                            complete_error = exc
+                            if attempt < 2:
+                                await asyncio.sleep(0.55 * (attempt + 1))
+                    if complete_error is not None:
+                        raise complete_error
+                except ApiError as exc:
+                    self.show_chat_error(exc)
+                # group_ai_complete 会原地修改占位记录，必须重载而不能只拉增量。
+                await self.load_chat_messages(epoch, initial=True, force_bottom=True)
+        except ApiError as exc:
+            outgoing.update(_send_state="failed", _send_error=str(exc))
+            self._publish_outgoing(chat, scope, outgoing)
+            current = self._outgoing_records[self._outgoing_room(chat, scope)][outgoing["client_message_id"]]
+            if current.get("_send_state") == "failed" and epoch == self.chat_epoch and scope == self._cache_scope():
+                self.show_chat_error(exc)
+        finally:
+            self._sending_ids.discard(token)
+
+    def open_chat_image_options(self, _: Any = None) -> None:
+        if not self.active_chat or self._chat_image_picker_busy:
+            return
+        epoch, phone = self.chat_epoch, self.phone
+        # 每次重新打开都默认压缩，不让上一次的原图选项影响下一次发送。
+        original = ft.Checkbox(label="原图", value=False)
+        choosing = False
+
+        async def choose(_: Any = None) -> None:
+            nonlocal choosing
+            if choosing:
+                return
+            choosing = True
+            send_original = bool(original.value)
+            self.close_dialog()
+            if epoch != self.chat_epoch or phone != self.phone:
+                return
+            await self.pick_chat_image(original=send_original)
+
+        self.show_dialog(
+            "发送图片",
+            ft.Column(
+                tight=True,
+                spacing=8,
+                controls=[
+                    ft.Text("默认压缩发送，节省流量；勾选原图可保留原始文件。",
+                            size=14, color=self.palette.subtext),
+                    original,
+                    ft.Text("单张发送文件不超过 8MB", size=12, color=self.palette.subtext),
+                ],
+            ),
+            [
+                ft.TextButton("取消", on_click=lambda _: self.close_dialog()),
+                ft.FilledButton("选择图片并发送", on_click=choose),
+            ],
+        )
+
+    async def pick_chat_image(self, _: Any = None, *, original: bool = False) -> None:
+        chat = self.active_chat
+        if not chat or self._chat_image_picker_busy:
+            return
+        self._chat_image_picker_busy = True
+        epoch, phone = self.chat_epoch, self.phone
+        try:
+            files = await ft.FilePicker().pick_files(
+                dialog_title="选择聊天图片",
+                allow_multiple=False,
+                with_data=True,
+                # Android 原生选择器在 IO 线程压缩，避免 Python 主线程编码。
+                # 0 明确关闭压缩；重试直接复用下方保存的文件，不反复转码。
+                compression_quality=0 if original else 82,
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=["png", "jpg", "jpeg", "gif", "webp"],
+            )
+            if not files:
+                return
+            if epoch != self.chat_epoch or phone != self.phone:
+                return
+            selected = files[0]
+            content = selected.bytes
+            if content is None and selected.path:
+                content = await asyncio.to_thread(Path(selected.path).read_bytes)
+            if not content:
+                raise ApiError("无法读取所选图片")
+            if len(content) > 8 * 1024 * 1024:
+                raise ApiError("原图超过 8MB，请取消原图选项后重试" if original
+                               else "压缩后的图片仍超过 8MB，请选择较小的图片")
+            scope = self._cache_scope()
+            outgoing = self._new_outgoing("", "image", _upload_filename=selected.name,
+                                          _image_original=original)
+            path = self.store.root / "outgoing_images" / scope / (outgoing["client_message_id"] + ".img")
+            def save_local() -> None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+            await asyncio.to_thread(save_local)
+            if epoch != self.chat_epoch or phone != self.phone:
+                return
+            outgoing["_local_image"] = str(path)
+            await self._send_outgoing_image(outgoing, dict(chat), scope, epoch)
+        except (ApiError, OSError) as exc:
+            self.show_chat_error(exc)
+        finally:
+            self._chat_image_picker_busy = False
+
+    async def _send_outgoing_image(self, outgoing: dict[str, Any], chat: dict[str, Any], scope: str, epoch: int) -> None:
+        token = (*self._outgoing_room(chat, scope), outgoing["client_message_id"])
+        if token in self._sending_ids:
+            return
+        self._sending_ids.add(token)
+        outgoing["_send_state"] = "sending"
+        self._publish_outgoing(chat, scope, outgoing)
+        self.page.run_task(self._scroll_outgoing_latest, epoch)
+        try:
+            if not outgoing.get("media_url"):
+                content = await asyncio.to_thread(Path(outgoing["_local_image"]).read_bytes)
+                upload = await self.call_api(
+                    self.api.upload_bytes, "/api/upload_chat_image", {"sender": outgoing["sender"]},
+                    outgoing.get("_upload_filename") or "image.png", content)
+                outgoing["media_url"] = str(upload.get("media_url") or "")
+                if not outgoing["media_url"]:
+                    raise ApiError("图片上传未完成，请重试")
+                self._publish_outgoing(chat, scope, outgoing)
+            sent_result = await self.call_api(
+                self.api.send_message,
+                outgoing["sender"],
+                str(chat["id"]),
+                str(chat["type"]),
+                "",
+                "image",
+                outgoing["media_url"],
+                None,
+                [],
+                outgoing["client_message_id"],
+            )
+            self._confirm_outgoing(sent_result, outgoing, chat, scope)
+            if epoch != self.chat_epoch or scope != self._cache_scope():
+                return
+            await self._scroll_chat_to_latest(instant=False, expected_epoch=epoch)
+            await self.load_chat_messages(
+                epoch, initial=False, force_bottom=True
+            )
+        except (ApiError, OSError) as exc:
+            outgoing.update(_send_state="failed", _send_error=str(exc))
+            self._publish_outgoing(chat, scope, outgoing)
+            current = self._outgoing_records[self._outgoing_room(chat, scope)][outgoing["client_message_id"]]
+            if current.get("_send_state") == "failed" and epoch == self.chat_epoch and scope == self._cache_scope():
+                self.show_chat_error(exc)
+        finally:
+            self._sending_ids.discard(token)
+
+    async def _insert_group_mention(self, member: dict[str, Any]) -> None:
+        field = self.chat_input
+        phone = str(member.get("phone") or "")
+        if (
+            not phone or phone == self.phone or field is None
+            or (self.active_chat or {}).get("type") != "group"
+        ):
+            return
+        name = self._chat_display_name(member)
+        prefix = str(field.value or "")
+        separator = " " if prefix and not prefix[-1].isspace() else ""
+        self.pending_mentions.add(phone)
+        field.value = f"{prefix}{separator}@{name} "
+        # Flutter caret offsets use UTF-16, including emoji in drafts/nicknames.
+        end = len(field.value.encode("utf-16-le")) // 2
+        field.selection = ft.TextSelection(base_offset=end, extent_offset=end)
+        field.update()
+        await field.focus()
+
+    def open_mention_dialog(self, _: Any = None) -> None:
+        if not self.active_chat or self.active_chat.get("type") != "group":
+            return
+        members = self._group_member_details()
+        if not members:
+            self.page.run_task(self.load_group_for_mentions)
+            return
+        choices: list[ft.Control] = []
+
+        for member in members:
+            phone = str(member.get("phone") or "")
+            if phone == self.phone:
+                continue
+            name = self._chat_display_name(member)
+
+            async def select(_: Any, value: dict[str, Any] = dict(member)) -> None:
+                self.close_dialog()
+                await self._insert_group_mention(value)
+
+            choices.append(
+                ft.Container(
+                    height=58,
+                    padding=ft.Padding(8, 6, 8, 6),
+                    border_radius=14,
+                    on_click=select,
+                    ink=True,
+                    ink_color=_with_opacity(0.10, self.palette.accent),
+                    content=ft.Row(
+                        controls=[
+                            self.avatar(name, str(member.get("avatar") or ""), radius=20),
+                            ft.Column(
+                                tight=True,
+                                spacing=1,
+                                controls=[
+                                    ft.Text(name, size=14, weight=ft.FontWeight.W_600, color=self.palette.text),
+                                    ft.Text(
+                                        "联网小助手" if phone == AI_ID else "群成员",
+                                        size=11,
+                                        color=self.palette.accent if phone == AI_ID else self.palette.subtext,
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                )
+            )
+        self.show_dialog(
+            "@ 群成员",
+            ft.Container(
+                height=min(360, max(80, len(choices) * 60)),
+                content=ft.ListView(spacing=3, controls=choices),
+            ),
+            [ft.TextButton("取消", on_click=lambda __: self.close_dialog())],
+        )
+
+    async def load_group_for_mentions(self) -> None:
+        if not self.active_chat:
+            return
+        try:
+            result = await self.call_api(
+                self.api.group_info, self.phone, str(self.active_chat["id"])
+            )
+            self.active_group_info = dict(result.get("group") or {})
+            self.open_mention_dialog()
+        except ApiError as exc:
+            self.show_snack(str(exc), True)
+
+    # ---------------------------- 群设置 ----------------------------
+    def open_group_settings(self, group: dict[str, Any]) -> None:
+        self._group_settings_revision += 1
+        group_id = str(group.get("id") or (self.active_chat or {}).get("id") or "")
+        if not group_id:
+            self.show_snack("群聊信息不完整", True)
+            return
+        data = dict(group)
+        data.setdefault("id", group_id)
+        if not data.get("member_details"):
+            self.show_secondary(
+                ft.Container(
+                    expand=True,
+                    bgcolor=self.palette.bg,
+                    content=ft.Column(
+                        controls=[
+                            self.page_header("群设置", back=self.go_back),
+                            self.empty_state(
+                                ft.Icons.GROUPS_OUTLINED,
+                                "正在读取群设置",
+                                "请稍候",
+                            ),
+                        ],
+                        expand=True,
+                    ),
+                ),
+                origin=ft.Alignment(0.78, -0.88),
+                kind="group_settings",
+            )
+            self.page.run_task(self.fetch_group_settings, data)
+            return
+        self.active_group_info = data
+        self.show_secondary(
+            self.build_group_settings_page(data),
+            origin=ft.Alignment(0.78, -0.88),
+            kind="group_settings",
+        )
+        self.page.run_task(self.fetch_group_settings, data)
+
+    async def fetch_group_settings(self, fallback: dict[str, Any]) -> None:
+        revision, scope = self._group_settings_revision, self._cache_scope()
+        entry = self._secondary_stack[-1] if self._secondary_stack else None
+        try:
+            result = await self.call_api(
+                self.api.group_info, self.phone, str(fallback.get("id") or "")
+            )
+            group = dict(result.get("group") or fallback)
+            if (revision != self._group_settings_revision or scope != self._cache_scope()
+                    or not entry or not self._secondary_stack or self._secondary_stack[-1] is not entry
+                    or entry.get("closing")):
+                return
+            self.active_group_info = group
+            self.show_secondary(
+                self.build_group_settings_page(group),
+                origin=ft.Alignment(0.78, -0.88),
+                kind="group_settings",
+                replace=True,
+            )
+        except ApiError as exc:
+            self.show_snack(str(exc), True)
+
+    def _back_from_group_settings(self, group: dict[str, Any]) -> None:
+        self.go_back()
+
+    def build_group_settings_page(self, group: dict[str, Any]) -> ft.Control:
+        group_id = str(group.get("id") or "")
+        group_number = str(group.get("group_number") or "")
+        name = str(group.get("name") or "群聊")
+        owner = str(group.get("owner") or "")
+        is_owner = owner == self.phone
+        async def change_ai_enabled(event: Any) -> None:
+            await self.set_group_ai_enabled(group, event.control)
+        ai_switch = ft.Switch(
+            value=group.get("ai_enabled", True) is not False,
+            disabled=not is_owner, on_change=change_ai_enabled,
+        )
+        avatar_holder = ft.Container(
+            content=self.avatar(name, str(group.get("avatar") or ""), radius=46, is_group=True)
+        )
+
+        async def change_avatar(event: Any) -> None:
+            button = event.control
+            if button.disabled:
+                return
+            button.disabled = True
+            self.page.update()
+            try:
+                await self.pick_group_avatar(group, avatar_holder)
+            finally:
+                button.disabled = False
+                self.page.update()
+
+        members = [
+            item
+            for item in group.get("member_details", [])
+            if isinstance(item, dict)
+        ]
+        member_count = sum(str(member.get("phone") or "") != AI_ID for member in members)
+        member_cards: list[ft.Control] = []
+        for member in members:
+            phone = str(member.get("phone") or "")
+            nickname = self._chat_display_name(member)
+            member_avatar = ft.Container(content=self.avatar(
+                nickname, str(member.get("avatar") or ""), radius=21))
+            trailing: ft.Control
+            if phone == AI_ID:
+                async def change_ai_avatar(event: Any, holder=member_avatar) -> None:
+                    button = event.control
+                    if button.disabled:
+                        return
+                    button.disabled = True
+                    self.page.update()
+                    try:
+                        await self.pick_group_avatar(group, holder, ai=True)
+                    finally:
+                        button.disabled = False
+                        self.page.update()
+
+                trailing = ft.TextButton("更换头像", on_click=change_ai_avatar) if is_owner else ft.Container(
+                    padding=ft.Padding(8, 4, 8, 4),
+                    border_radius=10,
+                    bgcolor=_with_opacity(0.12, self.palette.accent),
+                    content=ft.Text("联网 AI", size=10.5, color=self.palette.accent),
+                )
+            elif phone == owner:
+                trailing = ft.Container(
+                    padding=ft.Padding(8, 4, 8, 4),
+                    border_radius=10,
+                    bgcolor=_with_opacity(0.11, "#F59E0B"),
+                    content=ft.Text("群主", size=10.5, color="#D97706"),
+                )
+            elif is_owner:
+                trailing = self.round_icon_button(
+                    ft.Icons.PERSON_REMOVE_OUTLINED,
+                    lambda _, value=dict(member): self.confirm_kick_member(group, value),
+                    color=self.palette.danger,
+                    size=38,
+                    tooltip="移出群聊",
+                )
+            else:
+                trailing = ft.Container(width=38)
+            member_cards.append(
+                ft.Container(
+                    padding=ft.Padding(10, 8, 10, 8),
+                    border_radius=15,
+                    bgcolor=self.palette.input,
+                    content=ft.Row(
+                        controls=[
+                            member_avatar,
+                            ft.Container(
+                                expand=True,
+                                content=ft.Column(
+                                    tight=True,
+                                    spacing=1,
+                                    controls=[
+                                        ft.Text(
+                                            nickname,
+                                            size=14,
+                                            weight=ft.FontWeight.W_600,
+                                            color=self.palette.text,
+                                            max_lines=1,
+                                            overflow=ft.TextOverflow.ELLIPSIS,
+                                        ),
+                                        ft.Text(
+                                            "小基米" if phone == AI_ID else "群成员",
+                                            size=11,
+                                            color=self.palette.subtext,
+                                        ),
+                                    ],
+                                ),
+                            ),
+                            trailing,
+                        ],
+                        spacing=10,
+                    ),
+                )
+            )
+        actions: list[ft.Control] = []
+        if is_owner:
+            actions.extend(
+                [
+                    self.primary_button(
+                        "邀请成员",
+                        lambda _: self.open_group_invite_dialog(group),
+                        icon=ft.Icons.PERSON_ADD_ALT_1_ROUNDED,
+                        expand=True,
+                    ),
+                    self.primary_button(
+                        "解散群聊",
+                        lambda _: self.confirm_disband_group(group),
+                        icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
+                        expand=True,
+                        danger=True,
+                    ),
+                ]
+            )
+        return ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    self.page_header(
+                        "群设置",
+                        back=self.go_back,
+                    ),
+                    ft.Container(
+                        expand=True,
+                        padding=ft.Padding(16, 4, 16, 16),
+                        content=ft.Column(
+                            expand=True,
+                            scroll=ft.ScrollMode.AUTO,
+                            spacing=12,
+                            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                            controls=[
+                                self.card(
+                                    ft.Column(
+                                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                        controls=[
+                                            avatar_holder,
+                                            *([ft.TextButton("更换群头像", on_click=change_avatar)] if is_owner else []),
+                                            *([ft.TextButton("修改群名称", on_click=lambda _: self.open_rename_group_dialog(group))] if is_owner else []),
+                                            ft.Text(
+                                                name,
+                                                size=23,
+                                                weight=ft.FontWeight.W_800,
+                                                color=self.palette.text,
+                                                text_align=ft.TextAlign.CENTER,
+                                            ),
+                                            ft.Text(
+                                                f"{member_count} 位群成员 · 群号 {group_number}" if re.fullmatch(r"[1-9][0-9]{6}", group_number) else f"{member_count} 位群成员 · 群号待同步",
+                                                size=12,
+                                                color=self.palette.subtext,
+                                                text_align=ft.TextAlign.CENTER,
+                                            ),
+                                        ],
+                                    ),
+                                    padding=22,
+                                    radius=22,
+                                ),
+                                self.card(
+                                    ft.Column(
+                                        tight=True,
+                                        spacing=8,
+                                        controls=[
+                                            ft.Text(
+                                                f"群成员（{member_count}人）",
+                                                size=16,
+                                                weight=ft.FontWeight.W_700,
+                                                color=self.palette.text,
+                                            ),
+                                            *member_cards,
+                                        ],
+                                    ),
+                                    padding=14,
+                                    radius=18,
+                                ),
+                                self.card(ft.Row(controls=[
+                                    ft.Container(expand=True, content=ft.Column(tight=True, spacing=4, controls=[
+                                        ft.Text("小基米", size=16, weight=ft.FontWeight.W_700, color=self.palette.text),
+                                        ft.Text("开启后可 @小基米 提问" if is_owner else "由群主控制开启和关闭",
+                                                size=12, color=self.palette.subtext),
+                                    ])),
+                                    ai_switch,
+                                ]), padding=14, radius=18),
+                                *actions,
+                            ],
+                        ),
+                    ),
+                ],
+            ),
+        )
+
+    async def set_group_ai_enabled(self, group: dict[str, Any], control: ft.Switch) -> None:
+        self._group_settings_revision += 1
+        previous = group.get("ai_enabled", True) is not False
+        if str(group.get("owner") or "") != self.phone:
+            control.value = previous
+            self.show_snack("只有群主可以开启或关闭小基米", True)
+            return
+        scope, phone = self._cache_scope(), self.phone
+        group_id, enabled = str(group.get("id") or ""), bool(control.value)
+        control.disabled = True
+        self.page.update()
+        try:
+            result = await self.call_api(self.api.post, "/api/set_group_ai_enabled", {
+                "phone": phone, "group_id": group_id, "enabled": enabled})
+            if scope != self._cache_scope():
+                return
+            updated = result.get("group")
+            if not isinstance(updated, dict) or not isinstance(updated.get("ai_enabled"), bool):
+                raise ApiError("保存失败，请确认服务端已更新")
+            group.update(updated)
+            control.value = group["ai_enabled"]
+            for item in self.groups:
+                if str(item.get("id") or "") == group_id:
+                    item.update(group)
+            if str((self.active_group_info or {}).get("id") or "") == group_id:
+                self.active_group_info = dict(group)
+            if self.active_chat and self.active_chat.get("type") == "group" and str(self.active_chat.get("id")) == group_id:
+                self.active_chat["raw"] = dict(group)
+                if not group["ai_enabled"]:
+                    self.pending_mentions.discard(AI_ID)
+                self.page.run_task(self.load_chat_messages, self.chat_epoch, initial=True, force_bottom=False)
+            self._queue_cache("contacts", {"friends": self.friends, "groups": self.groups})
+            self.show_snack("小基米已开启" if group["ai_enabled"] else "小基米已关闭")
+        except ApiError as exc:
+            control.value = previous
+            if scope == self._cache_scope():
+                self.show_snack(str(exc), True)
+        finally:
+            control.disabled = False
+            self.page.update()
+
+    async def pick_group_avatar(self, group: dict[str, Any], holder: ft.Container, *, ai: bool = False) -> None:
+        label = "小基米头像" if ai else "群头像"
+        field = "ai_avatar" if ai else "avatar"
+        if str(group.get("owner") or "") != self.phone:
+            self.show_snack(f"只有群主可以更换{label}", True)
+            return
+        scope, phone = self._cache_scope(), self.phone
+        group_id = str(group.get("id") or "")
+        try:
+            files = await ft.FilePicker().pick_files(
+                dialog_title=f"选择{label}", allow_multiple=False, with_data=True,
+                compression_quality=88, file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=["png", "jpg", "jpeg", "gif", "webp"],
+            )
+            if not files or scope != self._cache_scope():
+                return
+            selected = files[0]
+            content = selected.bytes
+            if content is None and selected.path:
+                content = await asyncio.to_thread(Path(selected.path).read_bytes)
+            if not content:
+                raise ApiError("无法读取所选图片")
+            if len(content) > 5 * 1024 * 1024:
+                raise ApiError(f"{label}不能超过 5MB")
+            result = await self.call_api(
+                self.api.upload_bytes, "/api/set_group_ai_avatar" if ai else "/api/set_group_avatar",
+                {"phone": phone, "group_id": group_id}, selected.name, content,
+            )
+            if scope != self._cache_scope():
+                return
+            updated = dict(result.get("group") or {})
+            avatar_url = str(updated.get(field) or result.get(field) or "")
+            if not avatar_url:
+                raise ApiError(f"服务器未返回{label}，请确认服务端已更新")
+            group.update(updated)
+            group[field] = avatar_url
+            if ai:
+                for member in group.get("member_details", []):
+                    if str(member.get("phone") or "") == AI_ID:
+                        member["avatar"] = avatar_url
+            for item in self.groups:
+                if str(item.get("id") or "") == group_id:
+                    item.update(group)
+            if str((self.active_group_info or {}).get("id") or "") == group_id:
+                self.active_group_info = dict(group)
+            if self.active_chat and self.active_chat.get("type") == "group" and str(self.active_chat.get("id")) == group_id:
+                self.active_chat["raw"] = dict(group)
+            self._queue_cache("contacts", {"friends": self.friends, "groups": self.groups})
+            holder.content = self.avatar(
+                AI_NAME if ai else str(group.get("name") or "群聊"), avatar_url,
+                radius=21 if ai else 46, is_group=not ai)
+            if ai and self.active_chat and self.active_chat.get("type") == "group" and str(self.active_chat.get("id")) == group_id:
+                self.render_chat_messages()
+            self.render_contact_list(update=False)
+            self.page.update()
+            self.show_snack(f"{label}已更新")
+        except (ApiError, OSError) as exc:
+            self.show_snack(str(exc), True)
+
+    def open_rename_group_dialog(self, group: dict[str, Any]) -> None:
+        if str(group.get("owner") or "") != self.phone:
+            return
+        scope = self._cache_scope()
+        entry = self._secondary_stack[-1] if self._secondary_stack else None
+        field = self.input_field("群名称")
+        field.value = str(group.get("name") or "")
+        field.max_length = 30
+        status = ft.Text("", color=self.palette.danger, size=12)
+        busy = False
+        async def save(_: Any = None) -> None:
+            nonlocal busy
+            if busy:
+                return
+            name = (field.value or "").strip()
+            if not name or len(name) > 30:
+                status.value = "请输入 1–30 个字的群名称"
+                self.page.update()
+                return
+            busy = True
+            button.disabled = True
+            self.page.update()
+            try:
+                result = await self.call_api(self.api.post, "/api/rename_group",
+                    {"phone": self.phone, "group_id": str(group["id"]), "name": name})
+                if scope != self._cache_scope():
+                    return
+                group.update(result["group"])
+                for item in self.groups:
+                    if str(item.get("id")) == str(group["id"]):
+                        item.update(group)
+                if self.active_chat and self.active_chat.get("type") == "group" and str(self.active_chat.get("id")) == str(group["id"]):
+                    self.active_chat.update(name=group["name"], raw=dict(group))
+                    self.active_group_info = dict(group)
+                    self._chat_title.value = group["name"]
+                self._queue_cache("contacts", {"friends": self.friends, "groups": self.groups})
+                self.render_contact_list(update=False)
+                self.close_dialog()
+                if self._secondary_stack and self._secondary_stack[-1] is entry and not entry.get("closing"):
+                    self.show_secondary(self.build_group_settings_page(group), kind="group_settings", replace=True)
+                self.page.update()
+                self.show_snack("群名称已修改")
+            except ApiError as exc:
+                status.value = str(exc)
+            finally:
+                busy = False
+                button.disabled = False
+                if scope == self._cache_scope():
+                    self.page.update()
+        button = ft.TextButton("保存", on_click=save)
+        self.show_dialog("修改群名称", ft.Column(tight=True, controls=[field, status]),
+                         [ft.TextButton("取消", on_click=lambda _: self.close_dialog()), button])
+
+    def open_group_invite_dialog(self, group: dict[str, Any]) -> None:
+        current = {str(value) for value in group.get("members", [])}
+        candidates = [
+            friend
+            for friend in self.friends
+            if str(friend.get("phone") or "") not in current
+        ]
+        if not candidates:
+            self.show_snack("没有可邀请的新好友")
+            return
+        checks: list[tuple[str, ft.Checkbox]] = []
+        controls: list[ft.Control] = []
+        for friend in candidates:
+            phone = str(friend.get("phone") or "")
+            name = self._chat_display_name(friend)
+            checkbox = ft.Checkbox(
+                value=False,
+                active_color=self.palette.accent,
+                label=name,
+            )
+            checks.append((phone, checkbox))
+            controls.append(checkbox)
+
+        async def invite(_: Any = None) -> None:
+            selected = [phone for phone, checkbox in checks if checkbox.value]
+            if not selected:
+                self.show_snack("请至少选择一位好友", True)
+                return
+            try:
+                result = await self.call_api(
+                    self.api.group_invite,
+                    self.phone,
+                    str(group.get("id") or ""),
+                    selected,
+                )
+                self.close_dialog()
+                updated = dict(result.get("group") or group)
+                self.active_group_info = updated
+                self.show_snack("已邀请成员")
+                self.show_secondary(
+                    self.build_group_settings_page(updated),
+                    origin=ft.Alignment(0.78, -0.88),
+                    kind="group_settings",
+                    replace=True,
+                )
+            except ApiError as exc:
+                self.show_snack(str(exc), True)
+
+        self.show_dialog(
+            "邀请成员",
+            ft.Container(
+                height=min(320, 56 * len(controls)),
+                content=ft.ListView(controls=controls, spacing=4),
+            ),
+            [
+                ft.TextButton("取消", on_click=lambda _: self.close_dialog()),
+                ft.TextButton("邀请", on_click=invite),
+            ],
+        )
+
+    def confirm_kick_member(
+        self, group: dict[str, Any], member: dict[str, Any]
+    ) -> None:
+        name = str(member.get("nickname") or member.get("phone") or "")
+
+        async def kick(_: Any = None) -> None:
+            try:
+                result = await self.call_api(
+                    self.api.group_kick,
+                    self.phone,
+                    str(group.get("id") or ""),
+                    str(member.get("phone") or ""),
+                )
+                self.close_dialog()
+                updated = dict(result.get("group") or group)
+                self.active_group_info = updated
+                self.show_snack(f"已将{name}移出群聊")
+                self.show_secondary(
+                    self.build_group_settings_page(updated),
+                    origin=ft.Alignment(0.78, -0.88),
+                    kind="group_settings",
+                    replace=True,
+                )
+            except ApiError as exc:
+                self.show_snack(str(exc), True)
+
+        self.show_dialog(
+            "移出群聊",
+            ft.Text(f"确定将“{name}”移出群聊吗？", color=self.palette.text),
+            [
+                ft.TextButton("取消", on_click=lambda _: self.close_dialog()),
+                ft.TextButton("移出", on_click=kick),
+            ],
+        )
+
+    def confirm_disband_group(self, group: dict[str, Any]) -> None:
+        scope = self._cache_scope()
+        group_id = str(group.get("id") or "")
+        token = (scope, "group", group_id)
+        if token in self._contact_removals:
+            return
+        disbanded = False
+        async def disband(_: Any = None) -> None:
+            nonlocal disbanded
+            if disbanded or token in self._contact_removals or scope != self._cache_scope():
+                return
+            self._contact_removals.add(token)
+            progress = None
+            error = None
+            try:
+                progress = self._show_removal_progress("群聊解散中")
+                await asyncio.sleep(0)
+                await self.call_api(
+                    self.api.group_disband,
+                    self.phone,
+                    group_id,
+                )
+                disbanded = True
+                if scope != self._cache_scope():
+                    return
+                await self.refresh_contacts(True)
+            except ApiError as exc:
+                error = exc
+            finally:
+                if progress is not None:
+                    self._close_removal_progress(progress)
+                self._contact_removals.discard(token)
+            if scope == self._cache_scope():
+                if error is not None:
+                    self.show_snack(str(error), True)
+                elif disbanded:
+                    self.return_to_primary("chat", animate=False)
+                    self.show_snack("群聊已解散")
+
+        self.show_dialog(
+            "解散群聊",
+            ft.Text(
+                f"确定解散“{group.get('name') or '群聊'}”吗？聊天记录也会删除。",
+                color=self.palette.text,
+            ),
+            [
+                ft.TextButton("取消", on_click=lambda _: self.close_dialog()),
+                ft.TextButton("解散", on_click=disband),
+            ],
+        )
+
+    # ---------------------------- 搜索与 AI ----------------------------
+    def aurora_gradient(self, rotation: float = 0.0) -> ft.SweepGradient:
+        # 使用不对称的明暗分布，让旋转方向一眼可见；首尾仍保持同色避免断口。
+        return ft.SweepGradient(
+            center=ft.Alignment.CENTER,
+            start_angle=0,
+            end_angle=math.tau,
+            rotation=rotation,
+            stops=[0.0, 0.07, 0.16, 0.31, 0.48, 0.65, 0.81, 0.93, 1.0],
+            colors=[
+                "#B9E2FF",
+                "#4285FF",
+                "#16D8E8",
+                "#7957FF",
+                "#B84CFF",
+                "#F149B8",
+                "#FF8747",
+                "#4B8DFF",
+                "#B9E2FF",
+            ],
+        )
+
+    def build_aurora_search_box(self) -> ft.Container:
+        # A replacement input gets its own loop; keep the previous light phase.
+        self.aurora_active = False
+        self.aurora_generation += 1
+        self.search_focus_sink = ft.TextButton(
+            "",
+            width=1,
+            height=1,
+            opacity=0.0,
+            left=-96,
+            top=-96,
+        )
+        self.aurora_input = ft.TextField(
+            value=self.search_draft,
+            hint_text="搜索内容，或让小基米联网思考",
+            prefix_icon=ft.Icons.SEARCH_ROUNDED,
+            border=ft.InputBorder.NONE,
+            height=56,
+            border_radius=18,
+            bgcolor="#00000000",
+            color=self.palette.text,
+            cursor_color=self.palette.accent,
+            hint_style=ft.TextStyle(color=self.palette.subtext, size=14),
+            content_padding=ft.Padding(14, 12, 14, 12),
+            always_call_on_tap=True,
+            on_click=self.activate_search_input,
+            on_focus=self.activate_search_input,
+            on_blur=lambda _: self.set_aurora_focus(False),
+            on_tap_outside=self.dismiss_search_input,
+            on_submit=lambda _: self.page.run_task(self.perform_normal_search),
+        )
+        inner = ft.Container(
+            left=3,
+            top=3,
+            right=3,
+            bottom=3,
+            border_radius=18,
+            bgcolor=self.palette.input,
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            content=self.aurora_input,
+        )
+        self.aurora_color_border = ft.Container(
+            left=0,
+            top=0,
+            right=0,
+            bottom=0,
+            border_radius=21,
+            gradient=self.aurora_gradient(self._aurora_phase),
+            opacity=0.0,
+            animate_opacity=ft.Animation(320, ft.AnimationCurve.EASE_OUT_CUBIC),
+            shadow=[
+                ft.BoxShadow(
+                    color=_with_opacity(0.48, self.palette.accent),
+                    blur_radius=15,
+                    spread_radius=1,
+                    offset=ft.Offset(0, 2),
+                ),
+                ft.BoxShadow(
+                    color=_with_opacity(0.29, "#4285F4"),
+                    blur_radius=34,
+                    spread_radius=3,
+                    offset=ft.Offset(-7, 3),
+                ),
+                ft.BoxShadow(
+                    color=_with_opacity(0.28, "#21C7D9"),
+                    blur_radius=35,
+                    spread_radius=3,
+                    offset=ft.Offset(-2, 5),
+                ),
+                ft.BoxShadow(
+                    color=_with_opacity(0.30, "#A765FF"),
+                    blur_radius=36,
+                    spread_radius=3,
+                    offset=ft.Offset(5, 4),
+                ),
+                ft.BoxShadow(
+                    color=_with_opacity(0.27, "#E759B5"),
+                    blur_radius=37,
+                    spread_radius=3,
+                    offset=ft.Offset(8, 6),
+                ),
+                ft.BoxShadow(
+                    color=_with_opacity(0.10, _mix_hex(self.palette.accent, "#A765FF", 0.45)),
+                    blur_radius=58,
+                    spread_radius=9,
+                    offset=ft.Offset(0, 8),
+                ),
+            ],
+        )
+        self.aurora_border = ft.Container(
+            height=62,
+            border_radius=21,
+            # 圆角容器默认裁剪子控件，会切掉彩光层向外扩散的阴影。
+            # 仅内层输入框保留圆角裁剪，让光晕与边线一起淡入淡出。
+            clip_behavior=ft.ClipBehavior.NONE,
+            bgcolor=self.palette.border,
+            shadow=ft.BoxShadow(
+                color=_with_opacity(0.08, "#0F172A"),
+                blur_radius=18,
+                spread_radius=-3,
+                offset=ft.Offset(0, 5),
+            ),
+            offset=ft.Offset(0, 0),
+            animate_offset=ft.Animation(240, ft.AnimationCurve.EASE_OUT_CUBIC),
+            content=ft.Stack(
+                expand=True,
+                clip_behavior=ft.ClipBehavior.NONE,
+                controls=[self.aurora_color_border, inner],
+            ),
+        )
+        return ft.Container(
+            padding=ft.Padding(10, 5, 10, 2),
+            # 外层预留完整的渐隐区，避免光晕被布局边界突然截断。
+            content=ft.Stack(
+                height=94,
+                clip_behavior=ft.ClipBehavior.NONE,
+                controls=[
+                    self.search_focus_sink,
+                    ft.Container(
+                        left=0,
+                        right=0,
+                        top=17,
+                        content=self.aurora_border,
+                    )
+                ],
+            ),
+        )
+
+    def activate_search_input(self, _: Any = None) -> None:
+        if self.aurora_input is not None and self.aurora_input.show_cursor is False:
+            self.aurora_input.show_cursor = True
+            try:
+                self.aurora_input.update()
+            except Exception:
+                pass
+        self.set_aurora_focus(True)
+
+    async def dismiss_search_input(self, _: Any = None) -> None:
+        """退出搜索输入状态，同时真正转移焦点以收起键盘和光标。"""
+        if self.aurora_input is not None:
+            self.search_draft = str(self.aurora_input.value or "")
+            self.aurora_input.show_cursor = False
+            try:
+                self.aurora_input.update()
+            except Exception:
+                pass
+        self.set_aurora_focus(False)
+        focus_sink = self.search_focus_sink
+        if focus_sink is None:
+            return
+        try:
+            await focus_sink.focus()
+        except Exception:
+            pass
+
+    def set_aurora_focus(self, active: bool) -> None:
+        # TextField emits both focus and click, then another click for cursor
+        # repositioning. Only an actual focus transition should restart a loop.
+        if self.aurora_active == active:
+            return
+        self.aurora_active = active
+        self.aurora_generation += 1
+        generation = self.aurora_generation
+        if self.aurora_border is None:
+            return
+        glow = getattr(self, "aurora_color_border", None)
+        if glow is None:
+            return
+        if active:
+            glow.gradient = self.aurora_gradient(self._aurora_phase)
+            glow.opacity = 1.0
+            self.aurora_border.offset = ft.Offset(0, -0.052)
+            self.page.run_task(self.rotate_aurora, generation)
+        else:
+            glow.opacity = 0.0
+            self.aurora_border.offset = ft.Offset(0, 0)
+        try:
+            self.aurora_border.update()
+            glow.update()
+        except Exception:
+            pass
+
+    async def rotate_aurora(self, generation: int) -> None:
+        # 只旋转彩光层；焦点变化由透明度插值，不能用渐变直接替换。
+        step_count = 96
+        while (
+            self.aurora_active
+            and generation == self.aurora_generation
+            and self.active_tab == "search"
+            and not self._stopped
+        ):
+            glow = getattr(self, "aurora_color_border", None)
+            if glow is None:
+                return
+            self._aurora_phase = (self._aurora_phase + math.tau / step_count) % math.tau
+            glow.gradient = self.aurora_gradient(self._aurora_phase)
+            try:
+                glow.update()
+            except Exception:
+                return
+            await asyncio.sleep(4.8 / step_count)
+    def thinking_strip_gradient(self, phase: float) -> ft.LinearGradient:
+        """生成与电脑端一致的单向流动彩色高光，而不是静止色块。"""
+        start = -2.30 + max(0.0, min(1.0, phase)) * 3.65
+        return ft.LinearGradient(
+            begin=ft.Alignment(start, 0),
+            end=ft.Alignment(start + 1.18, 0),
+            stops=[0.0, 0.16, 0.38, 0.52, 0.68, 0.84, 1.0],
+            colors=[
+                _with_opacity(0.0, "#3B82F6"),
+                _with_opacity(0.30, "#3B82F6"),
+                _with_opacity(0.74, "#22D3EE"),
+                _with_opacity(0.98, "#E0F2FE"),
+                _with_opacity(0.82, "#C4B5FD"),
+                _with_opacity(0.40, "#F9A8D4"),
+                _with_opacity(0.0, "#F9A8D4"),
+            ],
+        )
+
+    def build_thinking_strip(
+        self, thin: bool = False
+    ) -> tuple[ft.Control, ft.Container]:
+        height = 3 if thin else 5
+        strip = ft.Container(
+            width=92 if thin else 142,
+            height=height,
+            border_radius=height,
+            bgcolor=_with_opacity(0.70, self.palette.input),
+            border=ft.Border.all(
+                0.65,
+                _with_opacity(0.62, self.palette.border),
+            ),
+            gradient=self.thinking_strip_gradient(0.0),
+            shadow=[
+                ft.BoxShadow(
+                    color=_with_opacity(0.22, "#22D3EE"),
+                    blur_radius=9 if thin else 13,
+                    spread_radius=0,
+                ),
+                ft.BoxShadow(
+                    color=_with_opacity(0.18, "#A765FF"),
+                    blur_radius=12 if thin else 17,
+                    spread_radius=0,
+                ),
+            ],
+        )
+        host = ft.Container(
+            height=20 if thin else 28,
+            alignment=ft.Alignment.CENTER,
+            content=strip,
+        )
+        return host, strip
+
+    def start_thinking_strip_animation(
+        self, strip: ft.Container, thin: bool = False
+    ) -> None:
+        self._thinking_animation_generation += 1
+        generation = self._thinking_animation_generation
+        self.page.run_task(
+            self.animate_thinking_strip,
+            strip,
+            generation,
+            thin,
+        )
+
+    def stop_thinking_strip_animation(self) -> None:
+        self._thinking_animation_generation += 1
+
+    async def animate_thinking_strip(
+        self,
+        strip: ft.Container,
+        generation: int,
+        thin: bool = False,
+    ) -> None:
+        # 手机端保持约 30 FPS；高光离开右侧后从左侧无缝重新进入。
+        step_count = 48
+        frame_delay = (1.30 if thin else 1.45) / step_count
+        while generation == self._thinking_animation_generation:
+            for step in range(step_count):
+                if generation != self._thinking_animation_generation:
+                    return
+                strip.gradient = self.thinking_strip_gradient(
+                    step / max(1, step_count - 1)
+                )
+                try:
+                    strip.update()
+                except Exception:
+                    return
+                await asyncio.sleep(frame_delay)
+
+    def build_search_page(self) -> ft.Control:
+        self.ai_context = []
+        self.current_ai_record = None
+        self.announcement_text = ft.Text(
+            self._announcement_display_text(),
+            size=13.5,
+            color=self.palette.text,
+            selectable=True,
+            no_wrap=False,
+        )
+        announcement = self.card(
+            ft.Column(
+                tight=True,
+                spacing=11,
+                controls=[
+                    ft.Row(
+                        spacing=8,
+                        controls=[
+                            ft.Icon(
+                                ft.Icons.CAMPAIGN_OUTLINED,
+                                color=self.palette.accent,
+                                size=21,
+                            ),
+                            ft.Text(
+                                "公告",
+                                size=16,
+                                weight=ft.FontWeight.W_700,
+                                color=self.palette.text,
+                            ),
+                        ],
+                    ),
+                    self.announcement_text,
+                ],
+            ),
+            padding=16,
+            radius=18,
+        )
+        announcement.width = max(288, int((self.page.width or 390) - 32))
+        self.search_result_host = ft.Container(
+            expand=True,
+            alignment=ft.Alignment.TOP_CENTER,
+            content=ft.Container(
+                expand=True,
+                padding=ft.Padding(0, 6, 0, 18),
+                alignment=ft.Alignment.TOP_CENTER,
+                content=announcement,
+            ),
+        )
+        search_box = self.build_aurora_search_box()
+        normal_button = self.primary_button(
+            "搜索",
+            lambda _: self.page.run_task(self.perform_normal_search),
+            icon=ft.Icons.SEARCH_ROUNDED,
+            expand=True,
+        )
+        ai_button = self.primary_button(
+            "基米思考",
+            lambda _: self.page.run_task(self.perform_ai_search),
+            icon=ft.Icons.AUTO_AWESOME_ROUNDED,
+            expand=True,
+        )
+        return ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            padding=ft.Padding(0, 0, 0, 132 if self.navigation_style == "orb" else 112),
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    self.page_header("搜索"),
+                    search_box,
+                    ft.Container(
+                        padding=ft.Padding(16, 0, 16, 12),
+                        content=ft.Row(
+                            spacing=12,
+                            controls=[normal_button, ai_button],
+                        ),
+                    ),
+                    self.search_result_host,
+                ],
+            ),
+        )
+
+    def search_query(self) -> str:
+        return str(self.aurora_input.value if self.aurora_input else "").strip()
+
+    async def perform_normal_search(self, _: Any = None) -> None:
+        query = self.search_query()
+        if not query:
+            self.show_snack("请输入搜索内容", True)
+            return
+        if self.search_result_host is None:
+            return
+        self.search_draft = query
+        self.search_result_host.content = ft.Container(
+            expand=True,
+            alignment=ft.Alignment.CENTER,
+            content=ft.Column(
+                tight=True,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                controls=[
+                    ft.ProgressRing(
+                        width=28,
+                        height=28,
+                        stroke_width=2.5,
+                        color=self.palette.accent,
+                    ),
+                    ft.Text("正在搜索…", size=13, color=self.palette.subtext),
+                ],
+            ),
+        )
+        self.search_result_host.update()
+        try:
+            data = await self.call_api(self.api.get, "/api/video_db")
+            video_db = data.get("video_db", {})
+            results: list[dict[str, str]] = []
+            query_lower = query.lower()
+            if isinstance(video_db, dict):
+                for raw_keywords, raw_urls in video_db.items():
+                    keywords = [
+                        part.strip()
+                        for part in re.split(r"[,，]", str(raw_keywords))
+                        if part.strip()
+                    ]
+                    if not any(
+                        keyword.lower() in query_lower or query_lower in keyword.lower()
+                        for keyword in keywords
+                    ):
+                        continue
+                    urls = raw_urls if isinstance(raw_urls, list) else [raw_urls]
+                    for url in urls:
+                        if str(url).strip():
+                            results.append(
+                                {
+                                    "title": " / ".join(keywords) or query,
+                                    "url": str(url).strip(),
+                                }
+                            )
+            self.store.add_history(
+                {"type": "search", "query": query, "results": results}
+            )
+            self.render_normal_search_results(query, results)
+        except ApiError as exc:
+            self.search_result_host.content = self.empty_state(
+                ft.Icons.CLOUD_OFF_ROUNDED,
+                "搜索失败",
+                str(exc),
+            )
+            self.search_result_host.update()
+
+    def render_normal_search_results(
+        self, query: str, results: list[dict[str, str]]
+    ) -> None:
+        if self.search_result_host is None:
+            return
+        if not results:
+            content = self.empty_state(
+                ft.Icons.SEARCH_OFF_ROUNDED,
+                "暂无内容",
+                f"没有找到与“{query}”相关的内容",
+            )
+        else:
+            cards: list[ft.Control] = []
+            for index, result in enumerate(results, 1):
+                url = str(result.get("url") or "")
+                title = str(result.get("title") or query)
+                open_button = self.primary_button(
+                    "打开",
+                    lambda _: None,
+                    icon=ft.Icons.OPEN_IN_NEW_ROUNDED,
+                    expand=True,
+                    height=40,
+                )
+                open_button.on_click = None
+                open_button.url = url
+                cards.append(
+                    self.card(
+                        ft.Column(
+                            tight=True,
+                            spacing=10,
+                            controls=[
+                                ft.Row(
+                                    controls=[
+                                        ft.Container(
+                                            width=36,
+                                            height=36,
+                                            border_radius=12,
+                                            bgcolor=_with_opacity(0.12, self.palette.accent),
+                                            alignment=ft.Alignment.CENTER,
+                                            content=ft.Text(
+                                                str(index),
+                                                size=13,
+                                                weight=ft.FontWeight.W_700,
+                                                color=self.palette.accent,
+                                            ),
+                                        ),
+                                        ft.Container(
+                                            expand=True,
+                                            content=ft.Column(
+                                                tight=True,
+                                                spacing=2,
+                                                controls=[
+                                                    ft.Text(
+                                                        title,
+                                                        size=15,
+                                                        weight=ft.FontWeight.W_700,
+                                                        color=self.palette.text,
+                                                        max_lines=2,
+                                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                                    ),
+                                                    ft.Text(
+                                                        urllib.parse.urlparse(url).netloc or url,
+                                                        size=11,
+                                                        color=self.palette.subtext,
+                                                        max_lines=1,
+                                                        overflow=ft.TextOverflow.ELLIPSIS,
+                                                    ),
+                                                ],
+                                            ),
+                                        ),
+                                    ],
+                                    spacing=10,
+                                ),
+                                ft.Row(
+                                    spacing=8,
+                                    controls=[
+                                        open_button,
+                                        self.round_icon_button(
+                                            ft.Icons.SHARE_OUTLINED,
+                                            lambda _, value=dict(result): self.open_share_result_dialog(value),
+                                            color=self.palette.accent,
+                                            size=40,
+                                            tooltip="分享给好友",
+                                        ),
+                                        self.favorite_button("result", dict(result)),
+                                    ],
+                                ),
+                            ],
+                        ),
+                        padding=14,
+                        radius=16,
+                    )
+                )
+            content = ft.ListView(
+                expand=True,
+                spacing=10,
+                padding=ft.Padding(16, 2, 16, 18),
+                controls=cards,
+            )
+        self.search_result_host.content = content
+        self.search_result_host.update()
+
+    async def perform_ai_search(self, _: Any = None) -> None:
+        query = self.search_query()
+        if not query:
+            self.show_snack("请输入想让小基米思考的问题", True)
+            return
+        if self.search_result_host is None:
+            return
+        self.search_draft = query
+        self.ai_request_generation += 1
+        generation = self.ai_request_generation
+        self.show_ai_loading(query)
+        try:
+            result = await self.call_api(run_desktop_ai, query, [])
+            if generation != self.ai_request_generation:
+                return
+            answer = str(result.get("answer") or "").strip()
+            messages = result.get("messages", [])
+            self.ai_context = (
+                [item for item in messages if isinstance(item, dict)]
+                if isinstance(messages, list)
+                else [
+                    {"role": "user", "content": query},
+                    {"role": "assistant", "content": answer},
+                ]
+            )
+            self.current_ai_record = {
+                "id": secrets.token_hex(8),
+                "type": "ai",
+                "query": query,
+                "messages": [
+                    {
+                        "role": str(item.get("role") or ""),
+                        "content": str(item.get("content") or ""),
+                    }
+                    for item in self.ai_context
+                ],
+            }
+            self.store.add_history(self.current_ai_record)
+            self.show_ai_conversation()
+        except ApiError as exc:
+            if generation != self.ai_request_generation:
+                return
+            self.show_ai_error(str(exc))
+
+    def leave_ai_search(self, _: Any = None) -> None:
+        self.ai_request_generation += 1
+        self.stop_thinking_strip_animation()
+        self.go_back()
+
+    def show_ai_loading(self, query: str) -> None:
+        thinking_host, thinking_strip = self.build_thinking_strip(False)
+        view = ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    self.page_header(
+                        "基米思考",
+                        subtitle="正在联网回答",
+                        back=self.leave_ai_search,
+                    ),
+                    ft.Container(
+                        expand=True,
+                        alignment=ft.Alignment.TOP_CENTER,
+                        padding=ft.Padding(16, 34, 16, 16),
+                        content=ft.Column(
+                            tight=True,
+                            spacing=14,
+                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                            controls=[
+                                thinking_host,
+                                ft.Text(
+                                    "小基米正在联网思考…",
+                                    size=13,
+                                    color=self.palette.subtext,
+                                ),
+                                ft.Text(
+                                    query,
+                                    size=12,
+                                    color=self.palette.subtext,
+                                    text_align=ft.TextAlign.CENTER,
+                                    max_lines=3,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                            ],
+                        ),
+                    ),
+                ],
+            )
+        )
+        self.show_secondary(
+            view,
+            origin=ft.Alignment(0.28, 0.44),
+            kind="ai",
+        )
+        self.start_thinking_strip_animation(thinking_strip, False)
+
+    def show_ai_error(self, message: str) -> None:
+        self.stop_thinking_strip_animation()
+        view = ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    self.page_header(
+                        "基米思考",
+                        subtitle="本次回答未完成",
+                        back=self.leave_ai_search,
+                    ),
+                    self.empty_state(
+                        ft.Icons.CLOUD_OFF_ROUNDED,
+                        "小基米暂时无法回答",
+                        message,
+                    ),
+                ],
+            ),
+        )
+        self.show_secondary(
+            view,
+            origin=ft.Alignment(0.28, 0.44),
+            kind="ai",
+            replace=True,
+        )
+
+    def build_ai_message(self, item: dict[str, str]) -> ft.Control:
+        role = str(item.get("role") or "")
+        user = role == "user"
+        label = FOLLOWUP_USER_LABEL if user else AI_NAME
+        color = "#FFFFFF" if user else self.palette.text
+        message_text = str(item.get("content") or "")
+        max_bubble_width = max(
+            210,
+            min(292, int((self.page.width or 390) - 70)),
+        )
+        if user:
+            longest_line = max(message_text.splitlines() or [""], key=len)
+            display_units = sum(
+                2 if unicodedata.east_asian_width(char) in {"W", "F", "A"} else 1
+                for char in longest_line
+            )
+            # 文字较短时收紧气泡；较长时达到上限后自然换行。
+            bubble_width = max(
+                72,
+                min(max_bubble_width, 30 + int(display_units * 7.6)),
+            )
+        else:
+            bubble_width = max_bubble_width
+        return ft.Column(
+            tight=True,
+            spacing=4,
+            horizontal_alignment=ft.CrossAxisAlignment.END if user else ft.CrossAxisAlignment.START,
+            controls=[
+                ft.Row(tight=True, alignment=ft.MainAxisAlignment.END if user else ft.MainAxisAlignment.START,
+                       controls=[ft.Text(label, size=10.5, color=self.palette.subtext),
+                                 *([] if user else [self.favorite_button("ai", dict(item))])]),
+                ft.Container(
+                    width=bubble_width,
+                    padding=13,
+                    border_radius=17,
+                    bgcolor=self.palette.accent if user else self.palette.card,
+                    border=None if user else ft.Border.all(1, self.palette.border),
+                    content=ft.Text(
+                        message_text,
+                        size=14,
+                        color=color,
+                        selectable=True,
+                        no_wrap=False,
+                    ),
+                ),
+            ],
+        )
+
+    def show_ai_conversation(self) -> None:
+        self.stop_thinking_strip_animation()
+        messages_list = ft.ListView(
+            expand=True,
+            spacing=13,
+            padding=ft.Padding(16, 8, 16, 12),
+            build_controls_on_demand=False,
+            controls=[self.build_ai_message(item) for item in self.ai_context],
+        )
+        self.ai_messages_list = messages_list
+        self.followup_input = ft.TextField(
+            hint_text="继续追问…",
+            multiline=True,
+            min_lines=1,
+            max_lines=4,
+            shift_enter=True,
+            border=ft.InputBorder.NONE,
+            border_radius=16,
+            bgcolor="#00000000",
+            color=self.palette.text,
+            cursor_color=self.palette.accent,
+            hint_style=ft.TextStyle(color=self.palette.subtext),
+            content_padding=ft.Padding(13, 10, 13, 10),
+            on_submit=self.perform_ai_followup,
+            expand=True,
+        )
+        self.followup_thinking = ft.Container(height=0)
+        composer = ft.Container(
+            padding=ft.Padding(16, 5, 16, 10),
+            bgcolor=self.palette.bg,
+            content=ft.Column(
+                tight=True,
+                spacing=4,
+                controls=[
+                    self.followup_thinking,
+                    ft.Row(
+                        spacing=8,
+                        controls=[
+                            ft.Container(
+                                expand=True,
+                                border_radius=16,
+                                bgcolor=self.palette.input,
+                                border=ft.Border.all(1, self.palette.border),
+                                clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                                content=self.followup_input,
+                            ),
+                            self.round_icon_button(
+                                ft.Icons.ARROW_UPWARD_ROUNDED,
+                                self.perform_ai_followup,
+                                color="#FFFFFF",
+                                bgcolor=self.palette.accent,
+                                size=44,
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        )
+        view = ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    self.page_header(
+                        "基米思考",
+                        subtitle="联网回答 · 可继续追问",
+                        back=self.leave_ai_search,
+                        actions=[self.favorite_button("history", self.current_ai_record)] if self.current_ai_record else None,
+                    ),
+                    messages_list,
+                    composer,
+                ],
+            ),
+        )
+        self.show_secondary(
+            view,
+            origin=ft.Alignment(0.28, 0.44),
+            kind="ai",
+            replace=True,
+        )
+        self.page.run_task(self._scroll_ai_bottom)
+
+    async def _scroll_ai_bottom(self) -> None:
+        await asyncio.sleep(0.06)
+        try:
+            await self.ai_messages_list.scroll_to(offset=-1, duration=220)
+        except Exception:
+            pass
+
+    async def perform_ai_followup(self, _: Any = None) -> None:
+        if self.followup_input is None:
+            return
+        query = self.followup_input.value.strip()
+        if not query:
+            return
+        self.ai_request_generation += 1
+        generation = self.ai_request_generation
+        self.followup_input.value = ""
+        self.followup_input.disabled = True
+        self.followup_input.update()
+        self.ai_context.append({"role": "user", "content": query})
+        self.ai_messages_list.controls.append(
+            self.build_ai_message({"role": "user", "content": query})
+        )
+        thinking_host, thinking_strip = self.build_thinking_strip(True)
+        self.followup_thinking.height = 22
+        self.followup_thinking.content = thinking_host
+        self.page.update()
+        self.start_thinking_strip_animation(thinking_strip, True)
+        await self._scroll_ai_bottom()
+        try:
+            context_before_answer = [
+                {"role": str(item.get("role") or ""), "content": str(item.get("content") or "")}
+                for item in self.ai_context[:-1]
+            ]
+            result = await self.call_api(
+                run_desktop_ai, query, context_before_answer
+            )
+            if generation != self.ai_request_generation:
+                return
+            answer = str(result.get("answer") or "").strip()
+            messages = result.get("messages")
+            if isinstance(messages, list) and messages:
+                self.ai_context = [
+                    {
+                        "role": str(item.get("role") or ""),
+                        "content": str(item.get("content") or ""),
+                    }
+                    for item in messages
+                    if isinstance(item, dict)
+                ]
+            else:
+                self.ai_context.append({"role": "assistant", "content": answer})
+            self.ai_messages_list.controls = [
+                self.build_ai_message(item) for item in self.ai_context
+            ]
+            if self.current_ai_record is not None:
+                self.current_ai_record["messages"] = list(self.ai_context)
+                for index, record in enumerate(self.store.history):
+                    if record.get("id") == self.current_ai_record.get("id"):
+                        self.store.history[index] = dict(self.current_ai_record)
+                        break
+                self.store.save_history()
+        except ApiError as exc:
+            if generation != self.ai_request_generation:
+                return
+            self.ai_context.append(
+                {
+                    "role": "assistant",
+                    "content": f"这次没有成功回答，请稍后再试喵\n{exc}",
+                }
+            )
+            self.ai_messages_list.controls.append(
+                self.build_ai_message(self.ai_context[-1])
+            )
+        finally:
+            if generation == self.ai_request_generation:
+                self.stop_thinking_strip_animation()
+                self.followup_thinking.height = 0
+                self.followup_thinking.content = None
+                self.followup_input.disabled = False
+                self.page.update()
+                await self._scroll_ai_bottom()
+
+    def open_share_result_dialog(self, result: dict[str, str]) -> None:
+        targets: list[tuple[str, str, str]] = []
+        targets.extend(
+            (
+                str(friend.get("phone") or ""),
+                str(friend.get("nickname") or friend.get("phone") or ""),
+                "friend",
+            )
+            for friend in self.friends
+        )
+        targets.extend(
+            (
+                str(group.get("id") or ""),
+                str(group.get("name") or "群聊"),
+                "group",
+            )
+            for group in self.groups
+        )
+        if not targets:
+            self.show_snack("暂时没有可分享的好友或群聊", True)
+            return
+        choices: list[ft.Control] = []
+
+        async def send(target_id: str, target_type: str, name: str) -> None:
+            scope = self._cache_scope()
+            outgoing = self._new_outgoing("", "share", share_data={
+                "title": str(result.get("title") or "搜索结果"),
+                "url": str(result.get("url") or ""), "query": self.search_query()})
+            self.close_dialog()
+            sent = await self._send_outgoing_share(outgoing, {"id": target_id, "type": target_type, "name": name}, scope)
+            if sent and scope == self._cache_scope():
+                self.show_snack(f"已分享给{name}")
+
+        for target_id, name, target_type in targets:
+            choices.append(
+                ft.Container(
+                    height=54,
+                    padding=10,
+                    border_radius=14,
+                    on_click=lambda _, tid=target_id, typ=target_type, label=name: self.page.run_task(
+                        send, tid, typ, label
+                    ),
+                    ink=True,
+                    ink_color=_with_opacity(0.10, self.palette.accent),
+                    content=ft.Row(
+                        controls=[
+                            self.avatar(name, "", radius=19, is_group=target_type == "group"),
+                            ft.Text(name, size=14, color=self.palette.text),
+                        ],
+                    ),
+                )
+            )
+        self.show_dialog(
+            "分享搜索结果",
+            ft.Container(
+                height=min(360, 56 * len(choices)),
+                content=ft.ListView(spacing=3, controls=choices),
+            ),
+            [ft.TextButton("取消", on_click=lambda _: self.close_dialog())],
+        )
+
+    # ---------------------------- 我的 ----------------------------
+    def build_mine_page(self) -> ft.Control:
+        profile = self.card(
+            ft.Row(
+                spacing=14,
+                controls=[
+                    self.avatar(
+                        self.session.get("nickname") or self.phone,
+                        self.session.get("avatar") or "",
+                        radius=32,
+                    ),
+                    ft.Container(
+                        expand=True,
+                        content=ft.Column(
+                            tight=True,
+                            spacing=3,
+                            controls=[
+                                ft.Text(
+                                    self.session.get("nickname") or self.phone,
+                                    size=19,
+                                    weight=ft.FontWeight.W_800,
+                                    color=self.palette.text,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                                ft.Text(
+                                    f"账号 {self.phone}",
+                                    size=12.5,
+                                    color=self.palette.subtext,
+                                ),
+                            ],
+                        ),
+                    ),
+                    ft.Icon(
+                        ft.Icons.VERIFIED_ROUNDED,
+                        size=21,
+                        color=self.palette.accent,
+                    ),
+                ],
+            ),
+            padding=16,
+            radius=21,
+            height=96,
+        )
+        self._mine_profile_card = profile
+        menus = [
+            self.mine_menu_card(
+                "账号",
+                "头像、昵称、密码与账号管理",
+                ft.Icons.ACCOUNT_CIRCLE_OUTLINED,
+                lambda _: self.open_account_page(),
+            ),
+            self.mine_menu_card(
+                "外观",
+                "深色模式、主题颜色与导航栏样式",
+                ft.Icons.PALETTE_OUTLINED,
+                lambda _: self.open_appearance_page(),
+            ),
+            self.mine_menu_card(
+                "搜索记录",
+                "查看网页搜索、AI 搜索与追问信息",
+                ft.Icons.HISTORY_ROUNDED,
+                lambda _: self.open_history_page(),
+            ),
+            self.mine_menu_card(
+                "收藏", "聊天消息、搜索记录与搜索内容",
+                ft.Icons.STAR_ROUNDED, lambda _: self.open_favorites_page(),
+            ),
+            self.mine_menu_card(
+                "软件更新",
+                f"当前版本 {APP_VERSION} · 检查新版本",
+                ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
+                lambda _: self.page.run_task(self.check_mobile_update, False),
+            ),
+        ]
+        return ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            padding=ft.Padding(0, 0, 0, 132 if self.navigation_style == "orb" else 112),
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    self.page_header("我的"),
+                    ft.Container(
+                        expand=True,
+                        padding=ft.Padding(16, 4, 16, 18),
+                        content=ft.Column(
+                            expand=True,
+                            scroll=ft.ScrollMode.AUTO,
+                            spacing=10,
+                            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                            controls=[
+                                profile,
+                                ft.Container(height=2),
+                                *menus,
+                                ft.Container(height=6),
+                                ft.Text(
+                                    f"JIMI · {APP_VERSION}",
+                                    size=11,
+                                    color=self.palette.subtext,
+                                    text_align=ft.TextAlign.CENTER,
+                                ),
+                                ft.Container(alignment=ft.Alignment.CENTER,
+                                    content=ft.TextButton(
+                                        content=ft.Text("用户协议与隐私政策", size=11, color="#3478C8"),
+                                        on_click=self.open_policies_page,
+                                        style=ft.ButtonStyle(padding=ft.Padding(4, 0, 4, 0)))),
+                            ],
+                        ),
+                    ),
+                ],
+            ),
+        )
+
+    def mine_menu_card(
+        self,
+        title: str,
+        subtitle: str,
+        icon: Any,
+        on_click: Callable[..., Any],
+    ) -> ft.Container:
+        return self.card(
+            ft.Row(
+                controls=[
+                    ft.Container(
+                        width=38,
+                        height=38,
+                        border_radius=13,
+                        bgcolor=_with_opacity(0.12, self.palette.accent),
+                        alignment=ft.Alignment.CENTER,
+                        content=ft.Icon(icon, size=22, color=self.palette.accent),
+                    ),
+                    ft.Container(
+                        expand=True,
+                        content=ft.Column(
+                            tight=True,
+                            spacing=2,
+                            controls=[
+                                ft.Text(
+                                    title,
+                                    size=15.5,
+                                    weight=ft.FontWeight.W_700,
+                                    color=self.palette.text,
+                                ),
+                            ],
+                        ),
+                    ),
+                    ft.Icon(
+                        ft.Icons.CHEVRON_RIGHT_ROUNDED,
+                        size=22,
+                        color=self.palette.subtext,
+                    ),
+                ],
+                spacing=12,
+            ),
+            padding=ft.Padding(13, 10, 11, 10),
+            radius=17,
+            height=76,
+            on_click=on_click,
+        )
+
+    def _refresh_mine_profile(self) -> None:
+        profile = getattr(self, "_mine_profile_card", None)
+        if profile is None:
+            return
+        name = self.session.get("nickname") or self.phone
+        profile.content.controls[0] = self.avatar(name, self.session.get("avatar") or "", radius=32)
+        profile.content.controls[1].content.controls[0].value = name
+        self._primary_mine_key = (self.phone, self.session.get("nickname"), self.session.get("avatar"))
+        profile.update()
+
+    def open_account_page(self) -> None:
+        uid_label = ft.Text(
+            f"UID：{self.session.get('uid') or '待同步'}",
+            size=13, color=self.palette.subtext, selectable=True,
+        )
+        nickname = self.input_field(
+            "昵称",
+            value=self.session.get("nickname") or "",
+            prefix_icon=ft.Icons.EDIT_OUTLINED,
+        )
+        old_password = self.input_field(
+            "旧密码", password=True, prefix_icon=ft.Icons.LOCK_OUTLINE_ROUNDED
+        )
+        new_password = self.input_field(
+            "新密码", password=True, prefix_icon=ft.Icons.PASSWORD_ROUNDED
+        )
+        self.account_avatar_holder = ft.Container(
+            content=self.avatar(
+                self.session.get("nickname") or self.phone,
+                self.session.get("avatar") or "",
+                radius=44,
+            )
+        )
+        async def save_nickname(_: Any = None) -> None:
+            value = nickname.value.strip()
+            if not value:
+                self.show_snack("昵称不能为空", True)
+                return
+            try:
+                await self.call_api(self.api.change_nickname, self.phone, value)
+                self.session["nickname"] = value
+                self.store.settings["nickname"] = value
+                self.store.save_settings()
+                self._refresh_mine_profile()
+                self.show_snack("昵称已更新")
+            except ApiError as exc:
+                self.show_snack(str(exc), True)
+
+        async def save_password(_: Any = None) -> None:
+            if not old_password.value or not new_password.value:
+                self.show_snack("请完整填写旧密码和新密码", True)
+                return
+            if len(new_password.value) < 6:
+                self.show_snack("新密码至少需要 6 位", True)
+                return
+            try:
+                await self.call_api(
+                    self.api.change_password,
+                    self.phone,
+                    old_password.value,
+                    new_password.value,
+                )
+                old_password.value = ""
+                new_password.value = ""
+                self.page.update()
+                self.show_snack("密码已修改")
+            except ApiError as exc:
+                self.show_snack(str(exc), True)
+
+        view = ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    self.page_header("账号", back=self.go_back),
+                    ft.Container(
+                        expand=True,
+                        padding=ft.Padding(16, 4, 16, 18),
+                        content=ft.Column(
+                            expand=True,
+                            scroll=ft.ScrollMode.AUTO,
+                            spacing=12,
+                            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                            controls=[
+                                self.card(
+                                    ft.Column(
+                                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                        spacing=10,
+                                        controls=[
+                                            self.account_avatar_holder,
+                                            ft.Text(
+                                                self.phone,
+                                                size=12,
+                                                color=self.palette.subtext,
+                                            ),
+                                            self.primary_button(
+                                                "更换头像",
+                                                self.pick_account_avatar,
+                                                icon=ft.Icons.ADD_A_PHOTO_OUTLINED,
+                                                height=42,
+                                            ),
+                                        ],
+                                    ),
+                                    padding=18,
+                                    radius=21,
+                                ),
+                                self.card(
+                                    ft.Column(
+                                        tight=True,
+                                        spacing=10,
+                                        controls=[
+                                            ft.Text(
+                                                "个人资料",
+                                                size=16,
+                                                weight=ft.FontWeight.W_700,
+                                                color=self.palette.text,
+                                            ),
+                                            nickname,
+                                            uid_label,
+                                            self.primary_button(
+                                                "保存昵称",
+                                                save_nickname,
+                                                icon=ft.Icons.SAVE_OUTLINED,
+                                                expand=True,
+                                            ),
+                                        ],
+                                    ),
+                                    padding=14,
+                                ),
+                                self.card(
+                                    ft.Column(
+                                        tight=True,
+                                        spacing=10,
+                                        controls=[
+                                            ft.Text(
+                                                "修改密码",
+                                                size=16,
+                                                weight=ft.FontWeight.W_700,
+                                                color=self.palette.text,
+                                            ),
+                                            old_password,
+                                            new_password,
+                                            self.primary_button(
+                                                "修改密码",
+                                                save_password,
+                                                icon=ft.Icons.LOCK_RESET_ROUNDED,
+                                                expand=True,
+                                            ),
+                                        ],
+                                    ),
+                                    padding=14,
+                                ),
+                                self.primary_button(
+                                    "退出登录",
+                                    lambda _: self.logout(),
+                                    icon=ft.Icons.LOGOUT_ROUNDED,
+                                    expand=True,
+                                ),
+                                self.primary_button(
+                                    "注销账号",
+                                    lambda _: self.confirm_delete_account(),
+                                    icon=ft.Icons.DELETE_FOREVER_OUTLINED,
+                                    expand=True,
+                                    danger=True,
+                                ),
+                            ],
+                        ),
+                    ),
+                ],
+            ),
+        )
+        self.show_secondary(
+            view,
+            origin=ft.Alignment(-0.68, -0.22),
+            kind="account",
+        )
+        self.page.run_task(self.refresh_account_uid, uid_label, self._cache_scope(), self.phone)
+
+    async def refresh_account_uid(self, label: ft.Text, scope: str, phone: str) -> None:
+        try:
+            profile = await self.call_api(self.api.profile, phone)
+            if scope != self._cache_scope() or phone != self.phone:
+                return
+            uid = str(profile.get("uid") or "")
+            if not uid or not uid.isascii() or not uid.isdigit():
+                return
+            self.session["uid"] = uid
+            self.store.settings["uid"] = uid
+            self.store.save_settings()
+            label.value = f"UID：{uid}"
+            # 只刷新文字，不重建账号页或重新播放切入动画。
+            try:
+                label.update()
+            except Exception:
+                pass
+        except ApiError:
+            pass  # 离线时继续展示上次同步的 UID。
+
+    async def pick_account_avatar(self, _: Any = None) -> None:
+        try:
+            files = await ft.FilePicker().pick_files(
+                dialog_title="选择头像",
+                allow_multiple=False,
+                with_data=True,
+                compression_quality=88,
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=["png", "jpg", "jpeg", "gif", "webp"],
+            )
+            if not files:
+                return
+            selected = files[0]
+            content = selected.bytes
+            if content is None and selected.path:
+                content = await asyncio.to_thread(Path(selected.path).read_bytes)
+            if not content:
+                raise ApiError("无法读取所选图片")
+            if len(content) > 5 * 1024 * 1024:
+                raise ApiError("头像不能超过 5MB")
+            result = await self.call_api(
+                self.api.upload_bytes,
+                "/api/set_avatar",
+                {"phone": self.phone},
+                selected.name,
+                content,
+            )
+            avatar_url = str(result.get("avatar") or "")
+            self.session["avatar"] = avatar_url
+            self.store.settings["avatar"] = avatar_url
+            self.store.save_settings()
+            self.account_avatar_holder.content = self.avatar(
+                self.session.get("nickname") or self.phone,
+                avatar_url,
+                radius=44,
+            )
+            self.account_avatar_holder.update()
+            self._refresh_mine_profile()
+            self.show_snack("头像已更新")
+        except (ApiError, OSError) as exc:
+            self.show_snack(str(exc), True)
+
+    def logout(self) -> None:
+        self.stop()
+        self.store.clear_session()
+        self.session = {"phone": "", "nickname": "", "avatar": "", "uid": ""}
+        self._full_account_ban = None
+        self._full_ban_screen = False
+        self._startup_access_ready = False
+        self.api.account_phone = ""
+        self._policy_accepted_version = ""
+        self._policy_gate_visible = False
+        self._policy_prompted_version = ""
+        self._registration_policy_version = ""
+        self._auth_policy_changed = None
+        self.friends = []
+        self.groups = []
+        self.chat_messages = []
+        self._contacts_scope = ""
+        self.active_chat = None
+        self._stopped = False
+        self._contacts_poll_started = False
+        self.mount()
+
+    def confirm_delete_account(self) -> None:
+        async def delete(_: Any = None) -> None:
+            try:
+                await self.call_api(self.api.delete_account, self.phone)
+                self.close_dialog()
+                self.logout()
+            except ApiError as exc:
+                self.show_snack(str(exc), True)
+
+        self.show_dialog(
+            "注销账号",
+            ft.Text(
+                "账号、好友关系和所在群聊将被清理，此操作不可恢复。",
+                color=self.palette.text,
+            ),
+            [
+                ft.TextButton("取消", on_click=lambda _: self.close_dialog()),
+                ft.TextButton("确认注销", on_click=delete),
+            ],
+        )
+
+    def open_appearance_page(self, *, replace: bool = False) -> None:
+        navigation_choices: list[ft.Control] = []
+        for style, title, icon in (
+            ("dock", "悬浮方块", ft.Icons.VIEW_WEEK_ROUNDED),
+            ("orb", "独立圆球", ft.Icons.CIRCLE_OUTLINED),
+        ):
+            selected = style == self.navigation_style
+            navigation_choices.append(ft.Container(
+                padding=14, border_radius=18, ink=False,
+                bgcolor=_with_opacity(0.10, self.palette.accent) if selected else self.palette.input,
+                border=ft.Border.all(1.5 if selected else 1,
+                    self.palette.accent if selected else self.palette.border),
+                on_click=lambda _, value=style: self.change_navigation_style(value),
+                content=ft.Row(spacing=12, controls=[
+                    ft.Icon(icon, size=26, color=self.palette.accent if selected else self.palette.subtext),
+                    ft.Column(expand=True, tight=True, spacing=4, controls=[
+                        ft.Text(title, size=14, weight=ft.FontWeight.W_600, color=self.palette.text),
+                    ]),
+                    ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED if selected else ft.Icons.RADIO_BUTTON_UNCHECKED,
+                            size=22, color=self.palette.accent if selected else self.palette.subtext),
+                ]),
+            ))
+        dark_switch = ft.Switch(
+            value=self.dark,
+            adaptive=True,
+            active_color=self.palette.accent,
+        )
+
+        def toggle_dark(event: Any) -> None:
+            next_dark = bool(event.control.value)
+            if next_dark == self.dark:
+                return
+            self.dark = next_dark
+            self.store.settings["dark"] = self.dark
+            self.store.save_settings()
+            self.palette = ThemePalette(self.dark, self.palette.accent)
+            self.refresh_appearance_in_place()
+
+        dark_switch.on_change = toggle_dark
+        swatches: list[ft.Control] = []
+        for name, value in ACCENT_CHOICES.items():
+            selected = value == self.palette.accent
+            swatches.append(
+                ft.Container(
+                    width=58,
+                    height=58,
+                    border_radius=19,
+                    bgcolor=value,
+                    border=ft.Border.all(3 if selected else 1, "#FFFFFF" if selected else _with_opacity(0.25, "#FFFFFF")),
+                    shadow=ft.BoxShadow(
+                        color=_with_opacity(0.30 if selected else 0.12, value),
+                        blur_radius=18 if selected else 8,
+                        spread_radius=1 if selected else 0,
+                    ),
+                    alignment=ft.Alignment.CENTER,
+                    tooltip=name,
+                    on_click=lambda _, color=value: self.change_accent(color),
+                    ink=True,
+                    content=ft.Icon(
+                        ft.Icons.CHECK_ROUNDED,
+                        color="#FFFFFF",
+                        size=24,
+                        opacity=1 if selected else 0,
+                    ),
+                )
+            )
+        view = ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    self.page_header("外观", back=self.go_back),
+                    ft.Container(
+                        expand=True,
+                        padding=ft.Padding(16, 4, 16, 18),
+                        content=ft.Column(
+                            expand=True,
+                            scroll=ft.ScrollMode.AUTO,
+                            spacing=12,
+                            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                            controls=[
+                                self.card(
+                                    ft.Row(
+                                        controls=[
+                                            ft.Container(
+                                                width=40,
+                                                height=40,
+                                                border_radius=14,
+                                                bgcolor=_with_opacity(0.12, self.palette.accent),
+                                                alignment=ft.Alignment.CENTER,
+                                                content=ft.Icon(
+                                                    ft.Icons.DARK_MODE_OUTLINED,
+                                                    color=self.palette.accent,
+                                                ),
+                                            ),
+                                            ft.Container(
+                                                expand=True,
+                                                content=ft.Column(
+                                                    tight=True,
+                                                    spacing=2,
+                                                    controls=[
+                                                        ft.Text(
+                                                            "深色模式",
+                                                            size=15.5,
+                                                            weight=ft.FontWeight.W_700,
+                                                            color=self.palette.text,
+                                                        ),
+                                                        ft.Text(
+                                    "柔和的深色背景，夜间使用更舒适",
+                                                            size=11.5,
+                                                            color=self.palette.subtext,
+                                                        ),
+                                                    ],
+                                                ),
+                                            ),
+                                            dark_switch,
+                                        ],
+                                        spacing=11,
+                                    ),
+                                    padding=14,
+                                ),
+                                self.card(
+                                    ft.Column(
+                                        tight=True,
+                                        spacing=13,
+                                        controls=[
+                                            ft.Text(
+                                                "主题颜色",
+                                                size=16,
+                                                weight=ft.FontWeight.W_700,
+                                                color=self.palette.text,
+                                            ),
+                                            ft.Row(
+                                                wrap=True,
+                                                spacing=10,
+                                                run_spacing=10,
+                                                controls=swatches,
+                                            ),
+                                            ft.Text(
+                                                "主题色会同步应用到导航栏、发光输入框、按钮和未读提醒。",
+                                                size=11.5,
+                                                color=self.palette.subtext,
+                                            ),
+                                        ],
+                                    ),
+                                    padding=15,
+                                ),
+                                self.card(
+                                    ft.Column(tight=True, spacing=12, controls=[
+                                        ft.Text("底部导航栏样式", size=16,
+                                                weight=ft.FontWeight.W_700, color=self.palette.text),
+                                        *navigation_choices,
+                                        ft.Text("选择后立即生效，下次打开仍会保留。", size=11.5,
+                                                color=self.palette.subtext),
+                                    ]),
+                                    padding=15,
+                                ),
+                                self.wallpaper_settings_card(),
+                            ],
+                        ),
+                    ),
+                ],
+            ),
+        )
+        self.show_secondary(
+            view,
+            origin=ft.Alignment(-0.68, 0.04),
+            kind="appearance",
+            replace=replace,
+            animate=not replace,
+        )
+
+    def change_navigation_style(self, style: str) -> None:
+        if style not in {"dock", "orb"} or style == self.navigation_style:
+            return
+        self.navigation_style = style
+        self.store.settings["navigation_style"] = style
+        self.store.save_settings()
+        self.refresh_appearance_in_place()
+
+    def refresh_appearance_in_place(self) -> None:
+        """更新主题但保留当前二级页层级，避免退出再进入造成闪烁。"""
+        self.configure_page()
+        # 二级页覆盖在根页面上方，根页面可以在用户无感知时同步换肤。
+        self.show_primary(self.active_tab, animate=False)
+        self.open_appearance_page(replace=True)
+
+    def change_accent(self, color: str) -> None:
+        if color not in ACCENT_CHOICES.values():
+            return
+        if color == self.palette.accent:
+            return
+        self.store.settings["accent"] = color
+        self.store.save_settings()
+        self.palette = ThemePalette(self.dark, color)
+        self.refresh_appearance_in_place()
+
+    # ---------------------------- 搜索记录（位于“我的”内） ----------------------------
+    @staticmethod
+    def _favorite_key(kind: str, payload: dict[str, Any]) -> str:
+        identity: Any = payload
+        if kind == "message":
+            chat, message = payload.get("chat", {}), payload.get("message", {})
+            identity = [chat.get("type"), chat.get("id"), message.get("id") or message]
+        elif kind == "history":
+            identity = payload.get("id") or payload
+        elif kind == "result":
+            identity = payload.get("url") or payload
+        return kind + ":" + hashlib.sha256(
+            json.dumps(identity, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def is_favorite(self, kind: str, payload: dict[str, Any]) -> bool:
+        key = self._favorite_key(kind, payload)
+        return any(item.get("id") == key for item in self.store.favorite_records(self._cache_scope()))
+
+    def favorite_button(self, kind: str, payload: dict[str, Any]) -> ft.IconButton:
+        scope = self._cache_scope()
+        key = self._favorite_key(kind, payload)
+        saved = self.is_favorite(kind, payload)
+        def toggle(_: Any) -> None:
+            if scope == self._cache_scope():
+                self.toggle_favorite(kind, payload)
+        button = ft.IconButton(
+            icon=ft.Icons.STAR_ROUNDED if saved else ft.Icons.STAR_BORDER_ROUNDED,
+            icon_color="#F2B544" if saved else self.palette.subtext,
+            icon_size=22, tooltip="取消收藏" if saved else "收藏", on_click=toggle,
+        )
+        registry_key = scope + key
+        refs = [ref for ref in self._favorite_stars.get(registry_key, []) if ref() is not None]
+        self._favorite_stars[registry_key] = [*refs, weakref.ref(button)]
+        return button
+
+    def toggle_favorite(self, kind: str, payload: dict[str, Any]) -> None:
+        if not self.phone:
+            self.show_snack("请先登录后收藏", True)
+            return
+        scope, key = self._cache_scope(), self._favorite_key(kind, payload)
+        saved = self.is_favorite(kind, payload)
+        record = None if saved else {
+            "id": key, "kind": kind, "payload": payload,
+            "created_at": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        try:
+            self.store.set_favorite(scope, key, record)
+        except (OSError, ValueError, TypeError):
+            self.show_snack("收藏保存失败，请检查存储空间", True)
+            return
+        self._favorites_dirty = True
+        for ref in self._favorite_stars.get(scope + key, []):
+            button = ref()
+            if button is not None:
+                button.icon = ft.Icons.STAR_BORDER_ROUNDED if saved else ft.Icons.STAR_ROUNDED
+                button.icon_color = self.palette.subtext if saved else "#F2B544"
+                button.tooltip = "收藏" if saved else "取消收藏"
+        if self._secondary_stack and self._secondary_stack[-1].get("kind") == "favorites":
+            self.open_favorites_page(replace=True)
+        else:
+            self.page.update()
+        self.show_snack("已取消收藏" if saved else "已收藏")
+
+    @staticmethod
+    def _favorite_title(record: dict[str, Any]) -> str:
+        payload, kind = record.get("payload", {}), record.get("kind")
+        if kind == "message":
+            message = payload.get("message", {})
+            if message.get("type") == "image":
+                return "[图片]"
+            if message.get("type") == "share":
+                return str((message.get("share_data") or {}).get("title") or "分享内容")
+            return str(message.get("msg") or "聊天消息")
+        return str(payload.get("query") or payload.get("title") or payload.get("content") or payload.get("url") or "收藏内容")
+
+    def open_favorites_page(self, *, replace: bool = False) -> None:
+        self._favorites_dirty = False
+        records = self.store.favorite_records(self._cache_scope())
+        labels = {"message": "聊天消息", "history": "搜索记录", "result": "搜索结果", "ai": "AI 回答"}
+        cards = []
+        for record in records:
+            kind, payload = str(record.get("kind") or ""), record.get("payload", {})
+            if not isinstance(payload, dict):
+                continue
+            cards.append(self.card(
+                ft.Row(spacing=8, controls=[
+                    ft.Container(expand=True, content=ft.Column(tight=True, spacing=5, controls=[
+                        ft.Text(self._favorite_title(record), size=14.5, color=self.palette.text,
+                                max_lines=3, overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.Text(f"{labels.get(kind, '收藏')} · {str(record.get('created_at') or '').replace('T', ' ')[:16]}",
+                                size=11, color=self.palette.subtext),
+                    ])),
+                    self.favorite_button(kind, payload),
+                ]), padding=14, radius=18,
+                on_click=lambda _, value=record: self.open_favorite_detail(value),
+            ))
+        body = (ft.ListView(expand=True, spacing=10, padding=ft.Padding(16, 6, 16, 20), controls=cards)
+                if cards else self.empty_state(ft.Icons.STAR_BORDER_ROUNDED, "还没有收藏",
+                                               "长按聊天消息，或点击搜索内容旁的星星即可收藏"))
+        self.show_secondary(ft.Container(
+            expand=True, bgcolor=self.palette.bg,
+            content=ft.Column(expand=True, spacing=0, controls=[
+                self.page_header("收藏", back=self.go_back), body,
+            ])), kind="favorites", replace=replace)
+
+    def open_favorite_detail(self, record: dict[str, Any]) -> None:
+        payload, kind = record.get("payload", {}), str(record.get("kind") or "")
+        if kind == "history":
+            self.open_history_detail(payload)
+            return
+        controls: list[ft.Control] = []
+        if kind == "message":
+            message, chat = payload.get("message", {}), payload.get("chat", {})
+            controls.append(ft.Text(
+                f"{chat.get('name') or '聊天消息'} · {message.get('sender_name') or ''} {message.get('time') or ''}",
+                size=12, color=self.palette.subtext))
+            if message.get("type") == "image" and message.get("media_url"):
+                url = self.api.absolute_media_url(str(message["media_url"]))
+                controls.append(ft.Container(
+                    on_click=lambda _: self.open_image_viewer(url),
+                    content=ft.Image(src=self._media_source(url), fit=ft.BoxFit.CONTAIN, height=300)))
+            else:
+                controls.append(ft.Text(str(message.get("msg") or self._favorite_title(record)),
+                                        size=15, color=self.palette.text, selectable=True))
+            link = str((message.get("share_data") or {}).get("url") or "")
+        else:
+            controls.append(ft.Text("小基米的回答" if kind == "ai" else self._favorite_title(record), size=18,
+                                    weight=ft.FontWeight.W_600, color=self.palette.text, selectable=True))
+            text = str(payload.get("content") or payload.get("description") or payload.get("snippet") or "")
+            if text and (kind == "ai" or text != self._favorite_title(record)):
+                controls.append(ft.Text(text, size=15, color=self.palette.text, selectable=True))
+            link = str(payload.get("url") or "")
+        if link:
+            controls.append(ft.Text(link, size=12, color=self.palette.accent, selectable=True))
+            controls.append(ft.TextButton("打开链接", url=link))
+        self.show_secondary(ft.Container(
+            expand=True, bgcolor=self.palette.bg,
+            content=ft.Column(expand=True, spacing=0, controls=[
+                self.page_header("收藏详情", back=self.go_back, actions=[self.favorite_button(kind, payload)]),
+                ft.ListView(expand=True, padding=18, spacing=14, controls=controls),
+            ])), kind="favorite_detail")
+
+    def open_history_page(self, *, replace: bool = False) -> None:
+        records = list(self.store.history)
+        if not records:
+            body: ft.Control = self.empty_state(
+                ft.Icons.HISTORY_TOGGLE_OFF_ROUNDED,
+                "还没有搜索记录",
+                "普通搜索、AI 搜索和追问会出现在这里",
+            )
+            clear_action: list[ft.Control] = []
+        else:
+            cards: list[ft.Control] = []
+            for record in records:
+                record_type = str(record.get("type") or "search")
+                is_ai = record_type == "ai"
+                query = str(record.get("query") or "未命名搜索")
+                created = str(record.get("created_at") or "").replace("T", " ")[:16]
+                count = (
+                    len(record.get("messages", []))
+                    if is_ai
+                    else len(record.get("results", []))
+                )
+                cards.append(
+                    self.card(
+                        ft.Row(
+                            controls=[
+                                ft.Container(
+                                    width=42,
+                                    height=42,
+                                    border_radius=14,
+                                    bgcolor=_with_opacity(0.12, self.palette.accent),
+                                    alignment=ft.Alignment.CENTER,
+                                    content=ft.Icon(
+                                        ft.Icons.AUTO_AWESOME_ROUNDED
+                                        if is_ai
+                                        else ft.Icons.SEARCH_ROUNDED,
+                                        color=self.palette.accent,
+                                        size=22,
+                                    ),
+                                ),
+                                ft.Container(
+                                    expand=True,
+                                    content=ft.Column(
+                                        tight=True,
+                                        spacing=2,
+                                        controls=[
+                                            ft.Text(
+                                                query,
+                                                size=14.5,
+                                                weight=ft.FontWeight.W_700,
+                                                color=self.palette.text,
+                                                max_lines=2,
+                                                overflow=ft.TextOverflow.ELLIPSIS,
+                                            ),
+                                            ft.Text(
+                                                f"{created} · {count} 条"
+                                                if created
+                                                else f"{count} 条",
+                                                size=11,
+                                                color=self.palette.subtext,
+                                            ),
+                                        ],
+                                    ),
+                                ),
+                                self.round_icon_button(
+                                    ft.Icons.DELETE_OUTLINE_ROUNDED,
+                                    lambda _, rid=str(record.get("id") or ""): self.delete_history_record(rid),
+                                    color=self.palette.danger,
+                                    size=38,
+                                    tooltip="删除记录",
+                                ),
+                                self.favorite_button("history", record),
+                                ft.Icon(
+                                    ft.Icons.CHEVRON_RIGHT_ROUNDED,
+                                    color=self.palette.subtext,
+                                    size=21,
+                                ),
+                            ],
+                            spacing=9,
+                        ),
+                        padding=11,
+                        radius=16,
+                        on_click=lambda _, value=dict(record): self.open_history_detail(value),
+                    )
+                )
+            body = ft.ListView(
+                expand=True,
+                spacing=9,
+                padding=ft.Padding(16, 4, 16, 18),
+                controls=cards,
+            )
+            clear_action = [
+                self.round_icon_button(
+                    ft.Icons.DELETE_SWEEP_OUTLINED,
+                    lambda _: self.confirm_clear_history(),
+                    color=self.palette.danger,
+                    tooltip="清空记录",
+                )
+            ]
+        view = ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    self.page_header(
+                        "搜索记录",
+                        back=self.go_back,
+                        actions=clear_action or None,
+                    ),
+                    body,
+                ],
+            ),
+        )
+        self.show_secondary(
+            view,
+            origin=ft.Alignment(-0.68, 0.34),
+            kind="history",
+            replace=replace,
+        )
+
+    def delete_history_record(self, record_id: str) -> None:
+        self.store.history = [
+            item
+            for item in self.store.history
+            if str(item.get("id") or "") != record_id
+        ]
+        self.store.save_history()
+        self.open_history_page(replace=True)
+        self.show_snack("记录已删除")
+
+    def confirm_clear_history(self) -> None:
+        def clear(_: Any = None) -> None:
+            self.close_dialog()
+            self.store.history = []
+            self.store.save_history()
+            self.open_history_page(replace=True)
+            self.show_snack("搜索记录已清空")
+
+        self.show_dialog(
+            "清空搜索记录",
+            ft.Text("确定删除所有普通搜索和 AI 对话记录吗？", color=self.palette.text),
+            [
+                ft.TextButton("取消", on_click=lambda _: self.close_dialog()),
+                ft.TextButton("清空", on_click=clear),
+            ],
+        )
+
+    def open_history_detail(self, record: dict[str, Any]) -> None:
+        is_ai = str(record.get("type") or "") == "ai"
+        query = str(record.get("query") or "搜索详情")
+        controls: list[ft.Control] = [
+            self.card(
+                ft.Column(
+                    tight=True,
+                    spacing=4,
+                    controls=[
+                        ft.Text(
+                            "搜索内容",
+                            size=11,
+                            color=self.palette.subtext,
+                        ),
+                        ft.Text(
+                            query,
+                            size=18,
+                            weight=ft.FontWeight.W_700,
+                            color=self.palette.text,
+                            selectable=True,
+                        ),
+                    ],
+                ),
+                padding=14,
+            )
+        ]
+        if is_ai:
+            messages = record.get("messages", [])
+            controls.extend(
+                self.build_ai_message(item)
+                for item in messages
+                if isinstance(item, dict)
+            )
+        else:
+            results = record.get("results", [])
+            if results:
+                for result in results:
+                    if not isinstance(result, dict):
+                        continue
+                    url = str(result.get("url") or "")
+                    controls.append(
+                        self.card(
+                            ft.Column(
+                                tight=True,
+                                spacing=5,
+                                controls=[
+                                    ft.Row(controls=[
+                                        ft.Container(expand=True, content=ft.Text(
+                                            str(result.get("title") or "搜索结果"),
+                                            size=14.5, weight=ft.FontWeight.W_700,
+                                            color=self.palette.text)),
+                                        self.favorite_button("result", dict(result)),
+                                    ]),
+                                    ft.Text(
+                                        url,
+                                        size=11,
+                                        color=self.palette.accent,
+                                        selectable=True,
+                                    ),
+                                ],
+                            ),
+                            padding=13,
+                            on_click=lambda _, link=url: None,
+                        )
+                    )
+                    controls[-1].url = url
+            else:
+                controls.append(
+                    self.empty_state(
+                        ft.Icons.SEARCH_OFF_ROUNDED,
+                        "当时没有搜索结果",
+                        "记录仍保留了搜索词",
+                        expand=False,
+                    )
+                )
+        view = ft.Container(
+            expand=True,
+            bgcolor=self.palette.bg,
+            content=ft.Column(
+                expand=True,
+                spacing=0,
+                controls=[
+                    self.page_header(
+                        "AI 搜索记录" if is_ai else "搜索记录详情",
+                        back=self.go_back,
+                        actions=[self.favorite_button("history", record)],
+                    ),
+                    ft.ListView(
+                        expand=True,
+                        spacing=12,
+                        padding=ft.Padding(16, 6, 16, 18),
+                        controls=controls,
+                    ),
+                ],
+            ),
+        )
+        self.show_secondary(
+            view,
+            origin=ft.Alignment(-0.42, -0.10),
+            kind="history_detail",
+        )
+
+
+async def main(page: ft.Page) -> None:
+    ui = MobileUI(page)
+    page.data = ui
+    ui.mount()
+
+
+if __name__ == "__main__":
+    ft.run(main)

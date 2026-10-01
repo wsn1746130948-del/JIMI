@@ -1,0 +1,37 @@
+# Generated environments and build outputs
+.venv/
+venv/
+.idea/
+.flet/
+build/
+dist/
+__pycache__/
+*.py[cod]
+*.log
+*.apk
+*.aab
+*.exe
+
+# Private/runtime data; do not publish these files
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+*_db.json
+*credentials*
+*token*.json
+*cache*.json
+*settings*.json
+*history*.json
+*profiles*.json
+*uids*.json
+*.pem
+*.key
+*.jks
+*.keystore
+
+# Historical copies and chat exports are not program source
+*.before-*.py
+*before*.py
+旧会话恢复记录.md

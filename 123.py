@@ -1,0 +1,3132 @@
+import os
+import sys
+import json
+import threading
+import time
+import logging
+import shutil
+import base64
+import hashlib
+import re
+import tempfile
+import uuid
+import zipfile
+import calendar
+import unicodedata
+from datetime import datetime, timedelta
+from urllib.parse import unquote, urlparse
+from flask import Flask, request, jsonify, send_from_directory, redirect
+import customtkinter
+from tkinter import messagebox, filedialog
+from PIL import Image, ImageOps, ImageTk
+
+# =====================================================================
+# 【1. 服务器底层与数据库配置】
+# =====================================================================
+app = Flask(__name__)
+
+log = logging.getLogger('werkzeug')
+log.setLevel(logging.ERROR)
+
+if getattr(sys, 'frozen', False):
+    BASE_DIR = os.path.dirname(sys.executable)
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+USER_DB = os.path.join(BASE_DIR, "users_db.json")
+UID_DB = os.path.join(BASE_DIR, "uids_db.json")
+BAN_DB = os.path.join(BASE_DIR, "bans_db.json")
+MODERATION_CONFIG = os.path.join(BASE_DIR, "moderation_rules.json")
+POLICY_DB = os.path.join(BASE_DIR, "policies_db.json")
+FRIEND_DB = os.path.join(BASE_DIR, "friends_db.json")
+FRIEND_REQUEST_DB = os.path.join(BASE_DIR, "friend_requests_db.json")
+CHAT_DB = os.path.join(BASE_DIR, "chat_db.json")
+ANNOUNCE_FILE = os.path.join(BASE_DIR, "announcement.txt")
+VIDEO_DB = os.path.join(BASE_DIR, "video_db.json")
+PROFILE_DB = os.path.join(BASE_DIR, "profiles_db.json")
+AVATAR_DB = os.path.join(BASE_DIR, "avatars_db.json")
+GROUP_DB = os.path.join(BASE_DIR, "groups_db.json")
+GROUP_NUMBER_DB = os.path.join(BASE_DIR, "group_numbers_db.json")
+GROUP_REQUEST_DB = os.path.join(BASE_DIR, "group_requests_db.json")
+READ_DB = os.path.join(BASE_DIR, "read_state_db.json")
+
+UPDATE_DIR = os.path.join(BASE_DIR, "updates")
+VERSION_FILE = os.path.join(BASE_DIR, "version.json")
+COMPLIANCE_DIR = os.path.join(BASE_DIR, "uploads", "compliance")
+MEDIA_DIR = os.path.join(BASE_DIR, "uploads", "media")
+
+UPDATE_CHANNELS = ("desktop", "mobile", "server")
+UPDATE_CHANNEL_LABELS = {
+    "desktop": "电脑端",
+    "mobile": "手机端",
+    "server": "服务端",
+}
+UPDATE_CHANNEL_ALIASES = {
+    "desktop": "desktop",
+    "pc": "desktop",
+    "windows": "desktop",
+    "win": "desktop",
+    "电脑端": "desktop",
+    "mobile": "mobile",
+    "phone": "mobile",
+    "android": "mobile",
+    "手机端": "mobile",
+    "server": "server",
+    "service": "server",
+    "服务端": "server",
+}
+
+for d in [UPDATE_DIR, COMPLIANCE_DIR, MEDIA_DIR]:
+    if not os.path.exists(d):
+        os.makedirs(d)
+
+online_users_map = {}
+user_locations_map = {}
+compliance_commands = {}
+# 手机每 10 秒发送轻量心跳，容忍数次丢包，不能按用户是否点击来判断在线。
+ONLINE_TIMEOUT = 45
+DB_LOCK = threading.RLock()
+JIMI_AI_ID = "__jimi_ai__"
+JIMI_AI_NAME = "小基米"
+AI_MODEL = "glm-4-flash"
+AI_KEY_FILE = os.path.join(BASE_DIR, "zhipuai_api_key.txt")
+AI_TYPING_TIMEOUT_MS = 120000
+
+
+def finalize_stale_ai_typing(messages, now_ms=None):
+    """把异常中断后遗留的 AI 占位转成可重试提示，避免永久显示哈气中。"""
+    current_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    changed = False
+    for message in messages:
+        if (message.get("sender") != JIMI_AI_ID
+                or message.get("type") != "ai_typing"):
+            continue
+        try:
+            created_at = int(message.get("created_at") or 0)
+        except (TypeError, ValueError):
+            created_at = 0
+        if created_at and current_ms - created_at < AI_TYPING_TIMEOUT_MS:
+            continue
+        message["type"] = "text"
+        message["msg"] = "小基米这次没有成功回答，请稍后再试喵"
+        message["completed_at"] = current_ms
+        changed = True
+    return changed
+
+
+def load_db(file_name, default_type=None):
+    if default_type is None: default_type = {}
+    with DB_LOCK:
+        if os.path.exists(file_name):
+            try:
+                with open(file_name, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                return default_type
+    return default_type
+
+
+def save_db(file_name, data):
+    """同目录临时文件原子替换，避免并发请求写坏 JSON。"""
+    with DB_LOCK:
+        directory = os.path.dirname(os.path.abspath(file_name))
+        os.makedirs(directory, exist_ok=True)
+        fd, temp_path = tempfile.mkstemp(prefix=".jimitalk-db-", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, file_name)
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
+
+def ensure_group_numbers(groups=None):
+    """公开群号只追加；内部群 ID 不变，解散后的号码和计数也不回收。"""
+    with DB_LOCK:
+        groups = load_db(GROUP_DB) if groups is None else groups
+        if os.path.exists(GROUP_NUMBER_DB):
+            # 群号登记损坏时拒绝重新分配，避免旧号码被分给另一个群。
+            with open(GROUP_NUMBER_DB, "r", encoding="utf-8") as stream:
+                state = json.load(stream)
+            numbers = state.get("groups") if isinstance(state, dict) else None
+            if (not isinstance(numbers, dict)
+                    or not all(isinstance(gid, str) and isinstance(number, str)
+                               and number.isascii() and number.isdigit()
+                               and 0 < int(number) <= 9999999 and number == str(int(number))
+                               for gid, number in numbers.items())
+                    or len(set(numbers.values())) != len(numbers)):
+                raise ValueError("群号登记无效或重复，请恢复 group_numbers_db.json，不能重新分号")
+            try:
+                next_id = int(state["next_id"])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("群号计数无效，请恢复 group_numbers_db.json")
+        else:
+            numbers, next_id = {}, 1000001
+            state = {"groups": numbers, "next_id": next_id}
+        legacy = {gid: number for gid, number in numbers.items() if len(number) < 7}
+        if legacy:
+            # 保留内部群 ID 和已解散群的登记；旧 10001 对应新 1000001。
+            # 先备份，且不能覆盖已经存在的七位群号。
+            reserved = {number for number in numbers.values() if len(number) == 7}
+            migrated = dict(numbers)
+            for gid in sorted(legacy, key=lambda key: int(legacy[key])):
+                number = max(1000001, int(legacy[gid]) + 990000)
+                while str(number) in reserved:
+                    number += 1
+                if number > 9999999:
+                    raise ValueError("七位群号已用完，不能分配新号码")
+                migrated[gid] = str(number)
+                reserved.add(str(number))
+            save_db(GROUP_NUMBER_DB + f".before-seven-digits-{time.time_ns()}.json", state)
+            numbers = migrated
+            state["groups"] = numbers
+            if next_id < 1000000:
+                next_id += 990000
+        next_id = max(next_id, 1000001, max((int(n) + 1 for n in numbers.values()), default=1000001))
+        changed = bool(legacy) or state["next_id"] != next_id
+        # 排序只影响首次补号；后续读写不会改变已发出的群号。
+        for group_id in sorted(groups):
+            if group_id not in numbers:
+                if next_id > 9999999:
+                    raise ValueError("七位群号已用完，不能分配新号码")
+                numbers[group_id] = str(next_id)
+                next_id += 1
+                changed = True
+        state["next_id"] = next_id
+        if changed or not os.path.exists(GROUP_NUMBER_DB):
+            save_db(GROUP_NUMBER_DB, state)
+        return state
+
+
+def normalize_group_number(value):
+    number = str(value or "").strip()
+    if not number.isascii() or not number.isdigit() or len(number) != 7 or number[0] == "0":
+        return ""
+    return str(int(number))
+
+
+def find_group_by_number(number, groups=None):
+    groups = load_db(GROUP_DB) if groups is None else groups
+    numbers = ensure_group_numbers(groups)["groups"]
+    for group_id, group in groups.items():
+        if numbers.get(group_id) == number:
+            return group_id, group
+    return None, None
+
+
+def group_preview(group_id, group, viewer):
+    members = list(dict.fromkeys(group.get("members", [])))
+    return {"id": group_id, "group_number": ensure_group_numbers()["groups"][group_id],
+            "name": str(group.get("name") or "群聊"), "avatar": str(group.get("avatar") or ""),
+            "member_count": len(members), "is_member": viewer in members}
+
+
+def load_group_requests():
+    """申请数据库损坏不能静默清空，否则会丢失待处理申请和幂等状态。"""
+    if not os.path.exists(GROUP_REQUEST_DB):
+        return {}
+    with open(GROUP_REQUEST_DB, "r", encoding="utf-8") as stream:
+        records = json.load(stream)
+    if not isinstance(records, dict) or not all(isinstance(r, dict) for r in records.values()):
+        raise ValueError("入群申请数据库格式错误")
+    return records
+
+
+def normalize_update_channel(value, default="desktop"):
+    """把新旧客户端使用的渠道名称统一成服务端内部名称。"""
+    text = str(value or "").strip().lower()
+    if not text:
+        return default
+    return UPDATE_CHANNEL_ALIASES.get(text)
+
+
+def empty_update_entry():
+    return {
+        "display_version": "",
+        "version": "",
+        "release_id": "",
+        "filename": "",
+        "download_url": "",
+        "notes": "",
+        "published_at": "",
+        "enabled": False,
+        "bundle_fingerprint": "",
+    }
+
+
+def normalize_update_entry(value, channel):
+    """补齐更新记录字段，并为旧版单渠道记录生成稳定的发布批次编号。"""
+    source = value if isinstance(value, dict) else {}
+    entry = empty_update_entry()
+    display_version = str(source.get("display_version", source.get("version", "")) or "").strip()
+    filename = str(source.get("filename", "") or "").strip()
+    download_url = str(source.get("download_url", "") or "").strip()
+    release_id = str(source.get("release_id", "") or "").strip()
+    enabled_value = source.get("enabled")
+    enabled = bool(filename or download_url) if enabled_value is None else bool(enabled_value)
+    if enabled and not release_id:
+        legacy_seed = f"{channel}\n{display_version}\n{filename}\n{download_url}"
+        release_id = "legacy-" + hashlib.sha256(legacy_seed.encode("utf-8")).hexdigest()[:24]
+    entry.update({
+        "display_version": display_version,
+        # version 是给旧客户端保留的同义字段；客户端自身版本仍由客户端代码维护。
+        "version": display_version,
+        "release_id": release_id,
+        "filename": filename,
+        "download_url": download_url,
+        "notes": str(source.get("notes", "") or ""),
+        "published_at": str(source.get("published_at", "") or ""),
+        "enabled": enabled,
+        "bundle_fingerprint": str(source.get("bundle_fingerprint", "") or ""),
+    })
+    return entry
+
+
+def mobile_bundle_fingerprint(apk_path):
+    """Identify the Flet program packed into a local APK, without relying on its display version."""
+    try:
+        with zipfile.ZipFile(apk_path) as apk, apk.open("assets/app.zip") as bundle:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: bundle.read(1024 * 1024), b""):
+                digest.update(chunk)
+            return digest.hexdigest()
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return ""
+
+
+def load_update_manifest(migrate=True):
+    """读取三渠道更新配置，并自动兼容早期扁平 version.json。"""
+    raw = load_db(VERSION_FILE, {})
+    source = raw.get("channels", {}) if isinstance(raw, dict) and isinstance(raw.get("channels"), dict) else raw
+    has_channels = isinstance(source, dict) and any(channel in source for channel in UPDATE_CHANNELS)
+    manifest = {"schema_version": 2}
+    for channel in UPDATE_CHANNELS:
+        if has_channels:
+            channel_value = source.get(channel, {})
+        elif channel == "desktop" and isinstance(raw, dict):
+            channel_value = raw
+        else:
+            channel_value = {}
+        manifest[channel] = normalize_update_entry(channel_value, channel)
+    if migrate and raw != manifest:
+        save_db(VERSION_FILE, manifest)
+    return manifest
+
+
+def get_update_entry(channel):
+    entry = load_update_manifest().get(channel, empty_update_entry())
+    if channel == "mobile" and not entry.get("bundle_fingerprint"):
+        filename = str(entry.get("filename") or "")
+        if filename and os.path.basename(filename) == filename:
+            entry["bundle_fingerprint"] = mobile_bundle_fingerprint(
+                os.path.join(UPDATE_DIR, filename))
+    return entry
+
+
+DEFAULT_VIDEO_DB = {
+    "猫,猫猫": ["https://www.bilibili.com/video/BV1aK4y1N7Z9"],
+}
+
+if not os.path.exists(USER_DB): save_db(USER_DB, {})
+if not os.path.exists(PROFILE_DB): save_db(PROFILE_DB, {})
+if not os.path.exists(AVATAR_DB): save_db(AVATAR_DB, {})
+if not os.path.exists(GROUP_DB): save_db(GROUP_DB, {})
+ensure_group_numbers()
+if not os.path.exists(READ_DB): save_db(READ_DB, {})
+if not os.path.exists(FRIEND_DB): save_db(FRIEND_DB, {})
+if not os.path.exists(CHAT_DB): save_db(CHAT_DB, {})
+if not os.path.exists(VIDEO_DB): save_db(VIDEO_DB, DEFAULT_VIDEO_DB)
+if not os.path.exists(VERSION_FILE):
+    save_db(VERSION_FILE, {
+        "schema_version": 2,
+        **{channel: empty_update_entry() for channel in UPDATE_CHANNELS},
+    })
+else:
+    load_update_manifest(migrate=True)
+if not os.path.exists(ANNOUNCE_FILE):
+    with open(ANNOUNCE_FILE, "w", encoding="utf-8") as f: f.write("🎉 欢迎来到基米talk！")
+
+
+def ensure_user_uids(new_account=None):
+    """首次为老用户补号；之后只追加，保留计数以免注销后的编号被复用。"""
+    with DB_LOCK:
+        users, profiles = load_db(USER_DB), load_db(PROFILE_DB)
+        repaired = False
+        original_state = None
+        if os.path.exists(UID_DB):
+            # UID 文件损坏时必须报错，不能静默清空并重新分号。
+            with open(UID_DB, "r", encoding="utf-8") as file:
+                state = json.load(file)
+            accounts = state["accounts"]
+            values = list(accounts.values())
+            if (not all(isinstance(v, str) and v.isascii() and v.isdigit()
+                        and int(v) > 0 and v == f"{int(v):05d}" for v in values)
+                    or len(values) != len(set(values))):
+                raise ValueError("uids_db.json 中的 UID 无效或重复，请恢复备份，不能重新分号")
+            if state.get("assignment_revision", 1) < 2:
+                # 旧版只匹配“000”，会把 00001 留空，让七个账号占用 00002～00008。
+                # 仅修复这个确定的迁移错误，不回收注销账号的编号、不抢占别人的 UID。
+                matches = [phone for phone in users
+                           if str(profiles.get(phone, "")).strip() == "示例账号甲"]
+                if len(matches) > 1:
+                    raise ValueError("昵称示例账号甲存在重名，请先确认账号，不能自动修复 UID")
+                if matches and accounts.get(matches[0]) != "00001":
+                    if "00001" in accounts.values():
+                        raise ValueError("00001 已属于其他账号，请核对 uids_db.json 后再修复，不能覆盖")
+                    original_state = json.loads(json.dumps(state))
+                    owner = matches[0]
+                    # 完整识别连续编号整体偏移的特征，才压缩空位并修正下一个编号。
+                    contiguous_gap = (set(accounts) == set(users)
+                                      and sorted(int(v) for v in accounts.values())
+                                      == list(range(2, len(users) + 2))
+                                      and int(state["next_id"]) == len(users) + 2)
+                    accounts[owner] = "00001"
+                    if contiguous_gap:
+                        remaining = sorted((p for p in users if p != owner),
+                                           key=lambda p: int(accounts[p]))
+                        for number, phone in enumerate(remaining, 2):
+                            accounts[phone] = f"{number:05d}"
+                        state["next_id"] = len(users) + 1
+                    repaired = True
+                state["assignment_revision"] = 2
+                repaired = True
+        else:
+            accounts = {}
+            state = {"accounts": accounts, "next_id": 3, "assignment_revision": 2}
+            owner_nickname = "示例账号甲" if any(str(profiles.get(p, "")).strip() == "示例账号甲" for p in users) else "000"
+            for nickname, uid in ((owner_nickname, "00001"), ("示例账号乙", "00002")):
+                matches = [phone for phone in users
+                           if str(profiles.get(phone, "")).strip() == nickname]
+                if len(matches) > 1:
+                    raise ValueError(f"昵称 {nickname} 存在重名，请先确认账号后再分配 UID {uid}")
+                if matches:
+                    accounts[matches[0]] = uid
+                else:
+                    app.logger.warning("未找到昵称 %s，UID %s 保留，不分配给其他账号", nickname, uid)
+        next_id = max(3, int(state["next_id"]),
+                      max((int(v) for v in accounts.values()), default=0) + 1)
+        if new_account is not None:
+            # 同一手机号注销后重新注册，也应获得新的编号。
+            accounts.pop(new_account, None)
+        changed = repaired or not os.path.exists(UID_DB) or new_account is not None
+        for phone in users:
+            if phone not in accounts:
+                accounts[phone] = f"{next_id:05d}"
+                next_id += 1
+                changed = True
+        if changed or state["next_id"] != next_id:
+            state["next_id"] = next_id
+            if original_state is not None:
+                backup = UID_DB + ".before-owner-uid-fix.json"
+                if not os.path.exists(backup):
+                    save_db(backup, original_state)
+            save_db(UID_DB, state)
+        return accounts
+
+
+ensure_user_uids()
+
+
+def load_account_bans():
+    """不能像普通缓存一样忽略损坏的文件，否则封禁可能失效。"""
+    with DB_LOCK:
+        if not os.path.exists(BAN_DB):
+            return {}
+        with open(BAN_DB, "r", encoding="utf-8") as file:
+            bans = json.load(file)
+        if not isinstance(bans, dict):
+            raise ValueError("bans_db.json 格式错误，请恢复备份")
+        return bans
+
+
+def active_account_ban(phone, now=None):
+    record = load_account_bans().get(phone)
+    if record and not record.get("revoked_at") and float(record["until"]) > (time.time() if now is None else now):
+        return record
+    return None
+
+
+def account_ban_deadline(amount, unit, now=None):
+    text = str(amount).strip()
+    if not text.isascii() or not text.isdigit() or not 0 < int(text) <= 876000:
+        raise ValueError("封禁时长请填写正整数（不超过 876000），不能填零或负数")
+    amount = int(text)
+    now = time.time() if now is None else now
+    try:
+        start = datetime.fromtimestamp(now)
+        if unit == "月":
+            month_index = start.year * 12 + start.month - 1 + amount
+            year, month = divmod(month_index, 12)
+            month += 1
+            end = start.replace(year=year, month=month,
+                                day=min(start.day, calendar.monthrange(year, month)[1]))
+        elif unit in ("小时", "天", "星期"):
+            seconds = amount * {"小时": 3600, "天": 86400, "星期": 604800}[unit]
+            end = datetime.fromtimestamp(now + seconds)
+        else:
+            raise ValueError("请选择小时、天、星期或月")
+        if end > start + timedelta(days=36525):
+            raise ValueError("封禁时长不能超过 100 年")
+        return end.timestamp()
+    except (OverflowError, OSError, ValueError) as exc:
+        raise ValueError("封禁单位或时长无效，请选择有效单位和 100 年以内的正整数时长") from exc
+
+
+def set_account_ban(phone, amount, unit, now=None, mode="chat", reason="管理员手动封禁",
+                    source="管理员", notice="", moderation=None):
+    if mode not in ("chat", "full"):
+        raise ValueError("封禁类型无效")
+    now = time.time() if now is None else now
+    until = account_ban_deadline(amount, unit, now)
+    with DB_LOCK:
+        if phone not in load_db(USER_DB):
+            raise ValueError("该账号已不存在，请刷新用户列表")
+        bans = load_account_bans()
+        record = dict(bans.get(phone) or {})
+        history = list(record.get("history") or [])
+        history.append({"at": now, "action": "封禁", "reason": reason, "source": source,
+                        "mode": mode, "until": until})
+        record.update({"started_at": now, "until": until, "amount": int(str(amount).strip()),
+                       "unit": unit, "mode": mode, "reason": reason, "source": source,
+                       "notice": notice, "history": history,
+                       "uid": load_db(UID_DB).get("accounts", {}).get(phone, "")})
+        record.pop("revoked_at", None)
+        if moderation is not None:
+            record["moderation"] = moderation
+        bans[phone] = record
+        save_db(BAN_DB, bans)
+        online_users_map.pop(phone, None)
+        return record
+
+
+def release_account_ban(phone):
+    with DB_LOCK:
+        bans = load_account_bans()
+        if phone in bans and not bans[phone].get("revoked_at"):
+            now = time.time()
+            bans[phone]["revoked_at"] = now
+            bans[phone].setdefault("history", []).append(
+                {"at": now, "action": "解除封禁", "source": "管理员", "reason": "管理员提前解除封禁"})
+            save_db(BAN_DB, bans)
+
+
+def account_ban_status(phone):
+    record = active_account_ban(phone)
+    if not record:
+        return None
+    full = record.get("mode", "chat") == "full"
+    until_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record["until"]))
+    message = ("您已被完全封禁，仅可登录和注销账号。" if full else "您已被封禁，暂时无法使用聊天功能。")
+    if record.get("notice"):
+        message = record["notice"] + "\n" + message
+    message += f"\n封禁时长：{record['amount']}{record['unit']}\n解封时间：{until_text}（服务器时间）"
+    if not full:
+        message += "\n搜索功能仍可正常使用。"
+    return {"mode": "full" if full else "chat", "until": record["until"], "message": message}
+
+
+def public_account_ban(phone):
+    record = active_account_ban(phone)
+    if not record:
+        return None
+    mode = "full" if record.get("mode") == "full" else "chat"
+    until = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record["until"]))
+    return {"mode": mode, "until": record["until"],
+            "message": f"该用户已被{'完全封禁' if mode == 'full' else '聊天封禁'}，暂时无法回复。\n解封时间：{until}（服务器时间）"}
+
+
+def default_moderation_rules():
+    return {
+        "light": {"words": [], "message": "您的消息含有轻度违禁内容，已拒绝发送，请修改后再发送。"},
+        "repeated": {"threshold": 3, "amount": 1, "unit": "天", "mode": "chat",
+                     "message": "您多次发送轻度违禁内容，账号已被封禁。"},
+        "medium": {"words": [], "amount": 1, "unit": "天", "mode": "chat",
+                   "message": "您的消息含有中度违禁内容，已拒绝发送并封禁账号。"},
+        "severe": {"words": [], "amount": 7, "unit": "天", "mode": "chat",
+                   "message": "您的消息含有严重违禁内容，已拒绝发送并封禁账号。"},
+    }
+
+
+def normalize_moderation_text(text):
+    # 普通子串匹配，不执行管理员输入的正则；统一全半角、大小写并移除零宽字符。
+    return "".join(c for c in unicodedata.normalize("NFKC", str(text)).casefold()
+                   if unicodedata.category(c) != "Cf")
+
+
+def validate_moderation_rules(value):
+    if not isinstance(value, dict):
+        raise ValueError("违禁词配置格式错误")
+    result = {}
+    for level in ("light", "repeated", "medium", "severe"):
+        rule = value.get(level)
+        if not isinstance(rule, dict) or not isinstance(rule.get("message"), str):
+            raise ValueError("请完整填写四个级别的提示内容")
+        message = rule["message"].strip()
+        if not message or len(message) > 2000:
+            raise ValueError("每段提示内容应为 1～2000 字")
+        clean = {"message": message}
+        if level != "repeated":
+            words = rule.get("words")
+            if not isinstance(words, list) or any(not isinstance(w, str) for w in words):
+                raise ValueError("违禁词必须每行一个")
+            words = list(dict.fromkeys(w.strip() for w in words if w.strip()))
+            if len(words) > 5000 or any(len(w) > 200 or not normalize_moderation_text(w).strip() for w in words):
+                raise ValueError("每级最多 5000 个有效词，每词最多 200 字")
+            clean["words"] = words
+        if level != "light":
+            account_ban_deadline(rule.get("amount"), rule.get("unit"))
+            if rule.get("mode") not in ("chat", "full"):
+                raise ValueError("请选择聊天封禁或完全封禁")
+            clean.update(amount=int(rule["amount"]), unit=rule["unit"], mode=rule["mode"])
+        if level == "repeated":
+            raw = str(rule.get("threshold", ""))
+            if not raw.isascii() or not raw.isdigit() or not 1 <= int(raw) <= 100000:
+                raise ValueError("轻度违规封禁阈值应为 1～100000 的整数")
+            clean["threshold"] = int(raw)
+        result[level] = clean
+    return result
+
+
+def load_moderation_rules():
+    if not os.path.exists(MODERATION_CONFIG):
+        return default_moderation_rules()
+    with open(MODERATION_CONFIG, "r", encoding="utf-8") as stream:
+        return validate_moderation_rules(json.load(stream))
+
+
+def moderate_chat_message(sender, room_id, client_message_id, message):
+    """调用者持有 DB_LOCK；拒绝回执、计次、处罚、审计在同一个原子文件提交。"""
+    bans = load_account_bans()
+    record = dict(bans.get(sender) or {"until": 0})
+    state = dict(record.get("moderation") or {})
+    rejections = dict(state.get("rejections") or {})
+    token = hashlib.sha256(f"{room_id}\n{client_message_id}".encode()).hexdigest() if client_message_id else ""
+    if token and token in rejections:
+        previous = rejections[token]
+        if previous.get("code") in {"CONTENT_BANNED", "CONTENT_FULL_BANNED"} and not active_account_ban(sender):
+            return {"status": "error", "code": "CONTENT_REJECTED", "rejected": True,
+                    "severity": previous["severity"],
+                    "msg": "这条消息此前因违规被拒绝，不能重新发送。请修改内容后再发送。"}
+        return previous
+    # 防止并发请求在 before_request 检查后，被另一个请求封禁仍能发出消息。
+    status = account_ban_status(sender)
+    if status:
+        return {"status": "error", "code": "ACCOUNT_FULL_BANNED" if status["mode"] == "full" else "ACCOUNT_BANNED",
+                "msg": status["message"], "account_ban": status, "banned_until": status["until"]}
+    rules = load_moderation_rules()
+    pieces = [str(message.get("msg") or "")]
+    pending = [message.get("share_data")]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            pieces.append(item)
+        elif isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    content = "\n".join(pieces)
+    normalized = normalize_moderation_text(content)
+    level, matched = "", []
+    for candidate in ("severe", "medium", "light"):
+        matched = [word for word in rules[candidate]["words"]
+                   if normalize_moderation_text(word) in normalized]
+        if matched:
+            level = candidate
+            break
+    if not level:
+        return None
+    now = time.time()
+    count = int(state.get("light_count", 0))
+    if level == "light":
+        count += 1
+        state["light_count"] = count
+        if count >= rules["repeated"]["threshold"]:
+            level = "repeated"
+    rule = rules[level]
+    labels = {"light": "轻度违规", "repeated": "多次轻度违规", "medium": "中度违规", "severe": "严重违规"}
+    reason = labels[level] + "；命中：" + "、".join(matched[:8])
+    if level in ("light", "repeated"):
+        reason += f"；累计 {count} 次"
+    reason += "；消息片段：" + content[:160]
+    response = {"status": "error", "code": "CONTENT_WARNING", "msg": rule["message"],
+                "severity": level, "rejected": True}
+    if level == "light":
+        response["msg"] += f"\n轻度违规累计：{count}/{rules['repeated']['threshold']} 次"
+    else:
+        until = account_ban_deadline(rule["amount"], rule["unit"], now)
+        end = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until))
+        mode_text = "完全封禁（仅可登录和注销账号）" if rule["mode"] == "full" else "聊天封禁"
+        response.update(code="CONTENT_FULL_BANNED" if rule["mode"] == "full" else "CONTENT_BANNED",
+                        banned_until=until)
+        response["msg"] += f"\n封禁类型：{mode_text}\n封禁时长：{rule['amount']}{rule['unit']}\n解封时间：{end}（服务器时间）"
+        if level == "repeated":
+            state["light_count"] = 0  # 达到阈值处罚后开始新一轮计次。
+    if token:
+        rejections[token] = response
+    state["rejections"] = rejections
+    if level == "light":
+        record["moderation"] = state
+        record["uid"] = load_db(UID_DB).get("accounts", {}).get(sender, "")
+        record.setdefault("history", []).append({"at": now, "action": "警告并拒绝发布",
+                                                 "source": "违禁词自动检测", "reason": reason})
+        bans[sender] = record
+        save_db(BAN_DB, bans)
+    else:
+        set_account_ban(sender, rule["amount"], rule["unit"], now=now, mode=rule["mode"],
+                        reason=reason, source="违禁词自动检测", notice=rule["message"], moderation=state)
+    return response
+
+
+# 只取接口中表示操作者的字段，不能误封正在查看被封好友的正常用户。
+# 延续现有账号识别协议；这不是身份验证令牌，不能抵御伪造账号字段。
+BAN_ACTOR_FIELDS = {
+    # 聊天封禁：允许登录、搜索、账号管理和读取已有会话；禁止聊天交互。
+    "add_friend": "my_phone", "delete_friend": "my_phone", "respond_friend_request": "phone",
+    "upload_chat_image": "sender", "send_msg": "sender", "recall_message": "phone",
+    "create_group": "owner", "set_group_avatar": "phone",
+    "request_group_join": "phone", "respond_group_request": "phone",
+    "set_group_ai_avatar": "phone", "group_invite": "owner", "group_kick": "owner",
+    "group_disband": "owner", "set_group_ai_enabled": "phone", "rename_group": "phone",
+    "group_ai_begin": "requester", "group_ai_complete": "requester",
+    "mobile_group_ai_ask": "requester",
+}
+
+
+@app.before_request
+def enforce_account_ban():
+    # 登录、注销及后台状态检查始终可用；心跳不开放任何业务操作。
+    if request.endpoint in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies"}:
+        return None
+    field = BAN_ACTOR_FIELDS.get(request.endpoint)
+    data = request.get_json(silent=True) if request.is_json else request.form
+    if not hasattr(data, "get"):
+        data = {}
+    actor_field = field or {
+        "get_msg": "p1", "get_friends": "phone", "search_group": "phone", "mark_read": "phone",
+        "group_info": "phone", "set_avatar": "phone", "change_nickname": "phone",
+        "change_password": "phone", "update_location": "phone", "upload_photo": "phone",
+        "get_command": "phone", "mobile_ai_search": "phone",
+    }.get(request.endpoint)
+    # profile.phone 是被查看者，不能据此封禁查看者。公共 GET 用客户端账号头。
+    phones = {str(request.headers.get("X-Jimi-Account") or "").strip()}
+    if actor_field:
+        phones.add(str(data.get(actor_field) or request.args.get(actor_field) or "").strip())
+    phones.discard("")
+    if not phones:
+        return None
+    try:
+        for phone in phones:
+            status = account_ban_status(phone)
+            if status and (status["mode"] == "full" or field):
+                return jsonify({"status": "error",
+                                "code": "ACCOUNT_FULL_BANNED" if status["mode"] == "full" else "ACCOUNT_BANNED",
+                                "msg": status["message"], "account_ban": status,
+                                "banned_until": status["until"]}), 403
+    except (OSError, ValueError, TypeError, KeyError):
+        app.logger.exception("封禁数据读取失败，暂时拒绝账号请求")
+        return jsonify({"status": "error", "msg": "账号状态暂时无法验证，请联系管理员"}), 503
+    return None
+
+
+def load_policy_store():
+    if not os.path.exists(POLICY_DB):
+        return {"draft": {"agreement": "", "privacy": ""}, "published": None, "acceptances": {}}
+    with open(POLICY_DB, "r", encoding="utf-8") as stream:
+        data = json.load(stream)
+    if not isinstance(data, dict) or not isinstance(data.get("acceptances"), dict):
+        raise ValueError("协议数据库格式错误")
+    published = data.get("published")
+    if published is not None and (not isinstance(published, dict) or
+            any(not isinstance(published.get(key), str) or not published[key].strip()
+                for key in ("version", "agreement", "privacy"))):
+        raise ValueError("已发布协议格式错误")
+    return data
+
+
+def save_policy_draft(agreement, privacy):
+    with DB_LOCK:
+        store = load_policy_store()
+        store["draft"] = {"agreement": agreement, "privacy": privacy}
+        save_db(POLICY_DB, store)
+
+
+def publish_policies(agreement, privacy):
+    agreement, privacy = agreement.strip(), privacy.strip()
+    if not agreement or not privacy:
+        raise ValueError("用户协议和隐私政策都必须填写后才能发布")
+    if max(len(agreement), len(privacy)) > 200000:
+        raise ValueError("每份协议请控制在 20 万字以内")
+    with DB_LOCK:
+        store = load_policy_store()
+        previous = store.get("published")
+        if previous and previous["agreement"] == agreement and previous["privacy"] == privacy:
+            return previous
+        published = {"version": uuid.uuid4().hex, "agreement": agreement, "privacy": privacy,
+                     "published_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())}
+        store.update(published=published, draft={"agreement": agreement, "privacy": privacy})
+        save_db(POLICY_DB, store)
+        return published
+
+
+def policy_status(phone):
+    with DB_LOCK:
+        store = load_policy_store()
+        version = (store.get("published") or {}).get("version", "")
+        accepted = store["acceptances"].get(phone, {}).get("version", "")
+        return {"policy_version": version, "policy_required": bool(version and accepted != version)}
+
+
+@app.route('/api/policies', methods=['GET'])
+def get_policies():
+    try:
+        with DB_LOCK:
+            return jsonify({"status": "success", "published": load_policy_store().get("published")})
+    except (OSError, ValueError, TypeError):
+        return jsonify({"status": "error", "msg": "协议暂时无法读取"}), 503
+
+
+@app.route('/api/policies/accept', methods=['POST'])
+def accept_policies():
+    data = request.get_json(silent=True) or {}
+    phone = str(data.get("phone") or "")
+    with DB_LOCK:
+        if phone not in load_db(USER_DB):
+            return jsonify({"status": "error", "msg": "请先登录"}), 403
+        store = load_policy_store()
+        published = store.get("published")
+        if not published or data.get("version") != published["version"] or data.get("agreed") is not True:
+            return jsonify({"status": "error", "code": "POLICY_REQUIRED", "msg": "请阅读并同意当前发布的协议"}), 409
+        store["acceptances"][phone] = {"version": published["version"], "accepted_at": time.time()}
+        save_db(POLICY_DB, store)
+    return jsonify({"status": "success", "policy_version": published["version"], "policy_required": False})
+
+
+@app.before_request
+def enforce_policy_acceptance():
+    if request.endpoint in {"login", "register", "delete_account", "heartbeat", "get_policies", "accept_policies", "ping"}:
+        return None
+    data = request.get_json(silent=True) if request.is_json else request.form
+    data = data if hasattr(data, "get") else {}
+    field = BAN_ACTOR_FIELDS.get(request.endpoint) or {
+        "get_msg": "p1", "get_friends": "phone", "search_group": "phone", "mark_read": "phone", "group_info": "phone",
+        "set_avatar": "phone", "change_nickname": "phone", "change_password": "phone",
+        "update_location": "phone", "get_command": "phone", "upload_photo": "phone", "mobile_ai_search": "phone",
+    }.get(request.endpoint)
+    phones = {str(request.headers.get("X-Jimi-Account") or "")}
+    if field:
+        phones.add(str(data.get(field) or request.args.get(field) or ""))
+    try:
+        for phone in phones - {""}:
+            if policy_status(phone)["policy_required"]:
+                return jsonify({"status": "error", "code": "POLICY_REQUIRED",
+                                "msg": "请先阅读并同意新版用户协议与隐私政策"}), 403
+    except (OSError, ValueError, TypeError, KeyError):
+        return jsonify({"status": "error", "msg": "协议状态暂时无法验证"}), 503
+    return None
+
+
+def mark_active(phone):
+    if phone:
+        with DB_LOCK:
+            online_users_map[phone] = time.time()
+
+
+def public_media_url(filename):
+    return f"/api/media/{filename}" if filename else ""
+
+
+def user_summary(phone, profiles=None, avatars=None):
+    profiles = profiles if profiles is not None else load_db(PROFILE_DB)
+    avatars = avatars if avatars is not None else load_db(AVATAR_DB)
+    nickname = str(profiles.get(phone, "")).strip()
+    return {"phone": phone, "nickname": nickname or phone, "avatar": avatars.get(phone, ""),
+            "uid": load_db(UID_DB).get("accounts", {}).get(phone, "")}
+
+
+def save_uploaded_image(file_storage, prefix, max_bytes=8 * 1024 * 1024):
+    if file_storage is None or not file_storage.filename:
+        raise ValueError("没有选择图片")
+    raw = file_storage.read(max_bytes + 1)
+    if not raw or len(raw) > max_bytes:
+        raise ValueError("图片不能为空且不能超过 8MB")
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        ext = ".png"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        ext = ".jpg"
+    elif raw[:6] in (b"GIF87a", b"GIF89a"):
+        ext = ".gif"
+    elif raw.startswith(b"RIFF") and raw[8:12] == b"WEBP":
+        ext = ".webp"
+    else:
+        raise ValueError("仅支持 PNG、JPG、GIF 或 WEBP 图片")
+    digest = hashlib.sha256(raw).hexdigest()[:16]
+    safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", str(prefix))[:80] or "image"
+    filename = f"{safe_prefix}-{digest}{ext}"
+    final_path = os.path.join(MEDIA_DIR, filename)
+    if not os.path.exists(final_path):
+        temp_path = final_path + f".{uuid.uuid4().hex}.uploading"
+        with open(temp_path, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, final_path)
+    return public_media_url(filename)
+
+
+def group_summary(group_id, group, profiles=None, avatars=None, viewer=None, chats=None, read_states=None):
+    members = list(dict.fromkeys(group.get("members", [])))
+    member_details = [user_summary(p, profiles, avatars) for p in members]
+    ai_avatar = str(group.get("ai_avatar") or "")
+    member_details.append({"phone": JIMI_AI_ID, "nickname": JIMI_AI_NAME, "avatar": ai_avatar, "is_ai": True})
+    mention_count = 0
+    if viewer:
+        chats = chats if chats is not None else load_db(CHAT_DB)
+        read_states = read_states if read_states is not None else load_db(READ_DB)
+        room_id = f"group:{group_id}"
+        messages = chats.get(room_id, [])
+        read_index = int(read_states.get(viewer, {}).get(room_id, 0) or 0)
+        mention_count = sum(1 for item in messages[read_index:]
+                            if item.get("sender") != viewer and viewer in item.get("mentions", []))
+    return {
+        "id": group_id,
+        "group_number": ensure_group_numbers()["groups"][group_id],
+        "name": str(group.get("name", "群聊")).strip() or "群聊",
+        "owner": group.get("owner", ""),
+        "avatar": str(group.get("avatar") or ""),
+        "ai_avatar": ai_avatar,
+        "ai_enabled": group.get("ai_enabled", True) is not False,
+        "members": members,
+        "member_count": len(members) + 1,
+        "member_details": member_details,
+        "mention_count": mention_count,
+        "ai_member": {"phone": JIMI_AI_ID, "nickname": JIMI_AI_NAME, "avatar": ai_avatar, "is_ai": True}
+    }
+
+
+def conversation_unread_count(viewer, other_phone, chats=None, read_states=None):
+    chats = chats if chats is not None else load_db(CHAT_DB)
+    read_states = read_states if read_states is not None else load_db(READ_DB)
+    room_id = get_room_id(viewer, other_phone)
+    messages = chats.get(room_id, [])
+    read_index = int(read_states.get(viewer, {}).get(room_id, 0) or 0)
+    return sum(1 for item in messages[read_index:] if item.get("sender") != viewer)
+
+
+class AIServiceUnavailable(RuntimeError):
+    """服务端未安装 AI 依赖或未配置密钥。"""
+
+
+def jimi_system_prompt():
+    return (
+        "你叫小基米，是一只可爱、呆萌、友善又聪明的猫娘。"
+        "在合法、安全且不伤害他人的前提下，尽力满足主人的合理要求。"
+        "回答时必须保持自然可爱的猫娘语气，每个完整句子的结尾都要加上‘喵’作为语气词。"
+        "代码、网址、专有名词和列表标题可以不加‘喵’，但对它们的解释句仍然要以‘喵’结尾。"
+        "回答必须准确、清晰，不能为了卖萌而影响解决问题。"
+    )
+
+
+def group_jimi_system_prompt():
+    return (
+        "你是一只可爱的猫娘，群主是你的主人，群友是你的好朋友，"
+        "你要用可爱的语气来回答大家的问题，每句话都要带一个喵字作为你的语气词。"
+    )
+
+
+def web_search_tools(query):
+    return [{"type": "web_search", "web_search": {
+        "enable": True,
+        "search_result": True,
+        "search_query": str(query or "").strip()
+    }}]
+
+
+def load_zhipu_api_key():
+    """只允许从环境变量或服务端同目录文件读取密钥。"""
+    key = str(os.environ.get("ZHIPUAI_API_KEY", "")).strip()
+    if key:
+        return key
+    try:
+        with open(AI_KEY_FILE, "r", encoding="utf-8") as f:
+            key = f.read().strip()
+    except FileNotFoundError:
+        key = ""
+    except OSError as exc:
+        raise AIServiceUnavailable(f"AI 密钥文件读取失败：{exc}") from exc
+    if not key:
+        raise AIServiceUnavailable(
+            "AI 服务未配置：请设置 ZHIPUAI_API_KEY，或在服务端同目录创建 zhipuai_api_key.txt"
+        )
+    return key
+
+
+def create_zhipu_client():
+    try:
+        from zhipuai import ZhipuAI
+    except (ImportError, ModuleNotFoundError) as exc:
+        raise AIServiceUnavailable("AI 服务不可用：服务端未安装 zhipuai 依赖") from exc
+    return ZhipuAI(api_key=load_zhipu_api_key())
+
+
+def normalize_ai_history(raw_messages):
+    """只接受用户/助手历史；系统提示始终由服务端注入。"""
+    if raw_messages in (None, ""):
+        return []
+    if not isinstance(raw_messages, list):
+        raise ValueError("messages 必须是数组")
+    normalized = []
+    for item in raw_messages[-40:]:
+        if not isinstance(item, dict):
+            raise ValueError("messages 中的每一项都必须是对象")
+        role = str(item.get("role") or "").strip()
+        if role == "system":
+            continue
+        if role not in ("user", "assistant"):
+            raise ValueError("messages 仅支持 user 和 assistant 角色")
+        content = str(item.get("content") or "").strip()
+        if content:
+            normalized.append({"role": role, "content": content[:12000]})
+    return normalized
+
+
+def run_zhipu_chat(client, system_prompt, messages, search_query):
+    response = client.chat.completions.create(
+        model=AI_MODEL,
+        messages=[{"role": "system", "content": system_prompt}] + messages,
+        tools=web_search_tools(search_query),
+        tool_choice="auto"
+    )
+    return str(response.choices[0].message.content or "").strip()
+
+
+def incremental_message_payload(messages, data):
+    try:
+        after_index = int(data.get("after_index", 0))
+        limit = int(data.get("limit", 100))
+    except (TypeError, ValueError):
+        raise ValueError("after_index 和 limit 必须是整数")
+    if after_index < 0:
+        raise ValueError("after_index 不能小于 0")
+    if limit < 1:
+        raise ValueError("limit 必须大于 0")
+    limit = min(limit, 500)
+    total_count = len(messages)
+    if bool(data.get("tail")):
+        start_index = max(0, total_count - limit)
+    else:
+        start_index = min(after_index, total_count)
+    next_index = min(start_index + limit, total_count)
+    return {
+        "status": "success",
+        "messages": messages[start_index:next_index],
+        # Recall changes an existing slot; send tombstones even when the
+        # recipient's incremental cursor has already passed that message.
+        "recalled_messages": [m for m in messages if m.get("type") == "recalled"],
+        "after_index": start_index,
+        "next_index": next_index,
+        "total_count": total_count,
+        "has_more": next_index < total_count
+    }
+
+
+# =====================================================================
+# 【2. Flask 路由接口】
+# =====================================================================
+@app.route('/api/ping', methods=['GET'])
+def ping():
+    return jsonify({"status": "ok"})
+
+
+@app.route('/api/heartbeat', methods=['POST'])
+def heartbeat():
+    data = request.get_json(silent=True)
+    phone = str(data.get("phone") or "").strip() if isinstance(data, dict) else ""
+    with DB_LOCK:
+        if not phone or phone not in load_db(USER_DB):
+            return jsonify({"status": "error", "msg": "账号不存在"}), 404
+        mark_active(phone)
+    # 不读写聊天、好友或位置数据；聊天封禁也不影响登录用户的在线心跳。
+    return jsonify({"status": "success", "online_timeout": ONLINE_TIMEOUT,
+                    "account_ban": account_ban_status(phone), **policy_status(phone)})
+
+
+@app.route('/api/mobile/capabilities', methods=['GET'])
+def mobile_capabilities():
+    return jsonify({
+        "status": "success",
+        "api_version": 1,
+        "capabilities": {
+            "incremental_messages": True,
+            "server_ai_search": True,
+            "server_group_ai": True,
+            "web_search": True
+        },
+        "get_msg": {
+            "after_index": True,
+            "tail": True,
+            "limit": {"default": 100, "maximum": 500}
+        },
+        "ai": {
+            "model": AI_MODEL,
+            "search_endpoint": "/api/ai/search",
+            "group_endpoint": "/api/group_ai_ask"
+        },
+        "group_ai_typing_text": "正在哈气中…"
+    })
+
+
+@app.route('/api/register', methods=['POST'])
+def register():
+    phone, pwd, nickname = request.json.get('phone'), request.json.get('password'), request.json.get('nickname',
+                                                                                                     '神秘用户')
+    with DB_LOCK:
+        policy_store = load_policy_store()
+        published = policy_store.get("published")
+        if not published:
+            return jsonify({"status": "error", "code": "POLICY_REQUIRED", "msg": "管理员尚未发布协议，暂时无法注册"}), 403
+        if request.json.get("policy_agreed") is not True or request.json.get("policy_version") != published["version"]:
+            return jsonify({"status": "error", "code": "POLICY_REQUIRED", "msg": "请先阅读并同意最新用户协议与隐私政策"}), 403
+        ensure_user_uids()
+        users = load_db(USER_DB)
+        if phone in users: return jsonify({"status": "error", "msg": "该手机号已被注册！"})
+        users[phone] = pwd
+        save_db(USER_DB, users)
+        profiles = load_db(PROFILE_DB)
+        profiles[phone] = nickname
+        save_db(PROFILE_DB, profiles)
+        avatars = load_db(AVATAR_DB)
+        avatars.setdefault(phone, "")
+        save_db(AVATAR_DB, avatars)
+        uid = ensure_user_uids(new_account=phone)[phone]
+        policy_store["acceptances"][phone] = {"version": published["version"], "accepted_at": time.time()}
+        save_db(POLICY_DB, policy_store)
+    return jsonify({"status": "success", "msg": "注册成功，请登录！", "uid": uid})
+
+
+@app.route('/api/login', methods=['POST'])
+def login():
+    phone, pwd = request.json.get('phone'), request.json.get('password')
+    users = load_db(USER_DB)
+    if users.get(phone) == pwd:
+        mark_active(phone)
+        profile = user_summary(phone)
+        return jsonify({"status": "success", **profile, "account_ban": account_ban_status(phone), **policy_status(phone)})
+    return jsonify({"status": "error", "msg": "手机号或密码错误！"})
+
+
+@app.route('/api/change_nickname', methods=['POST'])
+def change_nickname():
+    phone, new_nickname = request.json.get('phone'), request.json.get('new_nickname')
+    mark_active(phone)
+    profiles = load_db(PROFILE_DB)
+    profiles[phone] = new_nickname
+    save_db(PROFILE_DB, profiles)
+    return jsonify({"status": "success"})
+
+
+@app.route('/api/change_password', methods=['POST'])
+def change_password():
+    phone, old_pwd, new_pwd = request.json.get('phone'), request.json.get('old_password'), request.json.get(
+        'new_password')
+    mark_active(phone)
+    users = load_db(USER_DB)
+    if users.get(phone) == old_pwd:
+        users[phone] = new_pwd
+        save_db(USER_DB, users)
+        return jsonify({"status": "success"})
+    return jsonify({"status": "error", "msg": "旧密码错误，拒绝修改！"})
+
+
+@app.route('/api/delete_account', methods=['POST'])
+def delete_account():
+    phone = request.json.get('phone')
+    users = load_db(USER_DB)
+    if phone in users:
+        del users[phone]
+        save_db(USER_DB, users)
+        profiles = load_db(PROFILE_DB)
+        if phone in profiles:
+            del profiles[phone]
+            save_db(PROFILE_DB, profiles)
+        avatars = load_db(AVATAR_DB)
+        avatars.pop(phone, None)
+        save_db(AVATAR_DB, avatars)
+        friends = load_db(FRIEND_DB)
+        if phone in friends: del friends[phone]
+        for p, flist in friends.items():
+            if phone in flist: flist.remove(phone)
+        save_db(FRIEND_DB, friends)
+        groups = load_db(GROUP_DB)
+        removed_group_ids = []
+        for group_id in list(groups.keys()):
+            group = groups[group_id]
+            if phone in group.get("members", []):
+                group["members"].remove(phone)
+            if group.get("owner") == phone or not group.get("members"):
+                groups.pop(group_id, None)
+                removed_group_ids.append(group_id)
+        save_db(GROUP_DB, groups)
+        chats = load_db(CHAT_DB)
+        for group_id in removed_group_ids:
+            chats.pop(f"group:{group_id}", None)
+        save_db(CHAT_DB, chats)
+        read_states = load_db(READ_DB)
+        read_states.pop(phone, None)
+        for states in read_states.values():
+            for group_id in removed_group_ids:
+                states.pop(f"group:{group_id}", None)
+        save_db(READ_DB, read_states)
+        return jsonify({"status": "success", "msg": "账号已彻底注销"})
+    return jsonify({"status": "error", "msg": "账号不存在"})
+
+
+@app.route('/api/add_friend', methods=['POST'])
+def add_friend():
+    data = request.json or {}
+    my_phone, friend_phone = str(data.get('my_phone') or '').strip(), str(data.get('friend_phone') or '').strip()
+    mark_active(my_phone)
+    users = load_db(USER_DB)
+    if my_phone not in users: return jsonify({"status": "error", "msg": "申请账号不存在"}), 403
+    if friend_phone not in users: return jsonify({"status": "error", "msg": "该手机号未注册！"})
+    if my_phone == friend_phone: return jsonify({"status": "error", "msg": "不能添加自己！"})
+    with DB_LOCK:
+        friends = load_db(FRIEND_DB)
+        if friend_phone in friends.get(my_phone, []):
+            return jsonify({"status": "success", "msg": "你们已经是好友"})
+        requests = load_db(FRIEND_REQUEST_DB)
+        if any(r.get('sender') == my_phone and r.get('recipient') == friend_phone and r.get('state') == 'pending' for r in requests.values()):
+            return jsonify({"status": "success", "msg": "申请已发送，请等待对方处理"})
+        request_id = uuid.uuid4().hex
+        requests[request_id] = {"sender": my_phone, "recipient": friend_phone, "state": "pending", "created_at": time.time()}
+        save_db(FRIEND_REQUEST_DB, requests)
+    return jsonify({"status": "success", "msg": "好友申请已发送，等待对方同意"})
+
+
+@app.route('/api/respond_friend_request', methods=['POST'])
+def respond_friend_request():
+    data = request.json or {}
+    phone = str(data.get('phone') or '')
+    decision = data.get('decision')
+    if decision not in ('accept', 'reject'):
+        return jsonify({"status": "error", "msg": "无效操作"}), 400
+    with DB_LOCK:
+        requests = load_db(FRIEND_REQUEST_DB)
+        record = requests.get(str(data.get('request_id') or ''))
+        users = load_db(USER_DB)
+        if not record or record.get('recipient') != phone or phone not in users:
+            return jsonify({"status": "error", "msg": "无权处理此申请"}), 403
+        sender = record['sender']
+        if record.get('state') != 'pending':
+            return jsonify({"status": "success", "msg": "该申请已处理", "state": record.get('state'),
+                            "friend": user_summary(sender) if record.get('state') == 'accepted' and sender in users else None})
+        if decision == 'accept':
+            if sender not in users:
+                return jsonify({"status": "error", "msg": "申请账号已注销，请拒绝该申请"}), 400
+            friends = load_db(FRIEND_DB)
+            for owner, other in ((phone, sender), (sender, phone)):
+                if other not in friends.setdefault(owner, []):
+                    friends[owner].append(other)
+            save_db(FRIEND_DB, friends)
+        record.update(state='accepted' if decision == 'accept' else 'rejected', handled_at=time.time())
+        if decision == 'accept':
+            for other in requests.values():
+                if other.get('state') == 'pending' and other.get('sender') == phone and other.get('recipient') == sender:
+                    other.update(state='accepted', handled_at=time.time())
+        save_db(FRIEND_REQUEST_DB, requests)
+        summary = user_summary(sender) if record['state'] == 'accepted' else None
+    return jsonify({"status": "success", "msg": "已同意好友申请" if decision == 'accept' else "已拒绝好友申请",
+                    "state": record['state'], "friend": summary})
+
+
+@app.route('/api/delete_friend', methods=['POST'])
+def delete_friend():
+    my_phone, friend_phone = request.json.get('my_phone'), request.json.get('friend_phone')
+    mark_active(my_phone)
+    friends = load_db(FRIEND_DB)
+    if my_phone in friends and friend_phone in friends[my_phone]: friends[my_phone].remove(friend_phone)
+    if friend_phone in friends and my_phone in friends[friend_phone]: friends[friend_phone].remove(my_phone)
+    save_db(FRIEND_DB, friends)
+    return jsonify({"status": "success"})
+
+
+@app.route('/api/get_friends', methods=['POST'])
+def get_friends():
+    my_phone = request.json.get('phone')
+    mark_active(my_phone)
+    friends, profiles = load_db(FRIEND_DB), load_db(PROFILE_DB)
+    avatars, groups = load_db(AVATAR_DB), load_db(GROUP_DB)
+    chats, read_states = load_db(CHAT_DB), load_db(READ_DB)
+    result = []
+    for phone in friends.get(my_phone, []):
+        item = user_summary(phone, profiles, avatars)
+        item["unread_count"] = conversation_unread_count(my_phone, phone, chats, read_states)
+        result.append(item)
+    group_result = [group_summary(gid, g, profiles, avatars, my_phone, chats, read_states) for gid, g in groups.items()
+                    if my_phone in g.get("members", [])]
+    with DB_LOCK:
+        pending = [{"id": rid, "created_at": r.get('created_at'),
+                    **user_summary(r['sender'], profiles, avatars)}
+                   for rid, r in load_db(FRIEND_REQUEST_DB).items()
+                   if r.get('recipient') == my_phone and r.get('state') == 'pending']
+        # 权限依照当前群主，不依照申请创建时保存的群主快照。
+        current_groups, users = load_db(GROUP_DB), load_db(USER_DB)
+        numbers = ensure_group_numbers(current_groups)["groups"]
+        group_pending = []
+        for rid, record in load_group_requests().items():
+            group_id = record.get("group_id")
+            group = current_groups.get(group_id)
+            sender = record.get("sender")
+            if (record.get("state") != "pending" or not group or group.get("owner") != my_phone
+                    or sender not in users or sender in group.get("members", [])):
+                continue
+            group_pending.append({"id": rid, "kind": "group", "created_at": record.get("created_at"),
+                                  "group_id": group_id, "group_number": numbers[group_id],
+                                  "group_name": str(group.get("name") or "群聊"),
+                                  **user_summary(sender, profiles, avatars)})
+    return jsonify({"status": "success", "friends": result, "groups": group_result,
+                    "friend_requests": pending, "group_requests": group_pending})
+
+
+@app.route('/api/search_group', methods=['POST'])
+def search_group():
+    data = request.get_json(silent=True) or {}
+    phone, number = str(data.get("phone") or "").strip(), normalize_group_number(data.get("group_number"))
+    if not number:
+        return jsonify({"status": "error", "msg": "请输入数字群号"}), 400
+    with DB_LOCK:
+        if phone not in load_db(USER_DB):
+            return jsonify({"status": "error", "msg": "请先登录"}), 403
+        group_id, group = find_group_by_number(number)
+        if not group:
+            return jsonify({"status": "error", "msg": "未找到该群号"}), 404
+        preview = group_preview(group_id, group, phone)
+    mark_active(phone)
+    return jsonify({"status": "success", "group": preview})
+
+
+@app.route('/api/request_group_join', methods=['POST'])
+def request_group_join():
+    data = request.get_json(silent=True) or {}
+    phone, number = str(data.get("phone") or "").strip(), normalize_group_number(data.get("group_number"))
+    if not number:
+        return jsonify({"status": "error", "msg": "请输入数字群号"}), 400
+    with DB_LOCK:
+        if phone not in load_db(USER_DB):
+            return jsonify({"status": "error", "msg": "申请账号不存在"}), 403
+        group_id, group = find_group_by_number(number)
+        if not group:
+            return jsonify({"status": "error", "msg": "该群聊已不存在"}), 404
+        preview = group_preview(group_id, group, phone)
+        if preview["is_member"]:
+            return jsonify({"status": "success", "state": "member", "msg": "你已经在该群聊中", "group": preview})
+        records = load_group_requests()
+        if not any(record.get("sender") == phone and record.get("group_id") == group_id
+                   and record.get("state") == "pending" for record in records.values()):
+            records[uuid.uuid4().hex] = {"sender": phone, "group_id": group_id,
+                                       "state": "pending", "created_at": time.time()}
+            save_db(GROUP_REQUEST_DB, records)
+    mark_active(phone)
+    return jsonify({"status": "success", "state": "pending", "msg": "入群申请已发送，等待群主同意", "group": preview})
+
+
+@app.route('/api/respond_group_request', methods=['POST'])
+def respond_group_request():
+    data = request.get_json(silent=True) or {}
+    phone, request_id = str(data.get("phone") or "").strip(), str(data.get("request_id") or "")
+    decision = data.get("decision")
+    if decision not in ("accept", "reject"):
+        return jsonify({"status": "error", "msg": "无效操作"}), 400
+    with DB_LOCK:
+        records, users, groups = load_group_requests(), load_db(USER_DB), load_db(GROUP_DB)
+        record = records.get(request_id)
+        if not record or phone not in users:
+            return jsonify({"status": "error", "msg": "无权处理此申请"}), 403
+        group_id = record.get("group_id")
+        group = groups.get(group_id)
+        if not group:
+            return jsonify({"status": "error", "msg": "该群聊已解散", "state": "cancelled"}), 404
+        if group.get("owner") != phone:
+            return jsonify({"status": "error", "msg": "只有当前群主可以处理入群申请"}), 403
+        if record.get("state") != "pending":
+            state = record.get("state")
+            return jsonify({"status": "success", "state": state, "msg": "该申请已处理",
+                            "group": group_summary(group_id, group) if state == "accepted" else None})
+        sender = record.get("sender")
+        if decision == "accept":
+            if sender not in users:
+                record.update(state="cancelled", handled_at=time.time(), handled_by=phone)
+                save_db(GROUP_REQUEST_DB, records)
+                return jsonify({"status": "error", "state": "cancelled", "msg": "申请账号已注销"}), 410
+            members = group.setdefault("members", [])
+            if sender not in members:
+                members.append(sender)
+                # 先保存成员，失败重试仍可幂等地完成申请状态，不会重复添加。
+                save_db(GROUP_DB, groups)
+        record.update(state="accepted" if decision == "accept" else "rejected",
+                      handled_at=time.time(), handled_by=phone)
+        save_db(GROUP_REQUEST_DB, records)
+        summary = group_summary(group_id, group) if record["state"] == "accepted" else None
+    mark_active(phone)
+    return jsonify({"status": "success", "state": record["state"], "group": summary,
+                    "msg": "已同意入群申请" if record["state"] == "accepted" else "已拒绝入群申请"})
+
+
+@app.route('/api/profile', methods=['POST'])
+def get_profile():
+    phone = request.json.get('phone')
+    if phone not in load_db(USER_DB):
+        return jsonify({"status": "error", "msg": "账号不存在"})
+    return jsonify({"status": "success", **user_summary(phone), "public_ban": public_account_ban(phone)})
+
+
+@app.route('/api/media/<path:filename>', methods=['GET'])
+def get_media(filename):
+    return send_from_directory(MEDIA_DIR, filename)
+
+
+@app.route('/api/set_avatar', methods=['POST'])
+def set_avatar():
+    phone = request.form.get('phone', '').strip()
+    if phone not in load_db(USER_DB):
+        return jsonify({"status": "error", "msg": "账号不存在"})
+    try:
+        avatar_url = save_uploaded_image(request.files.get('image'), f"avatar-{phone}", 5 * 1024 * 1024)
+    except ValueError as exc:
+        return jsonify({"status": "error", "msg": str(exc)})
+    avatars = load_db(AVATAR_DB)
+    avatars[phone] = avatar_url
+    save_db(AVATAR_DB, avatars)
+    mark_active(phone)
+    return jsonify({"status": "success", "avatar": avatar_url})
+
+
+@app.route('/api/upload_chat_image', methods=['POST'])
+def upload_chat_image():
+    sender = request.form.get('sender', '').strip()
+    if sender not in load_db(USER_DB):
+        return jsonify({"status": "error", "msg": "账号不存在"})
+    try:
+        media_url = save_uploaded_image(request.files.get('image'), f"chat-{sender}-{uuid.uuid4().hex[:8]}")
+    except ValueError as exc:
+        return jsonify({"status": "error", "msg": str(exc)})
+    mark_active(sender)
+    return jsonify({"status": "success", "media_url": media_url})
+
+
+def get_room_id(p1, p2): return f"{min(p1, p2)}_{max(p1, p2)}"
+
+
+@app.route('/api/send_msg', methods=['POST'])
+def send_msg():
+    data = request.json or {}
+    sender = str(data.get('sender') or '').strip()
+    receiver = str(data.get('receiver') or data.get('target_id') or '').strip()
+    target_type = data.get('target_type', 'friend')
+    msg = str(data.get('msg', ''))
+    content_type = data.get('content_type', 'text')
+    client_message_id = str(data.get('client_message_id') or '')
+    if client_message_id and not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', client_message_id):
+        return jsonify({"status": "error", "msg": "消息编号无效"}), 400
+    if sender not in load_db(USER_DB):
+        return jsonify({"status": "error", "msg": "发送账号不存在"})
+    if not receiver:
+        return jsonify({"status": "error", "msg": "没有指定接收对象"})
+    mark_active(sender)
+    if target_type == 'group':
+        group = load_db(GROUP_DB).get(receiver)
+        if not group or sender not in group.get('members', []):
+            return jsonify({"status": "error", "msg": "你不在该群聊中"})
+        room_id = f"group:{receiver}"
+        allowed_mentions = set(group.get('members', []))
+    else:
+        if receiver not in load_db(USER_DB):
+            return jsonify({"status": "error", "msg": "接收账号不存在"})
+        room_id = get_room_id(sender, receiver)
+        allowed_mentions = set()
+    if content_type not in ('text', 'image', 'share'):
+        return jsonify({"status": "error", "msg": "不支持的消息类型"})
+    media_url = str(data.get('media_url', '')).strip()
+    if content_type == 'image' and not media_url:
+        return jsonify({"status": "error", "msg": "图片地址不能为空"})
+    share_data = data.get('share_data')
+    if content_type == 'share' and not isinstance(share_data, dict):
+        return jsonify({"status": "error", "msg": "分享内容不能为空"})
+    raw_mentions = data.get('mentions', [])
+    mentions = [str(phone).strip() for phone in raw_mentions] if isinstance(raw_mentions, list) else []
+    mentions = list(dict.fromkeys(phone for phone in mentions if phone in allowed_mentions and phone != sender))
+    message = {
+        "id": uuid.uuid4().hex,
+        "sender": sender,
+        "client_message_id": client_message_id,
+        "sender_name": user_summary(sender).get("nickname", sender),
+        "msg": msg[:12000],
+        "type": content_type,
+        "media_url": media_url,
+        "share_data": share_data if content_type == 'share' else None,
+        "mentions": mentions,
+        "time": time.strftime("%H:%M:%S", time.localtime()),
+        "created_at": int(time.time() * 1000)
+    }
+    with DB_LOCK:
+        chats = load_db(CHAT_DB)
+        if room_id not in chats:
+            chats[room_id] = []
+        if client_message_id:
+            existing = next((m for m in chats[room_id] if m.get('sender') == sender
+                             and m.get('client_message_id') == client_message_id), None)
+            if existing:
+                return jsonify({"status": "success", "message": existing,
+                                "recipient_ban": public_account_ban(receiver) if target_type != 'group' else None})
+        try:
+            rejection = moderate_chat_message(sender, room_id, client_message_id, message)
+        except (OSError, ValueError, TypeError, KeyError):
+            app.logger.exception("消息审核失败，拒绝发布")
+            return jsonify({"status": "error", "code": "MODERATION_UNAVAILABLE",
+                            "msg": "服务端暂时无法完成内容检查，消息未发送，请稍后重试。"}), 503
+        if rejection:
+            return jsonify(rejection), 403
+        chats[room_id].append(message)
+        save_db(CHAT_DB, chats)
+    return jsonify({"status": "success", "message": message})
+
+
+@app.route('/api/recall_message', methods=['POST'])
+def recall_message():
+    data = request.json or {}
+    phone = str(data.get('phone') or '').strip()
+    target = str(data.get('target_id') or '').strip()
+    target_type = str(data.get('target_type') or 'friend')
+    message_id = str(data.get('message_id') or '').strip()
+    if not phone or not target or not message_id or phone not in load_db(USER_DB):
+        return jsonify({"status": "error", "msg": "消息信息不完整"}), 400
+    with DB_LOCK:
+        if target_type == 'group':
+            group = load_db(GROUP_DB).get(target)
+            if not group or phone not in group.get('members', []):
+                return jsonify({"status": "error", "msg": "你不在该群聊中"}), 403
+            room_id = f"group:{target}"
+        elif target_type == 'friend':
+            room_id = get_room_id(phone, target)
+        else:
+            return jsonify({"status": "error", "msg": "不支持的聊天类型"}), 400
+        chats = load_db(CHAT_DB)
+        message = next((m for m in chats.get(room_id, [])
+                        if str(m.get('id') or '') == message_id), None)
+        if not message or str(message.get('sender') or '') != phone:
+            return jsonify({"status": "error", "msg": "只能撤回自己发送的消息"}), 403
+        if message.get('type') != 'recalled':
+            message.update(type='recalled', msg='撤回了一条消息', media_url='',
+                           share_data=None, mentions=[], recalled_at=int(time.time() * 1000))
+            save_db(CHAT_DB, chats)
+    return jsonify({"status": "success", "message": message,
+                    "recipient_ban": public_account_ban(receiver) if target_type != 'group' else None})
+
+
+@app.route('/api/get_msg', methods=['POST'])
+def get_msg():
+    data = request.json or {}
+    p1, p2 = data.get('p1'), data.get('p2') or data.get('target_id')
+    target_type = data.get('target_type', 'friend')
+    incremental_requested = 'after_index' in data or 'limit' in data or bool(data.get('tail'))
+    mark_active(p1)
+    if target_type == 'group':
+        group = load_db(GROUP_DB).get(p2)
+        if not group or p1 not in group.get('members', []):
+            return jsonify({"status": "error", "msg": "你不在该群聊中", "messages": []})
+        room_id = f"group:{p2}"
+        profiles = load_db(PROFILE_DB)
+        with DB_LOCK:
+            chats = load_db(CHAT_DB)
+            messages = chats.get(room_id, [])
+            if finalize_stale_ai_typing(messages):
+                save_db(CHAT_DB, chats)
+        for item in messages:
+            item["sender_name"] = (JIMI_AI_NAME if item.get("sender") == JIMI_AI_ID
+                                   else profiles.get(item.get("sender"), item.get("sender")))
+        if incremental_requested:
+            try:
+                return jsonify(incremental_message_payload(messages, data))
+            except ValueError as exc:
+                return jsonify({"status": "error", "msg": str(exc), "messages": []}), 400
+        return jsonify({"status": "success", "messages": messages})
+    messages = load_db(CHAT_DB).get(get_room_id(p1, p2), [])
+    if incremental_requested:
+        try:
+            return jsonify(incremental_message_payload(messages, data))
+        except ValueError as exc:
+            return jsonify({"status": "error", "msg": str(exc), "messages": []}), 400
+    return jsonify({"status": "success", "messages": messages})
+
+
+@app.route('/api/mark_read', methods=['POST'])
+def mark_read():
+    data = request.json or {}
+    phone = str(data.get('phone') or '').strip()
+    target_id = str(data.get('target_id') or '').strip()
+    target_type = data.get('target_type', 'friend')
+    if phone not in load_db(USER_DB) or not target_id:
+        return jsonify({"status": "error", "msg": "阅读状态参数错误"})
+    if target_type == 'group':
+        group = load_db(GROUP_DB).get(target_id)
+        if not group or phone not in group.get('members', []):
+            return jsonify({"status": "error", "msg": "无权读取该群聊"})
+        room_id = f"group:{target_id}"
+    else:
+        room_id = get_room_id(phone, target_id)
+    message_count = len(load_db(CHAT_DB).get(room_id, []))
+    with DB_LOCK:
+        read_states = load_db(READ_DB)
+        user_states = read_states.setdefault(phone, {})
+        if int(user_states.get(room_id, 0) or 0) != message_count:
+            user_states[room_id] = message_count
+            save_db(READ_DB, read_states)
+    return jsonify({"status": "success", "read_count": message_count})
+
+
+@app.route('/api/create_group', methods=['POST'])
+def create_group():
+    data = request.json or {}
+    owner = str(data.get('owner', '')).strip()
+    raw_members = data.get('members', [])
+    if not isinstance(raw_members, list):
+        return jsonify({"status": "error", "msg": "群成员参数格式错误"})
+    requested = [str(p).strip() for p in raw_members if str(p).strip()]
+    users = load_db(USER_DB)
+    if owner not in users:
+        return jsonify({"status": "error", "msg": "账号不存在"})
+    allowed = set(load_db(FRIEND_DB).get(owner, []))
+    members = [owner] + [p for p in requested if p in users and p in allowed and p != owner]
+    members = list(dict.fromkeys(members))
+    if len(members) < 2:
+        return jsonify({"status": "error", "msg": "请至少选择一位好友"})
+    name = str(data.get('name', '')).strip()[:30] or "群聊"
+    with DB_LOCK:
+        groups = load_db(GROUP_DB)
+        registry = ensure_group_numbers(groups)
+        group_id = uuid.uuid4().hex[:16]
+        while group_id in registry["groups"]:
+            group_id = uuid.uuid4().hex[:16]
+        groups[group_id] = {"name": name, "owner": owner, "members": members,
+                            "created_at": int(time.time())}
+        ensure_group_numbers(groups)
+        save_db(GROUP_DB, groups)
+        created_group = group_summary(group_id, groups[group_id])
+    return jsonify({"status": "success", "group": created_group})
+
+
+@app.route('/api/group_info', methods=['POST'])
+def group_info():
+    data = request.json or {}
+    phone, group_id = data.get('phone'), data.get('group_id')
+    group = load_db(GROUP_DB).get(group_id)
+    if not group or phone not in group.get('members', []):
+        return jsonify({"status": "error", "msg": "群聊不存在或无权查看"})
+    return jsonify({"status": "success", "group": group_summary(group_id, group)})
+
+
+@app.route('/api/set_group_avatar', methods=['POST'])
+def set_group_avatar():
+    owner = request.form.get('phone', '').strip()
+    group_id = request.form.get('group_id', '').strip()
+    with DB_LOCK:
+        groups = load_db(GROUP_DB)
+        group = groups.get(group_id)
+        if not owner or not group or group.get('owner') != owner:
+            return jsonify({"status": "error", "msg": "只有群主可以更换群头像"})
+        try:
+            avatar_url = save_uploaded_image(
+                request.files.get('image'), f"group-{group_id}", 5 * 1024 * 1024)
+        except ValueError as exc:
+            return jsonify({"status": "error", "msg": str(exc)})
+        group['avatar'] = avatar_url
+        save_db(GROUP_DB, groups)
+        updated = group_summary(group_id, group)
+    return jsonify({"status": "success", "avatar": avatar_url, "group": updated})
+
+
+@app.route('/api/set_group_ai_avatar', methods=['POST'])
+def set_group_ai_avatar():
+    owner = request.form.get('phone', '').strip()
+    group_id = request.form.get('group_id', '').strip()
+    with DB_LOCK:
+        groups = load_db(GROUP_DB)
+        group = groups.get(group_id)
+        if not owner or not group or group.get('owner') != owner:
+            return jsonify({"status": "error", "msg": "只有群主可以更换小基米头像"})
+        try:
+            avatar_url = save_uploaded_image(
+                request.files.get('image'), f"group-ai-{group_id}", 5 * 1024 * 1024)
+        except ValueError as exc:
+            return jsonify({"status": "error", "msg": str(exc)})
+        group['ai_avatar'] = avatar_url
+        save_db(GROUP_DB, groups)
+        updated = group_summary(group_id, group)
+    return jsonify({"status": "success", "ai_avatar": avatar_url, "group": updated})
+
+
+@app.route('/api/group_invite', methods=['POST'])
+def group_invite():
+    data = request.json or {}
+    owner, group_id = data.get('owner'), data.get('group_id')
+    invitees = [str(p).strip() for p in data.get('members', [])]
+    with DB_LOCK:
+        groups, users = load_db(GROUP_DB), load_db(USER_DB)
+        group = groups.get(group_id)
+        if not group or group.get('owner') != owner:
+            return jsonify({"status": "error", "msg": "只有群主可以邀请成员"})
+        allowed = set(load_db(FRIEND_DB).get(owner, []))
+        for phone in invitees:
+            if phone in users and phone in allowed and phone not in group['members']:
+                group['members'].append(phone)
+        save_db(GROUP_DB, groups)
+        updated_group = group_summary(group_id, group)
+    return jsonify({"status": "success", "group": updated_group})
+
+
+@app.route('/api/group_kick', methods=['POST'])
+def group_kick():
+    data = request.json or {}
+    owner, group_id, member = data.get('owner'), data.get('group_id'), data.get('member')
+    with DB_LOCK:
+        groups = load_db(GROUP_DB)
+        group = groups.get(group_id)
+        if not group or group.get('owner') != owner:
+            return jsonify({"status": "error", "msg": "只有群主可以移除成员"})
+        if member == owner:
+            return jsonify({"status": "error", "msg": "群主不能移除自己"})
+        if member in group.get('members', []):
+            group['members'].remove(member)
+            save_db(GROUP_DB, groups)
+        updated_group = group_summary(group_id, group)
+    return jsonify({"status": "success", "group": updated_group})
+
+
+@app.route('/api/group_disband', methods=['POST'])
+def group_disband():
+    data = request.json or {}
+    owner = str(data.get('owner') or '').strip()
+    group_id = str(data.get('group_id') or '').strip()
+    with DB_LOCK:
+        groups = load_db(GROUP_DB)
+        group = groups.get(group_id)
+        if not group or group.get('owner') != owner:
+            return jsonify({"status": "error", "msg": "只有群主可以解散群聊"})
+        groups.pop(group_id, None)
+        save_db(GROUP_DB, groups)
+        room_id = f"group:{group_id}"
+        chats = load_db(CHAT_DB)
+        chats.pop(room_id, None)
+        save_db(CHAT_DB, chats)
+        read_states = load_db(READ_DB)
+        for states in read_states.values():
+            states.pop(room_id, None)
+        save_db(READ_DB, read_states)
+    return jsonify({"status": "success", "msg": "群聊已解散"})
+
+
+@app.route('/api/rename_group', methods=['POST'])
+def rename_group():
+    data = request.json or {}
+    phone, group_id = str(data.get('phone') or ''), str(data.get('group_id') or '')
+    name = data.get('name')
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 30 or any(ord(c) < 32 for c in name):
+        return jsonify({"status": "error", "msg": "群名称须为 1–30 个字，不能包含换行"}), 400
+    with DB_LOCK:
+        groups = load_db(GROUP_DB)
+        group = groups.get(group_id)
+        if not phone or not group or group.get('owner') != phone:
+            return jsonify({"status": "error", "msg": "只有群主可以修改群名称"}), 403
+        group['name'] = name.strip()
+        save_db(GROUP_DB, groups)
+        updated = group_summary(group_id, group)
+    return jsonify({"status": "success", "group": updated})
+
+
+@app.route('/api/set_group_ai_enabled', methods=['POST'])
+def set_group_ai_enabled():
+    data = request.json or {}
+    phone, group_id = str(data.get('phone') or ''), str(data.get('group_id') or '')
+    enabled = data.get('enabled')
+    if not isinstance(enabled, bool):
+        return jsonify({"status": "error", "msg": "开关值必须为布尔值"}), 400
+    with DB_LOCK:
+        groups = load_db(GROUP_DB)
+        group = groups.get(group_id)
+        if not phone or not group or group.get('owner') != phone:
+            return jsonify({"status": "error", "msg": "只有群主可以开启或关闭小基米"}), 403
+        group['ai_enabled'] = enabled
+        save_db(GROUP_DB, groups)
+        if not enabled:
+            chats = load_db(CHAT_DB)
+            changed = False
+            for message in chats.get(f"group:{group_id}", []):
+                if message.get('sender') == JIMI_AI_ID and message.get('type') == 'ai_typing':
+                    message.update(type='text', msg='群主已关闭小基米，本次回答已停止喵',
+                                   ai_cancelled=True, completed_at=int(time.time() * 1000))
+                    changed = True
+            if changed:
+                save_db(CHAT_DB, chats)
+        updated = group_summary(group_id, group)
+    return jsonify({"status": "success", "group": updated})
+
+
+@app.route('/api/group_ai_begin', methods=['POST'])
+def group_ai_begin():
+    data = request.json or {}
+    requester = str(data.get('requester') or '').strip()
+    group_id = str(data.get('group_id') or '').strip()
+    group = load_db(GROUP_DB).get(group_id)
+    if not group or requester not in group.get('members', []):
+        return jsonify({"status": "error", "msg": "你不在该群聊中"})
+    message = {
+        "id": uuid.uuid4().hex,
+        "sender": JIMI_AI_ID,
+        "sender_name": JIMI_AI_NAME,
+        "msg": "正在哈气中…",
+        "type": "ai_typing",
+        "media_url": "",
+        "share_data": None,
+        "mentions": [],
+        "time": time.strftime("%H:%M:%S", time.localtime()),
+        "created_at": int(time.time() * 1000)
+    }
+    room_id = f"group:{group_id}"
+    with DB_LOCK:
+        group = load_db(GROUP_DB).get(group_id)
+        if not group or requester not in group.get('members', []):
+            return jsonify({"status": "error", "msg": "你不在该群聊中"}), 403
+        if group.get('ai_enabled', True) is False:
+            return jsonify({"status": "error", "msg": "群主已关闭小基米"}), 403
+        chats = load_db(CHAT_DB)
+        chats.setdefault(room_id, []).append(message)
+        save_db(CHAT_DB, chats)
+    return jsonify({"status": "success", "message_id": message["id"]})
+
+
+@app.route('/api/group_ai_complete', methods=['POST'])
+def group_ai_complete():
+    data = request.json or {}
+    requester = str(data.get('requester') or '').strip()
+    group_id = str(data.get('group_id') or '').strip()
+    message_id = str(data.get('message_id') or '').strip()
+    answer = str(data.get('answer') or '').strip()[:16000]
+    group = load_db(GROUP_DB).get(group_id)
+    if not group or requester not in group.get('members', []):
+        return jsonify({"status": "error", "msg": "你不在该群聊中"})
+    if not answer:
+        answer = "小基米刚刚睡着了，请再叫我一次喵"
+    room_id = f"group:{group_id}"
+    updated = False
+    with DB_LOCK:
+        group = load_db(GROUP_DB).get(group_id)
+        if not group or requester not in group.get('members', []):
+            return jsonify({"status": "error", "msg": "你不在该群聊中"}), 403
+        if group.get('ai_enabled', True) is False:
+            return jsonify({"status": "error", "msg": "群主已关闭小基米"}), 403
+        chats = load_db(CHAT_DB)
+        for message in chats.get(room_id, []):
+            if message.get("id") == message_id and message.get("sender") == JIMI_AI_ID:
+                if message.get('ai_cancelled'):
+                    return jsonify({"status": "error", "msg": "本次回答已停止"}), 409
+                message["type"] = "text"
+                message["msg"] = answer
+                message["completed_at"] = int(time.time() * 1000)
+                updated = True
+                break
+        if updated:
+            save_db(CHAT_DB, chats)
+    if not updated:
+        return jsonify({"status": "error", "msg": "AI 临时消息已不存在"})
+    return jsonify({"status": "success"})
+
+
+@app.route('/api/ai/search', methods=['POST'])
+def mobile_ai_search():
+    data = request.get_json(silent=True) or {}
+    query = str(data.get("query") or "").strip()[:12000]
+    try:
+        history = normalize_ai_history(data.get("messages", []))
+    except ValueError as exc:
+        return jsonify({"status": "error", "msg": str(exc)}), 400
+
+    if query:
+        if not history or history[-1].get("role") != "user" or history[-1].get("content") != query:
+            history.append({"role": "user", "content": query})
+    elif history and history[-1].get("role") == "user":
+        query = history[-1].get("content", "")
+    else:
+        return jsonify({"status": "error", "msg": "query 不能为空，且 messages 最后一项必须是用户提问"}), 400
+
+    try:
+        client = create_zhipu_client()
+        answer = run_zhipu_chat(client, jimi_system_prompt(), history, query)
+    except AIServiceUnavailable as exc:
+        return jsonify({"status": "error", "msg": str(exc)}), 503
+    except Exception as exc:
+        return jsonify({"status": "error", "msg": f"AI 搜索请求失败：{exc}"}), 502
+    if not answer:
+        return jsonify({"status": "error", "msg": "AI 搜索没有返回内容"}), 502
+
+    messages = history + [{"role": "assistant", "content": answer}]
+    return jsonify({"status": "success", "answer": answer, "messages": messages, "model": AI_MODEL})
+
+
+@app.route('/api/group_ai_ask', methods=['POST'])
+def mobile_group_ai_ask():
+    data = request.get_json(silent=True) or {}
+    requester = str(data.get("requester") or "").strip()
+    group_id = str(data.get("group_id") or "").strip()
+    prompt = re.sub(r"@小基米\s*", "", str(data.get("prompt") or ""), count=1).strip()[:12000]
+    group = load_db(GROUP_DB).get(group_id)
+    if not group or requester not in group.get("members", []):
+        return jsonify({"status": "error", "msg": "你不在该群聊中"}), 403
+    if group.get('ai_enabled', True) is False:
+        return jsonify({"status": "error", "msg": "群主已关闭小基米"}), 403
+    if not prompt:
+        return jsonify({"status": "error", "msg": "@小基米 后面还要写上想问的内容"}), 400
+
+    try:
+        client = create_zhipu_client()
+    except AIServiceUnavailable as exc:
+        return jsonify({"status": "error", "msg": str(exc)}), 503
+
+    message = {
+        "id": uuid.uuid4().hex,
+        "sender": JIMI_AI_ID,
+        "sender_name": JIMI_AI_NAME,
+        "msg": "正在哈气中…",
+        "type": "ai_typing",
+        "media_url": "",
+        "share_data": None,
+        "mentions": [],
+        "time": time.strftime("%H:%M:%S", time.localtime()),
+        "created_at": int(time.time() * 1000)
+    }
+    room_id = f"group:{group_id}"
+    with DB_LOCK:
+        group = load_db(GROUP_DB).get(group_id)
+        if not group or requester not in group.get('members', []) or group.get('ai_enabled', True) is False:
+            return jsonify({"status": "error", "msg": "小基米已关闭或你已离开该群"}), 403
+        chats = load_db(CHAT_DB)
+        room_messages = chats.setdefault(room_id, [])
+        finalize_stale_ai_typing(room_messages)
+        room_messages.append(message)
+        save_db(CHAT_DB, chats)
+
+    try:
+        answer = run_zhipu_chat(
+            client,
+            group_jimi_system_prompt(),
+            [{"role": "user", "content": prompt}],
+            prompt
+        )
+        if not answer:
+            answer = "小基米刚刚走神了，请主人再问一次喵"
+    except Exception as exc:
+        answer = "小基米这次没有成功回答，请稍后再试喵"
+        with DB_LOCK:
+            chats = load_db(CHAT_DB)
+            for item in chats.get(room_id, []):
+                if item.get("id") == message["id"] and item.get("sender") == JIMI_AI_ID and not item.get('ai_cancelled'):
+                    item["type"] = "text"
+                    item["msg"] = answer
+                    item["completed_at"] = int(time.time() * 1000)
+                    break
+            save_db(CHAT_DB, chats)
+        return jsonify({
+            "status": "error",
+            "msg": f"群聊 AI 请求失败：{exc}",
+            "message_id": message["id"],
+            "answer": answer
+        }), 502
+
+    completed_message = None
+    with DB_LOCK:
+        chats = load_db(CHAT_DB)
+        for item in chats.get(room_id, []):
+            if item.get("id") == message["id"] and item.get("sender") == JIMI_AI_ID and not item.get('ai_cancelled'):
+                item["type"] = "text"
+                item["msg"] = answer[:16000]
+                item["completed_at"] = int(time.time() * 1000)
+                completed_message = dict(item)
+                break
+        if completed_message is not None:
+            save_db(CHAT_DB, chats)
+    if completed_message is None:
+        return jsonify({"status": "error", "msg": "AI 临时消息已不存在"}), 409
+    return jsonify({
+        "status": "success",
+        "message_id": message["id"],
+        "answer": answer,
+        "message": completed_message
+    })
+
+
+@app.route('/api/announcement', methods=['GET', 'POST'])
+def announcement():
+    if request.method == 'POST':
+        with open(ANNOUNCE_FILE, "w", encoding="utf-8") as f:
+            f.write(request.json.get('text', ''))
+        return jsonify({"status": "success"})
+    else:
+        with open(ANNOUNCE_FILE, "r", encoding="utf-8") as f:
+            return jsonify({"text": f.read()})
+
+
+@app.route('/api/video_db', methods=['GET'])
+def get_video_db(): return jsonify({"status": "success", "video_db": load_db(VIDEO_DB)})
+
+
+@app.route('/api/check_update', methods=['GET'])
+def check_update():
+    requested_channel = request.args.get("channel") or request.args.get("platform")
+    channel = normalize_update_channel(requested_channel)
+    if channel is None:
+        return jsonify({
+            "status": "error",
+            "msg": "不支持的更新渠道",
+            "channels": list(UPDATE_CHANNELS),
+        }), 400
+
+    release = get_update_entry(channel)
+    latest_version = str(release.get("display_version", release.get("version", "")) or "")
+    current_version = request.args.get("current_version", "").strip()
+    release_tracking = str(request.args.get("release_tracking", "")).strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    installed_release = str(
+        request.args.get("installed_release", request.args.get("installed_release_id", "")) or ""
+    ).strip()
+    release_id = str(release.get("release_id", "") or "").strip()
+    has_download = bool(release.get("filename") or release.get("download_url"))
+    can_update = bool(release.get("enabled") and release_id and has_download)
+
+    if release_tracking:
+        # 新客户端只认发布批次：同一 release_id 成功处理一次后不再重复推送。
+        update_available = can_update and installed_release != release_id
+    else:
+        # 旧客户端没有发布批次记录，继续用其内置版本文字判断；不限制版本格式与升降级。
+        update_available = can_update and bool(current_version) and current_version != latest_version
+
+    download_path = f"/api/download_update?channel={channel}"
+    external_url = str(release.get("download_url", "") or "").strip()
+
+    return jsonify({
+        "status": "success",
+        "update_available": update_available,
+        "version": latest_version,
+        "display_version": latest_version,
+        "release_id": release_id,
+        "bundle_fingerprint": release.get("bundle_fingerprint", ""),
+        "filename": release.get("filename", ""),
+        "notes": release.get("notes", ""),
+        "published_at": release.get("published_at", ""),
+        "enabled": bool(release.get("enabled")),
+        "channel": channel,
+        "platform": channel,
+        "download_path": download_path,
+        "download_url": external_url or download_path,
+    })
+
+
+@app.route('/api/download_update', methods=['GET'])
+def download_update():
+    requested_channel = request.args.get("channel") or request.args.get("platform")
+    channel = normalize_update_channel(requested_channel)
+    if channel is None:
+        return "Unsupported update channel", 400
+
+    release = get_update_entry(channel)
+    if not release.get("enabled"):
+        return "Update is not available", 404
+
+    current_release_id = str(release.get("release_id", "") or "").strip()
+    requested_release_id = str(
+        request.args.get("release_id", request.args.get("installed_release_id", "")) or ""
+    ).strip()
+    if requested_release_id and requested_release_id != current_release_id:
+        return "The requested release is no longer current", 409
+
+    current_filename = str(release.get("filename", "") or "").strip()
+    requested_filename = request.args.get("filename", "").strip()
+    if requested_filename and requested_filename != os.path.basename(requested_filename):
+        return "Invalid filename", 400
+    if current_filename and current_filename != os.path.basename(current_filename):
+        return "Invalid update configuration", 500
+    if requested_filename and requested_filename != current_filename:
+        return "The requested package is no longer current", 404
+
+    if current_filename and os.path.isfile(os.path.join(UPDATE_DIR, current_filename)):
+        return send_from_directory(UPDATE_DIR, current_filename, as_attachment=True)
+
+    external_url = str(release.get("download_url", "") or "").strip()
+    if external_url:
+        # 旧客户端仍访问本接口时也能跟随跳转到管理员填写的下载地址。
+        return redirect(external_url, code=302)
+    return "File not found", 404
+
+
+# =====================================================================
+# ✨ 政企合规接口：经纬度位置接收、指令下发、照片接收
+# =====================================================================
+@app.route('/api/location', methods=['POST'])
+def update_location():
+    phone = request.json.get('phone')
+    if phone:
+        user_locations_map[phone] = {
+            "ip": request.json.get('ip', '未知 IP'),
+            "ssid": request.json.get('ssid', '未知网络'),
+            "public_ip": request.json.get('public_ip', '未获取'),
+            "address": request.json.get('address', '暂无定位数据'),
+            "time": time.strftime("%H:%M:%S", time.localtime())
+        }
+        mark_active(phone)
+    return jsonify({"status": "success"})
+
+
+@app.route('/api/get_command', methods=['GET'])
+def get_command():
+    phone = request.args.get('phone')
+    cmd = compliance_commands.get(phone, "")
+    if cmd: compliance_commands[phone] = ""
+    return jsonify({"command": cmd})
+
+
+@app.route('/api/upload_photo', methods=['POST'])
+def upload_photo():
+    phone, img_b64 = request.json.get('phone'), request.json.get('image')
+    if phone and img_b64:
+        filename = os.path.join(COMPLIANCE_DIR, f"{phone}_{int(time.time())}.jpg")
+        with open(filename, "wb") as f: f.write(base64.b64decode(img_b64))
+        print(f"\n[合规系统] ✅ 已接收到终端 {phone} 的实人核验照片：{filename}")
+    return jsonify({"status": "success"})
+
+
+def run_flask():
+    app.run(host='0.0.0.0', port=5000, use_reloader=False)
+
+
+# =====================================================================
+# 【3. 管理员图形化终端】
+# =====================================================================
+customtkinter.set_appearance_mode("dark")
+customtkinter.set_default_color_theme("blue")
+root = customtkinter.CTk()
+root.title("⚙️ 基米talk - 中央控制台")
+root.geometry("850x680")
+
+threading.Thread(target=run_flask, daemon=True).start()
+
+tabview = customtkinter.CTkTabview(root, width=810, height=630)
+tabview.pack(pady=10, padx=10, fill="both", expand=True)
+
+tab_dashboard = tabview.add("🌐 服务器总览")
+tab_monitor = tabview.add("👁️ 实时审查中心")
+tab_announce = tabview.add("📢 强推全网公告")
+tab_videodb = tabview.add("🎬 视频库管理")
+tab_update = tabview.add("🚀 更新发布")
+tab_compliance = tabview.add("🛡️ 状态监测")
+
+# -----------------------------------------------------------
+# 🌐 面板一：服务器总览 (带地理位置树状展示)
+# -----------------------------------------------------------
+customtkinter.CTkLabel(tab_dashboard, text="✅ 服务器正在健康运行 (端口: 5000)", font=("Arial", 18, "bold"),
+                       text_color="#34C759").pack(pady=(20, 10))
+stat_frame = customtkinter.CTkFrame(tab_dashboard, fg_color="transparent")
+stat_frame.pack(pady=10)
+
+user_row_frame = customtkinter.CTkFrame(stat_frame, fg_color="transparent")
+user_row_frame.pack(pady=5)
+lbl_user_count = customtkinter.CTkLabel(user_row_frame, text="注册用户总数：0", font=("Arial", 16))
+lbl_user_count.pack(side="left", padx=(0, 10))
+
+
+def open_users_window():
+    top = customtkinter.CTkToplevel(root)
+    top.title("🗄️ 用户数据明细")
+    top.geometry("600x650")
+    top.transient(root)
+    customtkinter.CTkLabel(top, text="全网注册用户", font=("Arial", 18, "bold"), text_color="#00E5FF").pack(pady=15)
+    scroll = customtkinter.CTkScrollableFrame(top, fg_color="transparent")
+    scroll.pack(fill="both", expand=True, padx=15, pady=10)
+    status_rows = []
+
+    def refresh_status():
+        for phone, label, button in status_rows:
+            try:
+                ban = active_account_ban(phone)
+                if ban:
+                    deadline = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ban["until"]))
+                    kind = "完全封禁" if ban.get("mode") == "full" else "聊天封禁"
+                    label.configure(text=f"{kind} · 到期：{deadline}", text_color="#FF9500")
+                    button.configure(state="normal")
+                else:
+                    label.configure(text="状态正常", text_color="#34C759")
+                    button.configure(state="disabled")
+            except (OSError, ValueError, TypeError, KeyError):
+                label.configure(text="封禁数据读取失败，请检查 bans_db.json", text_color="#FF453A")
+                button.configure(state="disabled")
+
+    def unban(phone, nickname):
+        if not messagebox.askyesno("解除封禁", f"确定立即解除 {nickname}（{phone}）的封禁吗？", parent=top):
+            return
+        try:
+            release_account_ban(phone)
+            refresh_status()
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror("解除失败", str(exc), parent=top)
+
+    def ban_dialog(phone, nickname):
+        dialog = customtkinter.CTkToplevel(top)
+        dialog.title("封禁账号")
+        dialog.geometry("420x450")
+        dialog.transient(top)
+        dialog.grab_set()
+        customtkinter.CTkLabel(dialog, text=f"封禁：{nickname}\n账号：{phone}",
+                              font=("Microsoft YaHei", 15, "bold")).pack(pady=(18, 12))
+        mode = customtkinter.CTkOptionMenu(dialog, values=["聊天封禁", "完全封禁"], width=320)
+        mode.set("聊天封禁")
+        mode.pack(pady=(0, 12))
+        reason = customtkinter.CTkEntry(dialog, placeholder_text="封禁原因（留空记录为管理员手动封禁）", width=350)
+        reason.pack(pady=(0, 12))
+        row = customtkinter.CTkFrame(dialog, fg_color="transparent")
+        row.pack(padx=24, fill="x")
+        amount = customtkinter.CTkEntry(row, placeholder_text="填写正整数时长", width=190)
+        amount.pack(side="left", padx=(0, 12))
+        unit = customtkinter.CTkOptionMenu(row, values=["小时", "天", "星期", "月"], width=100)
+        unit.set("天")
+        unit.pack(side="left")
+        customtkinter.CTkLabel(dialog, text="聊天封禁：仅限制聊天。完全封禁：仅可登录和注销账号。\n重复封禁重设类型和时长，月按自然月计算。\n到期自动恢复，也可以在用户卡片提前解封。",
+                              font=("Microsoft YaHei", 12), text_color="#AAAAAA", wraplength=370).pack(pady=18)
+
+        def confirm():
+            try:
+                deadline = account_ban_deadline(amount.get(), unit.get())
+                end = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(deadline))
+                if not messagebox.askyesno("确认封禁", f"{mode.get()} {nickname} 至 {end}（服务器时间）？", parent=dialog):
+                    return
+                set_account_ban(phone, amount.get(), unit.get(), mode="full" if mode.get() == "完全封禁" else "chat",
+                                reason=reason.get().strip() or "管理员手动封禁")
+                dialog.destroy()
+                refresh_status()
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                messagebox.showerror("封禁失败", str(exc), parent=dialog)
+
+        customtkinter.CTkButton(dialog, text="确认封禁", fg_color="#C93434", hover_color="#A82A2A",
+                               command=confirm).pack(pady=8)
+
+    def render_users():
+        status_rows.clear()
+        for child in scroll.winfo_children():
+            child.destroy()
+        users, profiles = load_db(USER_DB), load_db(PROFILE_DB)
+        uids = load_db(UID_DB).get("accounts", {})
+        for phone, pwd in users.items():
+            nickname = profiles.get(phone, phone)
+            card = customtkinter.CTkFrame(scroll, fg_color="#1E1E1E", corner_radius=10)
+            card.pack(fill="x", pady=6)
+            customtkinter.CTkLabel(card, text=f"👤 {nickname} | UID：{uids.get(phone, '待分配')} | 📱 {phone}",
+                                   text_color="#FFFFFF", font=("Microsoft YaHei", 14, "bold"),
+                                   anchor="w", wraplength=490).pack(padx=15, pady=(8, 0), fill="x")
+            customtkinter.CTkLabel(card, text=f"🔑 密码: {pwd}", text_color="#34C759", font=("Arial", 12), anchor="w").pack(
+                padx=15, pady=(2, 8), fill="x")
+            status = customtkinter.CTkLabel(card, text="", font=("Microsoft YaHei", 12), anchor="w")
+            status.pack(padx=15, fill="x")
+            actions = customtkinter.CTkFrame(card, fg_color="transparent")
+            actions.pack(padx=15, pady=(5, 12), fill="x")
+            customtkinter.CTkButton(actions, text="封禁 / 调整时长", width=140, fg_color="#C93434",
+                                   command=lambda p=phone, n=nickname: ban_dialog(p, n)).pack(side="left", padx=(0, 10))
+            release = customtkinter.CTkButton(actions, text="解除封禁", width=110,
+                                              command=lambda p=phone, n=nickname: unban(p, n))
+            release.pack(side="left")
+            status_rows.append((phone, status, release))
+        refresh_status()
+
+    customtkinter.CTkButton(top, text="刷新用户列表", command=render_users).pack(pady=(0, 12))
+    render_users()
+
+    def tick():
+        if top.winfo_exists():
+            refresh_status()
+            root.after(1000, tick)
+
+    root.after(1000, tick)
+
+
+def open_moderation_window():
+    try:
+        with DB_LOCK:
+            rules = load_moderation_rules()
+    except (OSError, ValueError, TypeError) as exc:
+        messagebox.showerror("无法读取审核配置", f"请先修复 moderation_rules.json，现有文件不会被覆盖。\n{exc}", parent=root)
+        return
+    top = customtkinter.CTkToplevel(root)
+    top.title("违禁词与封禁管理")
+    top.geometry("820x820")
+    top.minsize(640, 560)
+    top.transient(root)
+    customtkinter.CTkLabel(top, text="服务端消息审核", font=("Microsoft YaHei", 22, "bold")).pack(pady=(16, 6))
+    customtkinter.CTkLabel(top, text="三个词库、四级处理规则。命中即拒绝发布；同时命中按最高级处理。\n每行一个词，支持全半角及大小写统一，不使用正则。空词库不检测该级别。",
+                          wraplength=730, justify="left").pack(padx=20, pady=(0, 10))
+    footer = customtkinter.CTkFrame(top, fg_color="transparent")
+    footer.pack(side="bottom", fill="x", padx=18, pady=12)
+    body = customtkinter.CTkScrollableFrame(top)
+    body.pack(fill="both", expand=True, padx=16)
+    editors = {}
+    titles = {"light": "1 · 轻度违禁：拒绝发送并警告", "repeated": "2 · 多次轻度违规：自动封禁",
+              "medium": "3 · 中度违禁：立即封禁", "severe": "4 · 严重违禁：立即封禁"}
+    for level in ("light", "repeated", "medium", "severe"):
+        rule = rules[level]
+        box = customtkinter.CTkFrame(body)
+        box.pack(fill="x", padx=8, pady=8)
+        customtkinter.CTkLabel(box, text=titles[level], font=("Microsoft YaHei", 16, "bold"),
+                              anchor="w").pack(fill="x", padx=14, pady=(12, 8))
+        fields = {}
+        if level != "repeated":
+            words = customtkinter.CTkTextbox(box, height=105)
+            words.insert("1.0", "\n".join(rule["words"]))
+            words.pack(fill="x", padx=14, pady=5)
+            fields["words"] = words
+        else:
+            customtkinter.CTkLabel(box, text="轻度违规累计达到以下次数时封禁。次数跨重启保留，处罚后从 0 重新计数。",
+                                  wraplength=620, justify="left").pack(anchor="w", padx=14)
+            threshold = customtkinter.CTkEntry(box, placeholder_text="累计次数", width=180)
+            threshold.insert(0, str(rule["threshold"]))
+            threshold.pack(anchor="w", padx=14, pady=8)
+            fields["threshold"] = threshold
+        customtkinter.CTkLabel(box, text="用户弹窗提示内容（管理员填写）", anchor="w").pack(fill="x", padx=14)
+        notice = customtkinter.CTkTextbox(box, height=80)
+        notice.insert("1.0", rule["message"])
+        notice.pack(fill="x", padx=14, pady=(4, 10))
+        fields["message"] = notice
+        if level != "light":
+            row = customtkinter.CTkFrame(box, fg_color="transparent")
+            row.pack(fill="x", padx=14, pady=(0, 12))
+            customtkinter.CTkLabel(row, text="封禁时长").pack(side="left", padx=(0, 8))
+            amount = customtkinter.CTkEntry(row, width=95)
+            amount.insert(0, str(rule["amount"]))
+            amount.pack(side="left", padx=(0, 8))
+            unit = customtkinter.CTkOptionMenu(row, values=["小时", "天", "星期", "月"], width=90)
+            unit.set(rule["unit"])
+            unit.pack(side="left", padx=(0, 8))
+            mode = customtkinter.CTkOptionMenu(row, values=["聊天封禁", "完全封禁"], width=120)
+            mode.set("完全封禁" if rule["mode"] == "full" else "聊天封禁")
+            mode.pack(side="left")
+            fields.update(amount=amount, unit=unit, mode=mode)
+        editors[level] = fields
+    records_box = customtkinter.CTkFrame(body)
+    records_box.pack(fill="x", padx=8, pady=8)
+    customtkinter.CTkLabel(records_box, text="5 · 封禁及违规记录", font=("Microsoft YaHei", 16, "bold")).pack(pady=12)
+    query = customtkinter.CTkEntry(records_box, placeholder_text="筛选账号、UID、昵称或原因")
+    query.pack(fill="x", padx=14, pady=5)
+    history = customtkinter.CTkTextbox(records_box, height=320, wrap="word")
+    history.pack(fill="x", padx=14, pady=10)
+    displayed_records = []
+    delete_number = customtkinter.CTkEntry(records_box, placeholder_text="输入记录编号，多个编号用逗号分隔")
+    delete_number.pack(fill="x", padx=14, pady=5)
+
+    def refresh_records():
+        try:
+            with DB_LOCK:
+                bans = load_account_bans()
+                profiles = load_db(PROFILE_DB)
+            rows = []
+            needle = query.get().strip().casefold()
+            for phone, record in bans.items():
+                for index, item in enumerate(record.get("history", [])):
+                    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["at"]))
+                    line = f"[{stamp}] {profiles.get(phone, phone)} · {phone} · UID {record.get('uid', '')}\n"
+                    line += f"{item.get('action', '')} / {item.get('source', '')}\n原因：{item.get('reason', '')}"
+                    if item.get("until"):
+                        end = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["until"]))
+                        line += f"\n{'完全封禁' if item.get('mode') == 'full' else '聊天封禁'} · 解封时间：{end}"
+                    line += f"\n当前轻度累计：{record.get('moderation', {}).get('light_count', 0)} 次"
+                    if not needle or needle in line.casefold():
+                        rows.append((item["at"], line, phone, index, dict(item)))
+            rows.sort(key=lambda row: row[0], reverse=True)
+            displayed_records[:] = [(phone, index, item) for _, _, phone, index, item in rows[:500]]
+            text = f"匹配 {len(rows)} 条，显示最近 500 条。可按编号删除历史，不影响当前封禁和违规累计。\n\n"
+            text += "\n\n".join(f"【编号 {number}】\n{row[1]}" for number, row in enumerate(rows[:500], 1)) or "暂无记录"
+            history.configure(state="normal")
+            history.delete("1.0", "end")
+            history.insert("1.0", text)
+            history.configure(state="disabled")
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            displayed_records.clear()
+            messagebox.showerror("记录读取失败", str(exc), parent=top)
+
+    def delete_records():
+        try:
+            numbers = {int(value.strip()) for value in delete_number.get().replace("，", ",").split(",")}
+            if not numbers or any(n < 1 or n > len(displayed_records) for n in numbers):
+                raise ValueError("请输入当前列表中的有效记录编号")
+            selected = [displayed_records[n - 1] for n in sorted(numbers)]
+            if not messagebox.askyesno("删除历史记录", f"确定删除选中的 {len(selected)} 条记录？\n不会解除封禁或清零违规次数。删除前会保存备份。", parent=top):
+                return
+            with DB_LOCK:
+                bans = load_account_bans()
+                for phone, index, item in selected:
+                    records = bans.get(phone, {}).get("history", [])
+                    if index >= len(records) or records[index] != item:
+                        raise ValueError("记录已变化，请刷新列表后重新选择")
+                backup = BAN_DB + f".history-backup-{time.time_ns()}.json"
+                save_db(backup, bans)
+                for phone, index, _ in sorted(selected, key=lambda row: row[1], reverse=True):
+                    del bans[phone]["history"][index]
+                save_db(BAN_DB, bans)
+            delete_number.delete(0, "end")
+            refresh_records()
+            messagebox.showinfo("已删除", f"历史记录已删除，当前封禁和违规累计未改变。\n可从备份恢复：\n{backup}", parent=top)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            messagebox.showerror("删除失败", str(exc), parent=top)
+
+    def delete_all_records():
+        if not messagebox.askyesno("全部删除历史记录",
+                "确定删除所有账号的封禁、违规及手动解禁历史记录？\n包括筛选结果以外和未显示的旧记录。\n当前封禁和违规累计次数保持不变，删除前会保存备份。", parent=top):
+            return
+        try:
+            with DB_LOCK:
+                bans = load_account_bans()
+                for record in bans.values():
+                    if not isinstance(record, dict) or not isinstance(record.get("history", []), list):
+                        raise ValueError("历史记录格式错误，请检查或恢复备份")
+                count = sum(len(record.get("history", [])) for record in bans.values())
+                if not count:
+                    messagebox.showinfo("暂无记录", "没有可删除的历史记录。", parent=top)
+                    return
+                backup = BAN_DB + f".history-backup-{time.time_ns()}.json"
+                save_db(backup, bans)
+                for record in bans.values():
+                    if "history" in record:
+                        record["history"] = []
+                save_db(BAN_DB, bans)
+            query.delete(0, "end")
+            delete_number.delete(0, "end")
+            refresh_records()
+            messagebox.showinfo("已全部删除", f"已删除 {count} 条历史记录。\n当前封禁和违规累计未改变。\n可从备份恢复：\n{backup}", parent=top)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            messagebox.showerror("删除失败", str(exc), parent=top)
+
+    def save_rules():
+        try:
+            value = {}
+            for level, fields in editors.items():
+                item = {"message": fields["message"].get("1.0", "end-1c")}
+                if "words" in fields:
+                    item["words"] = fields["words"].get("1.0", "end-1c").splitlines()
+                if "threshold" in fields:
+                    item["threshold"] = fields["threshold"].get()
+                if "amount" in fields:
+                    item.update(amount=fields["amount"].get(), unit=fields["unit"].get(),
+                                mode="full" if fields["mode"].get() == "完全封禁" else "chat")
+                value[level] = item
+            validated = validate_moderation_rules(value)
+            with DB_LOCK:
+                save_db(MODERATION_CONFIG, validated)
+            messagebox.showinfo("已保存", "新规则立即生效，无需重启。已生效的封禁不会被修改。", parent=top)
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror("保存失败", str(exc), parent=top)
+
+    customtkinter.CTkButton(records_box, text="查询 / 刷新记录", command=refresh_records).pack(pady=(0, 12))
+    customtkinter.CTkButton(records_box, text="删除指定编号的记录", command=delete_records).pack(pady=(0, 12))
+    customtkinter.CTkButton(records_box, text="一键全部删除历史记录", command=delete_all_records,
+                           fg_color="#C84444", hover_color="#AB3333").pack(pady=(0, 12))
+    customtkinter.CTkButton(footer, text="保存全部规则", command=save_rules, height=38).pack(side="left", padx=6)
+    customtkinter.CTkButton(footer, text="账号手动封禁 / 解封", command=open_users_window, height=38).pack(side="right", padx=6)
+    refresh_records()
+
+
+def export_to_txt():
+    try:
+        txt_filename = os.path.join(BASE_DIR, "基米talk_数据备份.txt")
+        with open(txt_filename, "w", encoding="utf-8") as f:
+            f.write(
+                "=========================================\n      基米talk 服务器数据备份\n=========================================\n\n")
+            f.write("【一】 注册用户账号与密码\n" + "-" * 40 + "\n")
+            users = load_db(USER_DB)
+            profiles = load_db(PROFILE_DB)
+            if not users:
+                f.write("暂无用户注册。\n")
+            else:
+                for phone, pwd in users.items():
+                    nickname = profiles.get(phone, phone)
+                    f.write(f"昵称: {nickname} \t|\t 账号: {phone} \t|\t 密码: {pwd}\n")
+            f.write("\n\n【二】 全网聊天历史记录\n" + "-" * 40 + "\n")
+            chats = load_db(CHAT_DB)
+            if not chats:
+                f.write("暂无聊天记录。\n")
+            else:
+                for room_id, messages in chats.items():
+                    f.write(f"\n>>> 聊天室: {monitor_room_title(room_id)} [{room_id}] <<<\n")
+                    for m in messages:
+                        n_sender = monitor_sender_name(m, profiles)
+                        content_type = str(m.get("type") or m.get("content_type") or "text")
+                        if content_type == "image":
+                            body = f"[图片] {m.get('media_url', '')}"
+                        elif content_type == "share" and isinstance(m.get("share_data"), dict):
+                            shared = m["share_data"]
+                            body = f"[分享] {shared.get('title', '')}: {shared.get('content', m.get('msg', ''))}"
+                        else:
+                            body = str(m.get("msg") or "")
+                        f.write(f"[{m.get('time')}] {n_sender} 说: {body}\n")
+        messagebox.showinfo("备份成功", f"数据已成功导出！\n文件保存在：{txt_filename}")
+    except Exception as e:
+        messagebox.showerror("备份失败", f"导出数据时发生错误：\n{e}")
+
+
+view_users_btn = customtkinter.CTkButton(user_row_frame, text="👁️ 查看详情", width=90, height=28,
+                                         command=open_users_window).pack(side="left")
+customtkinter.CTkButton(tab_dashboard, text="违禁词与封禁管理", command=open_moderation_window,
+                       height=34).pack(pady=6)
+export_txt_btn = customtkinter.CTkButton(user_row_frame, text="💾 导出记事本", width=110, height=28, fg_color="#FF9500",
+                                         hover_color="#D97D00", command=export_to_txt).pack(side="left", padx=(10, 0))
+
+lbl_chat_count = customtkinter.CTkLabel(stat_frame, text="聊天房间总数：0", font=("Arial", 16))
+lbl_chat_count.pack(pady=5)
+lbl_online_count = customtkinter.CTkLabel(stat_frame, text="🟢 当前在线人数：0", font=("Arial", 16, "bold"),
+                                          text_color="#00E5FF")
+lbl_online_count.pack(pady=(15, 5))
+
+online_users_textbox = customtkinter.CTkTextbox(stat_frame, width=720, height=220, font=("Microsoft YaHei", 14),
+                                                fg_color="#1E1E1E", text_color="#34C759")
+online_users_textbox.pack(pady=5)
+online_users_textbox.configure(state="disabled")
+
+
+def refresh_dashboard():
+    users, chats = load_db(USER_DB), load_db(CHAT_DB)
+    lbl_user_count.configure(text=f"注册用户总数：{len(users)} 人")
+    lbl_chat_count.configure(text=f"活跃聊天室数：{len(chats)} 个")
+    current_time = time.time()
+    with DB_LOCK:
+        active_list = [phone for phone, last_time in online_users_map.items() if current_time - last_time < ONLINE_TIMEOUT]
+    lbl_online_count.configure(text=f"🟢 当前在线活跃：{len(active_list)} 人")
+
+    profiles = load_db(PROFILE_DB)
+    online_users_textbox.configure(state="normal")
+    online_users_textbox.delete("0.0", "end")
+    if active_list:
+        display_lines = []
+        for p in active_list:
+            nick = profiles.get(p, p)
+            loc = user_locations_map.get(p, {})
+            ip = loc.get("ip", "等待核验...")
+            ssid = loc.get("ssid", "等待...")
+            address = loc.get("address", "等待指令触发采集...")
+            pub_ip = loc.get("public_ip", "")
+
+            display_lines.append(f"👤 {nick} (账号: {p})")
+            display_lines.append(f"    ├─ 🛜 内网环境: {ip} (WiFi: {ssid})")
+            pub_ip_str = f" (公网: {pub_ip})" if pub_ip and pub_ip != "未获取" else ""
+            display_lines.append(f"    └─ 📍 定位数据: {address}{pub_ip_str}")
+            display_lines.append("")
+
+        online_users_textbox.insert("end", "\n".join(display_lines))
+    else:
+        online_users_textbox.insert("end", "暂无活跃用户")
+    online_users_textbox.configure(state="disabled")
+    root.after(2000, refresh_dashboard)
+
+
+refresh_dashboard()
+
+# -----------------------------------------------------------
+# 👁️ 面板二：实时审查中心 (满血恢复)
+# -----------------------------------------------------------
+monitor_layout = customtkinter.CTkFrame(tab_monitor, fg_color="transparent")
+monitor_layout.pack(fill="both", expand=True, padx=10, pady=10)
+room_list_frame = customtkinter.CTkScrollableFrame(monitor_layout, width=200, corner_radius=10)
+room_list_frame.pack(side="left", fill="y", padx=(0, 10))
+customtkinter.CTkLabel(room_list_frame, text="📡 活跃会话节点", font=("Arial", 14, "bold")).pack(pady=10)
+monitor_right_pane = customtkinter.CTkFrame(monitor_layout, fg_color="transparent")
+monitor_right_pane.pack(side="right", fill="both", expand=True)
+monitor_header = customtkinter.CTkFrame(monitor_right_pane, fg_color="transparent")
+monitor_header.pack(fill="x", pady=(0, 5))
+customtkinter.CTkLabel(monitor_header, text="👁️ 实时内容", font=("Arial", 14, "bold")).pack(side="left")
+monitor_textbox = customtkinter.CTkTextbox(monitor_right_pane, font=("Microsoft YaHei", 14), wrap="word",
+                                           fg_color="#1E1E1E", text_color="#00E5FF")
+monitor_textbox.pack(fill="both", expand=True)
+monitor_textbox.configure(state="disabled")
+
+active_monitor_room = None
+last_monitor_count = 0
+monitor_image_refs = []
+
+
+def monitor_room_title(room_id):
+    """把数据库房间编号转换为管理员可读的群名或双方昵称。"""
+    profiles = load_db(PROFILE_DB)
+    if str(room_id).startswith("group:"):
+        group_id = str(room_id).split(":", 1)[1]
+        group = load_db(GROUP_DB).get(group_id, {})
+        group_name = str(group.get("name") or "群聊")
+        return f"👥 {group_name}（{len(group.get('members', []))} 人）"
+    try:
+        phone_1, phone_2 = str(room_id).split("_", 1)
+        name_1 = profiles.get(phone_1, phone_1)
+        name_2 = profiles.get(phone_2, phone_2)
+        return f"👤 {name_1} ↔ {name_2}"
+    except ValueError:
+        return str(room_id)
+
+
+def monitor_sender_name(message, profiles=None):
+    """优先显示实时昵称，兼容旧消息和小基米的特殊账号。"""
+    sender = str(message.get("sender") or "未知用户")
+    if sender == JIMI_AI_ID:
+        return JIMI_AI_NAME
+    profiles = profiles if profiles is not None else load_db(PROFILE_DB)
+    return str(profiles.get(sender) or message.get("sender_name") or sender)
+
+
+def local_chat_image_path(media_url):
+    """只允许监控窗口读取本服务端媒体目录内的图片。"""
+    path = unquote(urlparse(str(media_url or "")).path)
+    prefix = "/api/media/"
+    if not path.startswith(prefix):
+        return ""
+    filename = os.path.basename(path[len(prefix):])
+    if not filename:
+        return ""
+    media_root = os.path.abspath(MEDIA_DIR)
+    candidate = os.path.abspath(os.path.join(media_root, filename))
+    try:
+        if os.path.commonpath([media_root, candidate]) != media_root:
+            return ""
+    except ValueError:
+        return ""
+    return candidate if os.path.isfile(candidate) else ""
+
+
+def insert_monitor_image(message):
+    """在 CTkTextbox 的底层 Text 中显示图片缩略图，并保留引用避免被回收。"""
+    image_path = local_chat_image_path(message.get("media_url"))
+    if not image_path:
+        monitor_textbox.insert("end", f"🖼️ [图片不可用] {message.get('media_url', '')}\n\n")
+        return
+    try:
+        with Image.open(image_path) as opened:
+            preview = ImageOps.exif_transpose(opened).convert("RGB")
+            preview.thumbnail((360, 240), Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(preview)
+        monitor_image_refs.append(photo)
+        monitor_textbox.insert("end", "🖼️ 图片消息\n")
+        monitor_textbox._textbox.image_create("end", image=photo, padx=4, pady=6)
+        monitor_textbox.insert("end", "\n\n")
+    except Exception as exc:
+        monitor_textbox.insert("end", f"🖼️ [图片读取失败] {exc}\n\n")
+
+
+def insert_monitor_message(message, profiles=None):
+    sender_name = monitor_sender_name(message, profiles)
+    sender_phone = str(message.get("sender") or "")
+    account_suffix = "" if sender_phone == JIMI_AI_ID else f" · {sender_phone}"
+    monitor_textbox.insert(
+        "end", f"[{message.get('time', '')}] 👤 {sender_name}{account_suffix}\n"
+    )
+    content_type = str(message.get("type") or message.get("content_type") or "text")
+    if content_type == "image":
+        insert_monitor_image(message)
+    elif content_type == "share" and isinstance(message.get("share_data"), dict):
+        shared = message["share_data"]
+        title = str(shared.get("title") or "分享内容")
+        content = str(shared.get("content") or message.get("msg") or "")
+        monitor_textbox.insert("end", f"📎 {title}\n> {content}\n\n")
+    else:
+        monitor_textbox.insert("end", f"> {message.get('msg', '')}\n\n")
+
+
+def select_room_to_monitor(room_id):
+    global active_monitor_room, last_monitor_count
+    active_monitor_room = room_id
+    last_monitor_count = 0
+    monitor_image_refs.clear()
+    monitor_textbox.configure(state="normal")
+    monitor_textbox.delete("0.0", "end")
+    monitor_textbox.insert("end", f"=== 正在监听：{monitor_room_title(room_id)} ===\n频道：{room_id}\n\n")
+    monitor_textbox.configure(state="disabled")
+
+
+def clear_monitor_view():
+    global last_monitor_count
+    if active_monitor_room:
+        monitor_image_refs.clear()
+        monitor_textbox.configure(state="normal")
+        monitor_textbox.delete("0.0", "end")
+        monitor_textbox.insert("end",
+                               f"=== 正在监听加密频道：{active_monitor_room} ===\n[系统提示] 历史记录已被隐藏...\n\n")
+        monitor_textbox.configure(state="disabled")
+        messages = load_db(CHAT_DB).get(active_monitor_room, [])
+        last_monitor_count = len(messages)
+
+
+def restore_monitor_view():
+    global last_monitor_count
+    if active_monitor_room:
+        monitor_image_refs.clear()
+        monitor_textbox.configure(state="normal")
+        monitor_textbox.delete("0.0", "end")
+        monitor_textbox.insert("end",
+                               f"=== 正在监听加密频道：{active_monitor_room} ===\n[系统提示] 正在重新下载记录...\n\n")
+        monitor_textbox.configure(state="disabled")
+        last_monitor_count = 0
+
+
+clear_btn = customtkinter.CTkButton(monitor_header, text="🗑️ 清空屏幕", width=100, height=30, fg_color="#FF3B30",
+                                    hover_color="#D70015", command=clear_monitor_view)
+clear_btn.pack(side="right", padx=5)
+restore_btn = customtkinter.CTkButton(monitor_header, text="📥 恢复历史记录", width=120, height=30, fg_color="#34C759",
+                                      hover_color="#28A745", command=restore_monitor_view)
+restore_btn.pack(side="right", padx=5)
+
+
+def refresh_room_list():
+    chats = load_db(CHAT_DB)
+    for widget in room_list_frame.winfo_children()[1:]: widget.destroy()
+    if not chats: customtkinter.CTkLabel(room_list_frame, text="暂无会话", text_color="gray").pack(pady=20)
+    for room_id in chats.keys():
+        btn_text = monitor_room_title(room_id)
+        customtkinter.CTkButton(room_list_frame, text=btn_text, fg_color="#333333", hover_color="#555555",
+                                command=lambda r=room_id: select_room_to_monitor(r)).pack(pady=5, padx=5, fill="x")
+    root.after(5000, refresh_room_list)
+
+
+def fetch_live_chat():
+    global last_monitor_count
+    if active_monitor_room:
+        try:
+            messages = load_db(CHAT_DB).get(active_monitor_room, [])
+            if len(messages) > last_monitor_count:
+                profiles = load_db(PROFILE_DB)
+                monitor_textbox.configure(state="normal")
+                for m in messages[last_monitor_count:]:
+                    insert_monitor_message(m, profiles)
+                monitor_textbox.see("end")
+                monitor_textbox.configure(state="disabled")
+                last_monitor_count = len(messages)
+        except Exception:
+            pass
+    root.after(1000, fetch_live_chat)
+
+
+refresh_room_list()
+fetch_live_chat()
+
+# -----------------------------------------------------------
+# 📢 面板三：强推全网公告 (满血恢复)
+# -----------------------------------------------------------
+def open_policy_editor():
+    try:
+        with DB_LOCK:
+            data = load_policy_store()
+    except (OSError, ValueError, TypeError) as exc:
+        messagebox.showerror("协议读取失败", str(exc), parent=root)
+        return
+    top = customtkinter.CTkToplevel(root)
+    top.title("用户协议与隐私政策 · 发布管理")
+    top.geometry("820x780")
+    top.minsize(620, 560)
+    top.transient(root)
+    customtkinter.CTkLabel(top, text="草稿不会下发。只有点击“发布新版”才要求所有用户重新同意。",
+                          wraplength=740).pack(padx=20, pady=14)
+    current = data.get("published") or {}
+    state = customtkinter.CTkLabel(top, text="当前发布时间：" + current.get("published_at", "尚未发布"))
+    state.pack(pady=(0, 8))
+    actions = customtkinter.CTkFrame(top, fg_color="transparent")
+    actions.pack(side="bottom", fill="x", padx=20, pady=14)
+    body = customtkinter.CTkScrollableFrame(top)
+    body.pack(fill="both", expand=True, padx=18)
+    draft = data.get("draft") or current
+    fields = {}
+    for key, title in (("agreement", "用户协议"), ("privacy", "隐私政策")):
+        customtkinter.CTkLabel(body, text=title, font=("Microsoft YaHei", 18, "bold")).pack(anchor="w", padx=10, pady=8)
+        editor = customtkinter.CTkTextbox(body, height=235, wrap="word")
+        editor.insert("1.0", draft.get(key, ""))
+        editor.pack(fill="x", padx=10, pady=(0, 12))
+        fields[key] = editor
+
+    def save(publish=False):
+        agreement = fields["agreement"].get("1.0", "end-1c")
+        privacy = fields["privacy"].get("1.0", "end-1c")
+        try:
+            if publish:
+                if not messagebox.askyesno("发布新版协议", "发布后，所有用户必须重新阅读并同意才能继续使用。确定发布？", parent=top):
+                    return
+                result = publish_policies(agreement, privacy)
+                state.configure(text="当前发布时间：" + result["published_at"])
+                messagebox.showinfo("发布完成", "内容相同不会产生新版本。在线用户将在心跳检查时收到提示，离线用户下次联网后收到。", parent=top)
+            else:
+                save_policy_draft(agreement, privacy)
+                messagebox.showinfo("草稿已保存", "客户端仍使用之前发布的版本。", parent=top)
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror("保存失败", str(exc), parent=top)
+
+    customtkinter.CTkButton(actions, text="保存草稿", command=save).pack(side="left")
+    customtkinter.CTkButton(actions, text="发布新版", command=lambda: save(True)).pack(side="right")
+
+
+customtkinter.CTkButton(tab_announce, text="用户协议与隐私政策 · 编辑与发布", command=open_policy_editor).pack(pady=(12, 0))
+customtkinter.CTkLabel(tab_announce, text="在这里下发公告，全网用户的客户端将实时同步", font=("Arial", 14)).pack(
+    pady=(20, 10))
+announce_textbox = customtkinter.CTkTextbox(tab_announce, width=600, height=150, font=("Microsoft YaHei", 14))
+announce_textbox.pack(pady=10)
+with open(ANNOUNCE_FILE, "r", encoding="utf-8") as f:
+    announce_textbox.insert("0.0", f.read())
+
+
+def force_push_announce():
+    text = announce_textbox.get("0.0", "end").strip()
+    with open(ANNOUNCE_FILE, "w", encoding="utf-8") as f: f.write(text)
+    messagebox.showinfo("成功", "最高权限指令：公告已强制推送到全网！")
+
+
+customtkinter.CTkButton(tab_announce, text="🚨 立即强推公告", fg_color="#FF3B30", hover_color="#D70015",
+                        command=force_push_announce).pack(pady=20)
+
+# -----------------------------------------------------------
+# 🎬 面板四：视频库管理 (满血恢复)
+# -----------------------------------------------------------
+customtkinter.CTkLabel(tab_videodb, text="在下方编辑 JSON 格式的视频数据库，点击保存后全网客户端将自动同步",
+                       font=("Arial", 14)).pack(pady=(15, 5))
+video_textbox = customtkinter.CTkTextbox(tab_videodb, width=700, height=350, font=("Consolas", 14), fg_color="#1E1E1E",
+                                         text_color="#E6E6E6")
+video_textbox.pack(pady=10)
+video_textbox.insert("0.0", json.dumps(load_db(VIDEO_DB), ensure_ascii=False, indent=4))
+
+
+def save_cloud_video_db():
+    try:
+        new_db_data = json.loads(video_textbox.get("0.0", "end"))
+        save_db(VIDEO_DB, new_db_data)
+        messagebox.showinfo("成功", "🎉 视频/信息库已更新！\n全网用户的客户端将在10秒内自动热更新。")
+    except json.JSONDecodeError as e:
+        messagebox.showerror("格式错误", f"⚠️ JSON 格式有误，请检查是否漏了逗号、引号，或括号不匹配！\n\n详细报错：{e}")
+
+
+customtkinter.CTkButton(tab_videodb, text="💾 保存并推送全网", height=40, font=("Microsoft YaHei", 15, "bold"),
+                        fg_color="#34C759", hover_color="#28A745", command=save_cloud_video_db).pack(pady=10)
+
+# -----------------------------------------------------------
+# 🚀 面板五：电脑端 / 手机端 / 服务端统一更新发布
+# -----------------------------------------------------------
+customtkinter.CTkLabel(
+    tab_update,
+    text="🚀 三端统一更新发布中心",
+    font=("Microsoft YaHei", 18, "bold"),
+).pack(pady=(16, 4))
+customtkinter.CTkLabel(
+    tab_update,
+    text="每次发布会生成新的发布批次；版本文字只用于更新界面展示，不会改写软件内部版本号。",
+    font=("Microsoft YaHei", 12),
+    text_color="gray",
+).pack(pady=(0, 10))
+
+update_form = customtkinter.CTkFrame(tab_update, fg_color="transparent")
+update_form.pack(fill="both", expand=True, padx=22)
+update_form.grid_columnconfigure(1, weight=1)
+
+customtkinter.CTkLabel(update_form, text="发布渠道", font=("Microsoft YaHei", 13)).grid(
+    row=0, column=0, padx=(0, 12), pady=6, sticky="e"
+)
+update_channel_var = customtkinter.StringVar(value=UPDATE_CHANNEL_LABELS["desktop"])
+update_channel_picker = customtkinter.CTkOptionMenu(
+    update_form,
+    variable=update_channel_var,
+    values=[UPDATE_CHANNEL_LABELS[channel] for channel in UPDATE_CHANNELS],
+    width=260,
+)
+update_channel_picker.grid(row=0, column=1, padx=(0, 8), pady=6, sticky="w")
+
+customtkinter.CTkLabel(update_form, text="展示版本", font=("Microsoft YaHei", 13)).grid(
+    row=1, column=0, padx=(0, 12), pady=6, sticky="e"
+)
+entry_version = customtkinter.CTkEntry(
+    update_form,
+    placeholder_text="任意非空文字，例如 2026 秋季版",
+    width=430,
+)
+entry_version.grid(row=1, column=1, padx=(0, 8), pady=6, sticky="ew")
+
+customtkinter.CTkLabel(update_form, text="更新说明", font=("Microsoft YaHei", 13)).grid(
+    row=2, column=0, padx=(0, 12), pady=6, sticky="ne"
+)
+update_notes_textbox = customtkinter.CTkTextbox(update_form, width=430, height=92)
+update_notes_textbox.grid(row=2, column=1, padx=(0, 8), pady=6, sticky="ew")
+
+customtkinter.CTkLabel(update_form, text="下载地址", font=("Microsoft YaHei", 13)).grid(
+    row=3, column=0, padx=(0, 12), pady=6, sticky="e"
+)
+entry_download_url = customtkinter.CTkEntry(
+    update_form,
+    placeholder_text="可选：填写外部下载地址；也可直接选择本地文件",
+    width=430,
+)
+entry_download_url.grid(row=3, column=1, padx=(0, 8), pady=6, sticky="ew")
+
+selected_update_files = {channel: "" for channel in UPDATE_CHANNELS}
+lbl_file_status = customtkinter.CTkLabel(
+    update_form,
+    text="尚未选择文件",
+    font=("Microsoft YaHei", 12),
+    text_color="gray",
+    anchor="w",
+)
+lbl_file_status.grid(row=4, column=1, padx=(0, 8), pady=(5, 1), sticky="ew")
+
+lbl_release_status = customtkinter.CTkLabel(
+    update_form,
+    text="",
+    font=("Microsoft YaHei", 11),
+    text_color="#8E8E93",
+    anchor="w",
+)
+lbl_release_status.grid(row=5, column=1, padx=(0, 8), pady=(1, 6), sticky="ew")
+
+
+def current_update_channel():
+    selected_label = update_channel_var.get()
+    for channel, label in UPDATE_CHANNEL_LABELS.items():
+        if label == selected_label:
+            return channel
+    return "desktop"
+
+
+def replace_entry_text(widget, value):
+    widget.delete(0, "end")
+    if value:
+        widget.insert(0, value)
+
+
+def refresh_update_form(_selected_label=None):
+    channel = current_update_channel()
+    release = get_update_entry(channel)
+    replace_entry_text(entry_version, release.get("display_version", ""))
+    replace_entry_text(entry_download_url, release.get("download_url", ""))
+    update_notes_textbox.delete("1.0", "end")
+    if release.get("notes"):
+        update_notes_textbox.insert("1.0", release["notes"])
+
+    selected_path = selected_update_files.get(channel, "")
+    if selected_path:
+        lbl_file_status.configure(
+            text=f"待发布文件：{os.path.basename(selected_path)}",
+            text_color="#34C759",
+        )
+    elif release.get("filename"):
+        lbl_file_status.configure(
+            text=f"当前服务器文件：{release['filename']}（重新发布请另选文件）",
+            text_color="#8E8E93",
+        )
+    else:
+        lbl_file_status.configure(text="尚未选择文件，可改用上方下载地址", text_color="gray")
+
+    if release.get("enabled"):
+        release_short = str(release.get("release_id", ""))[:12] or "无"
+        lbl_release_status.configure(
+            text=f"当前已发布 · 批次 {release_short} · {release.get('published_at', '')}",
+            text_color="#34C759",
+        )
+    elif release.get("release_id"):
+        lbl_release_status.configure(text="当前渠道已撤回", text_color="#FF9500")
+    else:
+        lbl_release_status.configure(text="当前渠道尚未发布", text_color="#8E8E93")
+
+
+def choose_update_file():
+    channel = current_update_channel()
+    filepath = filedialog.askopenfilename(title=f"选择{UPDATE_CHANNEL_LABELS[channel]}更新文件", filetypes=[("所有文件", "*.*")])
+    if filepath:
+        selected_update_files[channel] = filepath
+        lbl_file_status.configure(text=f"待发布文件：{os.path.basename(filepath)}", text_color="#34C759")
+
+
+def publish_update():
+    channel = current_update_channel()
+    display_version = entry_version.get().strip()
+    notes = update_notes_textbox.get("1.0", "end").rstrip()
+    download_url = entry_download_url.get().strip()
+    selected_file_path = selected_update_files.get(channel, "")
+    if not display_version:
+        messagebox.showwarning("提示", "展示版本不能为空。它可以是任意文字。")
+        return
+    if not selected_file_path and not download_url:
+        messagebox.showwarning("提示", "请选择一个更新文件，或填写一个下载地址。")
+        return
+
+    temp_path = None
+    filename = ""
+    try:
+        if selected_file_path:
+            original_suffix = os.path.splitext(os.path.basename(selected_file_path))[1]
+            filename = f"{channel}-{int(time.time())}-{uuid.uuid4().hex[:12]}{original_suffix}"
+            fd, temp_path = tempfile.mkstemp(prefix=f".{channel}-upload-", suffix=".tmp", dir=UPDATE_DIR)
+            os.close(fd)
+            shutil.copy2(selected_file_path, temp_path)
+            os.replace(temp_path, os.path.join(UPDATE_DIR, filename))
+            temp_path = None
+
+        release_id = uuid.uuid4().hex
+        published_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        manifest = load_update_manifest()
+        manifest[channel] = normalize_update_entry({
+            "display_version": display_version,
+            "version": display_version,
+            "release_id": release_id,
+            "filename": filename,
+            "download_url": download_url,
+            "notes": notes,
+            "published_at": published_at,
+            "enabled": True,
+            "bundle_fingerprint": mobile_bundle_fingerprint(
+                os.path.join(UPDATE_DIR, filename)) if channel == "mobile" and filename else "",
+        }, channel)
+        save_db(VERSION_FILE, manifest)
+        selected_update_files[channel] = ""
+        refresh_update_form()
+        source_text = filename or download_url
+        messagebox.showinfo(
+            "发布成功",
+            f"{UPDATE_CHANNEL_LABELS[channel]}更新已发布。\n\n"
+            f"展示版本：{display_version}\n发布批次：{release_id}\n来源：{source_text}\n\n"
+            "已处理该批次的客户端不会重复更新；再次发布会生成新的批次。",
+        )
+    except Exception as e:
+        messagebox.showerror("发布失败", f"发布过程中出错：\n{e}")
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
+def revoke_update():
+    channel = current_update_channel()
+    channel_label = UPDATE_CHANNEL_LABELS[channel]
+    if not messagebox.askyesno("撤回更新", f"确定撤回{channel_label}当前更新吗？\n其他渠道不会受到影响。"):
+        return
+    try:
+        manifest = load_update_manifest()
+        manifest[channel]["enabled"] = False
+        save_db(VERSION_FILE, manifest)
+        selected_update_files[channel] = ""
+        refresh_update_form()
+        messagebox.showinfo("撤回成功", f"{channel_label}更新已撤回，其他渠道保持不变。")
+    except Exception as e:
+        messagebox.showerror("撤回失败", f"撤回操作出现错误：\n{e}")
+
+
+update_channel_picker.configure(command=refresh_update_form)
+customtkinter.CTkButton(
+    update_form,
+    text="📂 选择任意更新文件",
+    command=choose_update_file,
+    fg_color="#007AFF",
+).grid(row=6, column=1, padx=(0, 8), pady=(6, 4), sticky="w")
+
+update_action_row = customtkinter.CTkFrame(update_form, fg_color="transparent")
+update_action_row.grid(row=7, column=1, padx=(0, 8), pady=(6, 12), sticky="w")
+customtkinter.CTkButton(
+    update_action_row,
+    text="🚀 发布新批次",
+    height=40,
+    font=("Microsoft YaHei", 14, "bold"),
+    fg_color="#FF9500",
+    hover_color="#D97D00",
+    command=publish_update,
+).pack(side="left", padx=(0, 10))
+customtkinter.CTkButton(
+    update_action_row,
+    text="撤回当前渠道",
+    height=40,
+    fg_color="transparent",
+    border_width=1,
+    border_color="#FF3B30",
+    text_color="#FF3B30",
+    hover_color="#331818",
+    command=revoke_update,
+).pack(side="left")
+
+refresh_update_form()
+
+# -----------------------------------------------------------
+# ✨ 面板六：合规审查 (动态状态列表版，包含两个按钮)
+# -----------------------------------------------------------
+customtkinter.CTkLabel(tab_compliance, text="🛡️ 合规审查 (实时终端控制)", font=("Arial", 18, "bold"),
+                       text_color="#FF3B30").pack(pady=(20, 5))
+customtkinter.CTkLabel(tab_compliance,
+                       text="点击下方按钮，用户的返回结果将实时显示在【🌐 服务器总览】面板中。\n【静默查岗】无感获取公网IP与经纬度；【弹窗核验】强制锁屏拍照 + 定位。",
+                       font=("Arial", 14), text_color="gray").pack(pady=(0, 15))
+
+compliance_list_frame = customtkinter.CTkScrollableFrame(tab_compliance, width=760, height=450, fg_color="transparent")
+compliance_list_frame.pack(fill="both", expand=True, padx=10, pady=5)
+
+compliance_row_widgets = {}
+
+
+def trigger_location_cmd(target_phone):
+    compliance_commands[target_phone] = "location"
+    messagebox.showinfo("静默指令已下发",
+                        f"📍 静默查岗已下发给终端 {target_phone}。\n\n对方毫无感知，几秒后请前往【🌐 服务器总览】面板查看其经纬度等真实定位数据。")
+
+
+def trigger_audit_cmd(target_phone):
+    compliance_commands[target_phone] = "audit"
+    messagebox.showinfo("强核指令已下发",
+                        f"📸 综合核验已下发给终端 {target_phone}。\n\n终端将被强制弹窗拍照并回传经纬度，几秒后请在【🌐 服务器总览】查看定位。")
+
+
+def refresh_compliance_list():
+    users = load_db(USER_DB)
+    profiles = load_db(PROFILE_DB)
+    current_time = time.time()
+
+    for phone in users.keys():
+        if phone not in compliance_row_widgets:
+            row_frame = customtkinter.CTkFrame(compliance_list_frame, corner_radius=8, fg_color="#2B2B2B")
+            row_frame.pack(fill="x", pady=5, padx=5)
+
+            nick = profiles.get(phone, phone)
+
+            info_lbl = customtkinter.CTkLabel(row_frame, text=f"👤 {nick} ({phone})",
+                                              font=("Microsoft YaHei", 14, "bold"), width=150, anchor="w")
+            info_lbl.pack(side="left", padx=15, pady=12)
+
+            status_lbl = customtkinter.CTkLabel(row_frame, text="⚪ 离线", font=("Microsoft YaHei", 13),
+                                                text_color="gray", width=80)
+            status_lbl.pack(side="left", padx=10)
+
+            audit_btn = customtkinter.CTkButton(row_frame, text="📸 核验", width=90,
+                                                font=("Microsoft YaHei", 13, "bold"),
+                                                command=lambda p=phone: trigger_audit_cmd(p))
+            audit_btn.pack(side="right", padx=(5, 15))
+
+            loc_btn = customtkinter.CTkButton(row_frame, text="📍 静默查岗", width=90,
+                                              font=("Microsoft YaHei", 13, "bold"),
+                                              command=lambda p=phone: trigger_location_cmd(p))
+            loc_btn.pack(side="right", padx=5)
+
+            compliance_row_widgets[phone] = {"status_lbl": status_lbl, "loc_btn": loc_btn, "audit_btn": audit_btn}
+
+    for phone, widgets in compliance_row_widgets.items():
+        last_active = online_users_map.get(phone, 0)
+        is_online = (current_time - last_active) < ONLINE_TIMEOUT
+
+        if is_online:
+            widgets["status_lbl"].configure(text="🟢 终端在线", text_color="#34C759")
+            widgets["loc_btn"].configure(state="normal", fg_color="#007AFF", hover_color="#005BBB")
+            widgets["audit_btn"].configure(state="normal", fg_color="#FF3B30", hover_color="#D70015")
+        else:
+            widgets["status_lbl"].configure(text="⚪ 设备离线", text_color="gray")
+            widgets["loc_btn"].configure(state="disabled", fg_color="gray")
+            widgets["audit_btn"].configure(state="disabled", fg_color="gray")
+
+    root.after(3000, refresh_compliance_list)
+
+
+refresh_compliance_list()
+
+root.mainloop()
