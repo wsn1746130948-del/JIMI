@@ -293,7 +293,7 @@ class UIVersionTests(unittest.TestCase):
                 ui = self.make_ui(version)
                 selector = ui._ui_version_selector()
                 ui.page.add(selector)
-                self.assertEqual(labels(selector), ["新版", "旧版"])
+                self.assertEqual(labels(selector), ["简约", "经典"])
                 self.assertFalse(any(isinstance(control, (ft.Icon, ft.Image)) for control in walk(selector)))
                 row = selector.content
                 self.assertEqual(len(row.controls), 2)

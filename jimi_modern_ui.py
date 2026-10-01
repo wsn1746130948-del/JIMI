@@ -467,7 +467,7 @@ def ui_version_selector(ui: Any) -> ft.Container:
     p = ui.palette
     controls: list[ft.Control] = []
     current = getattr(ui, "ui_version", "new")
-    for value, label in (("new", "新版"), ("legacy", "旧版")):
+    for value, label in (("new", "简约"), ("legacy", "经典")):
         selected = current == value
         surface = ft.Container(
             expand=True, height=44, border_radius=13,

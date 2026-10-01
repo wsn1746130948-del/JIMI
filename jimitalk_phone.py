@@ -1079,6 +1079,26 @@ class MobileUI:
         # Retain the old orb preference without letting it break modern gestures.
         return "dock" if self.modern_ui else self.navigation_style
 
+    def _primary_navigation_clearance(self) -> float:
+        """Reserve the whole floating navigation within the shared SafeArea."""
+        orb = self.effective_navigation_style == "orb"
+        height, bottom = (118.0, 0.0) if orb else (70.0, 10.0)
+        key = getattr(self, "_nav_palette_key", None)
+        if key and key[2] == self.effective_navigation_style:
+            height = float(self.bottom_nav.height or height)
+            bottom = float(self.bottom_nav.bottom or bottom)
+        # The notch starts 4px above the orb wrapper and rises a further
+        # 90 * .096px when selected. Reserve that maximum on every primary
+        # page, including while selection is animating between pages.
+        rise = 0.0
+        if orb:
+            notch = getattr(self, "_orb_notch", None)
+            rise = max(0.0, -float(getattr(notch, "top", None) or -4.0))
+            rise += float(getattr(notch, "height", None) or 90.0) * 0.096
+        # Root content and navigation already share one native SafeArea;
+        # adding system padding here would count the bottom inset twice.
+        return max(112.0, math.ceil(height + bottom + rise + 12.0))
+
     def _make_palette(self) -> ThemePalette:
         accent = str(self.store.settings.get("accent") or ACCENT_CHOICES["海蓝"])
         if accent not in ACCENT_CHOICES.values():
@@ -1379,6 +1399,7 @@ class MobileUI:
         self.page.on_app_lifecycle_state_change = self._handle_online_lifecycle
         self.page.on_view_pop = self._handle_system_view_pop
         self.page.on_media_change = self._handle_page_media_change
+        self.page.on_resize = self._handle_page_resize
         if self.page.views:
             root_view = self.page.views[0]
             root_view.can_pop = False
@@ -1407,8 +1428,31 @@ class MobileUI:
         await root_view.confirm_pop(False)
         self.show_snack("再侧滑返回一次退出程序")
 
+    def _handle_page_resize(self, event: Any) -> None:
+        self._sync_legacy_search_layout(height=getattr(event, "height", None))
+
+    def _sync_legacy_search_layout(self, *, height: float | None = None, update: bool = True) -> None:
+        """Rearrange the existing search controls when its viewport rotates."""
+        column = getattr(self, "_legacy_search_column", None)
+        if column is None or self.modern_ui or self._stopped:
+            return
+        compact = float(height or self.page.height or 844) <= 420
+        if compact == self._legacy_search_compact:
+            return
+        self._legacy_search_compact = compact
+        scroll = self._legacy_search_scroll
+        if compact:
+            scroll.controls = self._legacy_search_controls
+            column.controls = [scroll, self._legacy_search_result_host]
+        else:
+            scroll.controls = []
+            column.controls = [*self._legacy_search_controls, self._legacy_search_result_host]
+        if update and column.parent is not None:
+            column.update()
+
     def _handle_page_media_change(self, media: Any) -> None:
         """覆盖 Android 返回手势先收起软键盘、未触发 View pop 的情况。"""
+        self._sync_legacy_search_layout()
         try:
             bottom = float(media.view_insets.bottom or 0.0)
         except (AttributeError, TypeError, ValueError):
@@ -2984,6 +3028,7 @@ class MobileUI:
     def _paint_navigation(self, position: float, *, follow: bool = False, snap: bool = False) -> None:
         previous = self._nav_position
         self._nav_position = max(0.0, min(2.0, position))
+        direct_follow = follow and self.modern_ui
         slot = self._nav_track_width / 3
         width = slot - 8
         target = 4 + slot * self._nav_position
@@ -3004,19 +3049,21 @@ class MobileUI:
             # bounded path. The slow 4px correction supplies the final recoil;
             # no completion event / Python round-trip starts a second tween.
             recoil = (4.0 if self._nav_position == 0.0 else -4.0) if edge_bounce and not self.modern_ui else 0.0
-            duration = 0 if snap or (follow and self.modern_ui) else 90 if follow else 330
-            self._nav_selector.animate_offset = ft.Animation(
-                duration,
-                ft.AnimationCurve.EASE_OUT_CUBIC,
+            duration = 0 if snap else 90 if follow else 330
+            # Held modern gestures use native transforms directly. Even a
+            # zero-duration implicit animation keeps animation widgets in the
+            # drag path; only taps and release should start a settling tween.
+            self._nav_selector.animate_offset = None if direct_follow else ft.Animation(
+                duration, ft.AnimationCurve.EASE_OUT_CUBIC,
             )
-            self._nav_recoil.animate_offset = ft.Animation(
+            self._nav_recoil.animate_offset = None if direct_follow else ft.Animation(
                 duration, ft.AnimationCurve.EASE_IN_CUBIC if edge_bounce else ft.AnimationCurve.EASE_OUT_CUBIC,
             )
             self._nav_selector.offset = ft.Offset((target - recoil) / width, 0)
             self._nav_recoil.offset = ft.Offset(recoil / width, 0)
         self._nav_selector.width = width
         self._nav_recoil.width = width
-        self._nav_selector.animate_scale = ft.Animation(
+        self._nav_selector.animate_scale = None if direct_follow else ft.Animation(
             110 if self._nav_pressed else 330,
             ft.AnimationCurve.EASE_OUT_CUBIC if self._nav_pressed or self.modern_ui else ft.AnimationCurve.EASE_OUT_BACK,
         )
@@ -3027,7 +3074,10 @@ class MobileUI:
         for index, tab in enumerate(self._nav_tabs):
             surface, inactive, active = self._nav_visuals[tab]
             strength = max(0.0, 1.0 - abs(self._nav_position - index))
-            blend = ft.Animation(110 if follow else 220, ft.AnimationCurve.EASE_OUT_CUBIC)
+            # The indicator, icon blend and scale must describe the same
+            # finger position; repeatedly retargeting 110ms icon tweens leaves
+            # the modern labels visibly behind the immediate indicator.
+            blend = None if direct_follow else ft.Animation(110 if follow else 220, ft.AnimationCurve.EASE_OUT_CUBIC)
             inactive.animate_opacity = active.animate_opacity = blend
             inactive.opacity, active.opacity = 1.0 - strength, strength
             surface.animate_scale = blend
@@ -3088,7 +3138,13 @@ class MobileUI:
         if not self._nav_dragging:
             return
         position = self._navigation_touch_x(event) / (self._nav_track_width / 3) - 0.5 - self._nav_grab_offset
+        if self.modern_ui and self._nav_following and abs(max(0.0, min(2.0, position)) - self._nav_position) <= 0.0001:
+            # Repeated samples at the same position (including beyond either
+            # bound) cannot change the drag preview or its final selection.
+            return
         self._paint_navigation(position, follow=True)
+        # One subtree patch keeps the transform and icon blend in the same
+        # client update; updating each layer separately emits multiple patches.
         self._update_navigation()
 
     async def _navigation_drag_end(self, _: Any = None) -> None:
@@ -3670,10 +3726,10 @@ class MobileUI:
                 body.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
                 body.opacity = 0.0
                 landing.offset = ft.Offset(0, 0)
-                preview.animate_opacity = ft.Animation(160, ft.AnimationCurve.EASE_OUT_CUBIC)
+                preview.animate_opacity = ft.Animation(96, ft.AnimationCurve.EASE_OUT_CUBIC)
                 preview.opacity = 1.0
             else:
-                body.animate_opacity = ft.Animation(160, ft.AnimationCurve.EASE_IN_QUAD)
+                body.animate_opacity = ft.Animation(80, ft.AnimationCurve.EASE_IN_QUAD)
                 body.opacity = 0.0
                 landing.offset = ft.Offset(2, 0)
                 preview.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
@@ -3687,13 +3743,17 @@ class MobileUI:
         surface.animate_position = surface.animate = motion
         surface.left, surface.top, surface.right, surface.bottom = bounds
         surface.border_radius = entry["radius"]
-        surface.bgcolor = self.palette.card
+        # A chat's frame stays the same canvas colour throughout entry/exit.
+        # Switching to the much lighter card paint here flashes the whole list.
+        surface.bgcolor = self.palette.bg
         surface.opacity = 1.0
         entry["scrim"].animate_opacity = motion
         entry["scrim"].opacity = 0.0
         self._update_transition_layer(entry["wrapper"])
         if landing is not None and not source_only:
-            await asyncio.sleep(0.176)
+            # Chat text lives at the screen edges; waiting until the frame is
+            # halfway shut clips all of it before the card preview can appear.
+            await asyncio.sleep(0.096)
             if not current():
                 return
             # Enforce exclusivity in this SAME client commit, even if a busy
@@ -3701,15 +3761,16 @@ class MobileUI:
             # ever crossfade over each other; the outer frame stays opaque.
             body.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
             body.opacity = 0.0
-            # An opaque cover, not another translucent text layer. It also
-            # masks a delayed native body fade on a heavily loaded device.
+            # The chat text is hidden in this same commit before the bounded
+            # source preview appears. Never cover the shrinking frame with a
+            # full-size white card: the original list remains mounted below.
             landing.offset = ft.Offset(0, 0)
-            preview.animate_opacity = ft.Animation(204, ft.AnimationCurve.EASE_OUT_CUBIC)
+            preview.animate_opacity = ft.Animation(96, ft.AnimationCurve.EASE_OUT_CUBIC)
             preview.opacity = 1.0
             preview.scale = ft.Scale(scale=1.0)
             entry["chat_content"] = "source"
             self._update_transition_layer(entry["wrapper"])
-            await asyncio.sleep(0.220)
+            await asyncio.sleep((duration + 16) / 1000 - 0.096)
         else:
             await asyncio.sleep((duration + 16) / 1000)
         if current():
@@ -4000,7 +4061,7 @@ class MobileUI:
             opacity=1.0,
             animate_opacity=None if photo_transition else ft.Animation(420, ft.AnimationCurve.EASE_IN_CUBIC),
             border_radius=radius if animate else 0,
-            bgcolor="#000000" if photo_transition else self.palette.card if animate else self.palette.bg,
+            bgcolor="#000000" if photo_transition else self.palette.bg if chat_transition or not animate else self.palette.card,
             clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
             # 边界与正文使用同一条回弹轨迹；圆角单独单调收敛，避免负半径。
             animate_position=ft.Animation(reveal_ms, reveal_curve),
@@ -4013,11 +4074,12 @@ class MobileUI:
             visual = self._copy_transition_visual(source_control)
             visual.scale = ft.Scale(scale=1.0)
             visual.animate_scale = visual.animate_opacity = None
-            # Reuse the card on return, but NEVER crossfade it over chat text.
+            # Only the fixed-size source card is painted. An opaque card-colour
+            # landing stretched with the frame used to blank the user list.
             # The real source stays mounted and painted underneath the frame.
             chat_landing = ft.Container(
                 left=0, top=0, right=0, bottom=0, alignment=ft.Alignment.CENTER,
-                bgcolor=self.palette.card, opacity=1.0, ignore_interactions=False,
+                bgcolor="#00000000", opacity=1.0, ignore_interactions=False,
                 # The visible cover also blocks taps into the fading chat.
                 # Offset moves its hit region out with it when parked.
                 on_click=lambda _: None,
@@ -4089,15 +4151,23 @@ class MobileUI:
             body.left = body.top = 0
             body.scale = ft.Scale(scale=1.0, alignment=entry["reveal_anchor"])
             landing = entry["chat_landing"]
-            if landing is not None:
-                landing.content.opacity = 0.0
-            else:
+            if landing is None:
                 body.opacity = 1.0
                 entry["chat_content"] = "body"
             entry["scrim"].opacity = 0.12 if self.dark else 0.055
             self._update_transition_layer(entry["wrapper"])
             if landing is not None:
-                await asyncio.sleep(0.086)
+                # Keep meaningful card content visible while the outer frame
+                # opens. Full-screen header/messages are still outside its clip
+                # in the early frames, so an immediate fade leaves a blank slab.
+                hold_ms = round(entry["reveal_ms"] * 0.60)
+                await asyncio.sleep(hold_ms / 1000)
+                if not current():
+                    return
+                landing.content.animate_opacity = ft.Animation(48, ft.AnimationCurve.EASE_OUT_CUBIC)
+                landing.content.opacity = 0.0
+                self._update_transition_layer(entry["wrapper"])
+                await asyncio.sleep(0.064)
                 if not current():
                     return
                 # Finish the outgoing preview first. A zero-duration opacity
@@ -4105,10 +4175,12 @@ class MobileUI:
                 landing.content.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
                 landing.content.opacity = 0.0
                 landing.offset = ft.Offset(2, 0)
+                body.animate_opacity = ft.Animation(
+                    min(100, entry["reveal_ms"] - hold_ms - 64), ft.AnimationCurve.EASE_OUT_CUBIC)
                 body.opacity = 1.0
                 entry["chat_content"] = "body"
                 self._update_transition_layer(entry["wrapper"])
-            await asyncio.sleep((entry["reveal_ms"] + 16) / 1000 - (0.086 if landing is not None else 0))
+            await asyncio.sleep((entry["reveal_ms"] + 16 - (hold_ms + 64 if landing is not None else 0)) / 1000)
             if current():
                 self._settle_chat_transition(entry)
                 self._update_transition_layer(entry["wrapper"])
@@ -4215,7 +4287,7 @@ class MobileUI:
         return ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
-            padding=ft.Padding(0, 0, 0, 132 if self.effective_navigation_style == "orb" else 112),
+            padding=ft.Padding(0, 0, 0, self._primary_navigation_clearance()),
             content=ft.Column(
                 expand=True,
                 spacing=0,
@@ -7575,11 +7647,10 @@ class MobileUI:
         self.search_result_host = ft.Container(
             expand=True,
             alignment=ft.Alignment.TOP_CENTER,
-            content=ft.Container(
+            content=ft.ListView(
                 expand=True,
-                padding=ft.Padding(0, 6, 0, 18),
-                alignment=ft.Alignment.TOP_CENTER,
-                content=announcement,
+                padding=ft.Padding(16, 6, 16, 18),
+                controls=[announcement],
             ),
         )
         search_box = self.build_aurora_search_box()
@@ -7595,26 +7666,30 @@ class MobileUI:
             icon=ft.Icons.AUTO_AWESOME_ROUNDED,
             expand=True,
         )
+        search_controls = [
+            self.page_header("搜索"),
+            search_box,
+            ft.Container(
+                padding=ft.Padding(16, 0, 16, 12),
+                content=ft.Row(
+                    spacing=12,
+                    controls=[normal_button, ai_button],
+                ),
+            ),
+        ]
+        # Keep these controls alive across rotation: rebuilding this page would
+        # reset the input, results and AI context. Only their layout changes.
+        self._legacy_search_controls = search_controls
+        self._legacy_search_result_host = self.search_result_host
+        self._legacy_search_scroll = ft.ListView(expand=True, spacing=0)
+        self._legacy_search_column = ft.Column(expand=True, spacing=0)
+        self._legacy_search_compact = None
+        self._sync_legacy_search_layout(update=False)
         return ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
-            padding=ft.Padding(0, 0, 0, 132 if self.effective_navigation_style == "orb" else 112),
-            content=ft.Column(
-                expand=True,
-                spacing=0,
-                controls=[
-                    self.page_header("搜索"),
-                    search_box,
-                    ft.Container(
-                        padding=ft.Padding(16, 0, 16, 12),
-                        content=ft.Row(
-                            spacing=12,
-                            controls=[normal_button, ai_button],
-                        ),
-                    ),
-                    self.search_result_host,
-                ],
-            ),
+            padding=ft.Padding(0, 0, 0, self._primary_navigation_clearance()),
+            content=self._legacy_search_column,
         )
 
     def search_query(self) -> str:
@@ -8269,38 +8344,33 @@ class MobileUI:
         return ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
-            padding=ft.Padding(0, 0, 0, 132 if self.effective_navigation_style == "orb" else 112),
+            padding=ft.Padding(0, 0, 0, self._primary_navigation_clearance()),
             content=ft.Column(
                 expand=True,
                 spacing=0,
                 controls=[
                     self.page_header("我的"),
-                    ft.Container(
+                    ft.ListView(
                         expand=True,
                         padding=ft.Padding(16, 4, 16, 18),
-                        content=ft.Column(
-                            expand=True,
-                            scroll=ft.ScrollMode.AUTO,
-                            spacing=10,
-                            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-                            controls=[
-                                profile,
-                                ft.Container(height=2),
-                                *menus,
-                                ft.Container(height=6),
-                                ft.Text(
-                                    f"JIMI · {APP_VERSION}",
-                                    size=11,
-                                    color=self.palette.subtext,
-                                    text_align=ft.TextAlign.CENTER,
-                                ),
-                                ft.Container(alignment=ft.Alignment.CENTER,
-                                    content=ft.TextButton(
-                                        content=ft.Text("用户协议与隐私政策", size=11, color="#3478C8"),
-                                        on_click=self.open_policies_page,
-                                        style=ft.ButtonStyle(padding=ft.Padding(4, 0, 4, 0)))),
-                            ],
-                        ),
+                        spacing=10,
+                        controls=[
+                            profile,
+                            ft.Container(height=2),
+                            *menus,
+                            ft.Container(height=6),
+                            ft.Text(
+                                f"JIMI · {APP_VERSION}",
+                                size=11,
+                                color=self.palette.subtext,
+                                text_align=ft.TextAlign.CENTER,
+                            ),
+                            ft.Container(alignment=ft.Alignment.CENTER,
+                                content=ft.TextButton(
+                                    content=ft.Text("用户协议与隐私政策", size=11, color="#3478C8"),
+                                    on_click=self.open_policies_page,
+                                    style=ft.ButtonStyle(padding=ft.Padding(4, 0, 4, 0)))),
+                        ],
                     ),
                 ],
             ),
