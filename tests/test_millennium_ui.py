@@ -233,6 +233,31 @@ class MillenniumUITests(unittest.TestCase):
         self.assertEqual(len(ui.page.scheduled), scheduled_count)
         self.assert_offline(ui)
 
+    def test_mine_footer_is_inline_on_wallpaper_and_keeps_the_policy_action(self):
+        ui = self.make_ui()
+        before = copy.deepcopy((ui.store.settings, ui.session))
+        view = ui.build_mine_page()
+        listing = view.content.controls[1]
+        version, policies = listing.controls[-2:]
+        callback = policies.content.on_click
+        app.millennium_design.decorate_primary_view(ui, view, "mine")
+        app.millennium_design.normalize_tree(ui, view)
+        self.assertIs(listing.controls[-2], version)
+        self.assertIs(listing.controls[-1], policies)
+        self.assertEqual(version.value, f"JIMI · {app.APP_VERSION}")
+        self.assertEqual(version.size, 11)
+        self.assertEqual(policies.content.content.value, "用户协议与隐私政策")
+        self.assertEqual(policies.content.content.color, "#3478C8")
+        self.assertEqual(policies.bgcolor, "#00000000")
+        self.assertIsNone(policies.gradient)
+        self.assertIsNone(policies.border)
+        self.assertFalse(policies.shadow)
+        self.assertEqual(policies.content.style.bgcolor, "#00000000")
+        self.assertIs(policies.content.on_click, callback)
+        self.assertEqual(callback, ui.open_policies_page)
+        self.assertEqual((ui.store.settings, ui.session), before)
+        self.assert_offline(ui)
+
     def test_selector_has_ordered_three_styles_and_real_handlers(self):
         for version in VERSIONS:
             with self.subTest(version=version):

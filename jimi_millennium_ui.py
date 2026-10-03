@@ -504,7 +504,7 @@ def decorate_navigation(ui: Any, navigation: ft.Container) -> ft.Container:
 
 
 def decorate_primary_view(ui: Any, view: ft.Control, tab: str) -> ft.Control:
-    """Mount the existing mine footer on glass without replacing its action."""
+    """Keep the mine footer as small text on the wallpaper, not a glass card."""
     if tab != "mine" or not isinstance(view, ft.Container):
         return view
     column = view.content
@@ -518,13 +518,17 @@ def decorate_primary_view(ui: Any, view: ft.Control, tab: str) -> ft.Control:
         return view
     if not isinstance(policies.content, ft.TextButton):
         return view
-    footer = aero_card(
-        ui, ft.Column(tight=True, spacing=1, horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-                      controls=[version, policies]),
-        padding=ft.Padding(12, 9, 12, 6), radius=8,
-    )
-    footer.gradient = _gradient(["#F4FFFFFF", "#EAF0F9FD"])
-    listing.controls[-2:] = [footer]
+    # Preserve both original controls, their spacing, and the policy callback.
+    # A tiny text-only halo keeps the small blue link legible over the photo.
+    for text in (version, policies.content.content):
+        if isinstance(text, ft.Text):
+            text.style = ft.TextStyle(height=1.22, shadow=[
+                ft.BoxShadow(color="#D9FFFFFF", blur_radius=2, offset=ft.Offset(0, 0)),
+            ])
+    policies.bgcolor = _CLEAR
+    policies.gradient = policies.border = policies.shadow = None
+    if policies.content.style is not None:
+        policies.content.style.bgcolor = _CLEAR
     return view
 
 
