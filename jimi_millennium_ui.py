@@ -324,6 +324,19 @@ def aero_card(
     return _press(ui, surface, on_click) if on_click else surface
 
 
+def _soft_list_card(ui: Any, card: ft.Control) -> ft.Control:
+    """Match the appearance selector, only on explicitly selected list cards."""
+    surface = card
+    if isinstance(card, ft.Container) and isinstance(card.content, ft.GestureDetector):
+        surface = card.content.content
+    if isinstance(surface, ft.Container) and getattr(surface, "_millennium_role", None) == "card":
+        # Keep the press wrapper, contents, heights and callbacks intact.
+        surface.bgcolor = ui.palette.card
+        surface.border_radius = 18
+        surface.gradient = surface.border = surface.shadow = None
+    return card
+
+
 def ui_icon_button(
     ui: Any, icon: Any, on_click: Callable[..., Any], *, color: str | None = None,
     bgcolor: str | None = None, size: int = 44, tooltip: str | None = None,
@@ -465,10 +478,10 @@ def contact_card(ui: Any, item: dict[str, Any], is_group: bool) -> ft.Container:
         ])),
         ft.Row(tight=True, spacing=6, controls=trailing),
     ])
-    return aero_card(
+    return _soft_list_card(ui, aero_card(
         ui, content, padding=ft.Padding(13, 12, 11, 12), radius=10, height=82,
         on_click=lambda _, target=dict(item), group=is_group: ui.open_chat(target, group),
-    )
+    ))
 
 
 def decorate_navigation(ui: Any, navigation: ft.Container) -> ft.Container:
@@ -504,7 +517,7 @@ def decorate_navigation(ui: Any, navigation: ft.Container) -> ft.Container:
 
 
 def decorate_primary_view(ui: Any, view: ft.Control, tab: str) -> ft.Control:
-    """Keep the mine footer as small text on the wallpaper, not a glass card."""
+    """Soften only mine list cards, keeping its footer text on the wallpaper."""
     if tab != "mine" or not isinstance(view, ft.Container):
         return view
     column = view.content
@@ -513,6 +526,8 @@ def decorate_primary_view(ui: Any, view: ft.Control, tab: str) -> ft.Control:
     listing = column.controls[1]
     if not isinstance(listing, ft.ListView) or len(listing.controls) < 2:
         return view
+    for card in listing.controls:
+        _soft_list_card(ui, card)
     version, policies = listing.controls[-2:]
     if not isinstance(version, ft.Text) or not isinstance(policies, ft.Container):
         return view

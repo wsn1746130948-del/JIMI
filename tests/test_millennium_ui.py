@@ -258,6 +258,72 @@ class MillenniumUITests(unittest.TestCase):
         self.assertEqual((ui.store.settings, ui.session), before)
         self.assert_offline(ui)
 
+    @staticmethod
+    def card_surface(card):
+        if isinstance(card.content, ft.GestureDetector):
+            return card.content.content
+        return card
+
+    def assert_selector_surface(self, surface, selector):
+        self.assertEqual(surface.bgcolor, selector.bgcolor)
+        self.assertEqual(surface.border_radius, selector.border_radius)
+        self.assertIsNone(surface.border)
+        self.assertIsNone(surface.gradient)
+        self.assertFalse(surface.shadow)
+
+    def test_only_mine_list_cards_share_the_borderless_selector_surface(self):
+        ui = self.make_ui()
+        selector = ui._ui_version_selector().content.content
+        view = ui.build_mine_page()
+        listing = view.content.controls[1]
+        cards = [card for card in listing.controls if isinstance(card, ft.Container)
+                 and getattr(self.card_surface(card), "_millennium_role", None) == "card"]
+        self.assertEqual(len(cards), 6)  # Profile and five existing function cards.
+        contents = [self.card_surface(card).content for card in cards]
+        callbacks = [card.on_click for card in cards]
+        heights = [self.card_surface(card).height for card in cards]
+        header = view.content.controls[0]
+        header_border = header.border
+        unrelated = ui.card(ft.Text("其他内容框"))
+        unrelated_border, unrelated_gradient = unrelated.border, unrelated.gradient
+        app.millennium_design.decorate_primary_view(ui, view, "mine")
+        app.millennium_design.normalize_tree(ui, view)
+        for index, card in enumerate(cards):
+            surface = self.card_surface(card)
+            self.assert_selector_surface(surface, selector)
+            self.assertIs(surface.content, contents[index])
+            self.assertIs(card.on_click, callbacks[index])
+            self.assertEqual(surface.height, heights[index])
+        self.assertIs(header.border, header_border)
+        self.assertIs(unrelated.border, unrelated_border)
+        self.assertIs(unrelated.gradient, unrelated_gradient)
+        self.assertIsNotNone(unrelated.border)
+        self.assertIsNotNone(unrelated.gradient)
+        self.assertEqual(unrelated.border_radius, 10)
+        self.assert_offline(ui)
+
+    def test_friend_and_group_list_cards_are_borderless_and_keep_chat_actions(self):
+        ui = self.make_ui()
+        selector = ui._ui_version_selector().content.content
+        friend = {"phone": "13900000000", "nickname": "本地朋友", "last_msg": "上一条消息", "unread_count": 2}
+        group = {"id": "local-group", "name": "本地群", "members": [ui.phone], "mention_count": 1}
+        with patch.object(ui, "open_chat") as open_chat:
+            for item, is_group in ((friend, False), (group, True)):
+                with self.subTest(group=is_group):
+                    card = ui.build_contact_card(item, is_group)
+                    surface = self.card_surface(card)
+                    self.assert_selector_surface(surface, selector)
+                    app.millennium_design.normalize_tree(ui, card)
+                    self.assert_selector_surface(surface, selector)
+                    self.assertEqual(surface.height, 82)
+                    self.assertIsInstance(card.content, ft.GestureDetector)
+                    self.assertTrue(callable(card.content.on_tap))
+                    self.assertIn("本地群" if is_group else "本地朋友", labels(card))
+                    self.assertIn("@ 1" if is_group else "2", labels(card))
+                    card.on_click(None)
+                    open_chat.assert_called_with(item, is_group)
+        self.assert_offline(ui)
+
     def test_selector_has_ordered_three_styles_and_real_handlers(self):
         for version in VERSIONS:
             with self.subTest(version=version):
