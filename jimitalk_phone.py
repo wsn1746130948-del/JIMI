@@ -7057,8 +7057,15 @@ class MobileUI:
                                         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                                         controls=[
                                             avatar_holder,
-                                            *([ft.TextButton("更换群头像", on_click=change_avatar)] if is_owner else []),
-                                            *([ft.TextButton("修改群名称", on_click=lambda _: self.open_rename_group_dialog(group))] if is_owner else []),
+                                            *([ft.Column(
+                                                tight=True,
+                                                spacing=2,
+                                                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                                controls=[
+                                                    ft.TextButton("更换群头像", on_click=change_avatar),
+                                                    ft.TextButton("修改群名称", on_click=lambda _: self.open_rename_group_dialog(group)),
+                                                ],
+                                            )] if is_owner else []),
                                             ft.Text(
                                                 name,
                                                 size=23,
