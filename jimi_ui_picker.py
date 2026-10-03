@@ -1,7 +1,8 @@
 """Anchored appearance menu matching the supplied mobile settings recording.
 
-Only animation endpoints cross the Python/client boundary. Flet interpolates
-scale, opacity and the blend over a real backdrop blur on the client.
+Only animation endpoints cross the Python/client boundary. Two fixed-size
+native translation carriers trace a curved path while the panel reveals its
+fixed text plane. The client also interpolates press/rebound, opacity and blur.
 """
 
 from __future__ import annotations
@@ -32,9 +33,14 @@ class StylePicker:
         self.items: list[ft.Container] = []
         self.overlay: ft.Stack | None = None
         self.panel: ft.Container | None = None
+        self.x_carrier: ft.Container | None = None
+        self.y_carrier: ft.Container | None = None
         self.content_plane: ft.Container | None = None
         self.blur_layer: ft.Container | None = None
         self.menu_width = self.menu_height = 196.0
+        self.path_dx, self.path_dy = -18.0, -24.0
+        self._row_pressed = False
+        self._press_alignment = ft.Alignment.CENTER
         self.host: Any = None
         self.is_open = False
         self.closing = False
@@ -50,6 +56,10 @@ class StylePicker:
             bgcolor=p.card,
             border_radius=18,
             animate=ft.Animation(90, ft.AnimationCurve.EASE_OUT_CUBIC),
+            scale=ft.Scale(scale=1.0, alignment=ft.Alignment.CENTER),
+            animate_scale=ft.Animation(100, ft.AnimationCurve.EASE_OUT_CUBIC),
+            offset=ft.Offset(0, 0),
+            animate_offset=ft.Animation(100, ft.AnimationCurve.EASE_OUT_CUBIC),
             content=ft.Row(spacing=8, controls=[
                 ft.Text("界面风格", size=14.5, color=p.text, expand=True),
                 ft.Text(current, size=14, color=p.subtext),
@@ -61,6 +71,7 @@ class StylePicker:
             disabled=bool(getattr(ui, "_ui_switch_pending", False)),
             mouse_cursor=ft.MouseCursor.CLICK,
             on_tap_down=self._pointer_down,
+            on_tap_up=self._release_press,
             on_tap_cancel=self._cancel_press,
             on_tap=self.open,
             on_size_change=self._resized,
@@ -111,13 +122,36 @@ class StylePicker:
                 or getattr(self.ui, "_stopped", False)):
             return
         self._capture_anchor(event)
+        local = getattr(event, "local_position", None)
+        if local is not None:
+            width, _ = self._viewport()
+            row_width = self.width or max(1.0, width - 40.0)
+            self._press_alignment = ft.Alignment(
+                max(-1.0, min(1.0, 2 * float(local.x) / row_width - 1)),
+                max(-1.0, min(1.0, 2 * float(local.y) / self.height - 1)),
+            )
+        self._row_pressed = True
         self.row.bgcolor = self.ui.palette.pressed
+        self.row.animate_scale = ft.Animation(100, ft.AnimationCurve.EASE_OUT_CUBIC)
+        self.row.scale = ft.Scale(scale=0.976, alignment=self._press_alignment)
+        self.row.animate_offset = ft.Animation(100, ft.AnimationCurve.EASE_OUT_CUBIC)
+        self.row.offset = ft.Offset(0, 2.0 / self.height)
         self._update(self.row)
 
-    def _cancel_press(self, _: Any = None) -> None:
-        if not self.is_open:
-            self.row.bgcolor = self.ui.palette.card
+    def _release_press(self, _: Any = None, *, update: bool = True) -> None:
+        if not self._row_pressed:
+            return
+        self._row_pressed = False
+        self.row.animate_scale = ft.Animation(360, ft.AnimationCurve.EASE_OUT_BACK)
+        self.row.scale = ft.Scale(scale=1.0, alignment=self._press_alignment)
+        self.row.animate_offset = ft.Animation(320, ft.AnimationCurve.EASE_OUT_BACK)
+        self.row.offset = ft.Offset(0, 0)
+        self.row.bgcolor = self.ui.palette.pressed if self.is_open else self.ui.palette.card
+        if update:
             self._update(self.row)
+
+    def _cancel_press(self, event: Any = None) -> None:
+        self._release_press(event, update=not getattr(self.ui, "_stopped", False))
 
     def _same_context(self) -> bool:
         stack = getattr(self.ui, "_secondary_stack", ())
@@ -132,6 +166,7 @@ class StylePicker:
     def open(self, event: Any = None) -> None:
         if (self.closing or getattr(self.ui, "_ui_switch_pending", False)
                 or getattr(self.ui, "_stopped", False)):
+            self._release_press(update=not getattr(self.ui, "_stopped", False))
             return
         if self.is_open:
             self.close()
@@ -141,16 +176,29 @@ class StylePicker:
             active.close()
             return
         self._capture_anchor(event)
+        # A direct/keyboard tap can omit tap_up; send the same release endpoint
+        # in the mount patch instead of leaving the row physically depressed.
+        self._release_press(update=False)
         width, height = self._viewport()
         anchor = self.anchor or {
             "left": 20.0, "top": min(120.0, height * 0.18),
             "width": self.width or max(1.0, width - 40.0), "height": self.height,
         }
-        menu_width, menu_height = min(196.0, max(1.0, width - 32.0)), min(196.0, max(1.0, height - 32.0))
+        gutter = min(16.0, width / 4.0, height / 4.0)
+        self.path_dx = -min(18.0, max(0.0, width - 2 * gutter - 1.012))
+        self.path_dy = -min(24.0, max(0.0, (height - 2 * gutter - 1.012) / 1.1))
+        # Actual Flutter easeOutBack peaks below 1.1. Reserve its Y overshoot
+        # and the scalar spring's <=1.012 maximum for the entire drawn path.
+        bounce_y = abs(self.path_dy) * 0.1
+        menu_width = min(196.0, max(1.0, (width - 2 * gutter - abs(self.path_dx)) / 1.012))
+        menu_height = min(196.0, max(1.0, (height - 2 * gutter - abs(self.path_dy) - bounce_y) / 1.012))
         self.menu_width, self.menu_height = menu_width, menu_height
-        left = max(16.0, min(anchor["left"] + anchor["width"] - menu_width, width - menu_width - 16.0))
+        left = max(gutter + abs(self.path_dx) + menu_width * 0.012,
+                   min(anchor["left"] + anchor["width"] - menu_width, width - menu_width - gutter))
         # The recording's panel starts near the middle of the pressed row.
-        top = max(16.0, min(anchor["top"] + anchor["height"] / 2.0, height - menu_height - 16.0))
+        top = max(gutter + abs(self.path_dy),
+                  min(anchor["top"] + anchor["height"] / 2.0,
+                      height - menu_height * 1.012 - gutter - bounce_y))
         p = self.ui.palette
         self.original_version = getattr(self.ui, "ui_version", "new")
         self.items = []
@@ -194,7 +242,7 @@ class StylePicker:
         self.panel = ft.Container(
             data="ui-version-picker-panel",
             width=menu_width * 0.45, height=menu_height * 0.10,
-            top=top, right=max(0.0, width - left - menu_width),
+            top=0, right=0,
             bgcolor=p.card, border_radius=20,
             animate=ft.Animation(360, ft.AnimationCurve.EASE_OUT_CUBIC),
             clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
@@ -220,11 +268,31 @@ class StylePicker:
             content=ft.Container(bgcolor="#00000000"),
             on_tap=lambda _: self.close(),
         )
+        # Each fractional translation uses an invariant W×H layout box. Different
+        # axis curves/durations make the geometric trajectory bend; easing one
+        # diagonal Offset alone would still travel along a straight segment.
+        self.y_carrier = ft.Container(
+            data="ui-version-picker-motion-y",
+            width=menu_width, height=menu_height,
+            offset=ft.Offset(0, self.path_dy / menu_height),
+            animate_offset=ft.Animation(420, ft.AnimationCurve.EASE_OUT_BACK),
+            clip_behavior=ft.ClipBehavior.NONE,
+            content=ft.Stack(clip_behavior=ft.ClipBehavior.NONE, controls=[self.panel]),
+        )
+        self.x_carrier = ft.Container(
+            data="ui-version-picker-motion-x",
+            width=menu_width, height=menu_height,
+            top=top, right=max(0.0, width - left - menu_width),
+            offset=ft.Offset(self.path_dx / menu_width, 0),
+            animate_offset=ft.Animation(280, ft.AnimationCurve.EASE_OUT_CUBIC),
+            clip_behavior=ft.ClipBehavior.NONE,
+            content=self.y_carrier,
+        )
         self.overlay = ft.Stack(
             data="ui-version-picker-overlay",
             left=0, top=0, right=0, bottom=0,
             fit=ft.StackFit.EXPAND, clip_behavior=ft.ClipBehavior.NONE,
-            controls=[barrier, self.panel],
+            controls=[barrier, self.x_carrier],
         )
         self.host = getattr(self.ui, "_scene_host", None)
         controls = self.host.controls if self.host is not None else self.page.overlay
@@ -251,6 +319,8 @@ class StylePicker:
             self.close()
             return
         self._opened_generation = generation
+        self.x_carrier.offset = ft.Offset(0, 0)
+        self.y_carrier.offset = ft.Offset(0, 0)
         self.panel.width, self.panel.height = self.menu_width, self.menu_height
         self.panel.scale = ft.Scale(scale=1.0,
                                     alignment=ft.Alignment.TOP_RIGHT,
@@ -288,11 +358,15 @@ class StylePicker:
             return
         generation = self.generation
         if self.panel is not None and self._mounted():
+            self.x_carrier.animate_offset = ft.Animation(150, ft.AnimationCurve.EASE_IN_CUBIC)
+            self.y_carrier.animate_offset = ft.Animation(150, ft.AnimationCurve.EASE_IN_QUAD)
+            self.x_carrier.offset = ft.Offset(self.path_dx / self.menu_width, 0)
+            self.y_carrier.offset = ft.Offset(0, self.path_dy / self.menu_height)
             self.panel.ignore_interactions = True
             self.panel.animate = ft.Animation(150, ft.AnimationCurve.EASE_IN_CUBIC)
-            self.panel.width, self.panel.height = self.menu_width * 0.72, self.menu_height * 0.12
+            self.panel.width, self.panel.height = self.menu_width * 0.45, self.menu_height * 0.10
             self.panel.animate_scale = ft.Animation(150, ft.AnimationCurve.EASE_IN_CUBIC)
-            self.panel.scale = ft.Scale(scale=0.94,
+            self.panel.scale = ft.Scale(scale=0.90,
                                         alignment=ft.Alignment.TOP_RIGHT,
                                         filter_quality=ft.FilterQuality.MEDIUM)
             self.panel.animate_opacity = ft.Animation(150, ft.AnimationCurve.EASE_IN_CUBIC)
@@ -310,6 +384,7 @@ class StylePicker:
         self.is_open, self.closing = False, False
         if getattr(self.ui, "_active_ui_picker", None) is self:
             self.ui._active_ui_picker = None
+        self._release_press(update=False)
         self.row.bgcolor = self.ui.palette.card
         self._update()
         if (version in dict(UI_VERSION_CHOICES) and self._same_context()
@@ -329,6 +404,7 @@ class StylePicker:
         self.is_open, self.closing = False, False
         if getattr(self.ui, "_active_ui_picker", None) is self:
             self.ui._active_ui_picker = None
+        self._release_press(update=False)
         self.row.bgcolor = self.ui.palette.card
         if update:
             self._update()

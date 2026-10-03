@@ -6,11 +6,13 @@
 
 经典保留原有主题颜色、搜索彩光、底栏样式选择以及独立圆球偏好。三种 UI 共用原有聊天、搜索、AI、账号和本地缓存逻辑。
 
-千禧年是独立的 Y2K × Frutiger Aero 视觉：钴蓝窗口标题栏、银色斜面边框、玻璃高光按钮、方形头像框及原创立体图标，参考 Windows XP 与早期 QQ 的界面语言。只使用内置蓝天、草地、湖水背景；应用、好友、群聊与二级页面统一使用它，不提供更换背景的开关。保存的经典/简约照片背景、深色、主题颜色和导航样式不会被覆盖，切回后仍可使用。
+千禧年是独立的 Y2K × Frutiger Aero 视觉：钴蓝窗口标题栏、银色斜面边框、玻璃高光按钮、方形头像框及原创立体图标，参考 Windows XP 与早期 QQ 的界面语言。固定背景现在结合蓝绿生态城市、玻璃气泡、透明地球与白色曲面玻璃建筑，整张照片带轻微柔焦。应用、好友、群聊与二级页面统一使用它，不提供更换背景的开关。保存的经典/简约照片背景、深色、主题颜色和导航样式不会被覆盖，切回后仍可使用。
 
 切换前显示无文字的原生旋转环；新布局挂载、背景解码期间保持遮罩，再淡出。重复点击会被合并为单次切换，退出和旧背景选择回调不能在切换中写入过时状态。
 
-界面风格设置行与提供的视频对应：整行可点击，当前名称在右侧；菜单从右侧向左下展开并轻微回弹，三项逐次显现，选中项为蓝字与对勾。关闭时先收拢、模糊和淡出，再开始换肤。点空白或返回只关闭菜单，转屏和页面退出会清理旧浮层，避免旧动画影响新页面。菜单展开约 360ms，收拢约 150ms，动画端点交给客户端插值，不用 Python 逐帧传送位置。
+界面风格设置行保留视频的右锚菜单：整行可点击，当前名称在右侧，三项逐次显现，选中项为蓝字与对勾。按下时整行缩到 97.6% 并下沉 2px，松开后回弹。弹层横向 280ms、纵向 420ms 使用独立的客户端曲线，从上侧沿弧线展开；纵向越过落点约 2px 再回到原位。它不是给一条直线换缓动，也不是 Python 每帧更新位置。尺寸展开约 360ms，文字布局固定不挤压；关闭时沿反向弧线收拢、模糊和淡出，150ms 动画结束后才换肤。点空白或返回只关闭菜单，转屏和页面退出会清理旧浮层，避免旧动画影响新页面。
+
+背景柔焦直接保存在素材中，不在每个常驻页面增加整屏实时模糊。所有背景使用相同资产地址与 1024px 解码提示，避免将 1024px 原图放大解码为 1440px 纹理。只有菜单收拢等短暂过渡使用局部模糊；既保留质感，也减少动画期间的额外工作。边界按整个回弹轨迹预留，防止弹层冲出屏幕。
 
 ## 文件与预览
 
@@ -45,14 +47,20 @@ python -m unittest discover -s tests -p 'test_*.py' -v
 
 测试使用临时本地数据，不连接真实账号、服务端或 AI 接口。桌面原生视图截图用于布局检查，不能替代安卓真机帧率和操作测试。
 
-2026-10-03 的离线回归共 61 项通过。原生 Flet 预览截图位于 `D:\JIMI测试输出\千禧年UI_20261003`，涵盖三种样式的主界面、外观、聊天、菜单开合及无文字加载遮罩；不使用真实账号，也没有制作 APK。
+2026-10-03 背景与曲线动效优化后的离线回归共 68 项通过。新的原生 Flet 预览截图位于 `D:\JIMI测试输出\背景动效_20261003`，涵盖三种样式的主界面、外观、聊天、菜单开合及无文字加载遮罩。动画采样仅用于查看布局和开合，不是手机帧率测试；不使用真实账号，也没有制作 APK。
 
 ## 回滚
 
-本次千禧年 UI 修改前的提交为 `86856af`；完成后的恢复标签为 `ui-millennium-v1-20261003`。更早的最初 UI 仍保存在 `ui-before-redesign-20261001` 标签。具体安全恢复方法见同目录的 `代码回滚说明.md`。仓库仅在本机，没有远端，也没有上传源码。
+千禧年 UI 首版修改前的提交为 `86856af`，首版恢复标签为 `ui-millennium-v1-20261003`；本次背景与曲线动效优化前的提交为 `ae31fd0`，完成后的标签为 `ui-aero-motion-v2-20261003`。更早的最初 UI 仍保存在 `ui-before-redesign-20261001` 标签。具体安全恢复方法见同目录的 `代码回滚说明.md`。仓库仅在本机，没有远端，也没有上传源码。
 
 ## 默认背景素材
 
-路径：`assets/backgrounds/millennium-aero.png`，内置 imagegen 工具生成的原创素材，不是复制 Windows Bliss 摄影作品。生成提示词：
+路径：`assets/backgrounds/millennium-aero-ref-soft.png`，根据用户的三张风格参考，用内置 imagegen 工具生成原创场景，再用同一工具只增加整体轻微模糊。不会把参考图里的黑边、社交界面、文字或水印带入程序。旧素材已从安装资产移除，仍保存在 `ae31fd0` 和 D 盘独立 Git 备份中，可以恢复。
 
-> Original early-2000s Frutiger Aero / Windows XP-era optimistic nature-tech wallpaper, portrait 1024×1536. Clean cobalt/cyan blue sky, soft white cumulus clouds, low spring-green rolling hills and a calm turquoise clear lake reflecting the sky; sunlight from the upper left, airy atmospheric depth, subtle watery lenslike highlights. Calm crop-friendly center with simple upper sky for interface panels; realistic nature with restrained polished 2000s wallpaper aesthetic. No UI, words, logos, watermark, people or buildings; do not reproduce Microsoft's Bliss photograph.
+生成提示词：
+
+> Use case: stylized-concept. Asset type: fixed portrait background for an Android chat application, original early-2000s Frutiger Aero wallpaper. Create a new polished optimistic eco-futurist photographic/3D composite, 1024x1536 portrait. Visual references described: saturated cobalt/cyan blue sky with soft white clouds, green park and a clean glass-city skyline; translucent spherical glass bubbles and a faint globe; bright white flowing modern glass architecture with lime-green plants and blue reflective floors; fresh lime leaves and water droplets with an eco-world feeling. Combine these into one coherent spacious scene, not a collage or screenshots: a futuristic luminous white curved-glass eco pavilion bordering a turquoise reflective lake and vibrant green lawn, glass city far in the background, soft clouds and a large faint translucent blue-green globe/bubble in the upper sky, a few clear glass water bubbles and fresh leaves near the lower edges. Perspective with generous calm center and upper sky for overlaid app cards; keep city and architecture peripheral rather than a giant central object. High brightness, vivid but balanced cobalt/cyan and spring green, pristine glass reflections, airy depth, restrained 2005 nature-plus-technology optimism, unmistakably Frutiger Aero rather than plain landscape. Apply subtle uniform photographic Gaussian-like soft-focus of about 2 to 3 pixels at 1024px width: recognizable shapes and glass highlights remain, no heavy frosted wash. Full bleed edge-to-edge, no black bars. No UI, mobile chrome, captions, text, labels, people, watermark, logos or branding. Original artwork, do not reproduce a specific Windows wallpaper or exact existing image.
+
+定向柔焦编辑提示词：
+
+> Use case: precise-object-edit. Edit target: the supplied original portrait Frutiger Aero wallpaper. Make ONE change only: add a clearly visible but LIGHT uniform Gaussian photographic blur across the ENTIRE image, approximately a 3.5px Gaussian radius at the existing 1024px width. This is a soft, lightly defocused app wallpaper, NOT a frosted or heavily blurred wash. Blur sky, clouds, globe, glass city, pavilion and water as well as leaves; do not leave the background architecture razor sharp. Preserve the EXACT original image composition, palette, all objects, geometry, lighting, crop, framing and portrait dimensions. Retain vivid blue/green, bubbles, big translucent globe and readable overall silhouettes. No new objects, no altered architecture, no added UI, no text, no sharpening. Output only the same wallpaper with this uniform subtle blur applied.

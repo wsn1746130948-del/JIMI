@@ -14,7 +14,7 @@ from typing import Any, Callable
 import flet as ft
 
 
-_WALLPAPER_ASSET = "backgrounds/millennium-aero.png"
+_WALLPAPER_ASSET = "backgrounds/millennium-aero-ref-soft.png"
 _CLEAR = "#00000000"
 _NAVY = "#163B60"
 _COBALT = "#175FCC"
@@ -74,10 +74,14 @@ def _mark(control: ft.Control, role: str) -> ft.Control:
 
 
 def wallpaper_art(ui: Any, *, chat: bool = False) -> ft.Control:
-    """Show the fixed bundled scenery, with a light veil for readable text."""
+    """Reuse a softly rendered bundled image, never a per-frame screen blur.
+
+    All retained pages share the same asset URI/decode hint. Keeping its native
+    1024px width avoids upscaling a 1024px image into a larger cached texture.
+    """
     return _mark(ft.Stack(fit=ft.StackFit.EXPAND, controls=[
         ft.Image(
-            src=_WALLPAPER_ASSET, fit=ft.BoxFit.COVER, cache_width=1440,
+            src=_WALLPAPER_ASSET, fit=ft.BoxFit.COVER, cache_width=1024,
             gapless_playback=True, exclude_from_semantics=True,
             error_content=ft.Container(bgcolor=ui.palette.bg),
         ),

@@ -11,7 +11,9 @@ import copy
 import hashlib
 import inspect
 import json
+import os
 import socket
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -127,6 +129,108 @@ class MillenniumUITests(unittest.TestCase):
         self.assertGreater(fixed.stat().st_size, 0)
         self.assertEqual(ui._wallpaper_path(), ui._wallpaper_path("13900000000"))
         self.assertEqual(app.APP_VERSION, "0.5.0-mobile")
+
+    def test_replacement_background_is_cwd_independent_cover_with_bounded_decode(self):
+        uri = "backgrounds/millennium-aero-ref-soft.png"
+        expected = (REPOSITORY / "assets" / uri).resolve()
+        self.assertTrue(expected.is_file())
+        with expected.open("rb") as stream:
+            header = stream.read(24)
+        self.assertEqual(header[:8], b"\x89PNG\r\n\x1a\n")
+        width, height = struct.unpack(">II", header[16:24])
+        self.assertGreaterEqual(width, 1024)
+        self.assertGreater(height, width)
+
+        for viewport in ((320, 700), (430, 900), (844, 390)):
+            with self.subTest(viewport=viewport):
+                ui = self.make_ui(width=viewport[0])
+                ui.page.height = viewport[1]
+                previous_cwd = Path.cwd()
+                try:
+                    os.chdir(self.storage.name)
+                    self.assertEqual(Path(ui._wallpaper_path()), expected)
+                    self.assertEqual(ui._wallpaper_path(), ui._wallpaper_path("13900000000"))
+                    for chat in (False, True):
+                        art = ui._wallpaper_art(ui._wallpaper_path(), chat=chat)
+                        image = next(control for control in walk(art) if isinstance(control, ft.Image))
+                        self.assertEqual(image.src, uri)
+                        self.assertEqual(self.asset_path(image.src), expected)
+                        self.assertEqual(image.fit, ft.BoxFit.COVER)
+                        self.assertEqual(image.cache_width, 1024)
+                        self.assertLessEqual(image.cache_width, width)
+                        self.assertTrue(image.gapless_playback)
+                        self.assertTrue(image.exclude_from_semantics)
+                finally:
+                    os.chdir(previous_cwd)
+                self.assert_offline(ui)
+
+    def test_fixed_background_has_no_runtime_filter_or_motion_and_retains_photo_identity(self):
+        ui = self.make_ui()
+        veil_alphas = []
+        for chat in (False, True):
+            art = ui._wallpaper_art(ui._wallpaper_path(), chat=chat)
+            controls = list(walk(art))
+            image = next(control for control in controls if isinstance(control, ft.Image))
+            metadata = {"photo_identity": "application-owned"}
+            image.data = metadata
+            src = image.src
+            normalized = app.millennium_design.normalize_tree(ui, art)
+            self.assertIs(normalized, art)
+            self.assertEqual([id(control) for control in walk(normalized)], [id(control) for control in controls])
+            self.assertEqual(image.src, src)
+            self.assertIs(image.data, metadata)
+            for control in controls:
+                self.assertIsNone(getattr(control, "blur", None))
+                self.assertIsNone(getattr(control, "gradient", None))
+                for field in ("animate", "animate_opacity", "animate_offset", "animate_scale",
+                              "animate_rotation", "animate_position", "animate_size"):
+                    self.assertIsNone(getattr(control, field, None), field)
+            veil = next(control for control in controls if isinstance(control, ft.Container)
+                        and control.bgcolor and control.ignore_interactions)
+            self.assertTrue(str(veil.bgcolor).startswith("#"))
+            self.assertEqual(len(veil.bgcolor), 9)
+            alpha = int(veil.bgcolor[1:3], 16)
+            self.assertGreater(alpha, 0)
+            self.assertLessEqual(alpha, 80, "the veil should retain the fixed photograph's scenery")
+            self.assertTrue(all(int(veil.bgcolor[index:index + 2], 16) >= 220 for index in (3, 5, 7)))
+            veil_alphas.append(alpha)
+        self.assertGreaterEqual(veil_alphas[1], veil_alphas[0])
+        self.assert_offline(ui)
+
+    def test_refreshing_static_wallpaper_keeps_input_history_and_cached_content(self):
+        ui = self.make_ui()
+        ui.show_primary("search", animate=False)
+        ui.aurora_input.value = "尚未提交的搜索"
+        ui.search_draft = "原有搜索草稿"
+        result = ft.Container(content=ft.Text("现有搜索结果"))
+        ui.search_result_host.content = result
+        ui.ai_context = [{"role": "user", "content": "现有上下文"}]
+        ui.current_ai_record = {"id": "existing-ai", "query": "现有记录"}
+        ui.active_chat = {"type": "friend", "id": "13900000000", "name": "本地朋友", "raw": {}}
+        ui.build_chat_detail()
+        ui.chat_input.value = "尚未发送的聊天"
+        ui.pending_mentions = {"13900000000"}
+        search_input, chat_input = ui.aurora_input, ui.chat_input
+        before = copy.deepcopy((ui.store.settings, ui.store.history, ui.store.favorites,
+                                ui.session, ui.search_draft, ui.ai_context, ui.current_ai_record,
+                                ui.pending_mentions))
+        cached_art = ui._global_wallpaper_layer.content
+        cached_image = next(control for control in walk(cached_art) if isinstance(control, ft.Image))
+        scheduled_count = len(ui.page.scheduled)
+        for _ in range(3):
+            ui._sync_global_wallpaper()
+            self.assertIs(ui._global_wallpaper_layer.content, cached_art)
+            self.assertIs(next(control for control in walk(cached_art) if isinstance(control, ft.Image)), cached_image)
+        self.assertIs(ui.aurora_input, search_input)
+        self.assertIs(ui.chat_input, chat_input)
+        self.assertEqual(search_input.value, "尚未提交的搜索")
+        self.assertEqual(chat_input.value, "尚未发送的聊天")
+        self.assertIs(ui.search_result_host.content, result)
+        self.assertEqual((ui.store.settings, ui.store.history, ui.store.favorites,
+                          ui.session, ui.search_draft, ui.ai_context, ui.current_ai_record,
+                          ui.pending_mentions), before)
+        self.assertEqual(len(ui.page.scheduled), scheduled_count)
+        self.assert_offline(ui)
 
     def test_selector_has_ordered_three_styles_and_real_handlers(self):
         for version in VERSIONS:
