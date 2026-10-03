@@ -3668,13 +3668,12 @@ class MobileUI:
         if self._secondary_stack and not self._secondary_stack[-1]["ready"].is_set():
             # 在父页面展开途中进入更深一层时，恢复父页面的弹性布局。
             parent = self._secondary_stack[-1]
-            parent["body"].width = parent["body"].height = None
-            parent["body"].left = parent["body"].top = 0
-            parent["body"].right = parent["body"].bottom = 0
-            parent["body"].opacity = 1.0
+            self._settle_secondary_canvas(parent)
             parent["surface"].left = parent["surface"].top = 0
             parent["surface"].right = parent["surface"].bottom = 0
             parent["surface"].border_radius = 0
+            if parent["kind"] != "image":
+                parent["surface"].scale = ft.Scale(scale=1.0, alignment=ft.Alignment.CENTER)
             if parent["kind"] == "chat":
                 self._settle_chat_transition(parent)
             parent["ready"].set()
@@ -3744,15 +3743,23 @@ class MobileUI:
         top = max(0.0, min(top, height - card_height))
         return left, top, right, height - top - card_height
 
-    def _settle_chat_transition(self, entry: dict[str, Any]) -> None:
-        """交接完成后保留正文的原生动画层，不重新挂载消息列表。"""
+    def _settle_secondary_canvas(self, entry: dict[str, Any]) -> None:
+        """恢复弹性视口，但不删除 Flutter 的尺寸约束/动画包装。"""
         body = entry["body"]
-        body.width = body.height = None
+        # 四边为 0 时父层提供有限的紧约束，inf 会被夹到实际可用尺寸。
+        # 改成 None 则会移除内部 ConstrainedBox，重新挂载列表与输入控件。
+        body.width = body.height = float("inf") if entry.get("miniature_entry") else None
         body.left = body.top = body.right = body.bottom = 0
+        body.opacity = 1.0
+        if entry["kind"] == "image":
+            return
         body.animate_position = ft.Animation(0, ft.AnimationCurve.LINEAR)
         body.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
-        body.opacity = 1.0
-        body.scale = ft.Scale(scale=1.0, alignment=entry["reveal_anchor"])
+        body.scale = ft.Scale(scale=1.0, alignment=entry.get("content_anchor", entry["reveal_anchor"]))
+
+    def _settle_chat_transition(self, entry: dict[str, Any]) -> None:
+        """交接完成后保留正文的原生动画层，不重新挂载消息列表。"""
+        self._settle_secondary_canvas(entry)
         landing = entry.get("chat_landing")
         if landing is not None:
             landing.offset = ft.Offset(2, 0)
@@ -3780,7 +3787,7 @@ class MobileUI:
         body.animate_position = motion
         body.left, body.top = -bounds[0], -bounds[1]
         body.animate_scale = motion
-        body.scale = ft.Scale(scale=1.0, alignment=entry["reveal_anchor"])
+        body.scale = ft.Scale(scale=1.0, alignment=entry.get("content_anchor", entry["reveal_anchor"]))
         if landing is not None:
             preview = landing.content
             preview.width = width - bounds[0] - bounds[2]
@@ -3858,6 +3865,68 @@ class MobileUI:
             return {key: MobileUI._copy_transition_visual(item) for key, item in value.items()}
         return value
 
+    async def _cancel_secondary_miniature(self, entry: dict[str, Any]) -> None:
+        """未展开完就返回时，直接反向缩略轨迹，不切换到全尺寸裁切布局。"""
+        surface, body = entry["surface"], entry["body"]
+        width, height = body.width, body.height
+        if not math.isfinite(width) or not math.isfinite(height):
+            # 稳定提交与 ready 标记之间的极快返回也不能把 inf 带进位移。
+            width, height = float(self.page.width or 390), float(self.page.height or 844)
+            body.width, body.height = width, height
+            body.right = body.bottom = None
+        left, top, right, bottom = self._chat_return_bounds(entry)
+        source_width = float(self.page.width or 390) - left - right
+        source_height = float(self.page.height or 844) - top - bottom
+        duration = 240
+        motion = ft.Animation(duration, ft.AnimationCurve.EASE_OUT_CUBIC)
+        landing = entry.get("chat_landing")
+        if landing is None and entry.get("source_control") is not None:
+            visual = self._copy_transition_visual(entry["source_control"])
+            visual.scale = ft.Scale(scale=1.0)
+            visual.animate_scale = visual.animate_opacity = None
+            landing = ft.Container(
+                left=0, top=0, right=0, bottom=0, alignment=ft.Alignment.CENTER,
+                ignore_interactions=True,
+                content=ft.Container(width=source_width, height=source_height,
+                                     content=visual, opacity=0.0,
+                                     animate_opacity=ft.Animation(96, ft.AnimationCurve.EASE_OUT_CUBIC)),
+            )
+            surface.content.controls.append(landing)
+        if landing is not None:
+            landing.content.width, landing.content.height = source_width, source_height
+        body.animate_position = body.animate_scale = motion
+        body.left, body.top = (source_width - width) / 2, (source_height - height) / 2
+        body.scale = ft.Scale(scale=min(source_width / width, source_height / height),
+                              alignment=ft.Alignment.CENTER)
+        surface.animate_position = surface.animate = motion
+        surface.left, surface.top, surface.right, surface.bottom = left, top, right, bottom
+        surface.border_radius = entry["radius"]
+        surface.scale = ft.Scale(scale=1.0, alignment=ft.Alignment.CENTER)
+        entry["scrim"].animate_opacity = motion
+        entry["scrim"].opacity = 0.0
+        source_only = landing is not None and body.opacity == 0
+        if landing is not None:
+            body.animate_opacity = ft.Animation(0 if source_only else 80, ft.AnimationCurve.EASE_IN_QUAD)
+            body.opacity = 0.0
+            if source_only:
+                landing.offset = ft.Offset(0, 0)
+                landing.content.opacity = 1.0
+                entry["chat_content"] = "source"
+        self._update_transition_layer(entry["wrapper"])
+        if landing is not None and not source_only:
+            await asyncio.sleep(0.096)
+            if not self._secondary_stack or self._secondary_stack[-1] is not entry or self._stopped:
+                return
+            # 先完全退休正文，再交还原卡片；快速取消同样不能叠两套文字。
+            body.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
+            landing.offset = ft.Offset(0, 0)
+            landing.content.opacity = 1.0
+            entry["chat_content"] = "source"
+            self._update_transition_layer(entry["wrapper"])
+        await asyncio.sleep((duration + 16) / 1000 - (0.096 if landing is not None and not source_only else 0))
+        if self._secondary_stack and self._secondary_stack[-1] is entry and not self._stopped:
+            self._pop_secondary_now()
+
     async def _animate_secondary_out(self) -> None:
         if not self._secondary_stack:
             self._secondary_closing = False
@@ -3867,6 +3936,13 @@ class MobileUI:
         if entry["kind"] == "image":
             try:
                 await self._animate_photo_out(entry)
+            finally:
+                self._restore_secondary_source(entry)
+                self._secondary_closing = False
+            return
+        if entry.get("miniature_entry") and not entry["ready"].is_set():
+            try:
+                await self._cancel_secondary_miniature(entry)
             finally:
                 self._restore_secondary_source(entry)
                 self._secondary_closing = False
@@ -3890,7 +3966,7 @@ class MobileUI:
             body.right = body.bottom = None
             # 快速返回时仍沿入场支点收敛，不能突然改为左上角支点。
             body.animate_scale = ft.Animation(420, ft.AnimationCurve.EASE_IN_OUT_CUBIC)
-            body.scale = ft.Scale(scale=1.0, alignment=entry.get("reveal_anchor", ft.Alignment.TOP_LEFT))
+            body.scale = ft.Scale(scale=1.0, alignment=entry.get("content_anchor", entry.get("reveal_anchor", ft.Alignment.TOP_LEFT)))
             source = entry.get("source_control")
             landing = None
             if source is not None:
@@ -4038,7 +4114,7 @@ class MobileUI:
         kind: str = "secondary", replace: bool = False,
         fullscreen: bool = False, animate: bool = True,
     ) -> None:
-        """卡片外形展开，内容单独渐显；用已有页面承接边缘和返回动画。"""
+        """完整二级画布从入口缩略展开；保留已有页面与返回动画。"""
         self._last_exit_back_at = None
         if self._full_account_ban or (self._policy_pending() and kind != "policies"):
             return
@@ -4068,18 +4144,21 @@ class MobileUI:
         bounds, radius, source_control = self._transition_source(origin, fullscreen)
         photo_transition = kind == "image"
         chat_transition = kind == "chat"
+        miniature_entry = animate and not photo_transition
+        source_width = max(1.0, width - bounds[0] - bounds[2])
+        source_height = max(1.0, height - bounds[1] - bounds[3])
+        initial_scale = min(source_width / width, source_height / height)
         # 以真实入口区域的中心作为内容缩放支点，而非从页面中心/右下角滑入。
         reveal_anchor = ft.Alignment(
             (bounds[0] - bounds[2]) / width,
             (bounds[1] - bounds[3]) / height,
         )
-        spring_reveal = animate and not fullscreen
-        reveal_ms = 460 if chat_transition else 340 if photo_transition else (620 if spring_reveal else 560)
+        content_anchor = ft.Alignment.CENTER if miniature_entry else reveal_anchor
+        reveal_ms = 460 if chat_transition else 340 if photo_transition else 420
         reveal_curve = (
             ft.AnimationCurve.EASE_OUT_QUART if chat_transition
             else ft.AnimationCurve.EASE_IN_OUT_CUBIC if photo_transition
-            else ft.AnimationCurve.EASE_OUT_BACK if spring_reveal
-            else ft.AnimationCurve.EASE_OUT_QUART
+            else ft.AnimationCurve.EASE_OUT_CUBIC
         )
         if self.modern_ui and not photo_transition:
             reveal_ms = 360 if chat_transition else 380
@@ -4094,23 +4173,23 @@ class MobileUI:
             animate_opacity=None if photo_transition else ft.Animation(420, ft.AnimationCurve.EASE_OUT_CUBIC),
         )
         body = ft.Container(
-            # 外框从入口展开，正文反向补偿相同位移，避免从右下角滑入。
-            left=-bounds[0] if animate and not photo_transition else 0,
-            top=-bounds[1] if animate and not photo_transition else 0,
-            width=width if animate and not photo_transition else None,
-            height=height if animate and not photo_transition else None,
-            right=None if animate and not photo_transition else 0,
-            bottom=None if animate and not photo_transition else 0,
+            # Full-size layout + uniform centered transform shows the ENTIRE
+            # page miniature, instead of cropping a full-size page into a card.
+            left=(source_width - width) / 2 if miniature_entry else 0,
+            top=(source_height - height) / 2 if miniature_entry else 0,
+            width=width if miniature_entry else None,
+            height=height if miniature_entry else None,
+            right=None if miniature_entry else 0,
+            bottom=None if miniature_entry else 0,
             animate_position=None if photo_transition else ft.Animation(reveal_ms, reveal_curve),
             opacity=0.0 if animate and not photo_transition else 1.0,
-            animate_opacity=None if photo_transition else ft.Animation(180 if chat_transition else 420, ft.AnimationCurve.EASE_OUT_CUBIC),
-            # Chat uses a restrained, uniform transform; spring overshoot never
-            # drives layout insets/radii negative or squashes message text.
+            animate_opacity=None if photo_transition else ft.Animation(160, ft.AnimationCurve.EASE_OUT_CUBIC),
             scale=None if photo_transition else ft.Scale(
-                scale=(0.965 if animate else 1.0) if chat_transition else 0.78 if spring_reveal else 1.0,
-                alignment=reveal_anchor),
-            animate_scale=None if photo_transition else ft.Animation(
-                reveal_ms, ft.AnimationCurve.EASE_OUT_QUART if self.modern_ui else ft.AnimationCurve.EASE_OUT_BACK if chat_transition else reveal_curve),
+                scale=initial_scale if miniature_entry else 1.0,
+                alignment=content_anchor),
+            # Shared monotone geometry keeps the complete canvas inside its
+            # moving frame; a tiny separate frame spring supplies soft recoil.
+            animate_scale=None if photo_transition else ft.Animation(reveal_ms, reveal_curve),
             content=wrapped,
         )
         frost = ft.Container(
@@ -4127,11 +4206,15 @@ class MobileUI:
             opacity=1.0,
             animate_opacity=None if photo_transition else ft.Animation(420, ft.AnimationCurve.EASE_IN_CUBIC),
             border_radius=radius if animate else 0,
-            bgcolor="#000000" if photo_transition else self.palette.bg if chat_transition or not animate else self.palette.card,
+            bgcolor="#000000" if photo_transition else self.palette.bg,
             clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-            # 边界与正文使用同一条回弹轨迹；圆角单独单调收敛，避免负半径。
+            # 边界与正文同轨迹；微量视觉回弹单独缩放，避免裁切完整缩略页。
             animate_position=ft.Animation(reveal_ms, reveal_curve),
             animate=ft.Animation(reveal_ms, reveal_curve if photo_transition else ft.AnimationCurve.EASE_OUT_CUBIC),
+            scale=None if photo_transition else ft.Scale(
+                scale=0.99 if animate else 1.0, alignment=ft.Alignment.CENTER),
+            animate_scale=None if photo_transition else ft.Animation(
+                reveal_ms, ft.AnimationCurve.EASE_OUT_QUART if self.modern_ui else ft.AnimationCurve.EASE_OUT_BACK),
             content=ft.Stack(expand=True, clip_behavior=ft.ClipBehavior.NONE,
                              controls=[body, frost]),
         )
@@ -4171,6 +4254,7 @@ class MobileUI:
             kind=kind, origin=origin, wrapper=host,
             fullscreen=fullscreen, surface=surface, body=body, frost=frost,
             reveal_ms=reveal_ms, reveal_anchor=reveal_anchor,
+            content_anchor=content_anchor, miniature_entry=miniature_entry,
             underlay=underlay, source_control=source_control,
             scrim=scrim, bounds=bounds, radius=radius, closing=False, ready=asyncio.Event(),
             photo_viewport=(width, height),
@@ -4215,38 +4299,20 @@ class MobileUI:
             surface.border_radius = 0
             surface.bgcolor = self.palette.bg
             body.left = body.top = 0
-            body.scale = ft.Scale(scale=1.0, alignment=entry["reveal_anchor"])
+            body.scale = ft.Scale(scale=1.0, alignment=entry["content_anchor"])
+            surface.scale = ft.Scale(scale=1.0, alignment=ft.Alignment.CENTER)
             landing = entry["chat_landing"]
-            if landing is None:
-                body.opacity = 1.0
-                entry["chat_content"] = "body"
-            entry["scrim"].opacity = 0.12 if self.dark else 0.055
-            self._update_transition_layer(entry["wrapper"])
             if landing is not None:
-                # Keep meaningful card content visible while the outer frame
-                # opens. Full-screen header/messages are still outside its clip
-                # in the early frames, so an immediate fade leaves a blank slab.
-                hold_ms = round(entry["reveal_ms"] * 0.60)
-                await asyncio.sleep(hold_ms / 1000)
-                if not current():
-                    return
-                landing.content.animate_opacity = ft.Animation(48, ft.AnimationCurve.EASE_OUT_CUBIC)
-                landing.content.opacity = 0.0
-                self._update_transition_layer(entry["wrapper"])
-                await asyncio.sleep(0.064)
-                if not current():
-                    return
-                # Finish the outgoing preview first. A zero-duration opacity
-                # target prevents ghosting even when native frames run late.
+                # Retire the source preview in the same patch that starts the
+                # miniature page. Never hold the old card until late expansion.
                 landing.content.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
                 landing.content.opacity = 0.0
                 landing.offset = ft.Offset(2, 0)
-                body.animate_opacity = ft.Animation(
-                    min(100, entry["reveal_ms"] - hold_ms - 64), ft.AnimationCurve.EASE_OUT_CUBIC)
-                body.opacity = 1.0
-                entry["chat_content"] = "body"
-                self._update_transition_layer(entry["wrapper"])
-            await asyncio.sleep((entry["reveal_ms"] + 16 - (hold_ms + 64 if landing is not None else 0)) / 1000)
+            body.opacity = 1.0
+            entry["chat_content"] = "body"
+            entry["scrim"].opacity = 0.12 if self.dark else 0.055
+            self._update_transition_layer(entry["wrapper"])
+            await asyncio.sleep((entry["reveal_ms"] + 16) / 1000)
             if current():
                 self._settle_chat_transition(entry)
                 self._update_transition_layer(entry["wrapper"])
@@ -4254,7 +4320,8 @@ class MobileUI:
             return
         surface.left = surface.top = surface.right = surface.bottom = 0
         body.left = body.top = 0
-        body.scale = ft.Scale(scale=1.0, alignment=entry["reveal_anchor"])
+        body.scale = ft.Scale(scale=1.0, alignment=entry["content_anchor"])
+        surface.scale = ft.Scale(scale=1.0, alignment=ft.Alignment.CENTER)
         body.opacity = 1.0
         surface.border_radius = 0
         surface.bgcolor = self.palette.bg
@@ -4265,8 +4332,7 @@ class MobileUI:
         if not current():
             return
         # 稳定后恢复弹性布局，键盘和横竖屏变化仍能正常调整内容尺寸。
-        body.width = body.height = None
-        body.right = body.bottom = 0
+        self._settle_secondary_canvas(entry)
         self.page.update()
         entry["ready"].set()
 

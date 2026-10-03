@@ -208,7 +208,7 @@ class ChatTransitionMotionTests(unittest.TestCase):
         self.connect.assert_not_called()
 
     def assert_content_timeline(self, ui, entry, entered_at):
-        """The source stays readable until the growing clip can reveal chat text."""
+        """The complete miniature replaces the source at the first expansion commit."""
         frames = [frame for frame in ui.page.frames if frame.get("entry") == id(entry)]
         opening = [frame for frame in frames if not frame["closing"]]
         expansion = next(frame for frame in opening if frame["surface_bounds"] == (0, 0, 0, 0))
@@ -216,14 +216,12 @@ class ChatTransitionMotionTests(unittest.TestCase):
         duration = entry["reveal_ms"] / 1000
         fade = next(frame for frame in opening if frame["preview_opacity"] == 0)
         body = next(frame for frame in opening if frame["body_opacity"] > 0)
-        self.assertGreaterEqual(
-            fade["time"] - started + 1e-9, duration * 0.5,
-            "Fading the card at the start leaves a large blank clip before chat text is visible",
-        )
-        self.assertLess(body["time"] - started, duration,
-                        "Chat text must appear during the final part of expansion")
-        self.assertLessEqual(body["time"] - fade["time"], 0.080 + 1e-9,
-                             "The exclusive preview/body handoff must stay brief")
+        self.assertEqual(fade["time"], started,
+                         "The old card must retire when the complete miniature starts expanding")
+        self.assertEqual(body["time"], fade["time"],
+                         "Swap the two text trees in the same client commit")
+        self.assertEqual(fade["preview_duration"], 0,
+                         "Do not leave the source card fading over the miniature")
         self.assertGreaterEqual(entered_at - started + 1e-9, duration,
                                 "Do not mark the chat ready while the outer frame is still moving")
 
@@ -274,7 +272,7 @@ class ChatTransitionMotionTests(unittest.TestCase):
     def test_fast_back_at_each_enter_handoff_cannot_resume_the_closed_chat(self):
         for version in ("new", "legacy"):
             for dark in (False, True):
-                for interrupt_at in (1, 2, 3, 4):
+                for interrupt_at in (1, 2):
                     with self.subTest(version=version, dark=dark, interrupt_at=interrupt_at):
                         ui = self.make_ui(version, dark)
                         watched = self.watch(ui)
