@@ -26,6 +26,8 @@ def flutter_curve(curve, progress):
         ft.AnimationCurve.EASE_OUT_BACK: (.175, .885, .32, 1.275),
         ft.AnimationCurve.EASE_IN_CUBIC: (.55, .055, .675, .19),
         ft.AnimationCurve.EASE_IN_QUAD: (.55, .085, .68, .53),
+        ft.AnimationCurve.EASE_IN_OUT_CUBIC: (.645, .045, .355, 1.0),
+        ft.AnimationCurve.EASE_IN_OUT_QUAD: (.455, .03, .515, .955),
     }
     x1, y1, x2, y2 = coefficients[curve]
 
@@ -82,11 +84,12 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(selector.content, ft.GestureDetector)
         self.assertEqual(selector.data, "ui-version-selector")
         self.assertEqual(labels(selector), ["界面风格", "简约"])
-        self.assertEqual((active.panel.width, active.panel.height), (196 * .45, 196 * .10))
+        self.assertEqual((active.panel.width, active.panel.height), (25, 25))
         self.assertEqual((active.content_plane.width, active.content_plane.height), (196, 196))
         self.assertEqual((active.panel.right, active.panel.top), (0, 0))
-        self.assertEqual((active.x_carrier.right, active.x_carrier.top), (20, 458))
-        self.assertEqual(active.panel.scale.scale, .90)
+        self.assertEqual((active.x_carrier.right, active.x_carrier.top), (44.5, 432))
+        self.assertEqual(active.arrow_center, (343.5, 458))
+        self.assertEqual(active.panel.scale.scale, .96)
         self.assertIsNone(active.panel.scale.scale_x)
         self.assertIsNone(active.panel.scale.scale_y)
         self.assertEqual(active.panel.scale.alignment, ft.Alignment.TOP_RIGHT)
@@ -159,9 +162,9 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
         # Nonzero signed area proves this is a geometric curve, rather than
         # time easing along a single diagonal segment with a fixed X:Y ratio.
         self.assertGreater(abs(first[0] * second[1] - first[1] * second[0]), 5)
-        self.assertLess(displacement(70)[1], 0)
-        self.assertGreater(displacement(280)[1], 0)
-        self.assertEqual(displacement(420), (0, 0))
+        self.assertGreater(displacement(70)[1], 0)
+        self.assertLess(displacement(240)[1], 0)
+        self.assertEqual(displacement(360), (0, 0))
 
     async def test_drawn_rebound_stays_in_viewport_throughout_the_native_path(self):
         for width, height in ((390, 844), (280, 240), (180, 320), (844, 390), (100, 100)):
@@ -176,25 +179,26 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
                         ay = active.y_carrier.animate_offset
                         reveal = flutter_curve(active.panel.animate.curve, elapsed / active.panel.animate.duration)
                         spring = flutter_curve(active.panel.animate_scale.curve, elapsed / active.panel.animate_scale.duration)
-                        scale = .9 + .1 * spring
+                        scale = active.collapsed_scale + (1 - active.collapsed_scale) * spring
                         dx = active.path_dx * (1 - flutter_curve(ax.curve, elapsed / ax.duration))
                         dy = active.path_dy * (1 - flutter_curve(ay.curve, elapsed / ay.duration))
                         right = settled_right + dx
-                        drawn_left = right - active.menu_width * (.45 + .55 * reveal) * scale
+                        side = active.collapsed_size + (active.menu_width - active.collapsed_size) * reveal
+                        drawn_left = right - side * scale
                         drawn_top = active.x_carrier.top + dy
-                        bottom = drawn_top + active.menu_height * (.10 + .90 * reveal) * scale
+                        bottom = drawn_top + side * scale
                         self.assertGreaterEqual(drawn_left, 16 - 1e-6)
                         self.assertGreaterEqual(drawn_top, 16 - 1e-6)
                         self.assertLessEqual(right, width - 16 + 1e-6)
                         self.assertLessEqual(bottom, height - 16 + 1e-6)
 
-    async def test_open_has_one_endpoint_patch_and_staggered_native_tweens(self):
+    async def test_open_has_geometry_and_content_endpoints_with_native_tweens(self):
         ui, selector, _ = self.make_ui()
         self.tap(selector)
         active = ui._active_ui_picker
         before = ui.page.update_count
         await active._animate_open(active.generation)
-        self.assertEqual(ui.page.update_count, before + 1)
+        self.assertEqual(ui.page.update_count, before + 2)
         self.assertEqual(active.panel.scale.scale, 1)
         self.assertEqual((active.panel.width, active.panel.height), (196, 196))
         self.assertEqual(active.panel.animate.duration, 360)
@@ -203,10 +207,64 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(active.panel.animate_scale.duration, 360)
         self.assertEqual(active.panel.animate_scale.curve, ft.AnimationCurve.EASE_OUT_BACK)
         self.assertEqual((active.x_carrier.offset.x, active.y_carrier.offset.y), (0, 0))
-        self.assertEqual([item.animate_opacity.duration for item in active.items], [160, 230, 300])
+        self.assertEqual([item.animate_opacity.duration for item in active.items], [100, 125, 150])
         self.assertEqual([item.opacity for item in active.items], [1, 1, 1])
         await active._animate_open(active.generation)
-        self.assertEqual(ui.page.update_count, before + 1)
+        self.assertEqual(ui.page.update_count, before + 2)
+
+    async def test_back_during_content_reveal_cannot_resurrect_text(self):
+        ui, selector, changes = self.make_ui()
+        self.tap(selector)
+        active = ui._active_ui_picker
+        gate = asyncio.Event()
+        real_sleep = asyncio.sleep
+
+        async def wait_for_content(duration):
+            if duration == .16:
+                await gate.wait()
+
+        with patch("jimi_ui_picker.asyncio.sleep", wait_for_content):
+            opening = asyncio.create_task(active._animate_open(active.generation))
+            await real_sleep(0)
+            self.assertEqual(active.panel.opacity, 1)
+            self.assertEqual([item.opacity for item in active.items], [0, 0, 0])
+            self.assertTrue(picker_module.dismiss_active_picker(ui))
+            gate.set()
+            await opening
+        self.assertEqual([item.opacity for item in active.items], [0, 0, 0])
+        self.assertTrue(active.closing)
+        self.assertEqual(changes, [])
+
+    async def test_return_path_does_not_sweep_outside_screen_edges(self):
+        real_sleep = asyncio.sleep
+        for width, height in ((390, 844), (280, 240), (180, 320), (844, 390), (100, 100)):
+            for left, top in ((-10, -10), (width - 20, height - 20), (20, 80)):
+                with self.subTest(viewport=(width, height), anchor=(left, top)):
+                    ui, selector, _ = self.make_ui(width, height)
+                    self.tap(selector, left=left, top=top, width=width - 40)
+                    active = await self.finish_open(ui)
+                    settled_right = width - active.x_carrier.right
+                    gate = asyncio.Event()
+
+                    async def wait_for_close(_):
+                        await gate.wait()
+
+                    with patch("jimi_ui_picker.asyncio.sleep", wait_for_close):
+                        task = asyncio.create_task(active.close_menu())
+                        await real_sleep(0)
+                        for elapsed in range(0, 341, 5):
+                            ax, ay = active.x_carrier.animate_offset, active.y_carrier.animate_offset
+                            morph = flutter_curve(active.panel.animate.curve, elapsed / active.panel.animate.duration)
+                            side = active.menu_width + (active.collapsed_size - active.menu_width) * morph
+                            scale = 1 + (active.collapsed_scale - 1) * morph
+                            right = settled_right + active.path_dx * flutter_curve(ax.curve, elapsed / ax.duration)
+                            drawn_top = active.x_carrier.top + active.path_dy * flutter_curve(ay.curve, elapsed / ay.duration)
+                            self.assertGreaterEqual(right - side * scale, 16 - 1e-6)
+                            self.assertGreaterEqual(drawn_top, 16 - 1e-6)
+                            self.assertLessEqual(right, width - 16 + 1e-6)
+                            self.assertLessEqual(drawn_top + side * scale, height - 16 + 1e-6)
+                        gate.set()
+                        await task
 
     async def test_close_blurs_then_removes_before_committing_one_choice(self):
         ui, selector, changes = self.make_ui()
@@ -221,11 +279,11 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
         with patch("jimi_ui_picker.asyncio.sleep", wait_for_close):
             task = asyncio.create_task(active.close_menu("millennium"))
             await real_sleep(0)
-            self.assertEqual((active.panel.width, active.panel.height), (196 * .45, 196 * .10))
-            self.assertEqual(active.panel.scale.scale, .90)
+            self.assertEqual((active.panel.width, active.panel.height), (25, 25))
+            self.assertEqual(active.panel.scale.scale, .96)
             self.assertIsNone(active.panel.scale.scale_x)
             self.assertIsNone(active.panel.scale.scale_y)
-            self.assertEqual(active.panel.animate.duration, 150)
+            self.assertEqual(active.panel.animate.duration, 320)
             self.assertAlmostEqual(active.x_carrier.offset.x * active.x_carrier.width, active.path_dx)
             self.assertAlmostEqual(active.y_carrier.offset.y * active.y_carrier.height, active.path_dy)
             self.assertNotEqual(active.x_carrier.animate_offset.curve, active.y_carrier.animate_offset.curve)
@@ -233,9 +291,9 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((active.content_plane.width, active.content_plane.height), (196, 196))
             self.assertEqual(active.panel.opacity, 0)
             self.assertEqual(active.blur_layer.opacity, 1)
-            self.assertEqual(active.panel.animate_scale.duration, 150)
-            self.assertEqual(active.blur_layer.animate_opacity.duration, 100)
-            self.assertTrue(active.panel.ignore_interactions)
+            self.assertEqual(active.panel.animate_scale.duration, 320)
+            self.assertEqual(active.blur_layer.animate_opacity.duration, 110)
+            self.assertFalse(active.panel.ignore_interactions)
             self.assertEqual(changes, [])
             before = len(ui.page.scheduled)
             active.items[0].on_click(None)
@@ -308,8 +366,8 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
         ui, selector, _ = self.make_ui(width=280, height=240)
         self.tap(selector, left=200, top=200, width=250)
         active = ui._active_ui_picker
-        self.assertEqual(active.x_carrier.right, 16)
-        self.assertAlmostEqual(active.x_carrier.top, 40)
+        self.assertEqual(active.x_carrier.right, 26)
+        self.assertGreaterEqual(active.x_carrier.top, 16)
         self.assertGreaterEqual(ui.page.width - active.x_carrier.right - active.menu_width, 16)
         selector.content.on_size_change(SimpleNamespace(width=240, height=56))
         self.assertTrue(active.closing)

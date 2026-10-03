@@ -19,6 +19,12 @@ UI_VERSION_CHOICES = (
     ("millennium", "千禧年"),
 )
 SELECTION_BLUE = "#3478C8"
+ROW_PADDING = 18.0
+ARROW_SIZE = 17.0
+COMPACT_DRAWN_SIZE = 24.0
+COMPACT_SCALE = 0.96
+OPEN_MS = 360
+CLOSE_MS = 320
 
 
 class StylePicker:
@@ -38,7 +44,10 @@ class StylePicker:
         self.content_plane: ft.Container | None = None
         self.blur_layer: ft.Container | None = None
         self.menu_width = self.menu_height = 196.0
-        self.path_dx, self.path_dy = -18.0, -24.0
+        self.collapsed_scale = COMPACT_SCALE
+        self.collapsed_size = COMPACT_DRAWN_SIZE / COMPACT_SCALE
+        self.arrow_center = (0.0, 0.0)
+        self.path_dx, self.path_dy = 10.0, 14.0
         self._row_pressed = False
         self._press_alignment = ft.Alignment.CENTER
         self.host: Any = None
@@ -50,9 +59,15 @@ class StylePicker:
         self.original_version = "new"
         p = ui.palette
         current = dict(UI_VERSION_CHOICES).get(getattr(ui, "ui_version", "new"), "简约")
+        # An explicit box makes the morph origin independent of icon glyph
+        # metrics and of where the user taps the (still fully clickable) row.
+        self.arrow = ft.Container(
+            width=ARROW_SIZE, height=ARROW_SIZE,
+            content=ft.Icon(ft.Icons.UNFOLD_MORE_ROUNDED, size=ARROW_SIZE, color=p.subtext),
+        )
         self.row = ft.Container(
             height=56,
-            padding=ft.Padding(18, 0, 18, 0),
+            padding=ft.Padding(ROW_PADDING, 0, ROW_PADDING, 0),
             bgcolor=p.card,
             border_radius=18,
             animate=ft.Animation(90, ft.AnimationCurve.EASE_OUT_CUBIC),
@@ -63,7 +78,7 @@ class StylePicker:
             content=ft.Row(spacing=8, controls=[
                 ft.Text("界面风格", size=14.5, color=p.text, expand=True),
                 ft.Text(current, size=14, color=p.subtext),
-                ft.Icon(ft.Icons.UNFOLD_MORE_ROUNDED, size=17, color=p.subtext),
+                self.arrow,
             ]),
         )
         self.detector = ft.GestureDetector(
@@ -117,6 +132,44 @@ class StylePicker:
                 "height": self.height,
             }
 
+    def _layout_menu(self, anchor: dict[str, float], width: float, height: float) -> tuple[float, float]:
+        """Lay out both endpoints around the chevron, including spring bounds."""
+        gutter = min(16.0, width / 4.0, height / 4.0)
+        # Scalar .96 -> 1 with Flutter easeOutBack peaks below 1.004. Keep a
+        # square at every reveal frame: the old .45W x .10H made a white strip.
+        peak_scale = 1.004
+        size = max(1.0, min(196.0, (width - 2 * gutter) / peak_scale,
+                            (height - 2 * gutter) / peak_scale))
+        self.collapsed_size = min(COMPACT_DRAWN_SIZE / COMPACT_SCALE, size)
+        half = self.collapsed_size * self.collapsed_scale / 2
+        arrow_x = anchor["left"] + anchor["width"] - ROW_PADDING - ARROW_SIZE / 2
+        arrow_y = anchor["top"] + anchor["height"] / 2
+        # A stale/offscreen row can occur during resize. Its compact endpoint
+        # must be visible as well as the full popup endpoint.
+        arrow_x = max(gutter + half, min(arrow_x, width - gutter - half))
+        arrow_y = max(gutter + half, min(arrow_y, height - gutter - half))
+        start_top = arrow_y - half
+        min_top = (gutter + 0.10 * start_top) / 1.10
+        # A short/landscape viewport needs room for the actual upward recoil,
+        # not merely the final rectangle. Reduce the square, never the origin.
+        size = max(1.0, min(size, (height - gutter - min_top) / peak_scale))
+        self.menu_width = self.menu_height = size
+        self.collapsed_size = min(self.collapsed_size, size)
+        half = self.collapsed_size * self.collapsed_scale / 2
+        self.arrow_center = (arrow_x, arrow_y)
+        start_right, start_top = arrow_x + half, arrow_y - half
+        settled_right = max(gutter + size * peak_scale,
+                            min(start_right - 10.0, width - gutter))
+        # Press down, then lift into place with a tiny upward recoil, matching
+        # the recording. This is +Y -> 0, not the old downward-moving -Y -> 0.
+        # Reserve 10% of the ACTUAL travel for edge-clamped long movements.
+        min_top = (gutter + 0.10 * start_top) / 1.10
+        max_top = max(gutter, height - size * peak_scale - gutter)
+        top = max(gutter, min(max(start_top - 14.0, min_top), max_top))
+        self.path_dx = start_right - settled_right
+        self.path_dy = start_top - top
+        return settled_right - size, top
+
     def _pointer_down(self, event: Any) -> None:
         if (getattr(self.ui, "_ui_switch_pending", False) or self.closing
                 or getattr(self.ui, "_stopped", False)):
@@ -131,6 +184,7 @@ class StylePicker:
                 max(-1.0, min(1.0, 2 * float(local.y) / self.height - 1)),
             )
         self._row_pressed = True
+        self.row.animate = ft.Animation(90, ft.AnimationCurve.EASE_OUT_CUBIC)
         self.row.bgcolor = self.ui.palette.pressed
         self.row.animate_scale = ft.Animation(100, ft.AnimationCurve.EASE_OUT_CUBIC)
         self.row.scale = ft.Scale(scale=0.976, alignment=self._press_alignment)
@@ -184,21 +238,8 @@ class StylePicker:
             "left": 20.0, "top": min(120.0, height * 0.18),
             "width": self.width or max(1.0, width - 40.0), "height": self.height,
         }
-        gutter = min(16.0, width / 4.0, height / 4.0)
-        self.path_dx = -min(18.0, max(0.0, width - 2 * gutter - 1.012))
-        self.path_dy = -min(24.0, max(0.0, (height - 2 * gutter - 1.012) / 1.1))
-        # Actual Flutter easeOutBack peaks below 1.1. Reserve its Y overshoot
-        # and the scalar spring's <=1.012 maximum for the entire drawn path.
-        bounce_y = abs(self.path_dy) * 0.1
-        menu_width = min(196.0, max(1.0, (width - 2 * gutter - abs(self.path_dx)) / 1.012))
-        menu_height = min(196.0, max(1.0, (height - 2 * gutter - abs(self.path_dy) - bounce_y) / 1.012))
-        self.menu_width, self.menu_height = menu_width, menu_height
-        left = max(gutter + abs(self.path_dx) + menu_width * 0.012,
-                   min(anchor["left"] + anchor["width"] - menu_width, width - menu_width - gutter))
-        # The recording's panel starts near the middle of the pressed row.
-        top = max(gutter + abs(self.path_dy),
-                  min(anchor["top"] + anchor["height"] / 2.0,
-                      height - menu_height * 1.012 - gutter - bounce_y))
+        left, top = self._layout_menu(anchor, width, height)
+        menu_width, menu_height = self.menu_width, self.menu_height
         p = self.ui.palette
         self.original_version = getattr(self.ui, "ui_version", "new")
         self.items = []
@@ -210,7 +251,7 @@ class StylePicker:
                 padding=ft.Padding(20, 0, 20, 0),
                 alignment=ft.Alignment.CENTER,
                 opacity=0.0,
-                animate_opacity=ft.Animation(160 + index * 70, ft.AnimationCurve.EASE_OUT_CUBIC),
+                animate_opacity=ft.Animation(100 + index * 25, ft.AnimationCurve.EASE_OUT_CUBIC),
                 on_click=lambda _, version=value: self.close(version),
                 content=ft.Row(spacing=12, controls=[
                     ft.Text(label, size=14.5, expand=True, max_lines=1, no_wrap=True,
@@ -228,7 +269,7 @@ class StylePicker:
             blur=ft.Blur(6, 6),
             ignore_interactions=True,
             opacity=0.0,
-            animate_opacity=ft.Animation(100, ft.AnimationCurve.EASE_IN_CUBIC),
+            animate_opacity=ft.Animation(110, ft.AnimationCurve.EASE_OUT_CUBIC),
         )
         self.content_plane = ft.Container(
             left=0, top=0, width=menu_width, height=menu_height,
@@ -241,24 +282,27 @@ class StylePicker:
         )
         self.panel = ft.Container(
             data="ui-version-picker-panel",
-            width=menu_width * 0.45, height=menu_height * 0.10,
+            width=self.collapsed_size, height=self.collapsed_size,
             top=0, right=0,
-            bgcolor=p.card, border_radius=20,
-            animate=ft.Animation(360, ft.AnimationCurve.EASE_OUT_CUBIC),
+            bgcolor=p.card, border_radius=8,
+            animate=ft.Animation(OPEN_MS, ft.AnimationCurve.EASE_OUT_CUBIC),
             clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
             shadow=ft.BoxShadow(blur_radius=24, spread_radius=1,
                                 color="#14000000", offset=ft.Offset(0, 5)),
             # Flet 0.86.5's animate_scale tweens only Scale.scale; passing
             # scale_x/y leaves its scalar at 1 and Flutter ignores both axes.
             # Animate width/height for the reveal, with scalar-only spring motion.
-            scale=ft.Scale(scale=0.90, alignment=ft.Alignment.TOP_RIGHT,
+            scale=ft.Scale(scale=self.collapsed_scale, alignment=ft.Alignment.TOP_RIGHT,
                            filter_quality=ft.FilterQuality.MEDIUM),
-            animate_scale=ft.Animation(360, ft.AnimationCurve.EASE_OUT_BACK),
+            animate_scale=ft.Animation(OPEN_MS, ft.AnimationCurve.EASE_OUT_BACK),
             opacity=0.0,
-            animate_opacity=ft.Animation(200, ft.AnimationCurve.EASE_OUT_CUBIC),
-            ignore_interactions=True,
-            # Positioned fixed dimensions keep labels/checks from reflowing as
-            # the panel grows and crops this plane from its fixed top/right edge.
+            animate_opacity=ft.Animation(160, ft.AnimationCurve.EASE_OUT_CUBIC),
+            # Keep this wrapper topology invariant. Flet conditionally inserts
+            # IgnorePointer: toggling it replaces AnimatedContainer and skips
+            # the size morph. close()/closing already guard repeated choices.
+            ignore_interactions=False,
+            # Keep text layout fixed, while its left edge follows the growing
+            # panel. Right-anchoring the text plane clips Chinese glyphs in half.
             content=ft.Stack(clip_behavior=ft.ClipBehavior.HARD_EDGE,
                              controls=[self.content_plane]),
         )
@@ -275,7 +319,7 @@ class StylePicker:
             data="ui-version-picker-motion-y",
             width=menu_width, height=menu_height,
             offset=ft.Offset(0, self.path_dy / menu_height),
-            animate_offset=ft.Animation(420, ft.AnimationCurve.EASE_OUT_BACK),
+            animate_offset=ft.Animation(OPEN_MS, ft.AnimationCurve.EASE_OUT_BACK),
             clip_behavior=ft.ClipBehavior.NONE,
             content=ft.Stack(clip_behavior=ft.ClipBehavior.NONE, controls=[self.panel]),
         )
@@ -311,7 +355,7 @@ class StylePicker:
         if generation != self.generation or self.closing or not self._mounted():
             return
         if getattr(self.ui, "_stopped", False):
-            self.dispose()
+            self.dispose(update=False)
             return
         if self._opened_generation == generation:
             return
@@ -322,11 +366,22 @@ class StylePicker:
         self.x_carrier.offset = ft.Offset(0, 0)
         self.y_carrier.offset = ft.Offset(0, 0)
         self.panel.width, self.panel.height = self.menu_width, self.menu_height
+        self.panel.border_radius = 20
         self.panel.scale = ft.Scale(scale=1.0,
                                     alignment=ft.Alignment.TOP_RIGHT,
                                     filter_quality=ft.FilterQuality.MEDIUM)
         self.panel.opacity = 1.0
-        self.panel.ignore_interactions = False
+        self._update(self.overlay)
+        # At 160ms the square is tall enough for all three fixed text rows.
+        # Reveal only then, avoiding half-cropped Chinese glyphs while opening.
+        # This is one content endpoint, not a Python-driven animation loop.
+        await asyncio.sleep(0.16)
+        if (generation != self.generation or self.closing or not self._mounted()
+                or getattr(self.ui, "_stopped", False)):
+            return
+        if not self._same_context() or getattr(self.ui, "_ui_switch_pending", False):
+            self.close()
+            return
         for item in self.items:
             item.opacity = 1.0
         self._update(self.overlay)
@@ -358,22 +413,38 @@ class StylePicker:
             return
         generation = self.generation
         if self.panel is not None and self._mounted():
-            self.x_carrier.animate_offset = ft.Animation(150, ft.AnimationCurve.EASE_IN_CUBIC)
-            self.y_carrier.animate_offset = ft.Animation(150, ft.AnimationCurve.EASE_IN_QUAD)
+            # When screen edges force a long travel, move and shrink together:
+            # their convex interpolation cannot sweep outside either endpoint.
+            # A roomy row retains the independently eased curved return.
+            edge_clamped = abs(self.path_dx) > 16.0 or abs(self.path_dy) > 24.0
+            self.x_carrier.animate_offset = ft.Animation(
+                CLOSE_MS if edge_clamped else 280, ft.AnimationCurve.EASE_IN_OUT_CUBIC)
+            self.y_carrier.animate_offset = ft.Animation(
+                CLOSE_MS, ft.AnimationCurve.EASE_IN_OUT_CUBIC if edge_clamped
+                else ft.AnimationCurve.EASE_IN_OUT_QUAD)
             self.x_carrier.offset = ft.Offset(self.path_dx / self.menu_width, 0)
             self.y_carrier.offset = ft.Offset(0, self.path_dy / self.menu_height)
-            self.panel.ignore_interactions = True
-            self.panel.animate = ft.Animation(150, ft.AnimationCurve.EASE_IN_CUBIC)
-            self.panel.width, self.panel.height = self.menu_width * 0.45, self.menu_height * 0.10
-            self.panel.animate_scale = ft.Animation(150, ft.AnimationCurve.EASE_IN_CUBIC)
-            self.panel.scale = ft.Scale(scale=0.90,
+            self.panel.animate = ft.Animation(CLOSE_MS, ft.AnimationCurve.EASE_IN_OUT_CUBIC)
+            self.panel.width = self.panel.height = self.collapsed_size
+            self.panel.border_radius = 8
+            self.panel.animate_scale = ft.Animation(CLOSE_MS, ft.AnimationCurve.EASE_IN_OUT_CUBIC)
+            self.panel.scale = ft.Scale(scale=self.collapsed_scale,
                                         alignment=ft.Alignment.TOP_RIGHT,
                                         filter_quality=ft.FilterQuality.MEDIUM)
-            self.panel.animate_opacity = ft.Animation(150, ft.AnimationCurve.EASE_IN_CUBIC)
+            # Fade in step with the square morph, so its compact endpoint is
+            # already invisible rather than a bright strip removed in one cut.
+            self.panel.animate_opacity = ft.Animation(CLOSE_MS, ft.AnimationCurve.EASE_IN_OUT_CUBIC)
             self.panel.opacity = 0.0
             self.blur_layer.opacity = 1.0
-            self._update(self.overlay)
-            await asyncio.sleep(0.17)
+            for item in self.items:
+                item.animate_opacity = ft.Animation(110, ft.AnimationCurve.EASE_OUT_CUBIC)
+                item.opacity = 0.0
+            # Restore the unchanged source row during the return, not after
+            # removing the popup. Both endpoints are sent in one client patch.
+            self.row.animate = ft.Animation(CLOSE_MS, ft.AnimationCurve.EASE_OUT_CUBIC)
+            self.row.bgcolor = self.ui.palette.card
+            self._update()
+            await asyncio.sleep((CLOSE_MS + 20) / 1000)
         if generation != self.generation or not self.is_open:
             return
         controls = self.host.controls if self.host is not None else self.page.overlay

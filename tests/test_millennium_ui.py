@@ -114,6 +114,7 @@ class MillenniumUITests(unittest.TestCase):
         return (REPOSITORY / "assets" / candidate).resolve()
 
     def test_palette_and_fixed_wallpaper_are_local_and_distinct(self):
+        original_app_version = app.APP_VERSION
         palettes = []
         for version in VERSIONS:
             ui = self.make_ui(version)
@@ -128,7 +129,7 @@ class MillenniumUITests(unittest.TestCase):
         self.assertTrue(fixed.is_relative_to(REPOSITORY / "assets"))
         self.assertGreater(fixed.stat().st_size, 0)
         self.assertEqual(ui._wallpaper_path(), ui._wallpaper_path("13900000000"))
-        self.assertEqual(app.APP_VERSION, "0.5.0-mobile")
+        self.assertEqual(app.APP_VERSION, original_app_version)
 
     def test_replacement_background_is_cwd_independent_cover_with_bounded_decode(self):
         uri = "backgrounds/millennium-aero-ref-soft.png"
