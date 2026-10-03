@@ -136,6 +136,14 @@ class FakePage(ft.Page):
 
 
 class UIVersionTests(unittest.TestCase):
+    @staticmethod
+    def switch_style(ui, version):
+        ui.change_ui_version(version)
+        if ui._ui_switch_pending:
+            index = next(index for index, task in enumerate(ui.page.scheduled)
+                         if task[0].__name__ == "_switch_ui_version")
+            handler, args, kwargs = ui.page.scheduled.pop(index)
+            asyncio.run(handler(*args, **kwargs))
     def setUp(self):
         self.tasktemp = tempfile.TemporaryDirectory(prefix="jimi-ui-versions-")
         self.addCleanup(self.tasktemp.cleanup)
@@ -224,7 +232,7 @@ class UIVersionTests(unittest.TestCase):
         self.assertIsNone(ui.page.theme.color_scheme)
         self.assertEqual(original_seed, app.ACCENT_CHOICES["紫罗兰"])
         ui.open_appearance_page()
-        ui.change_ui_version("new")
+        self.switch_style(ui, "new")
         for dark in (False, True):
             ui.change_dark_mode(dark)
             scheme = ui.page.theme.color_scheme
@@ -243,7 +251,7 @@ class UIVersionTests(unittest.TestCase):
                 channels = [int(raw[index:index + 2], 16) for index in (0, 2, 4)]
                 self.assertLessEqual(max(channels) - min(channels), 12, (item.name, color))
             self.assertGreaterEqual(contrast(scheme.primary, scheme.on_primary), 4.5)
-        ui.change_ui_version("legacy")
+        self.switch_style(ui, "legacy")
         self.assertIsNone(ui.page.theme.color_scheme)
         self.assertEqual(ui.page.theme.color_scheme_seed, original_seed)
         self.assertEqual(ui.page.theme.font_family, original_font)
@@ -267,7 +275,7 @@ class UIVersionTests(unittest.TestCase):
 
         for version, effective in (("new", "dock"), ("legacy", "orb"), ("new", "dock")):
             with self.subTest(version=version):
-                ui.change_ui_version(version)
+                self.switch_style(ui, version)
                 self.assertEqual(ui.ui_version, version)
                 self.assertEqual(app.LocalStore().settings["ui_version"], version)
                 self.assertEqual(ui.navigation_style, "orb")
@@ -287,20 +295,40 @@ class UIVersionTests(unittest.TestCase):
                 self.assertEqual(reloaded.session, before_session)
         self.assert_offline(ui.page)
 
-    def test_version_selector_only_has_two_labels_and_works_in_both_versions(self):
+    def test_version_selector_has_ordered_popup_and_works_in_both_versions(self):
         for version in ("new", "legacy"):
             with self.subTest(version=version):
                 ui = self.make_ui(version)
                 selector = ui._ui_version_selector()
                 ui.page.add(selector)
-                self.assertEqual(labels(selector), ["简约", "经典"])
-                self.assertFalse(any(isinstance(control, (ft.Icon, ft.Image)) for control in walk(selector)))
-                row = selector.content
-                self.assertEqual(len(row.controls), 2)
-                for control, target in zip(row.controls, ("new", "legacy")):
+                detector = next(control for control in walk(selector) if isinstance(control, ft.GestureDetector))
+                self.assertFalse(any(isinstance(control, ft.Image) for control in walk(selector)))
+                for target in ("legacy", "new", "millennium"):
+                    selector = ui._ui_version_selector()
+                    ui.page.add(selector)
+                    detector = next(control for control in walk(selector) if isinstance(control, ft.GestureDetector))
+                    detector.on_tap(None)
+                    menu = ui._active_ui_picker
+                    self.assertEqual([labels(item)[0] for item in menu.items], ["经典", "简约", "千禧年"])
+                    self.assertEqual(len(menu.items), 3)
+                    index = next(index for index, task in enumerate(ui.page.scheduled)
+                                 if task[0].__name__ == "_animate_open")
+                    handler, args, kwargs = ui.page.scheduled.pop(index)
+                    asyncio.run(handler(*args, **kwargs))
+                    control = next(item for item in menu.items if item.data == target)
                     self.assertTrue(callable(control.on_click))
-                    self.assertTrue(callable(control.content.on_tap))
-                    asyncio.run(control.content.on_tap(SimpleNamespace(control=control.content)))
+                    result = control.on_click(SimpleNamespace(control=control))
+                    if inspect.isawaitable(result):
+                        asyncio.run(result)
+                    index = next(index for index, task in enumerate(ui.page.scheduled)
+                                 if task[0].__name__ == "_finish_close")
+                    handler, args, kwargs = ui.page.scheduled.pop(index)
+                    asyncio.run(handler(*args, **kwargs))
+                    if ui._ui_switch_pending:
+                        index = next(index for index, task in enumerate(ui.page.scheduled)
+                                     if task[0].__name__ == "_switch_ui_version")
+                        handler, args, kwargs = ui.page.scheduled.pop(index)
+                        asyncio.run(handler(*args, **kwargs))
                     self.assertEqual(ui.ui_version, target)
                     self.assertEqual(app.LocalStore().settings["ui_version"], target)
                 self.assert_offline(ui.page)

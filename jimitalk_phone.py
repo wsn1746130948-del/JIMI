@@ -47,6 +47,8 @@ except ImportError as exc:  # pragma: no cover - 只在缺少图形依赖时触�
     ) from exc
 
 import jimi_modern_ui as modern_design
+import jimi_millennium_ui as millennium_design
+import jimi_ui_picker as ui_picker
 
 
 APP_NAME = "基米Talk"
@@ -884,6 +886,7 @@ class ThemePalette:
     dark: bool
     accent: str
     modern: bool = False
+    millennium: bool = False
     bg: str = field(init=False)
     card: str = field(init=False)
     input: str = field(init=False)
@@ -897,6 +900,9 @@ class ThemePalette:
     on_accent: str = "#FFFFFF"
 
     def __post_init__(self) -> None:
+        if self.millennium:
+            millennium_design.apply_palette(self)
+            return
         if self.modern:
             modern_design.apply_palette(self)
             return
@@ -976,7 +982,7 @@ class MobileUI:
         self._auth_policy_changed: Callable[[], None] | None = None
         self.dark = bool(self.store.settings.get("dark", False))
         self.ui_version = str(self.store.settings.get("ui_version") or "new")
-        if self.ui_version not in {"new", "legacy"}:
+        if self.ui_version not in {"new", "legacy", "millennium"}:
             self.ui_version = "new"
         self.navigation_style = str(self.store.settings.get("navigation_style") or "dock")
         if self.navigation_style not in {"dock", "orb"}:
@@ -984,7 +990,10 @@ class MobileUI:
         accent = str(self.store.settings.get("accent") or ACCENT_CHOICES["海蓝"])
         if accent not in ACCENT_CHOICES.values():
             accent = ACCENT_CHOICES["海蓝"]
-        self.palette = ThemePalette(self.dark, accent, modern=self.modern_ui)
+        self.palette = ThemePalette(self.dark, accent, modern=self.modern_ui, millennium=self.millennium_ui)
+        self._ui_switch_pending = False
+        self._ui_switch_serial = 0
+        self._ui_switch_stage = None
 
         self.active_tab = "chat"
         self.contact_mode = "friends"
@@ -1075,9 +1084,13 @@ class MobileUI:
         return self.ui_version == "new"
 
     @property
+    def millennium_ui(self) -> bool:
+        return self.ui_version == "millennium"
+
+    @property
     def effective_navigation_style(self) -> str:
         # Retain the old orb preference without letting it break modern gestures.
-        return "dock" if self.modern_ui else self.navigation_style
+        return "dock" if self.modern_ui or self.millennium_ui else self.navigation_style
 
     def _primary_navigation_clearance(self) -> float:
         """Reserve the whole floating navigation within the shared SafeArea."""
@@ -1103,7 +1116,7 @@ class MobileUI:
         accent = str(self.store.settings.get("accent") or ACCENT_CHOICES["海蓝"])
         if accent not in ACCENT_CHOICES.values():
             accent = ACCENT_CHOICES["海蓝"]
-        return ThemePalette(self.dark, accent, modern=self.modern_ui)
+        return ThemePalette(self.dark, accent, modern=self.modern_ui, millennium=self.millennium_ui)
 
     @property
     def phone(self) -> str:
@@ -1125,11 +1138,15 @@ class MobileUI:
         return dict(value) if isinstance(value, dict) else {}
 
     def _wallpaper_path(self, friend_id: str | None = None) -> str:
+        if self.millennium_ui:
+            return millennium_design.fixed_wallpaper_path()
         record = self._wallpaper_spec(friend_id)
         path = str(record.get("path") or "")
         return path if record.get("enabled") and path and Path(path).is_file() else ""
 
     def _set_wallpaper(self, friend_id: str | None, record: dict[str, Any]) -> None:
+        if self.millennium_ui:
+            return
         previous = self.store.settings.get("wallpapers")
         buckets = dict(previous) if isinstance(previous, dict) else {}
         old_scope = buckets.get(self._cache_scope(), {})
@@ -1152,6 +1169,8 @@ class MobileUI:
             raise
 
     def _wallpaper_art(self, path: str, *, chat: bool = False) -> ft.Control | None:
+        if self.millennium_ui:
+            return millennium_design.wallpaper_art(self, chat=chat)
         if not path:
             return None
         return ft.Stack(fit=ft.StackFit.EXPAND, controls=[
@@ -1194,7 +1213,14 @@ class MobileUI:
         self.page.update()
 
     def wallpaper_settings_card(self, friend_id: str | None = None) -> ft.Control:
+        if self.millennium_ui:
+            return ft.Container(height=0, visible=False)
         scope = self._cache_scope()
+        visual_serial = self._ui_switch_serial
+        visual_version = self.ui_version
+        def current() -> bool:
+            return (scope == self._cache_scope() and not self.millennium_ui
+                    and visual_serial == self._ui_switch_serial and visual_version == self.ui_version)
         setting = self._wallpaper_spec(friend_id)
         switch = ft.Switch(value=bool(self._wallpaper_path(friend_id)), active_color=self.palette.accent)
         choose = ft.TextButton("更换照片" if setting.get("path") else "选择照片")
@@ -1202,21 +1228,23 @@ class MobileUI:
 
         async def pick(_: Any = None) -> None:
             nonlocal picking
-            if picking or scope != self._cache_scope() or self._full_account_ban or self._policy_pending():
+            if picking or not current() or self._full_account_ban or self._policy_pending():
                 return
             picking = True
             try:
                 files = await ft.FilePicker().pick_files(dialog_title="选择背景照片", allow_multiple=False,
                     with_data=True, compression_quality=0, file_type=ft.FilePickerFileType.CUSTOM,
                     allowed_extensions=["jpg", "jpeg", "png", "webp"])
-                if not files or scope != self._cache_scope():
+                if not files or not current():
                     return
                 selected = files[0]
                 content = selected.bytes
                 if content is None and selected.path:
                     content = await asyncio.to_thread(Path(selected.path).read_bytes)
+                if not current():
+                    return
                 path = await asyncio.to_thread(self.store.save_wallpaper, scope, content or b"")
-                if scope != self._cache_scope() or self._full_account_ban or self._policy_pending():
+                if not current() or self._full_account_ban or self._policy_pending():
                     return
                 self._set_wallpaper(friend_id, {"path": path, "enabled": True})
                 choose.content = "更换照片"
@@ -1225,11 +1253,12 @@ class MobileUI:
                 self.show_snack(str(exc), True)
             finally:
                 picking = False
-                switch.value = bool(self._wallpaper_path(friend_id))
-                self.page.update()
+                if current():
+                    switch.value = bool(self._wallpaper_path(friend_id))
+                    self.page.update()
 
         async def toggle(event: Any) -> None:
-            if scope != self._cache_scope() or self._full_account_ban or self._policy_pending():
+            if not current() or self._full_account_ban or self._policy_pending():
                 return
             record = self._wallpaper_spec(friend_id)
             if event.control.value and not (record.get("path") and Path(record["path"]).is_file()):
@@ -1362,6 +1391,8 @@ class MobileUI:
         self.page.spacing = 0
         self.page.bgcolor = self.palette.bg
         self.page.theme_mode = ft.ThemeMode.DARK if self.dark else ft.ThemeMode.LIGHT
+        if self.millennium_ui:
+            self.page.theme_mode = ft.ThemeMode.LIGHT
         platform_text = str(self.page.platform or "").lower()
         self.page.theme = ft.Theme(
             color_scheme_seed=self.palette.accent,
@@ -1388,6 +1419,8 @@ class MobileUI:
                 for key in ft.TextTheme.__dataclass_fields__
             })
         self.page.dark_theme = self.page.theme
+        if self.millennium_ui:
+            self.page.theme.color_scheme = millennium_design.aero_color_scheme(self.palette)
         if any(name in platform_text for name in ("windows", "linux", "macos")):
             self.page.window.width = 390
             self.page.window.height = 844
@@ -1429,6 +1462,7 @@ class MobileUI:
         self.show_snack("再侧滑返回一次退出程序")
 
     def _handle_page_resize(self, event: Any) -> None:
+        ui_picker.dismiss_active_picker(self)
         self._sync_legacy_search_layout(height=getattr(event, "height", None))
 
     def _sync_legacy_search_layout(self, *, height: float | None = None, update: bool = True) -> None:
@@ -1469,6 +1503,7 @@ class MobileUI:
             self.page.run_task(self.dismiss_search_input)
 
     def stop(self) -> None:
+        ui_picker.dispose_active_picker(self, update=False)
         self._last_exit_back_at = None
         self._stopped = True
         self._contacts_poll_started = False
@@ -1543,6 +1578,10 @@ class MobileUI:
             auth = self.build_auth_screen()
             if self.modern_ui:
                 modern_design.normalize_tree(self, auth)
+            elif self.millennium_ui:
+                millennium_design.normalize_tree(self, auth)
+                auth = ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[
+                    millennium_design.wallpaper_art(self), auth])
             self.page.add(auth)
         self.page.update()
         if not self._startup_policies_requested:
@@ -1672,6 +1711,8 @@ class MobileUI:
         )
         if self.modern_ui:
             modern_design.normalize_tree(self, dialog)
+        elif self.millennium_ui:
+            millennium_design.normalize_tree(self, dialog)
         self.page.show_dialog(dialog)
         return dialog
 
@@ -2404,6 +2445,9 @@ class MobileUI:
         on_click: Callable[..., Any] | None = None,
         border_color: str | None = None,
     ) -> ft.Container:
+        if self.millennium_ui:
+            return millennium_design.aero_card(self, content, padding=padding, radius=radius,
+                height=height, on_click=on_click, border_color=border_color)
         if self.modern_ui:
             return modern_design.modern_card(
                 self, content, padding=padding, radius=radius, height=height,
@@ -2439,6 +2483,9 @@ class MobileUI:
         size: int = 44,
         tooltip: str | None = None,
     ) -> ft.Container:
+        if self.millennium_ui:
+            return millennium_design.ui_icon_button(self, icon, on_click, color=color,
+                bgcolor=bgcolor, size=size, tooltip=tooltip)
         if self.modern_ui:
             return modern_design.ui_icon_button(
                 self, icon, on_click, color=color, bgcolor=bgcolor,
@@ -2470,6 +2517,9 @@ class MobileUI:
         danger: bool = False,
         disabled: bool = False,
     ) -> ft.Container:
+        if self.millennium_ui:
+            return millennium_design.ui_primary_button(self, label, on_click, icon=icon,
+                expand=expand, height=height, danger=danger, disabled=disabled)
         if self.modern_ui:
             return modern_design.ui_primary_button(
                 self, label, on_click, icon=icon, expand=expand, height=height,
@@ -2540,10 +2590,10 @@ class MobileUI:
         *,
         radius: int = 24,
         is_group: bool = False,
-    ) -> ft.CircleAvatar:
+    ) -> ft.Control:
         absolute = self.api.absolute_media_url(avatar_url)
         initial = (str(name).strip() or "?")[:1]
-        return ft.CircleAvatar(
+        visual = ft.CircleAvatar(
             radius=radius,
             bgcolor=_with_opacity(0.14, self.palette.accent),
             foreground_image_src=self._media_source(absolute) or None,
@@ -2560,6 +2610,7 @@ class MobileUI:
                 color=self.palette.accent,
             ),
         )
+        return millennium_design.portrait_avatar(self, visual) if self.millennium_ui else visual
 
     def page_header(
         self,
@@ -2570,6 +2621,9 @@ class MobileUI:
         subtitle: str | None = None,
         title_control: ft.Text | None = None,
     ) -> ft.Container:
+        if self.millennium_ui:
+            return millennium_design.ui_header(self, title, back=back, actions=actions,
+                subtitle=subtitle, title_control=title_control)
         if self.modern_ui:
             return modern_design.ui_header(
                 self, title, back=back, actions=actions, subtitle=subtitle,
@@ -3017,6 +3071,8 @@ class MobileUI:
             navigation.content.bgcolor = _with_opacity(0.90, p.card)
             navigation.content.border = ft.Border.all(0.5, _with_opacity(0.45, p.border))
             navigation.content.blur = ft.Blur(18, 18)
+        elif self.millennium_ui:
+            millennium_design.decorate_navigation(self, navigation)
         return navigation
 
     def _set_navigation_selection(self, tab: str) -> None:
@@ -3449,6 +3505,9 @@ class MobileUI:
         view.bgcolor = "#00000000" if self._wallpaper_path() else self.palette.bg
         if self.modern_ui:
             modern_design.normalize_tree(self, view)
+        elif self.millennium_ui:
+            view = millennium_design.decorate_primary_view(self, view, tab)
+            millennium_design.normalize_tree(self, view)
         return view
 
     def _ensure_primary_scenes(self) -> bool:
@@ -3567,6 +3626,7 @@ class MobileUI:
         self.screen_host.update()
 
     def _clear_secondary_views(self, *, update: bool = True) -> None:
+        ui_picker.dispose_active_picker(self, update=False)
         for entry in self._secondary_stack:
             self._restore_secondary_source(entry)
             entry["closing"] = True
@@ -3643,6 +3703,10 @@ class MobileUI:
         self.go_back()
 
     def go_back(self, _: Any = None) -> None:
+        if ui_picker.dismiss_active_picker(self):
+            return
+        if self._ui_switch_pending:
+            return
         if self._full_account_ban:
             return
         if self._secondary_stack and not self._secondary_closing:
@@ -3980,6 +4044,8 @@ class MobileUI:
             return
         if self.modern_ui and kind != "image":
             modern_design.normalize_tree(self, view)
+        elif self.millennium_ui and kind != "image":
+            millennium_design.normalize_tree(self, view)
         wallpaper = self._wallpaper_path()
         if wallpaper and not fullscreen and kind not in {"chat", "image", "profile"}:
             if isinstance(view, ft.Container):
@@ -4561,6 +4627,8 @@ class MobileUI:
     def build_contact_card(
         self, item: dict[str, Any], is_group: bool
     ) -> ft.Container:
+        if self.millennium_ui:
+            return millennium_design.contact_card(self, item, is_group)
         if self.modern_ui:
             return modern_design.new_contact_card(self, item, is_group)
         target_id = str(item.get("id") if is_group else item.get("phone") or "")
@@ -5232,7 +5300,8 @@ class MobileUI:
         is_group = chat.get("type") == "group"
         self._chat_wallpaper_layer = ft.Container(
             left=0, top=0, right=0, bottom=0, ignore_interactions=True,
-            content=self._wallpaper_art(self._wallpaper_path(str(chat.get("id") or "")), chat=True) if not is_group else None,
+            content=self._wallpaper_art(self._wallpaper_path(str(chat.get("id") or "")), chat=True)
+                if not is_group or self.millennium_ui else None,
         )
         info_callback = (
             (lambda _: self.open_group_settings(dict(chat.get("raw") or {})))
@@ -5958,6 +6027,8 @@ class MobileUI:
             alignment=ft.MainAxisAlignment.END if own else ft.MainAxisAlignment.START,
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
+        if self.millennium_ui:
+            return millennium_design.normalize_tree(self, message_row)
         return modern_design.normalize_tree(self, message_row) if self.modern_ui else message_row
 
     async def open_message_actions(self, message: dict[str, Any], chat: dict[str, Any]) -> None:
@@ -7406,7 +7477,7 @@ class MobileUI:
                 controls=[self.aurora_color_border, inner],
             ),
         )
-        return ft.Container(
+        box = ft.Container(
             padding=ft.Padding(10, 5, 10, 2),
             # 外层预留完整的渐隐区，避免光晕被布局边界突然截断。
             content=ft.Stack(
@@ -7423,6 +7494,7 @@ class MobileUI:
                 ],
             ),
         )
+        return millennium_design.decorate_search_box(self, box) if self.millennium_ui else box
 
     def activate_search_input(self, _: Any = None) -> None:
         if self.aurora_input is not None and self.aurora_input.show_cursor is False:
@@ -7460,6 +7532,9 @@ class MobileUI:
         self.aurora_generation += 1
         generation = self.aurora_generation
         if self.aurora_border is None:
+            return
+        if self.millennium_ui:
+            millennium_design.millennium_aura_focus(self, active)
             return
         if self.modern_ui:
             self.aurora_border.border = ft.Border.all(1.3 if active else 0.8,
@@ -8714,21 +8789,109 @@ class MobileUI:
         return modern_design.ui_version_selector(self)
 
     def change_ui_version(self, version: str) -> None:
-        if version not in {"new", "legacy"} or version == self.ui_version or self._secondary_closing:
+        if (version not in {"new", "legacy", "millennium"} or version == self.ui_version
+                or self._secondary_closing or self._ui_switch_pending or self._stopped):
             return
-        self.aurora_generation += 1
-        self.aurora_active = False
-        self.stop_thinking_strip_animation()
-        self.ui_version = version
-        self.store.settings["ui_version"] = version
-        self.store.save_settings()
-        self.palette = self._make_palette()
-        self._last_press_source = None
-        for entry in self._secondary_stack:
-            self._restore_secondary_source(entry)
-            # Detached old-style source cards must not reappear during return.
-            entry["source_control"] = None
-        self.refresh_appearance_in_place()
+        if self._secondary_stack and self._secondary_stack[-1].get("kind") != "appearance":
+            return
+        # Reserve the transaction before queueing it: fast repeated selections
+        # cannot rebuild the UI twice or commit an older selection afterwards.
+        self._ui_switch_pending = True
+        self._ui_switch_serial += 1
+        self.page.run_task(self._switch_ui_version, version, self._ui_switch_serial)
+
+    async def _switch_ui_version(self, version: str, serial: int) -> None:
+        old_version = self.ui_version
+        previous_setting = self.store.settings.get("ui_version")
+        old_palette = self.palette
+        stage = ft.Container(
+            left=0, top=0, right=0, bottom=0, alignment=ft.Alignment.CENTER,
+            bgcolor=_with_opacity(0.68, self.palette.bg), blur=ft.Blur(12, 12),
+            on_click=lambda _: None,
+            animate_opacity=ft.Animation(160, ft.AnimationCurve.EASE_OUT_CUBIC),
+            content=ft.Container(width=80, height=80, border_radius=24,
+                bgcolor=_with_opacity(0.94, self.palette.card),
+                border=ft.Border.all(1, _with_opacity(0.36, "#FFFFFF")),
+                shadow=ft.BoxShadow(color="#24224672", blur_radius=28, offset=ft.Offset(0, 8)),
+                alignment=ft.Alignment.CENTER,
+                content=ft.ProgressRing(width=38, height=38, stroke_width=3,
+                    color="#2587E8", bgcolor="#308BBEE9")),
+        )
+        self._ui_switch_stage = stage
+        host = getattr(self, "_scene_host", None)
+        if host is not None:
+            host.controls.append(stage)
+        else:
+            self.page.overlay.append(stage)
+        self.page.update()
+        context, record = self.ai_context, self.current_ai_record
+        result_content = self.search_result_host.content if self.search_result_host is not None else None
+        if self.aurora_input is not None:
+            self.search_draft = str(self.aurora_input.value or "")
+        try:
+            # The native popup finishes its reverse transition and the native
+            # indeterminate ring gets a painted frame BEFORE costly rebuilding.
+            await asyncio.sleep(0.20)
+            if self._stopped or serial != self._ui_switch_serial:
+                return
+            self.store.settings["ui_version"] = version
+            self.store.save_settings()
+            self.aurora_generation += 1
+            self.aurora_active = False
+            self.stop_thinking_strip_animation()
+            self.ui_version = version
+            self.palette = self._make_palette()
+            self._last_press_source = None
+            for entry in self._secondary_stack:
+                self._restore_secondary_source(entry)
+                entry["source_control"] = None
+            if self._secondary_stack:
+                self.refresh_appearance_in_place()
+            else:
+                self.configure_page()
+                self.show_primary(self.active_tab, animate=False)
+            self.ai_context, self.current_ai_record = context, record
+            if result_content is not None and self.active_tab == "search" and self.search_result_host is not None:
+                if self.millennium_ui:
+                    millennium_design.normalize_tree(self, result_content)
+                elif self.modern_ui:
+                    modern_design.normalize_tree(self, result_content)
+                self.search_result_host.content = result_content
+            self.page.update()
+            # Let the client lay out the new chrome and decode the packaged
+            # scenery while the cover stays opaque; no network fetch is needed.
+            await asyncio.sleep(0.28 if self.millennium_ui else 0.10)
+            stage.opacity = 0.0
+            self.page.update()
+            await asyncio.sleep(0.18)
+        except Exception:
+            self.ui_version, self.palette = old_version, old_palette
+            if previous_setting is None:
+                self.store.settings.pop("ui_version", None)
+            else:
+                self.store.settings["ui_version"] = previous_setting
+            try:
+                self.store.save_settings()
+                if self._secondary_stack:
+                    self.refresh_appearance_in_place()
+            except Exception:
+                pass
+            self.show_snack("界面切换失败，请重试", True)
+        finally:
+            self.ai_context, self.current_ai_record = context, record
+            if host is not None and stage in host.controls:
+                host.controls.remove(stage)
+            elif stage in self.page.overlay:
+                self.page.overlay.remove(stage)
+            self._ui_switch_stage = None
+            if serial == self._ui_switch_serial:
+                self._ui_switch_pending = False
+            # Build the final selector with interaction enabled only after the
+            # transaction, without another appearance-page entry animation.
+            if not self._stopped and self._secondary_stack and self._secondary_stack[-1].get("kind") == "appearance":
+                self.open_appearance_page(replace=True)
+            if not self._stopped:
+                self.page.update()
 
     def change_dark_mode(self, dark: bool) -> None:
         if bool(dark) == self.dark:
@@ -8740,6 +8903,9 @@ class MobileUI:
         self.refresh_appearance_in_place()
 
     def open_appearance_page(self, *, replace: bool = False) -> None:
+        if self.millennium_ui:
+            millennium_design.appearance_page(self, replace=replace)
+            return
         if self.modern_ui:
             modern_design.new_appearance_page(self, replace=replace)
             return

@@ -463,24 +463,9 @@ def new_search_page(ui: Any) -> ft.Control:
 
 
 def ui_version_selector(ui: Any) -> ft.Container:
-    """Only the two requested labels; no title, description or decorative icon."""
-    p = ui.palette
-    controls: list[ft.Control] = []
-    current = getattr(ui, "ui_version", "new")
-    for value, label in (("new", "简约"), ("legacy", "经典")):
-        selected = current == value
-        surface = ft.Container(
-            expand=True, height=44, border_radius=13,
-            bgcolor=p.accent if selected else "#00000000", alignment=ft.Alignment.CENTER,
-            content=ft.Text(label, size=14, weight=ft.FontWeight.W_600,
-                            color=getattr(p, "on_accent", "#FFFFFF") if selected else p.subtext),
-            ink=False,
-        )
-        controls.append(_press(ui, surface, lambda _, version=value: ui.change_ui_version(version)))
-    return ft.Container(
-        padding=4, border_radius=17, bgcolor=p.input,
-        content=ft.Row(spacing=4, controls=controls),
-    )
+    """Shared video-derived anchored menu across all three presentations."""
+    from jimi_ui_picker import ui_version_selector as picker
+    return picker(ui)
 
 
 def new_appearance_page(ui: Any, *, replace: bool = False) -> None:

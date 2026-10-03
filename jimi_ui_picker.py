@@ -1,0 +1,360 @@
+"""Anchored appearance menu matching the supplied mobile settings recording.
+
+Only animation endpoints cross the Python/client boundary. Flet interpolates
+scale, opacity and the blend over a real backdrop blur on the client.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import flet as ft
+
+
+UI_VERSION_CHOICES = (
+    ("legacy", "经典"),
+    ("new", "简约"),
+    ("millennium", "千禧年"),
+)
+SELECTION_BLUE = "#3478C8"
+
+
+class StylePicker:
+    """One row's transient menu, with no storage or application imports."""
+
+    def __init__(self, ui: Any) -> None:
+        self.ui = ui
+        self.page = ui.page
+        self.width: float | None = None
+        self.height = 56.0
+        self.anchor: dict[str, float] = {}
+        self.items: list[ft.Container] = []
+        self.overlay: ft.Stack | None = None
+        self.panel: ft.Container | None = None
+        self.content_plane: ft.Container | None = None
+        self.blur_layer: ft.Container | None = None
+        self.menu_width = self.menu_height = 196.0
+        self.host: Any = None
+        self.is_open = False
+        self.closing = False
+        self.generation = 0
+        self._opened_generation = -1
+        self.context: Any = None
+        self.original_version = "new"
+        p = ui.palette
+        current = dict(UI_VERSION_CHOICES).get(getattr(ui, "ui_version", "new"), "简约")
+        self.row = ft.Container(
+            height=56,
+            padding=ft.Padding(18, 0, 18, 0),
+            bgcolor=p.card,
+            border_radius=18,
+            animate=ft.Animation(90, ft.AnimationCurve.EASE_OUT_CUBIC),
+            content=ft.Row(spacing=8, controls=[
+                ft.Text("界面风格", size=14.5, color=p.text, expand=True),
+                ft.Text(current, size=14, color=p.subtext),
+                ft.Icon(ft.Icons.UNFOLD_MORE_ROUNDED, size=17, color=p.subtext),
+            ]),
+        )
+        self.detector = ft.GestureDetector(
+            content=self.row,
+            disabled=bool(getattr(ui, "_ui_switch_pending", False)),
+            mouse_cursor=ft.MouseCursor.CLICK,
+            on_tap_down=self._pointer_down,
+            on_tap_cancel=self._cancel_press,
+            on_tap=self.open,
+            on_size_change=self._resized,
+        )
+        self.control = ft.Container(data="ui-version-selector", content=self.detector)
+
+    def _update(self, control: ft.Control | None = None) -> None:
+        if control is None:
+            self.page.update()
+        elif callable(getattr(self.ui, "_update_transition_layer", None)):
+            self.ui._update_transition_layer(control)
+        else:
+            try:
+                control.update()
+            except (AssertionError, RuntimeError):
+                self.page.update()
+
+    def _viewport(self) -> tuple[float, float]:
+        return (float(getattr(self.page, "width", None) or 390),
+                float(getattr(self.page, "height", None) or 844))
+
+    def _resized(self, event: Any) -> None:
+        old_width, old_height = self.width, self.height
+        width, height = getattr(event, "width", None), getattr(event, "height", None)
+        if width is not None and width > 0:
+            self.width = float(width)
+        if height is not None and height > 0:
+            self.height = float(height)
+        if self.is_open and old_width is not None and (
+            abs((self.width or old_width) - old_width) > 1
+            or abs(self.height - old_height) > 1
+        ):
+            self.close()
+
+    def _capture_anchor(self, event: Any) -> None:
+        local, position = getattr(event, "local_position", None), getattr(event, "global_position", None)
+        if local is not None and position is not None:
+            width, _ = self._viewport()
+            self.anchor = {
+                "left": float(position.x - local.x),
+                "top": float(position.y - local.y),
+                "width": self.width or max(1.0, width - 40.0),
+                "height": self.height,
+            }
+
+    def _pointer_down(self, event: Any) -> None:
+        if (getattr(self.ui, "_ui_switch_pending", False) or self.closing
+                or getattr(self.ui, "_stopped", False)):
+            return
+        self._capture_anchor(event)
+        self.row.bgcolor = self.ui.palette.pressed
+        self._update(self.row)
+
+    def _cancel_press(self, _: Any = None) -> None:
+        if not self.is_open:
+            self.row.bgcolor = self.ui.palette.card
+            self._update(self.row)
+
+    def _same_context(self) -> bool:
+        stack = getattr(self.ui, "_secondary_stack", ())
+        return (stack[-1] if stack else None) is self.context
+
+    def _mounted(self) -> bool:
+        if self.overlay is None:
+            return False
+        controls = self.host.controls if self.host is not None else self.page.overlay
+        return any(control is self.overlay for control in controls)
+
+    def open(self, event: Any = None) -> None:
+        if (self.closing or getattr(self.ui, "_ui_switch_pending", False)
+                or getattr(self.ui, "_stopped", False)):
+            return
+        if self.is_open:
+            self.close()
+            return
+        active = getattr(self.ui, "_active_ui_picker", None)
+        if active is not None and active is not self and active.is_open:
+            active.close()
+            return
+        self._capture_anchor(event)
+        width, height = self._viewport()
+        anchor = self.anchor or {
+            "left": 20.0, "top": min(120.0, height * 0.18),
+            "width": self.width or max(1.0, width - 40.0), "height": self.height,
+        }
+        menu_width, menu_height = min(196.0, max(1.0, width - 32.0)), min(196.0, max(1.0, height - 32.0))
+        self.menu_width, self.menu_height = menu_width, menu_height
+        left = max(16.0, min(anchor["left"] + anchor["width"] - menu_width, width - menu_width - 16.0))
+        # The recording's panel starts near the middle of the pressed row.
+        top = max(16.0, min(anchor["top"] + anchor["height"] / 2.0, height - menu_height - 16.0))
+        p = self.ui.palette
+        self.original_version = getattr(self.ui, "ui_version", "new")
+        self.items = []
+        for index, (value, label) in enumerate(UI_VERSION_CHOICES):
+            selected = value == self.original_version
+            self.items.append(ft.Container(
+                data=value,
+                height=60,
+                padding=ft.Padding(20, 0, 20, 0),
+                alignment=ft.Alignment.CENTER,
+                opacity=0.0,
+                animate_opacity=ft.Animation(160 + index * 70, ft.AnimationCurve.EASE_OUT_CUBIC),
+                on_click=lambda _, version=value: self.close(version),
+                content=ft.Row(spacing=12, controls=[
+                    ft.Text(label, size=14.5, expand=True, max_lines=1, no_wrap=True,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                            color=SELECTION_BLUE if selected else p.text),
+                    ft.Text("✓", size=19, color=SELECTION_BLUE, width=18)
+                    if selected else ft.Container(width=18),
+                ]),
+            ))
+        self.blur_layer = ft.Container(
+            data="ui-version-picker-blur",
+            left=0, top=0, right=0, bottom=0,
+            bgcolor="#01000000",
+            border_radius=20,
+            blur=ft.Blur(6, 6),
+            ignore_interactions=True,
+            opacity=0.0,
+            animate_opacity=ft.Animation(100, ft.AnimationCurve.EASE_IN_CUBIC),
+        )
+        self.content_plane = ft.Container(
+            left=0, top=0, width=menu_width, height=menu_height,
+            content=ft.Stack(clip_behavior=ft.ClipBehavior.HARD_EDGE, controls=[
+                ft.Column(left=0, top=8, right=0, bottom=8, spacing=0,
+                          scroll=ft.ScrollMode.AUTO, controls=self.items),
+                # BackdropFilter samples text painted immediately before it.
+                self.blur_layer,
+            ]),
+        )
+        self.panel = ft.Container(
+            data="ui-version-picker-panel",
+            width=menu_width * 0.45, height=menu_height * 0.10,
+            top=top, right=max(0.0, width - left - menu_width),
+            bgcolor=p.card, border_radius=20,
+            animate=ft.Animation(360, ft.AnimationCurve.EASE_OUT_CUBIC),
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            shadow=ft.BoxShadow(blur_radius=24, spread_radius=1,
+                                color="#14000000", offset=ft.Offset(0, 5)),
+            # Flet 0.86.5's animate_scale tweens only Scale.scale; passing
+            # scale_x/y leaves its scalar at 1 and Flutter ignores both axes.
+            # Animate width/height for the reveal, with scalar-only spring motion.
+            scale=ft.Scale(scale=0.90, alignment=ft.Alignment.TOP_RIGHT,
+                           filter_quality=ft.FilterQuality.MEDIUM),
+            animate_scale=ft.Animation(360, ft.AnimationCurve.EASE_OUT_BACK),
+            opacity=0.0,
+            animate_opacity=ft.Animation(200, ft.AnimationCurve.EASE_OUT_CUBIC),
+            ignore_interactions=True,
+            # Positioned fixed dimensions keep labels/checks from reflowing as
+            # the panel grows and crops this plane from its fixed top/right edge.
+            content=ft.Stack(clip_behavior=ft.ClipBehavior.HARD_EDGE,
+                             controls=[self.content_plane]),
+        )
+        barrier = ft.GestureDetector(
+            data="ui-version-picker-barrier",
+            left=0, top=0, right=0, bottom=0,
+            content=ft.Container(bgcolor="#00000000"),
+            on_tap=lambda _: self.close(),
+        )
+        self.overlay = ft.Stack(
+            data="ui-version-picker-overlay",
+            left=0, top=0, right=0, bottom=0,
+            fit=ft.StackFit.EXPAND, clip_behavior=ft.ClipBehavior.NONE,
+            controls=[barrier, self.panel],
+        )
+        self.host = getattr(self.ui, "_scene_host", None)
+        controls = self.host.controls if self.host is not None else self.page.overlay
+        controls.append(self.overlay)
+        stack = getattr(self.ui, "_secondary_stack", ())
+        self.context = stack[-1] if stack else None
+        self.is_open, self.closing = True, False
+        self.generation += 1
+        self.ui._active_ui_picker = self
+        self.row.bgcolor = p.pressed
+        self._update()
+        self.page.run_task(self._animate_open, self.generation)
+
+    async def _animate_open(self, generation: int) -> None:
+        await asyncio.sleep(0.018)
+        if generation != self.generation or self.closing or not self._mounted():
+            return
+        if getattr(self.ui, "_stopped", False):
+            self.dispose()
+            return
+        if self._opened_generation == generation:
+            return
+        if not self._same_context() or getattr(self.ui, "_ui_switch_pending", False):
+            self.close()
+            return
+        self._opened_generation = generation
+        self.panel.width, self.panel.height = self.menu_width, self.menu_height
+        self.panel.scale = ft.Scale(scale=1.0,
+                                    alignment=ft.Alignment.TOP_RIGHT,
+                                    filter_quality=ft.FilterQuality.MEDIUM)
+        self.panel.opacity = 1.0
+        self.panel.ignore_interactions = False
+        for item in self.items:
+            item.opacity = 1.0
+        self._update(self.overlay)
+
+    async def open_menu(self, event: Any = None) -> None:
+        """Await the opening endpoint, useful for native previews and tests."""
+        if not self.is_open:
+            self.open(event)
+        if self.is_open and not self.closing:
+            await self._animate_open(self.generation)
+
+    def close(self, version: str | None = None) -> None:
+        if not self.is_open or self.closing:
+            return
+        self.closing = True
+        self.generation += 1
+        self.page.run_task(self._finish_close, version)
+
+    async def close_menu(self, version: str | None = None) -> None:
+        """Close directly without scheduling another coroutine."""
+        if not self.is_open or self.closing:
+            return
+        self.closing = True
+        self.generation += 1
+        await self._finish_close(version)
+
+    async def _finish_close(self, version: str | None = None) -> None:
+        if not self.is_open:
+            return
+        generation = self.generation
+        if self.panel is not None and self._mounted():
+            self.panel.ignore_interactions = True
+            self.panel.animate = ft.Animation(150, ft.AnimationCurve.EASE_IN_CUBIC)
+            self.panel.width, self.panel.height = self.menu_width * 0.72, self.menu_height * 0.12
+            self.panel.animate_scale = ft.Animation(150, ft.AnimationCurve.EASE_IN_CUBIC)
+            self.panel.scale = ft.Scale(scale=0.94,
+                                        alignment=ft.Alignment.TOP_RIGHT,
+                                        filter_quality=ft.FilterQuality.MEDIUM)
+            self.panel.animate_opacity = ft.Animation(150, ft.AnimationCurve.EASE_IN_CUBIC)
+            self.panel.opacity = 0.0
+            self.blur_layer.opacity = 1.0
+            self._update(self.overlay)
+            await asyncio.sleep(0.17)
+        if generation != self.generation or not self.is_open:
+            return
+        controls = self.host.controls if self.host is not None else self.page.overlay
+        for index, control in enumerate(controls):
+            if control is self.overlay:
+                controls.pop(index)
+                break
+        self.is_open, self.closing = False, False
+        if getattr(self.ui, "_active_ui_picker", None) is self:
+            self.ui._active_ui_picker = None
+        self.row.bgcolor = self.ui.palette.card
+        self._update()
+        if (version in dict(UI_VERSION_CHOICES) and self._same_context()
+                and getattr(self.ui, "ui_version", "new") == self.original_version
+                and not getattr(self.ui, "_ui_switch_pending", False)
+                and not getattr(self.ui, "_stopped", False)):
+            self.ui.change_ui_version(version)
+
+    def dispose(self, *, update: bool = True) -> None:
+        """Remove immediately; disconnected scene teardown can skip transport."""
+        self.generation += 1
+        controls = self.host.controls if self.host is not None else self.page.overlay
+        for index, control in enumerate(controls):
+            if control is self.overlay:
+                controls.pop(index)
+                break
+        self.is_open, self.closing = False, False
+        if getattr(self.ui, "_active_ui_picker", None) is self:
+            self.ui._active_ui_picker = None
+        self.row.bgcolor = self.ui.palette.card
+        if update:
+            self._update()
+
+
+def ui_version_selector(ui: Any) -> ft.Container:
+    return StylePicker(ui).control
+
+
+def dismiss_active_picker(ui: Any) -> bool:
+    """Consume a back/resize action when it belongs to the transient menu."""
+    picker = getattr(ui, "_active_ui_picker", None)
+    if isinstance(picker, StylePicker) and picker.is_open:
+        picker.close()
+        return True
+    return False
+
+
+def dispose_active_picker(ui: Any, *, update: bool = True) -> bool:
+    """Clear a menu before replacing or destroying its owning scene."""
+    picker = getattr(ui, "_active_ui_picker", None)
+    if isinstance(picker, StylePicker) and picker.is_open:
+        picker.dispose(update=update)
+        return True
+    return False
+
+
+__all__ = ["ui_version_selector", "dismiss_active_picker", "dispose_active_picker",
+           "StylePicker", "UI_VERSION_CHOICES"]
