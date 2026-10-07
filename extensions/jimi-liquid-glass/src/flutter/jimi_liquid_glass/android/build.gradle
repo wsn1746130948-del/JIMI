@@ -1,0 +1,16 @@
+group = "com.jimi.liquidglass"
+version = "1.0"
+
+// The host Flutter build already supplies AGP. No second toolchain or extra
+// Android dependencies are required for this window-scoped platform channel.
+apply plugin: "com.android.library"
+
+android {
+    namespace = "com.jimi.liquidglass"
+    compileSdk = flutter.compileSdkVersion
+    defaultConfig { minSdk = 24 }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}

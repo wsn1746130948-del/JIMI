@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 
 import 'liquid_surface.dart';
+import 'liquid_motion_budget.dart';
 
 class LiquidTabsControl extends StatelessWidget {
   const LiquidTabsControl({super.key, required this.control});
@@ -73,6 +74,21 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   bool _dragging = false;
   bool _pendingRelease = false;
   final _sourceBackdrop = BackdropKey();
+  final _budget = LiquidMotionBudget();
+
+  List<AnimationController> get _controllers => [
+    _value,
+    _press,
+    _scaleX,
+    _scaleY,
+    _velocity,
+    _panel,
+  ];
+
+  void _syncBudget([AnimationStatus? _]) => _budget.setActive(
+    !widget.transitionCopy &&
+        _controllers.any((controller) => controller.isAnimating),
+  );
 
   @override
   void initState() {
@@ -97,6 +113,9 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
       _panel,
     ]);
     _value.addListener(_trackVelocityAndRelease);
+    for (final controller in _controllers) {
+      controller.addStatusListener(_syncBudget);
+    }
   }
 
   void _spring(
@@ -163,7 +182,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     _target = selected.toDouble();
     _spring(_value, _target);
     if (selected != _selected) {
-      _selected = selected;
+      setState(() => _selected = selected);
       widget.onChange(selected);
     }
   }
@@ -195,10 +214,12 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
         _spring(_value, _target);
       }
     }
+    _syncBudget();
   }
 
   @override
   void dispose() {
+    _budget.dispose();
     for (final controller in [
       _value,
       _press,
@@ -212,43 +233,59 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     super.dispose();
   }
 
-  Widget _icons(Color color, double progress) => Padding(
+  List<Widget> _glyphs(Color color) => List.generate(widget.labels.length, (
+    index,
+  ) {
+    final icon = index == 0
+        ? Icons.chat_bubble_outline_rounded
+        : index == 1
+        ? Icons.search_rounded
+        : Icons.person_outline_rounded;
+    // Only the glyph display lists are isolated, never the live glass backdrop.
+    return RepaintBoundary(
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Icon(icon, color: color, size: 23),
+          const SizedBox(height: 2),
+          Text(
+            widget.labels[index],
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: color,
+              fontSize: 10,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  });
+
+  Widget _icons(
+    List<Widget> glyphs,
+    double progress, {
+    bool interactive = true,
+  }) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 4),
     child: Row(
       children: List.generate(widget.labels.length, (index) {
-        final icon = index == 0
-            ? Icons.chat_bubble_outline_rounded
-            : index == 1
-            ? Icons.search_rounded
-            : Icons.person_outline_rounded;
+        final visual = Transform.scale(
+          scale: 1 + 0.2 * progress,
+          child: glyphs[index],
+        );
         return Expanded(
-          child: Semantics(
-            label: widget.labels[index],
-            selected: index == _selected,
-            button: true,
-            onTap: widget.transitionCopy ? null : () => _select(index),
-            excludeSemantics: true,
-            child: Transform.scale(
-              scale: 1 + 0.2 * progress,
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(icon, color: color, size: 23),
-                  const SizedBox(height: 2),
-                  Text(
-                    widget.labels[index],
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: color,
-                      fontSize: 10,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
+          child: !interactive
+              ? visual
+              : Semantics(
+                  label: widget.labels[index],
+                  selected: index == _selected,
+                  button: true,
+                  onTap: widget.transitionCopy ? null : () => _select(index),
+                  excludeSemantics: true,
+                  child: visual,
+                ),
         );
       }),
     ),
@@ -263,6 +300,15 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
             ? constraints.maxWidth
             : 300.0;
         _tabWidth = (width - 8) / widget.labels.length;
+        // These objects are created on configuration/selection changes only,
+        // not by the six spring controllers on every display frame.
+        final neutralIcons = _icons(
+          _glyphs(
+            widget.dark ? const Color(0xffdddddd) : const Color(0xff333333),
+          ),
+          0,
+        );
+        final activeGlyphs = _glyphs(widget.accent);
         return IgnorePointer(
           ignoring: widget.transitionCopy,
           child: GestureDetector(
@@ -369,12 +415,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
                                 pointer: Offset(selectorRect.center.dx, 32),
                                 surfaceColor: tint,
                               ),
-                              child: _icons(
-                                widget.dark
-                                    ? const Color(0xffdddddd)
-                                    : const Color(0xff333333),
-                                0,
-                              ),
+                              child: neutralIcons,
                             ),
                           ),
                         ),
@@ -406,7 +447,11 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
                                   pointer: Offset(selectorRect.center.dx, 28),
                                   surfaceColor: tint,
                                 ),
-                                child: _icons(widget.accent, progress),
+                                child: _icons(
+                                  activeGlyphs,
+                                  progress,
+                                  interactive: false,
+                                ),
                               ),
                             ),
                           ),

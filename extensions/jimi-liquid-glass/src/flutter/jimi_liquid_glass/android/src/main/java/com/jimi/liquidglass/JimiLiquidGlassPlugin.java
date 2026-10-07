@@ -1,0 +1,123 @@
+package com.jimi.liquidglass;
+
+import android.app.Activity;
+import android.view.Display;
+import android.view.Window;
+import android.view.WindowManager;
+import io.flutter.embedding.engine.plugins.FlutterPlugin;
+import io.flutter.embedding.engine.plugins.activity.ActivityAware;
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding;
+import io.flutter.plugin.common.MethodCall;
+import io.flutter.plugin.common.MethodChannel;
+
+/** Optional app-window refresh hint. No privileged settings, locks or polling. */
+public final class JimiLiquidGlassPlugin
+        implements FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler {
+    private MethodChannel channel;
+    private Activity activity;
+    private boolean active;
+    private boolean saved;
+    private float originalRate;
+    private int originalMode;
+    private float requestedRate;
+
+    @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
+        channel = new MethodChannel(binding.getBinaryMessenger(), "jimi/liquid_glass/performance");
+        channel.setMethodCallHandler(this);
+    }
+
+    @Override public void onMethodCall(MethodCall call, MethodChannel.Result result) {
+        if (!"setActive".equals(call.method)) {
+            result.notImplemented();
+            return;
+        }
+        active = Boolean.TRUE.equals(call.argument("active"));
+        try {
+            if (active) apply(); else restore();
+            result.success(null);
+        } catch (RuntimeException error) {
+            result.error("refresh_preference", error.getMessage(), null);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void apply() {
+        if (activity == null || saved) return;
+        Display display = activity.getWindowManager().getDefaultDisplay();
+        Display.Mode current = display.getMode();
+        Display.Mode[] modes = display.getSupportedModes();
+        int[] widths = new int[modes.length];
+        int[] heights = new int[modes.length];
+        float[] rates = new float[modes.length];
+        for (int i = 0; i < modes.length; i++) {
+            widths[i] = modes[i].getPhysicalWidth();
+            heights[i] = modes[i].getPhysicalHeight();
+            rates[i] = modes[i].getRefreshRate();
+        }
+        requestedRate = RefreshPreference.highestAtResolution(
+                current.getPhysicalWidth(), current.getPhysicalHeight(),
+                current.getRefreshRate(), widths, heights, rates);
+        Window window = activity.getWindow();
+        WindowManager.LayoutParams params = window.getAttributes();
+        originalRate = params.preferredRefreshRate;
+        originalMode = params.preferredDisplayModeId;
+        // Android recommends the rate-only API. The system can still cap it
+        // under battery/thermal/OEM policy; we never force a resolution change.
+        params.preferredDisplayModeId = 0;
+        params.preferredRefreshRate = requestedRate;
+        window.setAttributes(params);
+        saved = true;
+    }
+
+    private void restore() {
+        if (activity != null && saved) {
+            Window window = activity.getWindow();
+            WindowManager.LayoutParams params = window.getAttributes();
+            // Do not overwrite a newer preference made by another component.
+            if (params.preferredDisplayModeId == 0
+                    && params.preferredRefreshRate == requestedRate) {
+                params.preferredDisplayModeId = originalMode;
+                params.preferredRefreshRate = originalRate;
+                window.setAttributes(params);
+            }
+        }
+        saved = false;
+    }
+
+    @Override public void onAttachedToActivity(ActivityPluginBinding binding) {
+        activity = binding.getActivity();
+        if (active) {
+            try { apply(); } catch (RuntimeException ignored) {
+                // A window/OEM refresh policy must not prevent reattachment.
+            }
+        }
+    }
+
+    private void restoreSafely() {
+        try { restore(); } catch (RuntimeException ignored) {
+            // A destroyed Activity cannot keep a display preference alive.
+            saved = false;
+        }
+    }
+
+    @Override public void onDetachedFromActivityForConfigChanges() {
+        restoreSafely();
+        activity = null;
+    }
+
+    @Override public void onReattachedToActivityForConfigChanges(ActivityPluginBinding binding) {
+        onAttachedToActivity(binding);
+    }
+
+    @Override public void onDetachedFromActivity() {
+        restoreSafely();
+        activity = null;
+    }
+
+    @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
+        restoreSafely();
+        active = false;
+        channel.setMethodCallHandler(null);
+        channel = null;
+    }
+}

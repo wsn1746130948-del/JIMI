@@ -3,8 +3,11 @@ import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/rendering.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
+import 'liquid_motion_budget.dart';
+import 'liquid_refresh_budget.dart';
 
 @immutable
 class LiquidSettings {
@@ -29,6 +32,38 @@ class LiquidSettings {
   final Offset pointer;
   final bool innerShadow;
   final Color? surfaceColor, surfaceOverlayColor;
+
+  @override
+  bool operator ==(Object other) =>
+      other is LiquidSettings &&
+      blurRadius == other.blurRadius &&
+      saturation == other.saturation &&
+      lensHeight == other.lensHeight &&
+      lensAmount == other.lensAmount &&
+      dispersion == other.dispersion &&
+      dark == other.dark &&
+      highlight == other.highlight &&
+      press == other.press &&
+      pointer == other.pointer &&
+      innerShadow == other.innerShadow &&
+      surfaceColor == other.surfaceColor &&
+      surfaceOverlayColor == other.surfaceOverlayColor;
+
+  @override
+  int get hashCode => Object.hash(
+    blurRadius,
+    saturation,
+    lensHeight,
+    lensAmount,
+    dispersion,
+    dark,
+    highlight,
+    press,
+    pointer,
+    innerShadow,
+    surfaceColor,
+    surfaceOverlayColor,
+  );
 }
 
 class LiquidProgram {
@@ -218,10 +253,12 @@ class _LiquidSurfaceState extends State<LiquidSurface>
   Object? _error;
   ScrollPosition? _scrollPosition;
   late final Ticker _transitionTicker;
+  final _budget = LiquidMotionBudget();
 
   @override
   void initState() {
     super.initState();
+    LiquidRefreshBudget.acquire();
     _transitionTicker = createTicker((_) => _repaint());
     _updateTransitionTicker();
     if (LiquidProgram.readyProgram != null &&
@@ -248,6 +285,7 @@ class _LiquidSurfaceState extends State<LiquidSurface>
   }
 
   void _updateTransitionTicker() {
+    _budget.setActive(widget.trackTransform);
     if (widget.trackTransform && !_transitionTicker.isActive) {
       _transitionTicker.start();
     } else if (!widget.trackTransform && _transitionTicker.isActive) {
@@ -279,6 +317,8 @@ class _LiquidSurfaceState extends State<LiquidSurface>
 
   @override
   void dispose() {
+    LiquidRefreshBudget.release();
+    _budget.dispose();
     _scrollPosition?.removeListener(_repaint);
     _transitionTicker.dispose();
     _shader?.dispose();
@@ -377,6 +417,21 @@ class RenderLiquidSurface extends RenderProxyBox {
   BackdropKey? _backdropKey;
   final _clipLayer = LayerHandle<ClipRRectLayer>();
   final _filterLayer = LayerHandle<BackdropFilterLayer>();
+  // Cache filter objects, never the backdrop pixels. The engine still samples
+  // the current scene every frame. Pointer lighting does not change the lens.
+  ui.ImageFilter? _inputFilter;
+  ui.ImageFilter? _lensFilter;
+  double? _inputBlur, _inputSaturation, _inputDpr;
+  Rect? _filterRect;
+  BorderRadius? _filterRadii;
+  List<double>? _filterBasis;
+  double? _filterLensHeight, _filterLensAmount;
+  bool? _filterDispersion;
+
+  @visibleForTesting
+  ui.ImageFilter? get debugInputFilter => _inputFilter;
+  @visibleForTesting
+  ui.ImageFilter? get debugLensFilter => _lensFilter;
 
   @override
   bool get alwaysNeedsCompositing => true;
@@ -390,6 +445,15 @@ class RenderLiquidSurface extends RenderProxyBox {
     double dpr,
     BackdropKey? backdropKey,
   ) {
+    if (identical(_shader, shader) &&
+        identical(_highlightShader, highlightShader) &&
+        identical(_interactiveShader, interactiveShader) &&
+        _settings == settings &&
+        _radii == radii &&
+        _dpr == dpr &&
+        identical(_backdropKey, backdropKey))
+      return;
+    if (!identical(_shader, shader)) _lensFilter = null;
     _shader = shader;
     _highlightShader = highlightShader;
     _interactiveShader = interactiveShader;
@@ -419,15 +483,64 @@ class RenderLiquidSurface extends RenderProxyBox {
       matrix.entry(1, 1),
     ];
     if ((basis[0] * basis[3] - basis[1] * basis[2]).abs() < 0.00001) return;
-    LiquidProgram.setUniforms(
-      _shader,
-      rect: rect,
-      radii: _radii,
-      pixelScale: _dpr,
-      settings: _settings,
-      basis: basis,
+    final inputChanged =
+        _inputBlur != _settings.blurRadius ||
+        _inputSaturation != _settings.saturation ||
+        _inputDpr != _dpr;
+    if (inputChanged) _cacheInputFilter();
+    if (_lensFilter == null ||
+        inputChanged ||
+        _filterRect != rect ||
+        _filterRadii != _radii ||
+        !listEquals(_filterBasis, basis) ||
+        _filterLensHeight != _settings.lensHeight ||
+        _filterLensAmount != _settings.lensAmount ||
+        _filterDispersion != _settings.dispersion) {
+      LiquidProgram.setUniforms(
+        _shader,
+        rect: rect,
+        radii: _radii,
+        pixelScale: _dpr,
+        settings: _settings,
+        basis: basis,
+      );
+      ui.ImageFilter filter = ui.ImageFilter.shader(_shader);
+      // Uniform snapshots are refreshed only when optical geometry changes.
+      // The retained filter still reads the live GPU backdrop, not an image.
+      if (_inputFilter != null) {
+        filter = ui.ImageFilter.compose(outer: filter, inner: _inputFilter!);
+      }
+      _lensFilter = filter;
+      _filterRect = rect;
+      _filterRadii = _radii;
+      _filterBasis = basis;
+      _filterLensHeight = _settings.lensHeight;
+      _filterLensAmount = _settings.lensAmount;
+      _filterDispersion = _settings.dispersion;
+    }
+    final filterLayer = _filterLayer.layer ??= BackdropFilterLayer();
+    filterLayer.filter = _lensFilter!;
+    filterLayer.blendMode = ui.BlendMode.src;
+    filterLayer.backdropKey = _backdropKey;
+    _clipLayer.layer = context.pushClipRRect(
+      true,
+      offset,
+      Offset.zero & size,
+      _radii.toRRect(Offset.zero & size),
+      (context, offset) {
+        context.pushLayer(filterLayer, (context, offset) {
+          _paintSurfaceAndInteractive(context.canvas, offset);
+          super.paint(context, offset);
+        }, offset);
+        _paintHighlight(context.canvas, offset);
+        _paintInnerShadow(context.canvas, offset);
+      },
+      oldLayer: _clipLayer.layer,
+      clipBehavior: Clip.antiAlias,
     );
-    ui.ImageFilter filter = ui.ImageFilter.shader(_shader);
+  }
+
+  void _cacheInputFilter() {
     ui.ImageFilter? inputFilter;
     if (_settings.saturation != 1) {
       final s = math.max(_settings.saturation, 0);
@@ -470,29 +583,11 @@ class RenderLiquidSurface extends RenderProxyBox {
           ? blur
           : ui.ImageFilter.compose(outer: blur, inner: inputFilter);
     }
-    // Preserve the original effect order: vibrancy/color filter -> blur -> lens.
-    if (inputFilter != null)
-      filter = ui.ImageFilter.compose(outer: filter, inner: inputFilter);
-    final filterLayer = _filterLayer.layer ??= BackdropFilterLayer();
-    filterLayer.filter = filter;
-    filterLayer.blendMode = ui.BlendMode.src;
-    filterLayer.backdropKey = _backdropKey;
-    _clipLayer.layer = context.pushClipRRect(
-      true,
-      offset,
-      Offset.zero & size,
-      _radii.toRRect(Offset.zero & size),
-      (context, offset) {
-        context.pushLayer(filterLayer, (context, offset) {
-          _paintSurfaceAndInteractive(context.canvas, offset);
-          super.paint(context, offset);
-        }, offset);
-        _paintHighlight(context.canvas, offset);
-        _paintInnerShadow(context.canvas, offset);
-      },
-      oldLayer: _clipLayer.layer,
-      clipBehavior: Clip.antiAlias,
-    );
+    // Preserve vibrancy -> blur -> lens without reallocating invariant filters.
+    _inputFilter = inputFilter;
+    _inputBlur = _settings.blurRadius;
+    _inputSaturation = _settings.saturation;
+    _inputDpr = _dpr;
   }
 
   void _paintSurfaceAndInteractive(Canvas canvas, Offset offset) {

@@ -13,6 +13,11 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
 flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.jimi.liquidglass
+        pluginClass: JimiLiquidGlassPlugin
   shaders:
     - shaders/liquid.frag
     - shaders/highlight.frag

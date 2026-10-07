@@ -6,6 +6,7 @@ import 'package:flutter/physics.dart';
 import 'package:flutter/widgets.dart';
 
 import 'liquid_surface.dart';
+import 'liquid_motion_budget.dart';
 
 class LiquidGlassControl extends StatefulWidget {
   const LiquidGlassControl({super.key, required this.control});
@@ -19,7 +20,15 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
   late final AnimationController _press = AnimationController.unbounded(
     vsync: this,
   );
-  Offset _pointer = Offset.zero;
+  final _pointer = ValueNotifier<Offset>(Offset.zero);
+  final _budget = LiquidMotionBudget();
+  late final Listenable _motion = Listenable.merge([_press, _pointer]);
+
+  @override
+  void initState() {
+    super.initState();
+    _press.addStatusListener((_) => _budget.setActive(_press.isAnimating));
+  }
 
   void _spring(double target) {
     _press.animateWith(
@@ -34,6 +43,8 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
 
   @override
   void dispose() {
+    _budget.dispose();
+    _pointer.dispose();
     _press.dispose();
     super.dispose();
   }
@@ -46,6 +57,7 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
     final projection = _containerProjection(control, nativeGlass: enabled);
     if (!enabled) {
       _press.stop();
+      _budget.setActive(false);
       return LayoutControl(
         control: control,
         child: ContainerControl(control: projection),
@@ -56,8 +68,8 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
     return LayoutControl(
       control: control,
       child: AnimatedBuilder(
-        animation: _press,
-        child: ContainerControl(control: projection),
+        animation: _motion,
+        child: RepaintBoundary(child: ContainerControl(control: projection)),
         builder: (context, child) {
           final progress = _press.value.clamp(0.0, 1.0);
           return Listener(
@@ -65,13 +77,13 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
             onPointerDown: copy || control.disabled
                 ? null
                 : (event) {
-                    _pointer = event.localPosition;
+                    _pointer.value = event.localPosition;
                     _spring(1);
                   },
             onPointerMove: copy || control.disabled
                 ? null
                 : (event) {
-                    setState(() => _pointer = event.localPosition);
+                    _pointer.value = event.localPosition;
                   },
             onPointerUp: copy || control.disabled ? null : (_) => _spring(0),
             onPointerCancel: copy || control.disabled
@@ -91,7 +103,8 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
                   dispersion: control.getBool('dispersion', false)!,
                   dark: control.getBool('dark', false)!,
                   press: progress,
-                  pointer: _pointer,
+                  pointer: _pointer.value,
+                  surfaceColor: control.getColor('bgcolor', context),
                 ),
                 child: IgnorePointer(ignoring: copy, child: child!),
               ),
@@ -134,7 +147,12 @@ Control _containerProjection(Control original, {bool nativeGlass = true}) {
   ]) {
     properties.remove(key);
   }
-  if (nativeGlass) properties.remove('blur');
+  if (nativeGlass) {
+    properties.remove('blur');
+    // Tint belongs below the press light, not in front of it. Preserve all
+    // original content/events/layout while moving only the plain surface paint.
+    properties.remove('bgcolor');
+  }
   return Control(
     id: original.id,
     type: 'Container',

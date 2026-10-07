@@ -28,6 +28,16 @@ disable it when settled so retained transition copies do not keep a frame ticker
 `glass_enabled=False` explicitly renders the ordinary Container for another theme;
 it is not an unsupported-renderer fallback.
 
+Glyphs and delegated Flet content keep repaint-isolated display lists throughout
+pointer motion. Immutable vibrancy/blur filters and unchanged lens snapshots are
+retained, but never the sampled background image. Motion holds a bounded Flutter
+low-latency scheduling request and releases it when settled. The Android plugin
+requests the highest supported refresh rate at the current resolution for this
+window while glass surfaces are mounted, restores the prior preference on exit,
+and obeys the OS/OEM battery and thermal policy. It adds no permission or wake lock.
+`test/` exercises the actual renderer, stable glyphs/content, filter invalidation,
+live background updates, final callbacks, idle tickers and refresh request lifetime.
+
 The tabs compose three live GPU layers: glass base and neutral labels, a blue
 icon/label glass map (vibrancy, blur8, lens24*p/24*p and tint0.4) clipped to the moving capsule, then a refractive capsule sampling
 their combined painted backdrop. This replaces Compose's hidden layerBackdrop

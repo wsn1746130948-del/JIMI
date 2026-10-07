@@ -228,7 +228,13 @@ class LiquidNativeLayerContracts(unittest.TestCase):
                         r"lensAmount:\s*24\s*\*\s*progress",
                         r"surfaceColor:\s*tint", r"highlight:\s*0\.5\s*\*\s*progress"):
             self.assertRegex(blue, pattern)
-        self.assertRegex(self.tabs, r"Transform\.scale\(\s*scale:\s*1\s*\+\s*0\.2\s*\*\s*progress,\s*child:\s*Column\(")
+        self.assertRegex(self.tabs, r"Transform\.scale\(\s*scale:\s*1\s*\+\s*0\.2\s*\*\s*progress,\s*child:\s*glyphs\[index\]")
+        glyphs = self.tabs[self.tabs.index("_glyphs(Color color)"):
+                          self.tabs.index("Widget _icons(")]
+        self.assertIn("Column(", glyphs)
+        self.assertIn("RepaintBoundary(", glyphs)
+        self.assertIn("Icon(icon", glyphs)
+        self.assertIn("Text(", glyphs)
         self.assertNotRegex(self.tabs, r"Icon\([^;]*size:\s*23\s*\*")
 
     def test_selected_capsule_has_constant_outer_shadow_and_separate_black_overlay(self):
@@ -271,7 +277,7 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         self.assertIn("ui.ImageFilter.shader", paint)
         self.assertIn("BackdropFilterLayer", paint)
         self.assertNotIn("toImage", paint)
-        self.assertRegex(paint, r"0\.57735\s*\+\s*0\.5\s*/\s*_dpr")
+        self.assertRegex(function_body(self.surface, "_cacheInputFilter"), r"0\.57735\s*\+\s*0\.5\s*/\s*_dpr")
         self.assertRegex(self.surface, r"settings\.dispersion\s*\?\s*1(?:\.0)?\s*:\s*0")
 
     def test_uploaded_basis_and_shader_inverse_round_trip_anisotropic_rotation_at_each_dpr(self):
@@ -352,12 +358,14 @@ class LiquidNativeLayerContracts(unittest.TestCase):
 
     def test_effect_stack_keeps_vibrancy_before_blur_before_lens(self):
         paint = function_body(self.surface, "paint")
-        self.assertIn("ui.ColorFilter.matrix", paint)
-        self.assertRegex(paint, r"r\s*=\s*0\.213\s*\*\s*inverse")
-        self.assertRegex(paint, r"g\s*=\s*0\.715\s*\*\s*inverse")
-        self.assertRegex(paint, r"b\s*=\s*0\.072\s*\*\s*inverse")
-        self.assertRegex(paint, r"compose\(outer:\s*blur,\s*inner:\s*inputFilter\)")
-        self.assertRegex(paint, r"compose\(outer:\s*filter,\s*inner:\s*inputFilter\)")
+        cached = function_body(self.surface, "_cacheInputFilter")
+        self.assertIn("ui.ColorFilter.matrix", cached)
+        self.assertRegex(cached, r"r\s*=\s*0\.213\s*\*\s*inverse")
+        self.assertRegex(cached, r"g\s*=\s*0\.715\s*\*\s*inverse")
+        self.assertRegex(cached, r"b\s*=\s*0\.072\s*\*\s*inverse")
+        self.assertRegex(cached, r"compose\(outer:\s*blur,\s*inner:\s*inputFilter\)")
+        self.assertIn("_inputFilter = inputFilter", cached)
+        self.assertRegex(paint, r"compose\(outer:\s*filter,\s*inner:\s*_inputFilter!\)")
 
     def test_inner_shadow_uses_a_finite_difference_and_is_above_highlight(self):
         inner = function_body(self.surface, "_paintInnerShadow")
