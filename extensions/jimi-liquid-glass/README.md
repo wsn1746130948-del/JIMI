@@ -22,7 +22,11 @@ theme if the capability probe fails. Never relabel a blur fallback as this mode.
 alignment, ink, styling and event handling through the pinned native Flet
 Container renderer. `LiquidTabs` sends only the final changed index to Python;
 pointer positions, continuously retargeted springs and capsule deformation stay
-inside Flutter. Transition copies disable interactions and freeze tab springs.
+inside Flutter. Pointer samples accumulate immediately, and the latest target
+retargets the analytic chase spring once per display frame after the previous
+simulation advances. This avoids repeatedly restarting its clock at time zero
+under continuous input; release uses every sample even before the next frame.
+Transition copies disable interactions and freeze tab springs.
 `LiquidContacts` owns a two-page native controller while projecting the existing
 Flet friend/group list hosts. Its frosted base has no lens; the movable selector
 has real refractive optics. Tap, horizontal drag, long-press drag and body swipes
@@ -43,7 +47,10 @@ requests the highest supported refresh rate at the current resolution for this
 window while glass surfaces are mounted, restores the prior preference on exit,
 and obeys the OS/OEM battery and thermal policy. It adds no permission or wake lock.
 `test/` exercises the actual renderer, stable glyphs/content, filter invalidation,
-live background updates, final callbacks, idle tickers and refresh request lifetime.
+live background updates, continuous chase movement, burst coalescing, final
+callbacks, queued-frame cancellation, idle tickers and refresh request lifetime.
+The local inner-shadow path is retained while press, size and corner radii stay
+unchanged, including across drag translation and deformation.
 
 The tabs compose three live GPU layers: glass base and neutral labels, a blue
 icon/label glass map (vibrancy, blur8, lens24*p/24*p and tint0.4) clipped to the moving capsule, then a refractive capsule sampling
@@ -58,9 +65,29 @@ Root `pyproject.toml` must list `jimi-liquid-glass` as a dependency and map it i
 `flet build` packaging then bundles the Python module, Dart extension and shaders
 automatically. No global Flet/Flutter source patch is required.
 
-Offline native verification uses `flutter test --enable-impeller`. For a custom
+Offline native verification runs `flutter test --enable-impeller --no-pub` with
+the extension test's absolute path from a dependent Flutter host package. The
+host is needed to bundle shader assets under their `packages/jimi_liquid_glass/`
+names; running the extension package as the host does not exercise those assets.
+Tests assert that the packaged shader capability probe succeeds. For a custom
 Windows native executable, `--enable-impeller=true` is an engine launch argument;
 it is not a `flet build windows` build flag. Android is tested separately only
 when an APK build is explicitly authorized.
+
+Passive `LiquidGlass` containers do not react to presses. `interactive=True`
+opts in when an outer application gesture owns the click; direct click/long-press
+handlers also enable native feedback. Disabled, detached transition copies and
+non-glass surfaces reset held-pointer lighting rather than retaining a half-press.
+
+`LiquidDialog` retains Flet AlertDialog title/content/actions and dismissal
+semantics, but paints one real native shell rather than a translucent Material
+dialog. Its scrim may fade; the optical shell never goes through a fractional
+opacity buffer. Liquid primary pages use matched horizontal slides; secondary
+pages shrink their full canvas back into the origin without the legacy frost
+overlay. Other presentations retain their existing motion and dialog styling.
+
+These renderer changes require a rebuilt APK containing the Flutter extension;
+Python-only hot updates cannot replace native Dart code. Widget/Impeller tests
+verify movement, live pixels, retained input state and cleanup, not phone FPS.
 
 License and upstream attribution: [ATTRIBUTION.md](ATTRIBUTION.md), [LICENSE](LICENSE).

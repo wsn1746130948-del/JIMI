@@ -1,0 +1,369 @@
+import 'package:flet/flet.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:jimi_liquid_glass/jimi_liquid_glass.dart';
+import 'package:jimi_liquid_glass/src/liquid_surface.dart';
+import 'package:provider/provider.dart';
+
+class DialogOfflineBackend extends FletBackend {
+  DialogOfflineBackend()
+    : super(
+        pageUri: Uri.parse('http://127.0.0.1/offline-dialog-test'),
+        assetsDir: '',
+        multiView: false,
+        extensions: [Extension()],
+      );
+
+  final events = <String>[];
+  final eventData = <dynamic>[];
+
+  @override
+  void triggerControlEvent(Control control, String eventName, [dynamic data]) {
+    events.add('${control.id}:$eventName');
+    eventData.add(data);
+  }
+
+  Control dialog({bool modal = false, bool scrollable = false}) =>
+      Control.fromMap({
+        '_c': 'JimiLiquidDialog',
+        '_i': 100,
+        'open': true,
+        'modal': modal,
+        'scrollable': scrollable,
+        'bgcolor': '#24FFFFFF',
+        'barrier_color': '#66000000',
+        'on_dismiss': true,
+        'title': {'_c': 'Text', '_i': 101, 'value': '添加好友'},
+        'content': {
+          '_c': 'Column',
+          '_i': 102,
+          'tight': true,
+          'controls': [
+            {
+              '_c': 'TextField',
+              '_i': 103,
+              'value': '',
+              'label': '好友 ID',
+              'on_change': true,
+            },
+            {'_c': 'Text', '_i': 104, 'value': '输入好友 ID'},
+          ],
+        },
+        'actions': [
+          {'_c': 'TextButton', '_i': 105, 'content': '搜索', 'on_click': true},
+        ],
+      }, this);
+}
+
+Future<void> mountDialog(
+  WidgetTester tester,
+  DialogOfflineBackend backend,
+  Control control, {
+  GlobalKey<NavigatorState>? navigatorKey,
+  ValueNotifier<bool>? hostVisible,
+}) async {
+  await tester.pumpWidget(
+    ChangeNotifierProvider<FletBackend>.value(
+      value: backend,
+      child: MaterialApp(
+        navigatorKey: navigatorKey,
+        home: Scaffold(
+          backgroundColor: const Color(0xff418fda),
+          body: hostVisible == null
+              ? ControlWidget(control: control)
+              : ValueListenableBuilder<bool>(
+                  valueListenable: hostVisible,
+                  builder: (context, visible, child) => visible
+                      ? ControlWidget(control: control)
+                      : const SizedBox.shrink(),
+                ),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+void main() {
+  testWidgets(
+    'live Flet form, results and actions share one refractive shell',
+    (tester) async {
+      final capabilities = await tester.runAsync(LiquidProgram.capabilities);
+      expect(capabilities!['shader_ready'], true);
+      final backend = DialogOfflineBackend();
+      final control = backend.dialog();
+      await mountDialog(tester, backend, control);
+
+      final surface = find.byType(LiquidSurface);
+      expect(surface, findsOneWidget);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(
+        tester.widget<Dialog>(find.byType(Dialog)).backgroundColor,
+        Colors.transparent,
+      );
+      expect(
+        find.ancestor(of: surface, matching: find.byType(FadeTransition)),
+        findsNothing,
+      );
+      final render = tester.renderObject<RenderLiquidSurface>(surface);
+      expect(render.debugLensFilter, isNotNull);
+      expect(tester.getSize(surface).width, lessThanOrEqualTo(560));
+
+      await tester.enterText(find.byType(TextField), 'friend-42');
+      await tester.pump();
+      expect(backend.events, contains('103:change'));
+      expect(backend.controlsIndex.get(103)!.getString('value'), 'friend-42');
+      await tester.tap(find.text('搜索'));
+      await tester.pump();
+      expect(backend.events, contains('105:click'));
+
+      final fieldState = tester.state(find.byType(TextField));
+      backend.controlsIndex
+          .get(101)!
+          .updateProperties({'value': '搜索结果'}, python: false, notify: true);
+      backend.controlsIndex
+          .get(104)!
+          .updateProperties({'value': '已找到好友'}, python: false, notify: true);
+      backend.controlsIndex
+          .get(105)!
+          .updateProperties(
+            {'content': '添加', 'disabled': true},
+            python: false,
+            notify: true,
+          );
+      control.updateProperties(
+        {'dark': true, 'bgcolor': '#300B1630'},
+        python: false,
+        notify: true,
+      );
+      await tester.pump();
+      expect(find.text('搜索结果'), findsOneWidget);
+      expect(find.text('已找到好友'), findsOneWidget);
+      expect(find.text('添加'), findsOneWidget);
+      expect(
+        tester.widget<TextButton>(find.byType(TextButton)).onPressed,
+        isNull,
+      );
+      expect(identical(tester.state(find.byType(TextField)), fieldState), true);
+      expect(tester.widget<LiquidSurface>(surface).settings.dark, true);
+      expect(surface, findsOneWidget);
+
+      control.updateProperties({'open': false}, python: false, notify: true);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 90));
+      expect(surface, findsOneWidget);
+      expect(backend.events.where((event) => event == '100:dismiss'), isEmpty);
+      await tester.pumpAndSettle();
+      expect(surface, findsNothing);
+      expect(backend.events.where((event) => event == '100:dismiss'), [
+        '100:dismiss',
+      ]);
+      expect(control.getBool('open'), false);
+      expect(control.getBool('_open'), false);
+      expect(tester.takeException(), isNull);
+      expect(tester.binding.transientCallbackCount, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+      backend.dispose();
+    },
+  );
+
+  testWidgets('closing own route preserves a newer sibling dialog', (
+    tester,
+  ) async {
+    await tester.runAsync(LiquidProgram.capabilities);
+    final backend = DialogOfflineBackend();
+    final control = backend.dialog(modal: true);
+    final navigatorKey = GlobalKey<NavigatorState>();
+    await mountDialog(tester, backend, control, navigatorKey: navigatorKey);
+    final sibling = DialogRoute<void>(
+      context: navigatorKey.currentContext!,
+      builder: (context) => const AlertDialog(title: Text('newer-dialog')),
+    );
+    navigatorKey.currentState!.push(sibling);
+    await tester.pumpAndSettle();
+    control.updateProperties({'open': false}, python: false, notify: true);
+    await tester.pumpAndSettle();
+    expect(find.text('newer-dialog'), findsOneWidget);
+    expect(find.byType(LiquidSurface, skipOffstage: false), findsNothing);
+    expect(sibling.isCurrent, true);
+    expect(backend.events.where((event) => event == '100:dismiss'), [
+      '100:dismiss',
+    ]);
+    navigatorKey.currentState!.pop();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(tester.binding.transientCallbackCount, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+    backend.dispose();
+  });
+
+  testWidgets('mobile keyboard bounds scrolling while actions remain visible', (
+    tester,
+  ) async {
+    await tester.runAsync(LiquidProgram.capabilities);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 720);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetViewInsets);
+    final backend = DialogOfflineBackend();
+    final control = backend.dialog(scrollable: true);
+    backend.controlsIndex.get(104)!.properties['value'] = List.generate(
+      30,
+      (index) => '结果 $index',
+    ).join('\n');
+    await mountDialog(tester, backend, control);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 280);
+    await tester.pumpAndSettle();
+    final rect = tester.getRect(find.byType(LiquidSurface));
+    expect(rect.width, lessThanOrEqualTo(310));
+    expect(rect.bottom, lessThanOrEqualTo(720 - 280 - 24));
+    expect(tester.getRect(find.text('搜索')).bottom, lessThan(720 - 280));
+    final scroller = find.descendant(
+      of: find.byType(LiquidSurface),
+      matching: find.byType(SingleChildScrollView),
+    );
+    expect(scroller, findsOneWidget);
+    final scrollable = find.descendant(
+      of: scroller,
+      matching: find.byType(Scrollable),
+    );
+    final position = tester.state<ScrollableState>(scrollable.first).position;
+    expect(position.maxScrollExtent, greaterThan(0));
+    position.jumpTo(position.maxScrollExtent);
+    await tester.pump();
+    expect(position.pixels, position.maxScrollExtent);
+    expect(find.text('搜索').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    control.updateProperties({'open': false}, python: false, notify: true);
+    await tester.pumpAndSettle();
+    expect(tester.binding.transientCallbackCount, 0);
+    await tester.pumpWidget(const SizedBox.shrink());
+    backend.dispose();
+  });
+
+  testWidgets(
+    'barrier dismissal and host disposal release only their own route',
+    (tester) async {
+      await tester.runAsync(LiquidProgram.capabilities);
+      final backend = DialogOfflineBackend();
+      final control = backend.dialog();
+      final visible = ValueNotifier(true);
+      await mountDialog(tester, backend, control, hostVisible: visible);
+      await tester.tapAt(const Offset(8, 8));
+      await tester.pumpAndSettle();
+      expect(find.byType(LiquidSurface), findsNothing);
+      expect(backend.events.where((event) => event == '100:dismiss'), [
+        '100:dismiss',
+      ]);
+
+      control.updateProperties({'open': true}, python: false, notify: true);
+      await tester.pumpAndSettle();
+      expect(find.byType(LiquidSurface), findsOneWidget);
+      visible.value = false;
+      await tester.pumpAndSettle();
+      expect(find.byType(LiquidSurface), findsNothing);
+      expect(backend.events.where((event) => event == '100:dismiss'), [
+        '100:dismiss',
+      ]);
+      expect(tester.takeException(), isNull);
+      expect(tester.binding.transientCallbackCount, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+      visible.dispose();
+      backend.dispose();
+    },
+  );
+
+  testWidgets(
+    '320px create-group ListView has finite width with the keyboard',
+    (tester) async {
+      await tester.runAsync(LiquidProgram.capabilities);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 640);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetViewInsets);
+      final backend = DialogOfflineBackend();
+      final control = backend.dialog(scrollable: true);
+      final chooser = Control.fromMap({
+        '_c': 'Container',
+        '_i': 200,
+        'height': 300.0,
+        '_internals': {
+          'skip_properties': ['height'],
+        },
+        'content': {
+          '_c': 'ListView',
+          '_i': 201,
+          'spacing': 4.0,
+          'controls': List.generate(
+            12,
+            (index) => {
+              '_c': 'Container',
+              '_i': 210 + index,
+              'height': 60.0,
+              '_internals': {
+                'skip_properties': ['height'],
+              },
+              'on_click': true,
+              'content': {
+                '_c': 'Text',
+                '_i': 310 + index,
+                'value': '好友 $index',
+              },
+            },
+          ),
+        },
+      }, backend);
+      backend.controlsIndex.get(102)!.properties['controls'] = [
+        backend.controlsIndex.get(103),
+        chooser,
+        backend.controlsIndex.get(104),
+      ];
+      backend.controlsIndex.get(101)!.properties['value'] = '创建群聊';
+      backend.controlsIndex.get(105)!.properties['content'] = '创建';
+      control.properties['inset_padding'] = 16.0;
+      await mountDialog(tester, backend, control);
+      expect(find.byType(ListView), findsOneWidget);
+      final listSize = tester.getSize(find.byType(ListView));
+      expect(listSize.height, 300);
+      expect(listSize.width.isFinite, true);
+      expect(listSize.width, lessThan(320));
+      await tester.tap(find.text('好友 0'));
+      await tester.pump();
+      expect(backend.events, contains('210:click'));
+      backend.controlsIndex
+          .get(310)!
+          .updateProperties({'value': '已选择好友 0'}, python: false, notify: true);
+      await tester.pump();
+      expect(find.text('已选择好友 0'), findsOneWidget);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 260);
+      await tester.pumpAndSettle();
+      final surface = find.byType(LiquidSurface);
+      expect(tester.getRect(surface).width, lessThanOrEqualTo(288));
+      expect(tester.getRect(surface).bottom, lessThanOrEqualTo(364));
+      expect(find.text('创建').hitTestable(), findsOneWidget);
+      final bodyScroller = find.descendant(
+        of: surface,
+        matching: find.byType(SingleChildScrollView),
+      );
+      final bodyPosition = tester
+          .state<ScrollableState>(
+            find
+                .descendant(of: bodyScroller, matching: find.byType(Scrollable))
+                .first,
+          )
+          .position;
+      expect(bodyPosition.maxScrollExtent, greaterThan(0));
+      bodyPosition.jumpTo(bodyPosition.maxScrollExtent);
+      await tester.pump();
+      expect(find.text('创建').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      control.updateProperties({'open': false}, python: false, notify: true);
+      await tester.pumpAndSettle();
+      expect(tester.binding.transientCallbackCount, 0);
+      await tester.pumpWidget(const SizedBox.shrink());
+      backend.dispose();
+    },
+  );
+}

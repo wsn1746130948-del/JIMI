@@ -1792,7 +1792,8 @@ class MobileUI:
         actions: list[ft.Control] | None = None,
         scrollable: bool = False,
     ) -> ft.AlertDialog:
-        dialog = ft.AlertDialog(
+        dialog_class = liquid_design.dialog_type() if self.liquid_ui else ft.AlertDialog
+        dialog = dialog_class(
             modal=True,
             title=ft.Text(title, size=20, weight=ft.FontWeight.W_700),
             content=content,
@@ -1803,7 +1804,8 @@ class MobileUI:
             inset_padding=18,
         )
         if self.liquid_ui:
-            liquid_design.normalize_tree(self, dialog)
+            dialog.dark = bool(self.dark)
+            liquid_design.prepare_dialog(self, dialog)
         elif self.modern_ui:
             modern_design.normalize_tree(self, dialog)
         elif self.millennium_ui:
@@ -3184,6 +3186,7 @@ class MobileUI:
         self._nav_selector = None
         self._orb_flow = self._orb_drift = None
         self._liquid_navigation = None
+        self._liquid_primary_target = None
         if self.liquid_ui:
             return self._build_liquid_navigation()
         if self.effective_navigation_style == "orb":
@@ -3214,8 +3217,12 @@ class MobileUI:
             # Reject late callbacks from a detached native tree; only the
             # currently mounted control is allowed to receive a reset.
             if navigation is self._liquid_navigation:
-                navigation.selected_index = self._nav_tabs.index(self.active_tab)
-                self.page.update()
+                if getattr(self, "_liquid_primary_target", None) is not None:
+                    return  # Keep native feedback on the latest queued choice.
+                selected = self._nav_tabs.index(self.active_tab)
+                if navigation.selected_index != selected or not current:
+                    navigation.selected_index = selected
+                    self.page.update(navigation)
 
         navigation.on_change = select
         return ft.Container(left=14, right=14, bottom=10, height=70,
@@ -3788,6 +3795,11 @@ class MobileUI:
             return
         self._primary_request += 1
         request = self._primary_request
+        if self.liquid_ui and self._navigation_transitioning:
+            # Finish the current matched pair before starting the latest choice;
+            # a third transparent canvas must never overlap the moving pair.
+            self._liquid_primary_target = tab
+            return
         if tab == self.active_tab:
             return
         if self.active_tab == "search" and self.aurora_active:
@@ -3822,8 +3834,8 @@ class MobileUI:
         self._primary_scene_key = key
         self._primary_panes = {
             tab: ft.Container(
-                expand=True, opacity=0.0, offset=ft.Offset(2, 0),
-                animate_opacity=ft.Animation(330, ft.AnimationCurve.EASE_OUT_QUART),
+                expand=True, opacity=1.0 if self.liquid_ui else 0.0, offset=ft.Offset(2, 0),
+                animate_opacity=ft.Animation(0 if self.liquid_ui else 330, ft.AnimationCurve.EASE_OUT_QUART),
                 animate_offset=ft.Animation(330, ft.AnimationCurve.EASE_OUT_QUART),
                 content=ft.Semantics(hidden=True),
             ) for tab in ("chat", "search", "mine")
@@ -3875,8 +3887,10 @@ class MobileUI:
         animate = animate and not reset and old is not None and old is not wrapper
         if animate and tab in self._primary_parked:
             wrapper.animate_offset = ft.Animation(0, ft.AnimationCurve.LINEAR)
-            wrapper.offset = ft.Offset(0.045 * direction, 0)
-            wrapper.opacity = 0.0
+            # Glass pages cannot cross-fade without losing their live backdrop.
+            # A matched full-width slide keeps the two canvases non-overlapping.
+            wrapper.offset = ft.Offset((1.0 if self.liquid_ui else 0.045) * direction, 0)
+            wrapper.opacity = 1.0 if self.liquid_ui else 0.0
         if self.liquid_ui:
             # The backdrop stays in screen coordinates during compositor-only
             # route transforms. Stop all these frame clocks after settling.
@@ -3892,7 +3906,7 @@ class MobileUI:
                 pane.animate_offset = ft.Animation(0, ft.AnimationCurve.LINEAR)
                 pane.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
                 pane.offset = ft.Offset(0 if name == tab else 2, 0)
-                pane.opacity = 1.0 if name == tab else 0.0
+                pane.opacity = 1.0 if self.liquid_ui or name == tab else 0.0
                 if name != tab:
                     self._primary_parked.add(name)
         self._sync_global_wallpaper()
@@ -3917,10 +3931,13 @@ class MobileUI:
         for name, pane in self._primary_panes.items():
             if name in self._primary_parked:
                 continue
-            pane.animate_opacity = ft.Animation(330, ft.AnimationCurve.EASE_OUT_QUART)
+            # Fractional opacity isolates backdrop filters in an intermediate
+            # buffer, changing glass to frost until the final opaque frame.
+            pane.animate_opacity = ft.Animation(0 if self.liquid_ui else 330, ft.AnimationCurve.EASE_OUT_QUART)
             pane.animate_offset = ft.Animation(330, ft.AnimationCurve.EASE_OUT_QUART)
-            pane.opacity = 1.0 if pane is wrapper else 0.0
-            pane.offset = ft.Offset(0 if pane is wrapper else -0.026 * direction, 0)
+            pane.opacity = 1.0 if self.liquid_ui or pane is wrapper else 0.0
+            pane.offset = ft.Offset(0 if pane is wrapper else
+                                   (-1.0 if self.liquid_ui else -0.026) * direction, 0)
         self.screen_host.update()
         await asyncio.sleep(0.35)
         if generation != self._navigation_generation or self._stopped:
@@ -3936,6 +3953,11 @@ class MobileUI:
             for pane in self._primary_panes.values():
                 liquid_design.track_motion(pane, False)
         self.screen_host.update()
+
+        queued = getattr(self, "_liquid_primary_target", None)
+        self._liquid_primary_target = None
+        if self.liquid_ui and queued and queued != self.active_tab and not self._secondary_stack:
+            self.page.run_task(self.navigate_primary, queued)
 
     def _clear_secondary_views(self, *, update: bool = True) -> None:
         ui_picker.dispose_active_picker(self, update=False)
@@ -4249,6 +4271,42 @@ class MobileUI:
         if self._secondary_stack and self._secondary_stack[-1] is entry and not self._stopped:
             self._pop_secondary_now()
 
+    async def _animate_liquid_secondary_out(self, entry: dict[str, Any]) -> None:
+        """Reverse the full-page miniature without a frosted/opacity buffer."""
+        width, height = float(self.page.width or 390), float(self.page.height or 844)
+        left, top, right, bottom = self._chat_return_bounds(entry)
+        source_width, source_height = width - left - right, height - top - bottom
+        motion = ft.Animation(380, ft.AnimationCurve.EASE_IN_OUT_CUBIC)
+        surface, body = entry["surface"], entry["body"]
+        body.width, body.height = width, height
+        body.right = body.bottom = None
+        body.animate_position = body.animate_scale = motion
+        body.left, body.top = (source_width - width) / 2, (source_height - height) / 2
+        body.scale = ft.Scale(scale=min(source_width / width, source_height / height),
+                              alignment=ft.Alignment.CENTER)
+        body.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
+        body.opacity = 1.0
+        # Keep the only live page visible until geometry reaches its source.
+        # The source card is restored atomically by the existing pop path.
+        landing = entry.get("chat_landing") or entry.get("landing")
+        if landing is not None:
+            landing.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
+            landing.opacity = 0.0
+        surface.animate_position = surface.animate = motion
+        surface.left, surface.top, surface.right, surface.bottom = left, top, right, bottom
+        surface.border_radius = entry["radius"]
+        surface.bgcolor = self.palette.bg
+        surface.scale = ft.Scale(scale=1.0, alignment=ft.Alignment.CENTER)
+        surface.opacity = 1.0
+        entry["frost"].opacity = 0.0
+        entry["scrim"].animate_opacity = motion
+        entry["scrim"].opacity = 0.0
+        liquid_design.track_motion(entry["wrapper"], True)
+        self._update_transition_layer(entry["wrapper"])
+        await asyncio.sleep(0.396)
+        if self._secondary_stack and self._secondary_stack[-1] is entry and not self._stopped:
+            self._pop_secondary_now()
+
     async def _animate_secondary_out(self) -> None:
         if not self._secondary_stack:
             self._secondary_closing = False
@@ -4258,6 +4316,13 @@ class MobileUI:
         if entry["kind"] == "image":
             try:
                 await self._animate_photo_out(entry)
+            finally:
+                self._restore_secondary_source(entry)
+                self._secondary_closing = False
+            return
+        if self.liquid_ui:
+            try:
+                await self._animate_liquid_secondary_out(entry)
             finally:
                 self._restore_secondary_source(entry)
                 self._secondary_closing = False
@@ -4353,7 +4418,7 @@ class MobileUI:
             # A full-resolution photo already fades inside the shrinking
             # frame; an additional animated backdrop blur is expensive and
             # contributes no useful handoff to a source card here.
-            entry["frost"].opacity = 0.0 if entry["kind"] == "image" else 0.75
+            entry["frost"].opacity = 0.0 if self.liquid_ui or entry["kind"] == "image" else 0.75
             entry["scrim"].animate_opacity = motion
             entry["scrim"].opacity = 0.0
             if landing is not None:
@@ -4507,8 +4572,8 @@ class MobileUI:
             right=None if miniature_entry else 0,
             bottom=None if miniature_entry else 0,
             animate_position=None if photo_transition else ft.Animation(reveal_ms, reveal_curve),
-            opacity=0.0 if animate and not photo_transition else 1.0,
-            animate_opacity=None if photo_transition else ft.Animation(160, ft.AnimationCurve.EASE_OUT_CUBIC),
+            opacity=0.0 if animate and not photo_transition and (not self.liquid_ui or chat_transition) else 1.0,
+            animate_opacity=None if photo_transition else ft.Animation(0 if self.liquid_ui else 160, ft.AnimationCurve.EASE_OUT_CUBIC),
             scale=None if photo_transition else ft.Scale(
                 scale=initial_scale if miniature_entry else 1.0,
                 alignment=content_anchor),
@@ -4520,7 +4585,7 @@ class MobileUI:
         frost = ft.Container(
             left=0, top=0, right=0, bottom=0,
             bgcolor=_with_opacity(0.04, self.palette.card),
-            blur=None if photo_transition or chat_transition else ft.Blur(3, 3),
+            blur=None if self.liquid_ui or photo_transition or chat_transition else ft.Blur(3, 3),
             opacity=0.0, ignore_interactions=True,
             animate_opacity=None if photo_transition else ft.Animation(420, ft.AnimationCurve.EASE_IN_CUBIC),
         )
@@ -5304,7 +5369,9 @@ class MobileUI:
             group_preview.content = None
             add_button.content = "搜索" if mode == "group" else "添加"
             for button in mode_row.controls:
-                button.style = ft.ButtonStyle(color=self.palette.accent if button.data == mode else self.palette.subtext)
+                button.style = ft.ButtonStyle(
+                    color=self.palette.accent if button.data == mode else self.palette.subtext,
+                    overlay_color="#00000000" if self.liquid_ui else None)
             self.page.update()
 
         mode_row = ft.Row(spacing=8, controls=[

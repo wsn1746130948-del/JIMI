@@ -407,7 +407,8 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         self.assertRegex(build, r"enabled\s*=\s*control\.getBool\('glass_enabled',\s*true\)")
         disabled = re.search(r"if\s*\(!enabled\)\s*\{(.*?)\n\s*\}", build, re.S)
         self.assertIsNotNone(disabled)
-        self.assertIn("_press.stop()", disabled.group(1))
+        self.assertIn("if (!acceptsPress) _resetPress()", build)
+        self.assertIn("_press.stop()", function_body(glass, "_resetPress"))
         self.assertIn("ContainerControl", disabled.group(1))
         self.assertNotIn("LiquidSurface", disabled.group(1))
 

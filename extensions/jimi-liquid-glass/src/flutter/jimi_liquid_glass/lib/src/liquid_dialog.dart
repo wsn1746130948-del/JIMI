@@ -1,0 +1,338 @@
+import 'dart:ui' show SemanticsRole;
+
+import 'package:flet/flet.dart';
+import 'package:flet/src/widgets/control_inherited_notifier.dart';
+import 'package:flutter/material.dart';
+
+import 'liquid_surface.dart';
+
+/// Flet's AlertDialog lifecycle with one native optical shell. The route never
+/// fades the backdrop filter: only the independently painted scrim fades.
+class LiquidDialogControl extends StatefulWidget {
+  const LiquidDialogControl({super.key, required this.control});
+  final Control control;
+
+  @override
+  State<LiquidDialogControl> createState() => _LiquidDialogControlState();
+}
+
+class _LiquidDialogControlState extends State<LiquidDialogControl> {
+  ModalRoute<void>? _dialogRoute;
+  Control get control => widget.control;
+
+  Widget _dialog(BuildContext context, Animation<double> animation) {
+    return ControlInheritedNotifier(
+      notifier: control,
+      child: Builder(
+        builder: (context) {
+          ControlInheritedNotifier.of(context);
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              IgnorePointer(
+                child: FadeTransition(
+                  opacity: animation,
+                  child: ColoredBox(
+                    color:
+                        control.getColor('barrier_color', context) ??
+                        DialogTheme.of(context).barrierColor ??
+                        Colors.black54,
+                  ),
+                ),
+              ),
+              SafeArea(
+                child: BaseControl(
+                  control: control,
+                  child: LiquidMotionScope(
+                    motion: animation,
+                    child: ScaleTransition(
+                      scale: animation.drive(
+                        Tween(
+                          begin: 0.96,
+                          end: 1.0,
+                        ).chain(CurveTween(curve: Curves.easeOutCubic)),
+                      ),
+                      child: _shell(context),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _shell(BuildContext context) {
+    final theme = Theme.of(context);
+    final dialogTheme = DialogTheme.of(context);
+    final shape =
+        control.getShape('shape', theme) ??
+        dialogTheme.shape ??
+        const RoundedRectangleBorder(
+          borderRadius: BorderRadius.all(Radius.circular(28)),
+        );
+    final radii = switch (shape) {
+      RoundedRectangleBorder(:final borderRadius) => borderRadius,
+      ContinuousRectangleBorder(:final borderRadius) => borderRadius,
+      BeveledRectangleBorder(:final borderRadius) => borderRadius,
+      _ => BorderRadius.zero,
+    };
+    // Dialog provides safe keyboard insets, alignment, focus and semantics.
+    // Its Material is transparent; the native surface owns all panel paint.
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      surfaceTintColor: Colors.transparent,
+      elevation: control.getDouble('elevation', 0),
+      shadowColor:
+          control.getColor('shadow_color', context) ??
+          dialogTheme.shadowColor ??
+          Colors.transparent,
+      shape: shape,
+      clipBehavior: control.getClipBehavior('clip_behavior', Clip.none)!,
+      insetPadding: control.getPadding(
+        'inset_padding',
+        const EdgeInsets.symmetric(horizontal: 40, vertical: 24),
+      ),
+      alignment: control.getAlignment('alignment'),
+      semanticsRole: SemanticsRole.alertDialog,
+      child: ConstrainedBox(
+        // A finite responsive width also supports height-bounded ListViews
+        // whose Flet Container has no explicit width. Viewports cannot answer
+        // the intrinsic sizing queries used by a stock AlertDialog.
+        constraints: const BoxConstraints(minWidth: 560, maxWidth: 560),
+        child: LiquidSurface(
+          borderRadius: radii.resolve(Directionality.of(context)),
+          settings: LiquidSettings(
+            dark: control.getBool('dark', false)!,
+            blurRadius: control.getDouble('blur_radius', 8)!,
+            saturation: control.getDouble('saturation', 1.5)!,
+            lensHeight: control.getDouble('lens_height', 28)!,
+            lensAmount: control.getDouble('lens_amount', 28)!,
+            dispersion: control.getBool('dispersion', false)!,
+            surfaceColor: control.getColor('bgcolor', context),
+          ),
+          child: _body(context),
+        ),
+      ),
+    );
+  }
+
+  Widget _body(BuildContext context) {
+    final theme = Theme.of(context);
+    final dialogTheme = DialogTheme.of(context);
+    final icon = control.buildIconOrWidget('icon');
+    final title = control.buildTextOrWidget('title');
+    final content = control.buildWidget('content');
+    final actions = control.buildWidgets('actions');
+    final label =
+        control.getString('semantics_label') ??
+        (theme.platform == TargetPlatform.iOS ||
+                theme.platform == TargetPlatform.macOS
+            ? null
+            : MaterialLocalizations.of(context).alertDialogLabel);
+    final textScale = MediaQuery.textScalerOf(context).scale(14) / 14;
+    final paddingScale = 1 - (textScale.clamp(1.0, 2.0) - 1) * 2 / 3;
+    EdgeInsets scaled(EdgeInsets padding, {bool scaleTop = true}) =>
+        EdgeInsets.fromLTRB(
+          padding.left * paddingScale,
+          scaleTop ? padding.top * paddingScale : padding.top,
+          padding.right * paddingScale,
+          padding.bottom,
+        );
+    final header = <Widget>[
+      if (icon != null)
+        Padding(
+          padding: scaled(
+            control.getPadding('icon_padding') ??
+                EdgeInsets.fromLTRB(
+                  24,
+                  24,
+                  24,
+                  title != null
+                      ? 16
+                      : content != null
+                      ? 0
+                      : 24,
+                ),
+          ),
+          child: IconTheme(
+            data: IconThemeData(
+              color:
+                  control.getColor('icon_color', context) ??
+                  dialogTheme.iconColor ??
+                  theme.colorScheme.secondary,
+            ),
+            child: icon,
+          ),
+        ),
+      if (title != null)
+        Padding(
+          padding: scaled(
+            control.getPadding('title_padding') ??
+                EdgeInsets.fromLTRB(
+                  24,
+                  icon == null ? 24 : 0,
+                  24,
+                  content == null ? 20 : 0,
+                ),
+            scaleTop: icon == null,
+          ),
+          child: DefaultTextStyle(
+            style:
+                control.getTextStyle('title_text_style', theme) ??
+                dialogTheme.titleTextStyle ??
+                (theme.useMaterial3
+                    ? theme.textTheme.headlineSmall!
+                    : theme.textTheme.titleLarge!),
+            textAlign: icon == null ? TextAlign.start : TextAlign.center,
+            child: Semantics(
+              namesRoute: label == null && theme.platform != TargetPlatform.iOS,
+              container: true,
+              child: title,
+            ),
+          ),
+        ),
+    ];
+    final contentWidget = content == null
+        ? null
+        : Padding(
+            padding: scaled(
+              control.getPadding(
+                'content_padding',
+                const EdgeInsets.fromLTRB(24, 20, 24, 24),
+              )!,
+              scaleTop: title == null && icon == null,
+            ),
+            child: DefaultTextStyle(
+              style:
+                  control.getTextStyle('content_text_style', theme) ??
+                  dialogTheme.contentTextStyle ??
+                  (theme.useMaterial3
+                      ? theme.textTheme.bodyMedium!
+                      : theme.textTheme.titleMedium!),
+              child: Semantics(
+                container: true,
+                explicitChildNodes: true,
+                child: content,
+              ),
+            ),
+          );
+    final spacing =
+        (control.getPadding('action_button_padding')?.horizontal ?? 16) / 2;
+    final body = <Widget>[
+      if (control.getBool('scrollable', false)! &&
+          (header.isNotEmpty || contentWidget != null))
+        Flexible(
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [...header, if (contentWidget != null) contentWidget],
+            ),
+          ),
+        )
+      else if (!control.getBool('scrollable', false)!) ...[
+        ...header,
+        if (contentWidget != null) Flexible(child: contentWidget),
+      ],
+      if (actions.isNotEmpty)
+        Padding(
+          padding:
+              control.getPadding('actions_padding') ??
+              dialogTheme.actionsPadding ??
+              (theme.useMaterial3
+                  ? const EdgeInsets.fromLTRB(24, 0, 24, 24)
+                  : EdgeInsets.all(spacing)),
+          child: OverflowBar(
+            alignment:
+                control.getMainAxisAlignment('actions_alignment') ??
+                MainAxisAlignment.end,
+            spacing: spacing,
+            overflowSpacing: control.getDouble(
+              'actions_overflow_button_spacing',
+              0,
+            )!,
+            children: actions,
+          ),
+        ),
+    ];
+    return Semantics(
+      scopesRoute: true,
+      explicitChildNodes: true,
+      namesRoute: label != null,
+      label: label,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: body,
+      ),
+    );
+  }
+
+  void _open() {
+    if (!mounted || !control.getBool('open', false)!) return;
+    final navigator = Navigator.of(context);
+    final themes = InheritedTheme.capture(from: context, to: navigator.context);
+    final route = RawDialogRoute<void>(
+      pageBuilder: (context, animation, secondaryAnimation) =>
+          themes.wrap(_dialog(context, animation)),
+      barrierDismissible: !control.getBool('modal', false)!,
+      barrierColor: Colors.transparent,
+      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
+      transitionDuration: const Duration(milliseconds: 180),
+      traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
+      transitionBuilder: (context, animation, secondaryAnimation, child) =>
+          child,
+    );
+    _dialogRoute = route;
+    navigator.push(route).then((_) async {
+      await route.completed;
+      if (!mounted || !identical(_dialogRoute, route)) return;
+      _dialogRoute = null;
+      control.updateProperties({'_open': false}, python: false);
+      control.updateProperties({'open': false});
+      control.triggerEvent('dismiss');
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final open = control.getBool('open', false)!;
+    final lastOpen = control.getBool('_open', false)!;
+    if (open && !lastOpen) {
+      if (control.get('title') == null &&
+          control.get('content') == null &&
+          control.children('actions').isEmpty) {
+        return const ErrorControl(
+          'LiquidDialog has nothing to display. Provide title, content or actions.',
+        );
+      }
+      control.updateProperties({'_open': true}, python: false);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _open());
+    } else if (!open && lastOpen) {
+      control.updateProperties({'_open': false}, python: false);
+      final route = _dialogRoute;
+      if (route != null) {
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => closeModalRoute(route),
+        );
+      }
+    }
+    return const SizedBox.shrink();
+  }
+
+  @override
+  void dispose() {
+    final route = _dialogRoute;
+    _dialogRoute = null;
+    control.updateProperties({'_open': false}, python: false);
+    if (route != null) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => closeModalRoute(route),
+      );
+    }
+    super.dispose();
+  }
+}

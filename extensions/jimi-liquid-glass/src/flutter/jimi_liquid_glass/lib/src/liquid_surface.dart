@@ -451,11 +451,17 @@ class RenderLiquidSurface extends RenderProxyBox {
   List<double>? _filterBasis;
   double? _filterLensHeight, _filterLensAmount;
   bool? _filterDispersion;
+  Path? _innerShadowPath;
+  Size? _innerShadowSize;
+  BorderRadius? _innerShadowRadii;
+  double? _innerShadowPress;
 
   @visibleForTesting
   ui.ImageFilter? get debugInputFilter => _inputFilter;
   @visibleForTesting
   ui.ImageFilter? get debugLensFilter => _lensFilter;
+  @visibleForTesting
+  Path? get debugInnerShadowPath => _innerShadowPath;
 
   @override
   bool get alwaysNeedsCompositing => true;
@@ -636,16 +642,27 @@ class RenderLiquidSurface extends RenderProxyBox {
     final progress = _settings.press.clamp(0.0, 1.0);
     final rect = Offset.zero & size;
     final rrect = _radii.toRRect(rect);
-    final inverse = Path.combine(
-      PathOperation.difference,
-      Path()..addRRect(rrect),
-      Path()..addRRect(rrect.shift(Offset(0, 8 * progress))),
-    );
+    // Drag translation and deformation live in ancestor transforms. The local
+    // inner-shadow shape is unchanged while a press is held, so retain only
+    // its latest geometry instead of doing path boolean work every frame.
+    if (_innerShadowPath == null ||
+        _innerShadowSize != size ||
+        _innerShadowRadii != _radii ||
+        _innerShadowPress != progress) {
+      _innerShadowPath = Path.combine(
+        PathOperation.difference,
+        Path()..addRRect(rrect),
+        Path()..addRRect(rrect.shift(Offset(0, 8 * progress))),
+      );
+      _innerShadowSize = size;
+      _innerShadowRadii = _radii;
+      _innerShadowPress = progress;
+    }
     canvas.save();
     canvas.translate(offset.dx, offset.dy);
     canvas.clipRRect(rrect);
     canvas.drawPath(
-      inverse,
+      _innerShadowPath!,
       Paint()
         ..color = const Color(0xff000000).withValues(alpha: 0.15 * progress)
         ..maskFilter = ui.MaskFilter.blur(

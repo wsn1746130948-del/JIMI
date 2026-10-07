@@ -21,13 +21,22 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
     vsync: this,
   );
   final _pointer = ValueNotifier<Offset>(Offset.zero);
+  int? _pressedPointer;
   final _budget = LiquidMotionBudget();
   late final Listenable _motion = Listenable.merge([_press, _pointer]);
 
   @override
   void initState() {
     super.initState();
-    _press.addStatusListener((_) => _budget.setActive(_press.isAnimating));
+    _press.addStatusListener((_) {
+      _budget.setActive(_press.isAnimating);
+      if (!_press.isAnimating && _pressedPointer == null) {
+        // A spring stops within tolerance; remove even its residual wash after
+        // release so retained surfaces have an exact, neutral resting state.
+        if (_press.value != 0) _press.value = 0;
+        if (_pointer.value != Offset.zero) _pointer.value = Offset.zero;
+      }
+    });
   }
 
   void _spring(double target) {
@@ -39,6 +48,31 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
         _press.velocity,
       ),
     );
+  }
+
+  bool get _acceptsPress {
+    final control = widget.control;
+    return control.getBool('glass_enabled', true)! &&
+        !control.getBool('transition_copy', false)! &&
+        !control.disabled &&
+        !control.getBool('ignore_interactions', false)! &&
+        (control.getBool('interactive', false)! ||
+            control.hasEventHandler('click') ||
+            control.hasEventHandler('long_press'));
+  }
+
+  void _resetPress() {
+    _pressedPointer = null;
+    _press.stop();
+    if (_press.value != 0) _press.value = 0;
+    if (_pointer.value != Offset.zero) _pointer.value = Offset.zero;
+    _budget.setActive(false);
+  }
+
+  @override
+  void didUpdateWidget(LiquidGlassControl oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_acceptsPress) _resetPress();
   }
 
   @override
@@ -54,10 +88,10 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
     final control = widget.control;
     final copy = control.getBool('transition_copy', false)!;
     final enabled = control.getBool('glass_enabled', true)!;
+    final acceptsPress = _acceptsPress;
+    if (!acceptsPress) _resetPress();
     final projection = _containerProjection(control, nativeGlass: enabled);
     if (!enabled) {
-      _press.stop();
-      _budget.setActive(false);
       return LayoutControl(
         control: control,
         child: ContainerControl(control: projection),
@@ -72,43 +106,51 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
         child: RepaintBoundary(child: ContainerControl(control: projection)),
         builder: (context, child) {
           final progress = _press.value.clamp(0.0, 1.0);
+          final surface = Transform.scale(
+            scale: 1 + progress * 0.012,
+            child: LiquidSurface(
+              transitionCopy: copy,
+              trackTransform: control.getBool('track_transform', false)!,
+              borderRadius: radius,
+              settings: LiquidSettings(
+                blurRadius: control.getDouble('blur_radius', 8)!,
+                saturation: control.getDouble('saturation', 1.5)!,
+                lensHeight: control.getDouble('lens_height', 24)!,
+                lensAmount: control.getDouble('lens_amount', 24)!,
+                dispersion: control.getBool('dispersion', false)!,
+                dark: control.getBool('dark', false)!,
+                press: progress,
+                pointer: _pointer.value,
+                surfaceColor: control.getColor('bgcolor', context),
+              ),
+              child: IgnorePointer(ignoring: copy, child: child!),
+            ),
+          );
+          if (!acceptsPress) return surface;
           return Listener(
             behavior: HitTestBehavior.translucent,
-            onPointerDown: copy || control.disabled
-                ? null
-                : (event) {
-                    _pointer.value = event.localPosition;
-                    _spring(1);
-                  },
-            onPointerMove: copy || control.disabled
-                ? null
-                : (event) {
-                    _pointer.value = event.localPosition;
-                  },
-            onPointerUp: copy || control.disabled ? null : (_) => _spring(0),
-            onPointerCancel: copy || control.disabled
-                ? null
-                : (_) => _spring(0),
-            child: Transform.scale(
-              scale: 1 + progress * 0.012,
-              child: LiquidSurface(
-                transitionCopy: copy,
-                trackTransform: control.getBool('track_transform', false)!,
-                borderRadius: radius,
-                settings: LiquidSettings(
-                  blurRadius: control.getDouble('blur_radius', 8)!,
-                  saturation: control.getDouble('saturation', 1.5)!,
-                  lensHeight: control.getDouble('lens_height', 24)!,
-                  lensAmount: control.getDouble('lens_amount', 24)!,
-                  dispersion: control.getBool('dispersion', false)!,
-                  dark: control.getBool('dark', false)!,
-                  press: progress,
-                  pointer: _pointer.value,
-                  surfaceColor: control.getColor('bgcolor', context),
-                ),
-                child: IgnorePointer(ignoring: copy, child: child!),
-              ),
-            ),
+            onPointerDown: (event) {
+              if (_pressedPointer != null) return;
+              _pressedPointer = event.pointer;
+              _pointer.value = event.localPosition;
+              _spring(1);
+            },
+            onPointerMove: (event) {
+              if (_pressedPointer == event.pointer) {
+                _pointer.value = event.localPosition;
+              }
+            },
+            onPointerUp: (event) {
+              if (_pressedPointer != event.pointer) return;
+              _pressedPointer = null;
+              _spring(0);
+            },
+            onPointerCancel: (event) {
+              if (_pressedPointer != event.pointer) return;
+              _pressedPointer = null;
+              _spring(0);
+            },
+            child: surface,
           );
         },
       ),

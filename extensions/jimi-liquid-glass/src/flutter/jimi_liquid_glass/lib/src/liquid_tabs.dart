@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:flet/flet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/scheduler.dart';
 
 import 'liquid_surface.dart';
 import 'liquid_motion_budget.dart';
@@ -70,11 +71,67 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   late final Listenable _motion;
   late int _selected;
   double _target = 0;
+  double _valueSpringTarget = 0;
   double _tabWidth = 1;
   bool _dragging = false;
   bool _pendingRelease = false;
+  int? _dragFrameCallback;
+  double _pendingPanelDelta = 0;
+  int _dragRetargetCount = 0;
   final _sourceBackdrop = BackdropKey();
   final _budget = LiquidMotionBudget();
+
+  @visibleForTesting
+  int get debugDragRetargetCount => _dragRetargetCount;
+
+  @visibleForTesting
+  bool get debugHasPendingDragFrame => _dragFrameCallback != null;
+
+  @visibleForTesting
+  double get debugPanelDisplacement => _panel.value;
+
+  void _applyPanelDelta() {
+    if (_pendingPanelDelta == 0) return;
+    final width = _tabWidth * widget.labels.length + 8;
+    // The rendered panel offset saturates at one track width. Discard that
+    // invisible overscroll at each display frame so reversal responds at once.
+    _panel.value = (_panel.value + _pendingPanelDelta).clamp(-width, width);
+    _pendingPanelDelta = 0;
+  }
+
+  // Android may deliver several pointer samples between display frames. Keep
+  // their full displacement, but retarget the same analytic chase spring only
+  // once per frame, after its previous simulation has advanced to that frame.
+  void _scheduleDragFrame() {
+    _dragFrameCallback ??= SchedulerBinding.instance.scheduleFrameCallback((_) {
+      _dragFrameCallback = null;
+      if (!mounted || !_dragging || widget.transitionCopy) return;
+      _applyPanelDelta();
+      if (_spring(_value, _target)) _dragRetargetCount++;
+    });
+  }
+
+  void _cancelDragFrame({bool applyPanelDelta = false}) {
+    final callback = _dragFrameCallback;
+    if (callback != null) {
+      SchedulerBinding.instance.cancelFrameCallbackWithId(callback);
+      _dragFrameCallback = null;
+    }
+    if (applyPanelDelta && _pendingPanelDelta != 0) {
+      _applyPanelDelta();
+    }
+    _pendingPanelDelta = 0;
+  }
+
+  void _endDrag() {
+    _dragging = false;
+    _cancelDragFrame(applyPanelDelta: true);
+    // _target already includes every pointer sample, even the last samples
+    // received before a display frame. Snap directly from the current spring
+    // position/velocity instead of starting an intermediate simulation.
+    _select(_target.round());
+    _release();
+  }
 
   List<AnimationController> get _controllers => [
     _value,
@@ -98,6 +155,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
       math.max(widget.labels.length - 1, 0),
     );
     _target = _selected.toDouble();
+    _valueSpringTarget = _target;
     _value = AnimationController.unbounded(vsync: this, value: _target);
     _press = AnimationController.unbounded(vsync: this);
     _scaleX = AnimationController.unbounded(vsync: this, value: 1);
@@ -118,12 +176,20 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     }
   }
 
-  void _spring(
+  bool _spring(
     AnimationController controller,
     double target, {
     double stiffness = 1000,
     double dampingRatio = 1,
   }) {
+    if (identical(controller, _value)) {
+      if (_valueSpringTarget == target &&
+          (controller.isAnimating ||
+              (controller.value - target).abs() < 0.001)) {
+        return false;
+      }
+      _valueSpringTarget = target;
+    }
     controller.animateWith(
       SpringSimulation(
         SpringDescription.withDampingRatio(
@@ -137,6 +203,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
         tolerance: const Tolerance(distance: 0.001, velocity: 0.001),
       ),
     );
+    return true;
   }
 
   void _pressDown() {
@@ -191,6 +258,8 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   void didUpdateWidget(NativeLiquidTabs oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.transitionCopy) {
+      _dragging = false;
+      _cancelDragFrame();
       for (final controller in [
         _value,
         _press,
@@ -219,6 +288,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
 
   @override
   void dispose() {
+    _cancelDragFrame();
     _budget.dispose();
     for (final controller in [
       _value,
@@ -339,19 +409,11 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
                 0.0,
                 (widget.labels.length - 1).toDouble(),
               );
-              _spring(_value, _target);
-              _panel.value += details.delta.dx;
+              _pendingPanelDelta += details.delta.dx;
+              _scheduleDragFrame();
             },
-            onHorizontalDragEnd: (details) {
-              _dragging = false;
-              _select(_target.round());
-              _release();
-            },
-            onHorizontalDragCancel: () {
-              _dragging = false;
-              _select(_target.round());
-              _release();
-            },
+            onHorizontalDragEnd: (_) => _endDrag(),
+            onHorizontalDragCancel: _endDrag,
             child: AnimatedBuilder(
               animation: _motion,
               builder: (context, _) {

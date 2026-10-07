@@ -5,6 +5,7 @@ import 'liquid_capability.dart';
 import 'liquid_glass.dart';
 import 'liquid_tabs.dart';
 import 'liquid_contacts.dart';
+import 'liquid_dialog.dart';
 
 class Extension extends FletExtension {
   @override
@@ -16,6 +17,8 @@ class Extension extends FletExtension {
         return LiquidTabsControl(key: key, control: control);
       case 'JimiLiquidContacts':
         return LiquidContactsControl(key: key, control: control);
+      case 'JimiLiquidDialog':
+        return LiquidDialogControl(key: key, control: control);
       default:
         return null;
     }

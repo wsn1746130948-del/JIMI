@@ -30,7 +30,11 @@ void main() {
     tester.view.physicalSize = const Size(300, 240);
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.view.resetPhysicalSize);
-    await tester.runAsync(() => LiquidProgram.capabilities());
+    final capabilities = await tester.runAsync(
+      () => LiquidProgram.capabilities(),
+    );
+    expect(capabilities?['available'], isTrue);
+    expect(capabilities?['shader_ready'], isTrue);
     final key = GlobalKey();
     Future<void> render(
       Color background,
@@ -116,7 +120,11 @@ void main() {
     tester.view.physicalSize = const Size(300, 240);
     addTearDown(tester.view.resetDevicePixelRatio);
     addTearDown(tester.view.resetPhysicalSize);
-    await tester.runAsync(() => LiquidProgram.capabilities());
+    final capabilities = await tester.runAsync(
+      () => LiquidProgram.capabilities(),
+    );
+    expect(capabilities?['available'], isTrue);
+    expect(capabilities?['shader_ready'], isTrue);
     final changes = <int>[];
     await tester.pumpWidget(
       MaterialApp(
@@ -137,6 +145,8 @@ void main() {
     await tester.pump();
     final glyphs = tester.widgetList<Text>(find.byType(Text)).toList();
     expect(glyphs.length, 6);
+    final lens = find.byKey(const ValueKey('liquid-tabs-lens'));
+    final initialCenter = tester.getCenter(lens).dx;
     final gesture = await tester.startGesture(const Offset(45, 190));
     for (int frame = 0; frame < 12; frame++) {
       await gesture.moveTo(Offset(45 + 17.0 * frame, 190));
@@ -152,6 +162,12 @@ void main() {
       }
       expect(changes, isEmpty);
     }
+    expect(
+      tester.getCenter(lens).dx,
+      greaterThan(initialCenter + 30),
+      reason:
+          'The spring must advance while input arrives every frame, not only after the finger stops',
+    );
     await gesture.up();
     await tester.pumpAndSettle();
     expect(changes, [2]);
@@ -160,6 +176,250 @@ void main() {
       SchedulerBinding.instance.debugGetRequestedPerformanceMode(),
       isNull,
     );
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
+  testWidgets(
+    'pointer bursts retarget once per frame and keep the final sample',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(300, 240);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final capabilities = await tester.runAsync(
+        () => LiquidProgram.capabilities(),
+      );
+      expect(capabilities?['available'], isTrue);
+      final changes = <int>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Stack(
+            children: [
+              const Positioned.fill(
+                child: ColoredBox(color: Color(0xff64bad5)),
+              ),
+              Positioned(
+                left: 0,
+                top: 160,
+                width: 300,
+                height: 64,
+                child: NativeLiquidTabs(onChange: changes.add),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pump();
+      final dynamic motion = tester.state(find.byType(NativeLiquidTabs));
+      final gesture = await tester.startGesture(const Offset(45, 190));
+      await tester.pump(const Duration(milliseconds: 600));
+      await gesture.moveBy(const Offset(20, 0));
+      await tester.pump(const Duration(microseconds: 8333));
+      final int previous = motion.debugDragRetargetCount;
+      for (int event = 0; event < 8; event++) {
+        await gesture.moveBy(const Offset(12, 0));
+      }
+      expect(motion.debugHasPendingDragFrame, isTrue);
+      expect(motion.debugDragRetargetCount, previous);
+      await tester.pump(const Duration(microseconds: 8333));
+      expect(motion.debugDragRetargetCount, previous + 1);
+      expect(motion.debugHasPendingDragFrame, isFalse);
+      expect(changes, isEmpty);
+      // Release before the next frame: this unrendered displacement must still
+      // determine the final selected tab and must leave no scheduled callback.
+      await gesture.moveBy(const Offset(90, 0));
+      expect(motion.debugHasPendingDragFrame, isTrue);
+      await gesture.up();
+      expect(motion.debugHasPendingDragFrame, isFalse);
+      await tester.pumpAndSettle();
+      expect(changes, [2]);
+      expect(tester.binding.transientCallbackCount, 0);
+      expect(
+        SchedulerBinding.instance.debugGetRequestedPerformanceMode(),
+        isNull,
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    },
+  );
+
+  testWidgets('unmount cancels a queued drag frame', (tester) async {
+    final capabilities = await tester.runAsync(
+      () => LiquidProgram.capabilities(),
+    );
+    expect(capabilities?['available'], isTrue);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Align(
+          alignment: Alignment.bottomCenter,
+          child: SizedBox(
+            width: 300,
+            height: 64,
+            child: NativeLiquidTabs(onChange: (_) {}),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final dynamic motion = tester.state(find.byType(NativeLiquidTabs));
+    final center = tester.getCenter(find.byType(NativeLiquidTabs));
+    final gesture = await tester.startGesture(center - const Offset(100, 0));
+    await gesture.moveBy(const Offset(20, 0));
+    await gesture.moveBy(const Offset(20, 0));
+    expect(motion.debugHasPendingDragFrame, isTrue);
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(motion.debugHasPendingDragFrame, isFalse);
+    await gesture.cancel();
+    await tester.pump();
+    expect(tester.binding.transientCallbackCount, 0);
+    expect(
+      SchedulerBinding.instance.debugGetRequestedPerformanceMode(),
+      isNull,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('overscroll reverses immediately and keeps the existing chase', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(300, 240);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final capabilities = await tester.runAsync(
+      () => LiquidProgram.capabilities(),
+    );
+    expect(capabilities?['shader_ready'], isTrue);
+    final changes = <int>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Align(
+          alignment: Alignment.bottomCenter,
+          child: SizedBox(
+            width: 300,
+            height: 64,
+            child: NativeLiquidTabs(onChange: changes.add),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final dynamic motion = tester.state(find.byType(NativeLiquidTabs));
+    final start =
+        tester.getCenter(find.byType(NativeLiquidTabs)) - const Offset(100, 0);
+    final gesture = await tester.startGesture(start);
+    await gesture.moveBy(const Offset(20, 0));
+    await gesture.moveBy(const Offset(3000, 0));
+    await tester.pump(const Duration(microseconds: 8333));
+    expect(motion.debugPanelDisplacement, 300);
+    final int retargets = motion.debugDragRetargetCount;
+    expect(retargets, 1);
+    await gesture.moveBy(const Offset(3000, 0));
+    await tester.pump(const Duration(microseconds: 8333));
+    expect(motion.debugPanelDisplacement, 300);
+    expect(
+      motion.debugDragRetargetCount,
+      retargets,
+      reason:
+          'Repeated input against the same clamped target retains its spring',
+    );
+    await gesture.moveBy(const Offset(-30, 0));
+    await tester.pump(const Duration(microseconds: 8333));
+    expect(
+      motion.debugPanelDisplacement,
+      270,
+      reason: 'Reverse movement must not first repay invisible overscroll',
+    );
+    expect(motion.debugDragRetargetCount, retargets + 1);
+    // The last overscroll sample is flushed on release without a frame, and
+    // must stay bounded while preserving the final target/callback.
+    await gesture.moveBy(const Offset(6000, 0));
+    await gesture.up();
+    expect(motion.debugPanelDisplacement, 300);
+    expect(motion.debugHasPendingDragFrame, isFalse);
+    await tester.pumpAndSettle();
+    expect(changes, [2]);
+    expect(tester.binding.transientCallbackCount, 0);
+    expect(
+      SchedulerBinding.instance.debugGetRequestedPerformanceMode(),
+      isNull,
+    );
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
+
+  testWidgets('held inner shadow retains local path across drag transforms', (
+    tester,
+  ) async {
+    final capabilities = await tester.runAsync(
+      () => LiquidProgram.capabilities(),
+    );
+    expect(capabilities?['available'], isTrue);
+    Future<void> render({
+      double x = 40,
+      double scale = 1,
+      double width = 160,
+      double press = 1,
+      BorderRadius radii = const BorderRadius.all(Radius.circular(28)),
+    }) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Stack(
+            children: [
+              const Positioned.fill(
+                child: ColoredBox(color: Color(0xff64bad5)),
+              ),
+              Positioned(
+                left: x,
+                top: 40,
+                width: width,
+                height: 80,
+                child: Transform.scale(
+                  scale: scale,
+                  child: LiquidSurface(
+                    borderRadius: radii,
+                    settings: LiquidSettings(
+                      press: press,
+                      pointer: Offset(x, 40),
+                      innerShadow: true,
+                      highlight: 0,
+                    ),
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    await render();
+    final surface = tester.allRenderObjects
+        .whereType<RenderLiquidSurface>()
+        .toSet()
+        .single;
+    final path = surface.debugInnerShadowPath;
+    expect(path, isNotNull);
+    await render(x: 80, scale: 1.3);
+    expect(identical(surface.debugInnerShadowPath, path), isTrue);
+    await render(press: .6);
+    final pressed = surface.debugInnerShadowPath;
+    expect(identical(pressed, path), isFalse);
+    await render(press: .6, width: 180);
+    final resized = surface.debugInnerShadowPath;
+    expect(identical(resized, pressed), isFalse);
+    await render(
+      press: .6,
+      width: 180,
+      radii: const BorderRadius.all(Radius.circular(16)),
+    );
+    expect(identical(surface.debugInnerShadowPath, resized), isFalse);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();

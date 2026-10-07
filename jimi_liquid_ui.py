@@ -105,7 +105,44 @@ def liquid_surface(ui: Any, content: ft.Control | None = None,
 
 
 def _press(ui: Any, surface: ft.Container, action: Callable[..., Any]) -> ft.Container:
+    surface.interactive = True
     return ui._press_feedback(surface, action)
+
+
+def dialog_type() -> type:
+    native_controls()
+    return importlib.import_module("jimi_liquid_glass").LiquidDialog
+
+
+def prepare_dialog(ui: Any, dialog: ft.AlertDialog) -> None:
+    """Keep input/button references, with no second Material color surface."""
+    normalize_tree(ui, dialog)
+    visited: set[int] = set()
+
+    def visit(control: Any) -> None:
+        if not isinstance(control, ft.BaseControl) or id(control) in visited:
+            return
+        visited.add(id(control))
+        if isinstance(control, ft.TextField):
+            control.bgcolor = _CLEAR
+        elif isinstance(control, ft.TextButton):
+            style = control.style or ft.ButtonStyle()
+            style.overlay_color = _CLEAR
+            style.shadow_color = _CLEAR
+            style.elevation = 0
+            control.style = style
+        if is_dataclass(control):
+            for item in fields(control):
+                if not item.init or item.name.startswith(("_", "on_")) or item.name in {"data", "key", "ref"}:
+                    continue
+                child = getattr(control, item.name, None)
+                if isinstance(child, ft.BaseControl):
+                    visit(child)
+                elif isinstance(child, (list, tuple)):
+                    for value in child:
+                        visit(value)
+
+    visit(dialog)
 
 
 def card(ui: Any, content: ft.Control, *, padding: int | ft.Padding = 16,
@@ -481,6 +518,10 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
         if isinstance(control, glass):
             control.dark = bool(ui.dark)
             control.glass_enabled = True
+            # Legacy card gradients/shadows must not paint a colored opaque
+            # panel over the native live backdrop (search glow is protected).
+            control.gradient = None
+            control.shadow = None
         elif (type(control) is ft.Container and id(control) not in protected
               and _message_surface(control)):
             options = {item.name: getattr(control, item.name) for item in fields(control)
@@ -574,4 +615,5 @@ def enable_glass(root: Any, enabled: bool) -> None:
 __all__ = ["native_controls", "contact_pages_type", "apply_palette", "color_scheme", "liquid_surface",
     "card", "icon_button", "primary_button", "header", "contact_card", "mine_page",
     "mine_menu", "search_box", "decorate_search_box", "set_search_focus", "search_page",
-    "appearance_page", "normalize_tree", "wallpaper_art", "track_motion", "enable_glass"]
+    "appearance_page", "normalize_tree", "wallpaper_art", "track_motion", "enable_glass",
+    "dialog_type", "prepare_dialog"]

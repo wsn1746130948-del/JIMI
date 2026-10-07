@@ -22,6 +22,7 @@ class LiquidGlass(ft.Container):
     transition_copy: bool = False
     track_transform: bool = False
     glass_enabled: bool = True
+    interactive: bool = False
 
 
 @dataclass

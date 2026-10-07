@@ -1,5 +1,6 @@
 import 'package:flet/flet.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:jimi_liquid_glass/jimi_liquid_glass.dart';
@@ -26,6 +27,303 @@ class OfflineBackend extends FletBackend {
 }
 
 void main() {
+  testWidgets('passive parent stays unpressed around an active glass button', (
+    tester,
+  ) async {
+    final capability = await tester.runAsync(
+      () => LiquidProgram.capabilities(),
+    );
+    expect(capability?['shader_ready'], isTrue);
+    final backend = OfflineBackend();
+    final parent = Control(
+      id: 40,
+      type: 'JimiLiquidGlass',
+      properties: {
+        'width': 260.0,
+        'height': 140.0,
+        'alignment': {'x': 0.0, 'y': 0.0},
+        'bgcolor': '#40FFFFFF',
+      },
+      backend: backend,
+    );
+    final button = Control(
+      id: 41,
+      type: 'JimiLiquidGlass',
+      properties: {
+        'width': 120.0,
+        'height': 64.0,
+        'alignment': {'x': 0.0, 'y': 0.0},
+        'interactive': true,
+        'on_click': true,
+        'bgcolor': '#40FFFFFF',
+      },
+      backend: backend,
+      parent: parent,
+    );
+    final label = Control(
+      id: 42,
+      type: 'Text',
+      properties: {'value': 'active button'},
+      backend: backend,
+      parent: button,
+    );
+    parent.properties['content'] = button;
+    button.properties['content'] = label;
+    await tester.pumpWidget(
+      ChangeNotifierProvider<FletBackend>.value(
+        value: backend,
+        child: MaterialApp(
+          home: Center(child: ControlWidget(control: parent)),
+        ),
+      ),
+    );
+    await tester.pump();
+    final press = await tester.startGesture(
+      tester.getCenter(find.text('active button')),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    final surfaces = tester
+        .widgetList<LiquidSurface>(find.byType(LiquidSurface))
+        .toList();
+    expect(surfaces.length, 2);
+    expect(surfaces.first.settings.press, 0);
+    expect(surfaces.first.settings.pointer, Offset.zero);
+    expect(surfaces.last.settings.press, greaterThan(.5));
+    await press.up();
+    await tester.pumpAndSettle();
+    expect(backend.events, ['41:click']);
+    expect(
+      tester
+          .widgetList<LiquidSurface>(find.byType(LiquidSurface))
+          .map((s) => s.settings.press),
+      everyElement(0),
+    );
+    // A passive parent still receives normal hit testing for its descendants,
+    // but touching its otherwise empty area cannot animate the whole pane.
+    final parentRect = tester.getRect(find.byType(LiquidSurface).first);
+    final passivePress = await tester.startGesture(
+      parentRect.topLeft + const Offset(12, 12),
+    );
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(
+      tester
+          .widget<LiquidSurface>(find.byType(LiquidSurface).first)
+          .settings
+          .press,
+      0,
+    );
+    await passivePress.up();
+    await tester.pumpAndSettle();
+    expect(backend.events, ['41:click']);
+    expect(tester.binding.transientCallbackCount, 0);
+    expect(
+      SchedulerBinding.instance.debugGetRequestedPerformanceMode(),
+      isNull,
+    );
+    final cancelled = await tester.startGesture(
+      tester.getCenter(find.text('active button')),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    button.properties['transition_copy'] = true;
+    await tester.pumpWidget(
+      ChangeNotifierProvider<FletBackend>.value(
+        value: backend,
+        child: MaterialApp(
+          home: Center(child: ControlWidget(control: parent)),
+        ),
+      ),
+    );
+    await tester.pump();
+    await cancelled.up();
+    await tester.pumpAndSettle();
+    expect(backend.events, ['41:click']);
+    expect(
+      tester
+          .widgetList<LiquidSurface>(find.byType(LiquidSurface))
+          .map((s) => s.settings.press),
+      everyElement(0),
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    backend.dispose();
+  });
+
+  testWidgets('inert updates clear a held press and retained styles survive', (
+    tester,
+  ) async {
+    final capability = await tester.runAsync(
+      () => LiquidProgram.capabilities(),
+    );
+    expect(capability?['shader_ready'], isTrue);
+    final backend = OfflineBackend();
+    final label = Control(
+      id: 52,
+      type: 'Text',
+      properties: {'value': 'explicit press'},
+      backend: backend,
+    );
+    final control = Control(
+      id: 51,
+      type: 'JimiLiquidGlass',
+      properties: {
+        'width': 180.0,
+        'height': 88.0,
+        'interactive': true,
+        'bgcolor': '#804466AA',
+        'border_radius': 20.0,
+        'content': label,
+      },
+      backend: backend,
+    );
+    Future<void> show() async {
+      await tester.pumpWidget(
+        ChangeNotifierProvider<FletBackend>.value(
+          value: backend,
+          child: MaterialApp(
+            home: Center(child: ControlWidget(control: control)),
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    for (final property in [
+      'disabled',
+      'transition_copy',
+      'glass_enabled',
+      'interactive',
+    ]) {
+      control.properties
+        ..['disabled'] = false
+        ..['transition_copy'] = false
+        ..['glass_enabled'] = true
+        ..['interactive'] = true;
+      await show();
+      final press = await tester.startGesture(
+        tester.getCenter(find.text('explicit press')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      expect(
+        tester.widget<LiquidSurface>(find.byType(LiquidSurface)).settings.press,
+        greaterThan(.5),
+      );
+      control.properties[property] =
+          property == 'disabled' || property == 'transition_copy';
+      await show();
+      if (property == 'glass_enabled') {
+        expect(find.byType(LiquidSurface), findsNothing);
+        expect(
+          tester
+              .widgetList<Container>(find.byType(Container))
+              .any(
+                (container) =>
+                    container.decoration is BoxDecoration &&
+                    (container.decoration as BoxDecoration).color ==
+                        const Color(0x804466aa),
+              ),
+          isTrue,
+          reason: 'Disabling glass retains the original Container paint',
+        );
+      } else {
+        final settings = tester
+            .widget<LiquidSurface>(find.byType(LiquidSurface))
+            .settings;
+        expect(settings.press, 0);
+        expect(settings.pointer, Offset.zero);
+      }
+      expect(tester.binding.transientCallbackCount, 0);
+      expect(
+        SchedulerBinding.instance.debugGetRequestedPerformanceMode(),
+        isNull,
+      );
+      await press.up();
+      control.properties
+        ..['disabled'] = false
+        ..['transition_copy'] = false
+        ..['glass_enabled'] = true
+        ..['interactive'] = true;
+      await show();
+      final restored = tester
+          .widget<LiquidSurface>(find.byType(LiquidSurface))
+          .settings;
+      expect(restored.press, 0);
+      expect(restored.pointer, Offset.zero);
+      expect(backend.events, isEmpty);
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    backend.dispose();
+  });
+
+  testWidgets(
+    'direct long-press event enables glass feedback without duplicate callbacks',
+    (tester) async {
+      final capability = await tester.runAsync(
+        () => LiquidProgram.capabilities(),
+      );
+      expect(capability?['shader_ready'], isTrue);
+      final backend = OfflineBackend();
+      final label = Control(
+        id: 62,
+        type: 'Text',
+        properties: {'value': 'direct long press'},
+        backend: backend,
+      );
+      final control = Control(
+        id: 61,
+        type: 'JimiLiquidGlass',
+        properties: {
+          'width': 180.0,
+          'height': 88.0,
+          'on_long_press': true,
+          'content': label,
+        },
+        backend: backend,
+      );
+      await tester.pumpWidget(
+        ChangeNotifierProvider<FletBackend>.value(
+          value: backend,
+          child: MaterialApp(
+            home: Center(child: ControlWidget(control: control)),
+          ),
+        ),
+      );
+      await tester.pump();
+      final press = await tester.startGesture(
+        tester.getCenter(find.text('direct long press')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(
+        tester.widget<LiquidSurface>(find.byType(LiquidSurface)).settings.press,
+        greaterThan(.5),
+      );
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(backend.events, ['61:long_press']);
+      await press.up();
+      await tester.pumpAndSettle();
+      expect(backend.events, ['61:long_press']);
+      final rest = tester
+          .widget<LiquidSurface>(find.byType(LiquidSurface))
+          .settings;
+      expect(rest.press, 0);
+      expect(rest.pointer, Offset.zero);
+      expect(
+        SchedulerBinding.instance.debugGetRequestedPerformanceMode(),
+        isNull,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      backend.dispose();
+    },
+  );
+
   testWidgets(
     'actual Flet container projection retains content, padding, size and final click',
     (tester) async {
