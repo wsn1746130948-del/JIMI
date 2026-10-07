@@ -1,0 +1,21 @@
+[project]
+name = "jimi-liquid-glass"
+version = "0.1.0"
+description = "Native GPU liquid-glass controls for JIMI, ported from Kyant Backdrop"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["flet==0.86.5"]
+license = "Apache-2.0"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"flutter.jimi_liquid_glass" = ["**/*"]
+
+[tool.setuptools]
+license-files = ["LICENSE", "ATTRIBUTION.md"]

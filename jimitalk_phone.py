@@ -49,6 +49,7 @@ except ImportError as exc:  # pragma: no cover - 只在缺少图形依赖时触�
 import jimi_modern_ui as modern_design
 import jimi_millennium_ui as millennium_design
 import jimi_ui_picker as ui_picker
+import jimi_liquid_ui as liquid_design
 
 
 APP_NAME = "基米Talk"
@@ -887,6 +888,7 @@ class ThemePalette:
     accent: str
     modern: bool = False
     millennium: bool = False
+    liquid: bool = False
     bg: str = field(init=False)
     card: str = field(init=False)
     input: str = field(init=False)
@@ -900,6 +902,9 @@ class ThemePalette:
     on_accent: str = "#FFFFFF"
 
     def __post_init__(self) -> None:
+        if self.liquid:
+            liquid_design.apply_palette(self)
+            return
         if self.millennium:
             millennium_design.apply_palette(self)
             return
@@ -982,7 +987,15 @@ class MobileUI:
         self._auth_policy_changed: Callable[[], None] | None = None
         self.dark = bool(self.store.settings.get("dark", False))
         self.ui_version = str(self.store.settings.get("ui_version") or "new")
-        if self.ui_version not in {"new", "legacy", "millennium"}:
+        if self.ui_version not in {"new", "legacy", "millennium", "liquid"}:
+            self.ui_version = "new"
+        self._requested_ui_version = self.ui_version
+        self._liquid_ready = False
+        self._liquid_capability_service = None
+        self._liquid_unavailable_reason = ""
+        # Never send an unknown visual control to the stock Flet preview. A
+        # saved native style is restored only after the renderer handshake.
+        if self.ui_version == "liquid":
             self.ui_version = "new"
         self.navigation_style = str(self.store.settings.get("navigation_style") or "dock")
         if self.navigation_style not in {"dock", "orb"}:
@@ -990,7 +1003,8 @@ class MobileUI:
         accent = str(self.store.settings.get("accent") or ACCENT_CHOICES["海蓝"])
         if accent not in ACCENT_CHOICES.values():
             accent = ACCENT_CHOICES["海蓝"]
-        self.palette = ThemePalette(self.dark, accent, modern=self.modern_ui, millennium=self.millennium_ui)
+        self.palette = ThemePalette(self.dark, accent, modern=self.modern_ui,
+                                    millennium=self.millennium_ui, liquid=self.liquid_ui)
         self._ui_switch_pending = False
         self._ui_switch_serial = 0
         self._ui_switch_stage = None
@@ -1088,9 +1102,45 @@ class MobileUI:
         return self.ui_version == "millennium"
 
     @property
+    def liquid_ui(self) -> bool:
+        return self.ui_version == "liquid"
+
+    async def _ensure_liquid_renderer(self) -> bool:
+        """Warm the native shader before committing a style or any glass node."""
+        if self._liquid_ready:
+            return True
+        try:
+            _, _, capability_type = liquid_design.native_controls()
+            if self._liquid_capability_service is None:
+                service = capability_type()
+                self._liquid_capability_service = service
+                # Service.init normally registers through the current Page
+                # context. Explicit binding also supports isolated UI tests.
+                registry = self.page._services
+                if not any(item is service for item in registry._services):
+                    registry.register_service(service)
+                self.page.update()
+            result = await asyncio.wait_for(
+                self._liquid_capability_service.capabilities(), timeout=4.0)
+            self._liquid_ready = (isinstance(result, dict)
+                and result.get("available") is True and result.get("shader_ready") is True)
+        except (Exception, asyncio.TimeoutError):
+            self._liquid_ready = False
+        if not self._liquid_ready:
+            self._liquid_unavailable_reason = (
+                "液态玻璃需要包含原生扩展且支持 Impeller 的客户端，当前预览不支持；原界面已保留")
+        return self._liquid_ready
+
+    async def prepare_saved_ui(self) -> None:
+        if self._requested_ui_version == "liquid" and await self._ensure_liquid_renderer():
+            self.ui_version = "liquid"
+            self.palette = self._make_palette()
+            self.configure_page()
+
+    @property
     def effective_navigation_style(self) -> str:
         # Retain the old orb preference without letting it break modern gestures.
-        return "dock" if self.modern_ui or self.millennium_ui else self.navigation_style
+        return "dock" if self.modern_ui or self.millennium_ui or self.liquid_ui else self.navigation_style
 
     def _primary_navigation_clearance(self) -> float:
         """Reserve the whole floating navigation within the shared SafeArea."""
@@ -1116,7 +1166,8 @@ class MobileUI:
         accent = str(self.store.settings.get("accent") or ACCENT_CHOICES["海蓝"])
         if accent not in ACCENT_CHOICES.values():
             accent = ACCENT_CHOICES["海蓝"]
-        return ThemePalette(self.dark, accent, modern=self.modern_ui, millennium=self.millennium_ui)
+        return ThemePalette(self.dark, accent, modern=self.modern_ui,
+                            millennium=self.millennium_ui, liquid=self.liquid_ui)
 
     @property
     def phone(self) -> str:
@@ -1169,6 +1220,8 @@ class MobileUI:
             raise
 
     def _wallpaper_art(self, path: str, *, chat: bool = False) -> ft.Control | None:
+        if self.liquid_ui:
+            return liquid_design.wallpaper_art(self, path, chat=chat)
         if self.millennium_ui:
             return millennium_design.wallpaper_art(self, chat=chat)
         if not path:
@@ -1185,14 +1238,14 @@ class MobileUI:
         layer = getattr(self, "_global_wallpaper_layer", None)
         if layer is not None:
             layer.bgcolor = self.palette.bg
-        if layer is not None and layer.data != (path, self.dark):
-            layer.data = (path, self.dark)
+        if layer is not None and layer.data != (path, self.dark, self.ui_version):
+            layer.data = (path, self.dark, self.ui_version)
             layer.content = self._wallpaper_art(path)
-        self.screen_host.bgcolor = "#00000000" if path else self.palette.bg
+        self.screen_host.bgcolor = "#00000000" if path or self.liquid_ui else self.palette.bg
         for pane in getattr(self, "_primary_panes", {}).values():
             view = pane.content.content
             if isinstance(view, ft.Container):
-                view.bgcolor = "#00000000" if path else self.palette.bg
+                view.bgcolor = "#00000000" if path or self.liquid_ui else self.palette.bg
 
     def _refresh_wallpaper_ui(self, friend_id: str | None) -> None:
         if friend_id is None:
@@ -1421,6 +1474,8 @@ class MobileUI:
         self.page.dark_theme = self.page.theme
         if self.millennium_ui:
             self.page.theme.color_scheme = millennium_design.aero_color_scheme(self.palette)
+        elif self.liquid_ui:
+            self.page.theme.color_scheme = liquid_design.color_scheme(self.palette)
         if any(name in platform_text for name in ("windows", "linux", "macos")):
             self.page.window.width = 390
             self.page.window.height = 844
@@ -1576,7 +1631,12 @@ class MobileUI:
                     self.page.run_task(self._check_startup_account)
         else:
             auth = self.build_auth_screen()
-            if self.modern_ui:
+            if self.liquid_ui:
+                auth = liquid_design.normalize_tree(self, auth)
+                auth.bgcolor = "#00000000"
+                auth = ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[
+                    liquid_design.wallpaper_art(self, self._wallpaper_path()), auth])
+            elif self.modern_ui:
                 modern_design.normalize_tree(self, auth)
             elif self.millennium_ui:
                 millennium_design.normalize_tree(self, auth)
@@ -1709,7 +1769,9 @@ class MobileUI:
             barrier_color=_with_opacity(0.45, "#000000"),
             inset_padding=18,
         )
-        if self.modern_ui:
+        if self.liquid_ui:
+            liquid_design.normalize_tree(self, dialog)
+        elif self.modern_ui:
             modern_design.normalize_tree(self, dialog)
         elif self.millennium_ui:
             millennium_design.normalize_tree(self, dialog)
@@ -2333,6 +2395,7 @@ class MobileUI:
         self, surface: ft.Container, action: Callable[..., Any], *, source: bool = True
     ) -> ft.Container:
         """按下压缩、松开轻回弹；记录真实触点供下一级展开使用。"""
+        native_press = self.liquid_ui
         frame = ft.Container(
             width=surface.width, height=surface.height, expand=surface.expand,
             on_click=action, ink=False,
@@ -2341,7 +2404,7 @@ class MobileUI:
         surface.on_click = None
         surface.ink = False
         surface.scale = 1.0
-        surface.animate_scale = ft.Animation(140, ft.AnimationCurve.EASE_OUT_CUBIC)
+        surface.animate_scale = None if native_press else ft.Animation(140, ft.AnimationCurve.EASE_OUT_CUBIC)
         # 常驻 AnimatedOpacity，返回时只改目标值，不临时更换卡片的控件层级。
         surface.animate_opacity = ft.Animation(420, ft.AnimationCurve.EASE_OUT_CUBIC)
         press: dict[str, Any] = {}
@@ -2369,11 +2432,15 @@ class MobileUI:
                 )
             else:
                 anchor = ft.Alignment.CENTER
+            if self.liquid_ui:
+                return  # Native Listener owns the spring, Python records only bounds.
             surface.animate_scale = ft.Animation(110, ft.AnimationCurve.EASE_OUT_CUBIC)
             surface.scale = ft.Scale(scale=0.965, alignment=anchor)
             surface.update()
 
         def release(_: Any = None) -> None:
+            if self.liquid_ui:
+                return
             # 回弹只发生在按压对象上，整个页面不左右摇晃。
             anchor = getattr(surface.scale, "alignment", None) or ft.Alignment.CENTER
             surface.animate_scale = ft.Animation(300 if self.modern_ui else 340,
@@ -2445,6 +2512,9 @@ class MobileUI:
         on_click: Callable[..., Any] | None = None,
         border_color: str | None = None,
     ) -> ft.Container:
+        if self.liquid_ui:
+            return liquid_design.card(self, content, padding=padding, radius=radius,
+                height=height, on_click=on_click, border_color=border_color)
         if self.millennium_ui:
             return millennium_design.aero_card(self, content, padding=padding, radius=radius,
                 height=height, on_click=on_click, border_color=border_color)
@@ -2483,6 +2553,9 @@ class MobileUI:
         size: int = 44,
         tooltip: str | None = None,
     ) -> ft.Container:
+        if self.liquid_ui:
+            return liquid_design.icon_button(self, icon, on_click, color=color,
+                bgcolor=bgcolor, size=size, tooltip=tooltip)
         if self.millennium_ui:
             return millennium_design.ui_icon_button(self, icon, on_click, color=color,
                 bgcolor=bgcolor, size=size, tooltip=tooltip)
@@ -2517,6 +2590,9 @@ class MobileUI:
         danger: bool = False,
         disabled: bool = False,
     ) -> ft.Container:
+        if self.liquid_ui:
+            return liquid_design.primary_button(self, label, on_click, icon=icon,
+                expand=expand, height=height, danger=danger, disabled=disabled)
         if self.millennium_ui:
             return millennium_design.ui_primary_button(self, label, on_click, icon=icon,
                 expand=expand, height=height, danger=danger, disabled=disabled)
@@ -2621,6 +2697,9 @@ class MobileUI:
         subtitle: str | None = None,
         title_control: ft.Text | None = None,
     ) -> ft.Container:
+        if self.liquid_ui:
+            return liquid_design.header(self, title, back=back, actions=actions,
+                subtitle=subtitle, title_control=title_control)
         if self.millennium_ui:
             return millennium_design.ui_header(self, title, back=back, actions=actions,
                 subtitle=subtitle, title_control=title_control)
@@ -2925,9 +3004,43 @@ class MobileUI:
         self._nav_gesture_token = getattr(self, "_nav_gesture_token", 0) + 1
         self._nav_selector = None
         self._orb_flow = self._orb_drift = None
+        self._liquid_navigation = None
+        if self.liquid_ui:
+            return self._build_liquid_navigation()
         if self.effective_navigation_style == "orb":
             return self._build_orb_navigation()
         return self._build_dock_navigation()
+
+    def _build_liquid_navigation(self) -> ft.Container:
+        """The reference's springs, hit testing and GPU lenses live in Dart."""
+        if not self._liquid_ready:
+            raise RuntimeError("Liquid renderer has not completed its capability handshake")
+        _, tabs_type, _ = liquid_design.native_controls()
+        self._nav_tabs = ("chat", "search", "mine")
+        self._nav_visuals = {}
+        self._nav_palette_key = (self.dark, self.palette.accent, "dock", self.ui_version)
+        token = self._nav_gesture_token
+        navigation = tabs_type(selected_index=self._nav_tabs.index(self.active_tab),
+            dark=self.dark, accent=self.palette.accent,
+            labels=["聊天", "搜索", "我的"], height=64)
+        self._liquid_navigation = navigation
+
+        async def select(event: Any) -> None:
+            current = (navigation is self._liquid_navigation and self.liquid_ui
+                       and token == self._nav_gesture_token and not self._stopped
+                       and not self._secondary_stack and not self._ui_switch_pending)
+            index = getattr(event, "index", None)
+            if current and type(index) is int and 0 <= index < len(self._nav_tabs):
+                await self.navigate_primary(self._nav_tabs[index])
+            # Reject late callbacks from a detached native tree; only the
+            # currently mounted control is allowed to receive a reset.
+            if navigation is self._liquid_navigation:
+                navigation.selected_index = self._nav_tabs.index(self.active_tab)
+                self.page.update()
+
+        navigation.on_change = select
+        return ft.Container(left=14, right=14, bottom=10, height=70,
+                            alignment=ft.Alignment.CENTER, content=navigation)
 
     def _build_dock_navigation(self) -> ft.Container:
         """磨砂底座 + 唯一可拖动的选中遮罩，不给每个 Tab 单独铺背景。"""
@@ -3076,6 +3189,11 @@ class MobileUI:
         return navigation
 
     def _set_navigation_selection(self, tab: str) -> None:
+        if self.liquid_ui:
+            navigation = getattr(self, "_liquid_navigation", None)
+            if navigation is not None:
+                navigation.selected_index = self._nav_tabs.index(tab)
+            return
         if self.effective_navigation_style == "orb":
             self._set_orb_navigation_selection(tab)
         elif self._nav_selector is not None and not self._nav_dragging:
@@ -3220,6 +3338,11 @@ class MobileUI:
             self._cancel_navigation_gesture()
 
     def _cancel_navigation_gesture(self) -> None:
+        if self.liquid_ui:
+            self._nav_dragging = self._nav_pressed = False
+            self._set_navigation_selection(self.active_tab)
+            self.page.update()
+            return
         if self.effective_navigation_style != "dock":
             return
         self._nav_gesture_token += 1
@@ -3502,8 +3625,10 @@ class MobileUI:
             view = self.build_mine_page()
         else:
             view = self.build_chat_page()
-        view.bgcolor = "#00000000" if self._wallpaper_path() else self.palette.bg
-        if self.modern_ui:
+        view.bgcolor = "#00000000" if self._wallpaper_path() or self.liquid_ui else self.palette.bg
+        if self.liquid_ui:
+            view = liquid_design.normalize_tree(self, view)
+        elif self.modern_ui:
             modern_design.normalize_tree(self, view)
         elif self.millennium_ui:
             view = millennium_design.decorate_primary_view(self, view, tab)
@@ -3573,6 +3698,11 @@ class MobileUI:
             wrapper.animate_offset = ft.Animation(0, ft.AnimationCurve.LINEAR)
             wrapper.offset = ft.Offset(0.045 * direction, 0)
             wrapper.opacity = 0.0
+        if self.liquid_ui:
+            # The backdrop stays in screen coordinates during compositor-only
+            # route transforms. Stop all these frame clocks after settling.
+            for pane in self._primary_panes.values():
+                liquid_design.track_motion(pane, animate and pane in (old, wrapper))
         self._primary_parked.discard(tab)
         self._primary_current = wrapper
         self._primary_blocker.visible = animate
@@ -3623,6 +3753,9 @@ class MobileUI:
                 self._primary_parked.add(name)
         self._primary_blocker.visible = False
         self._navigation_transitioning = False
+        if self.liquid_ui:
+            for pane in self._primary_panes.values():
+                liquid_design.track_motion(pane, False)
         self.screen_host.update()
 
     def _clear_secondary_views(self, *, update: bool = True) -> None:
@@ -3713,6 +3846,8 @@ class MobileUI:
             self._secondary_closing = True
             if self._secondary_stack:
                 self._secondary_stack[-1]["closing"] = True
+                if self.liquid_ui:
+                    liquid_design.track_motion(self._secondary_stack[-1]["wrapper"], True)
             self.page.run_task(self._animate_secondary_out)
 
     def _restore_secondary_source(self, entry: dict[str, Any]) -> None:
@@ -3746,6 +3881,8 @@ class MobileUI:
     def _settle_secondary_canvas(self, entry: dict[str, Any]) -> None:
         """恢复弹性视口，但不删除 Flutter 的尺寸约束/动画包装。"""
         body = entry["body"]
+        if self.liquid_ui:
+            liquid_design.track_motion(entry["wrapper"], False)
         # 四边为 0 时父层提供有限的紧约束，inf 会被夹到实际可用尺寸。
         # 改成 None 则会移除内部 ConstrainedBox，重新挂载列表与输入控件。
         body.width = body.height = float("inf") if entry.get("miniature_entry") else None
@@ -3851,12 +3988,18 @@ class MobileUI:
     def _copy_transition_visual(value: Any) -> Any:
         """复制入口的展示树，不复用已挂载控件、事件或内部客户端标识。"""
         if isinstance(value, ft.BaseControl):
-            return type(value)(**{
+            copied = type(value)(**{
                 item.name: MobileUI._copy_transition_visual(getattr(value, item.name))
                 for item in fields(value)
                 if item.init and not item.name.startswith(("_", "on_"))
                 and item.name != "data"
             })
+            # Transition thumbnails contain visuals only, not a second active
+            # shader gesture controller competing with the real source card.
+            if getattr(value, "_c", "") in {"JimiLiquidGlass", "JimiLiquidTabs"}:
+                copied.transition_copy = True
+                copied.track_transform = True
+            return copied
         if isinstance(value, list):
             return [MobileUI._copy_transition_visual(item) for item in value]
         if isinstance(value, tuple):
@@ -4118,12 +4261,15 @@ class MobileUI:
         self._last_exit_back_at = None
         if self._full_account_ban or (self._policy_pending() and kind != "policies"):
             return
-        if self.modern_ui and kind != "image":
+        if self.liquid_ui and kind != "image":
+            view = liquid_design.normalize_tree(self, view)
+            liquid_design.track_motion(view, animate and not replace)
+        elif self.modern_ui and kind != "image":
             modern_design.normalize_tree(self, view)
         elif self.millennium_ui and kind != "image":
             millennium_design.normalize_tree(self, view)
         wallpaper = self._wallpaper_path()
-        if wallpaper and not fullscreen and kind not in {"chat", "image", "profile"}:
+        if (wallpaper or self.liquid_ui) and not fullscreen and kind not in {"chat", "image", "profile"}:
             if isinstance(view, ft.Container):
                 view.bgcolor = "#00000000"
             view = ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[
@@ -4693,6 +4839,8 @@ class MobileUI:
     def build_contact_card(
         self, item: dict[str, Any], is_group: bool
     ) -> ft.Container:
+        if self.liquid_ui:
+            return liquid_design.contact_card(self, item, is_group)
         if self.millennium_ui:
             return millennium_design.contact_card(self, item, is_group)
         if self.modern_ui:
@@ -6093,6 +6241,8 @@ class MobileUI:
             alignment=ft.MainAxisAlignment.END if own else ft.MainAxisAlignment.START,
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
+        if self.liquid_ui:
+            return liquid_design.normalize_tree(self, message_row)
         if self.millennium_ui:
             return millennium_design.normalize_tree(self, message_row)
         return modern_design.normalize_tree(self, message_row) if self.modern_ui else message_row
@@ -7567,6 +7717,8 @@ class MobileUI:
                 ],
             ),
         )
+        if self.liquid_ui:
+            return liquid_design.decorate_search_box(self, box)
         return millennium_design.decorate_search_box(self, box) if self.millennium_ui else box
 
     def activate_search_input(self, _: Any = None) -> None:
@@ -8414,6 +8566,8 @@ class MobileUI:
 
     # ---------------------------- 我的 ----------------------------
     def build_mine_page(self) -> ft.Control:
+        if self.liquid_ui:
+            return liquid_design.mine_page(self, APP_VERSION)
         if self.modern_ui:
             return modern_design.new_mine_page(self, APP_VERSION)
         profile = self.card(
@@ -8531,6 +8685,8 @@ class MobileUI:
         icon: Any,
         on_click: Callable[..., Any],
     ) -> ft.Container:
+        if self.liquid_ui:
+            return liquid_design.mine_menu(self, title, subtitle, icon, on_click)
         if self.modern_ui:
             return modern_design.new_mine_menu(self, title, subtitle, icon, on_click)
         return self.card(
@@ -8862,7 +9018,7 @@ class MobileUI:
         return modern_design.ui_version_selector(self)
 
     def change_ui_version(self, version: str) -> None:
-        if (version not in {"new", "legacy", "millennium"} or version == self.ui_version
+        if (version not in {"new", "legacy", "millennium", "liquid"} or version == self.ui_version
                 or self._secondary_closing or self._ui_switch_pending or self._stopped):
             return
         if self._secondary_stack and self._secondary_stack[-1].get("kind") != "appearance":
@@ -8907,6 +9063,8 @@ class MobileUI:
             await asyncio.sleep(0.20)
             if self._stopped or serial != self._ui_switch_serial:
                 return
+            if version == "liquid" and not await self._ensure_liquid_renderer():
+                raise RuntimeError(self._liquid_unavailable_reason)
             self.store.settings["ui_version"] = version
             self.store.save_settings()
             self.aurora_generation += 1
@@ -8925,7 +9083,10 @@ class MobileUI:
                 self.show_primary(self.active_tab, animate=False)
             self.ai_context, self.current_ai_record = context, record
             if result_content is not None and self.active_tab == "search" and self.search_result_host is not None:
-                if self.millennium_ui:
+                liquid_design.enable_glass(result_content, self.liquid_ui)
+                if self.liquid_ui:
+                    result_content = liquid_design.normalize_tree(self, result_content)
+                elif self.millennium_ui:
                     millennium_design.normalize_tree(self, result_content)
                 elif self.modern_ui:
                     modern_design.normalize_tree(self, result_content)
@@ -8949,7 +9110,8 @@ class MobileUI:
                     self.refresh_appearance_in_place()
             except Exception:
                 pass
-            self.show_snack("界面切换失败，请重试", True)
+            self.show_snack(self._liquid_unavailable_reason
+                if version == "liquid" and not self._liquid_ready else "界面切换失败，请重试", True)
         finally:
             self.ai_context, self.current_ai_record = context, record
             if host is not None and stage in host.controls:
@@ -8976,6 +9138,9 @@ class MobileUI:
         self.refresh_appearance_in_place()
 
     def open_appearance_page(self, *, replace: bool = False) -> None:
+        if self.liquid_ui:
+            liquid_design.appearance_page(self, replace=replace, accent_choices=ACCENT_CHOICES)
+            return
         if self.millennium_ui:
             millennium_design.appearance_page(self, replace=replace)
             return
@@ -9577,7 +9742,13 @@ class MobileUI:
 async def main(page: ft.Page) -> None:
     ui = MobileUI(page)
     page.data = ui
+    if ui._requested_ui_version == "liquid":
+        page.add(ft.Container(expand=True, alignment=ft.Alignment.CENTER,
+            content=ft.ProgressRing(width=32, height=32, stroke_width=3)))
+        await ui.prepare_saved_ui()
     ui.mount()
+    if ui._requested_ui_version == "liquid" and not ui._liquid_ready:
+        ui.show_snack(ui._liquid_unavailable_reason, True)
 
 
 if __name__ == "__main__":

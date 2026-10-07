@@ -17,6 +17,7 @@ UI_VERSION_CHOICES = (
     ("legacy", "经典"),
     ("new", "简约"),
     ("millennium", "千禧年"),
+    ("liquid", "液态玻璃"),
 )
 SELECTION_BLUE = "#3478C8"
 ROW_PADDING = 18.0
@@ -58,6 +59,10 @@ class StylePicker:
         self.context: Any = None
         self.original_version = "new"
         p = ui.palette
+        surface_type = ft.Container
+        if getattr(ui, "liquid_ui", False):
+            from jimi_liquid_ui import native_controls
+            surface_type = native_controls()[0]
         current = dict(UI_VERSION_CHOICES).get(getattr(ui, "ui_version", "new"), "简约")
         # An explicit box makes the morph origin independent of icon glyph
         # metrics and of where the user taps the (still fully clickable) row.
@@ -65,7 +70,7 @@ class StylePicker:
             width=ARROW_SIZE, height=ARROW_SIZE,
             content=ft.Icon(ft.Icons.UNFOLD_MORE_ROUNDED, size=ARROW_SIZE, color=p.subtext),
         )
-        self.row = ft.Container(
+        self.row = surface_type(
             height=56,
             padding=ft.Padding(ROW_PADDING, 0, ROW_PADDING, 0),
             bgcolor=p.card,
@@ -81,6 +86,8 @@ class StylePicker:
                 self.arrow,
             ]),
         )
+        if getattr(ui, "liquid_ui", False):
+            self.row.dark = bool(ui.dark)
         self.detector = ft.GestureDetector(
             content=self.row,
             disabled=bool(getattr(ui, "_ui_switch_pending", False)),
@@ -175,6 +182,8 @@ class StylePicker:
                 or getattr(self.ui, "_stopped", False)):
             return
         self._capture_anchor(event)
+        if getattr(self.ui, "liquid_ui", False):
+            self.row.track_transform = True
         local = getattr(event, "local_position", None)
         if local is not None:
             width, _ = self._viewport()
@@ -201,7 +210,15 @@ class StylePicker:
         self.row.animate_offset = ft.Animation(320, ft.AnimationCurve.EASE_OUT_BACK)
         self.row.offset = ft.Offset(0, 0)
         self.row.bgcolor = self.ui.palette.pressed if self.is_open else self.ui.palette.card
+        if getattr(self.ui, "liquid_ui", False) and not getattr(self.ui, "_stopped", False):
+            self.page.run_task(self._settle_glass_press)
         if update:
+            self._update(self.row)
+
+    async def _settle_glass_press(self) -> None:
+        await asyncio.sleep(0.40)
+        if not self._row_pressed and not getattr(self.ui, "_stopped", False):
+            self.row.track_transform = False
             self._update(self.row)
 
     def _cancel_press(self, event: Any = None) -> None:
@@ -280,7 +297,11 @@ class StylePicker:
                 self.blur_layer,
             ]),
         )
-        self.panel = ft.Container(
+        surface_type = ft.Container
+        if getattr(self.ui, "liquid_ui", False):
+            from jimi_liquid_ui import native_controls
+            surface_type = native_controls()[0]
+        self.panel = surface_type(
             data="ui-version-picker-panel",
             width=self.collapsed_size, height=self.collapsed_size,
             top=0, right=0,
@@ -306,6 +327,9 @@ class StylePicker:
             content=ft.Stack(clip_behavior=ft.ClipBehavior.HARD_EDGE,
                              controls=[self.content_plane]),
         )
+        if getattr(self.ui, "liquid_ui", False):
+            self.panel.dark = bool(self.ui.dark)
+            self.panel.track_transform = True
         barrier = ft.GestureDetector(
             data="ui-version-picker-barrier",
             left=0, top=0, right=0, bottom=0,
@@ -372,7 +396,7 @@ class StylePicker:
                                     filter_quality=ft.FilterQuality.MEDIUM)
         self.panel.opacity = 1.0
         self._update(self.overlay)
-        # At 160ms the square is tall enough for all three fixed text rows.
+        # At 160ms the square can reveal the fixed text rows (fourth scrolls).
         # Reveal only then, avoiding half-cropped Chinese glyphs while opening.
         # This is one content endpoint, not a Python-driven animation loop.
         await asyncio.sleep(0.16)
@@ -385,6 +409,12 @@ class StylePicker:
         for item in self.items:
             item.opacity = 1.0
         self._update(self.overlay)
+        if getattr(self.ui, "liquid_ui", False):
+            await asyncio.sleep(0.22)
+            if (generation == self.generation and not self.closing and self._mounted()
+                    and not getattr(self.ui, "_stopped", False)):
+                self.panel.track_transform = False
+                self._update(self.panel)
 
     async def open_menu(self, event: Any = None) -> None:
         """Await the opening endpoint, useful for native previews and tests."""
@@ -413,6 +443,8 @@ class StylePicker:
             return
         generation = self.generation
         if self.panel is not None and self._mounted():
+            if getattr(self.ui, "liquid_ui", False):
+                self.panel.track_transform = True
             # When screen edges force a long travel, move and shrink together:
             # their convex interpolation cannot sweep outside either endpoint.
             # A roomy row retains the independently eased curved return.

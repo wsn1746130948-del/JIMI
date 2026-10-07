@@ -1,0 +1,597 @@
+// Copyright 2025 Kyant; JIMI Flutter adaptation 2026. Apache-2.0.
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
+import 'package:flutter/rendering.dart';
+import 'package:flutter/scheduler.dart';
+import 'package:flutter/widgets.dart';
+
+@immutable
+class LiquidSettings {
+  const LiquidSettings({
+    this.blurRadius = 8,
+    this.saturation = 1.5,
+    this.lensHeight = 24,
+    this.lensAmount = 24,
+    this.dispersion = false,
+    this.dark = false,
+    this.highlight = 0.5,
+    this.press = 0,
+    this.pointer = Offset.zero,
+    this.innerShadow = false,
+    this.surfaceColor,
+    this.surfaceOverlayColor,
+  });
+
+  final double blurRadius, saturation, lensHeight, lensAmount;
+  final bool dispersion, dark;
+  final double highlight, press;
+  final Offset pointer;
+  final bool innerShadow;
+  final Color? surfaceColor, surfaceOverlayColor;
+}
+
+class LiquidProgram {
+  static Future<ui.FragmentProgram>? _loading;
+  static Future<ui.FragmentProgram>? _highlightLoading;
+  static ui.FragmentProgram? readyProgram;
+  static ui.FragmentProgram? readyHighlightProgram;
+  static Future<Map<String, dynamic>>? _warming;
+
+  static Future<ui.FragmentProgram> load() {
+    if (!ui.ImageFilter.isShaderFilterSupported) {
+      return Future.error(
+        UnsupportedError('液态玻璃需要支持 shader image filter 的 Impeller 客户端'),
+      );
+    }
+    return _loading ??= ui.FragmentProgram.fromAsset(
+      'packages/jimi_liquid_glass/shaders/liquid.frag',
+    ).then((program) => readyProgram = program);
+  }
+
+  static Future<Map<String, dynamic>> capabilities() => _warming ??= _warm();
+
+  static Future<ui.FragmentProgram> loadHighlight() =>
+      _highlightLoading ??= ui.FragmentProgram.fromAsset(
+        'packages/jimi_liquid_glass/shaders/highlight.frag',
+      ).then((program) => readyHighlightProgram = program);
+
+  static Future<Map<String, dynamic>> _warm() async {
+    if (!ui.ImageFilter.isShaderFilterSupported) {
+      return {
+        'available': false,
+        'shader_ready': false,
+        'reason': '当前客户端没有启用 Impeller shader image filter',
+      };
+    }
+    ui.FragmentShader? shader;
+    ui.FragmentShader? highlightShader;
+    ui.Picture? picture;
+    ui.Image? image;
+    try {
+      shader = (await load()).fragmentShader();
+      highlightShader = (await loadHighlight()).fragmentShader();
+      final highlightUniforms = <double>[
+        8,
+        8,
+        0,
+        0,
+        0,
+        0,
+        0.5,
+        0.5,
+        0.5,
+        0.5,
+        math.pi / 4,
+        1,
+        4,
+        4,
+        12,
+        0,
+        0,
+      ];
+      for (int i = 0; i < highlightUniforms.length; i++) {
+        highlightShader.setFloat(i, highlightUniforms[i]);
+      }
+      setUniforms(
+        shader,
+        rect: const Rect.fromLTWH(0, 0, 8, 8),
+        radii: BorderRadius.zero,
+        pixelScale: 1,
+        settings: const LiquidSettings(
+          blurRadius: 0,
+          saturation: 1,
+          lensHeight: 0,
+          lensAmount: 0,
+          highlight: 0,
+        ),
+      );
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      canvas.saveLayer(
+        const Rect.fromLTWH(0, 0, 8, 8),
+        Paint()..imageFilter = ui.ImageFilter.shader(shader),
+      );
+      canvas.drawRect(
+        const Rect.fromLTWH(0, 0, 8, 8),
+        Paint()..color = const Color(0xffed374b),
+      );
+      canvas.restore();
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(const Rect.fromLTWH(0, 0, 8, 8), Radius.zero),
+        Paint()
+          ..shader = highlightShader
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1,
+      );
+      picture = recorder.endRecording();
+      image = await picture.toImage(8, 8);
+      final bytes = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+      final pixel = (4 * 8 + 4) * 4;
+      if (bytes == null ||
+          bytes.getUint8(pixel) < 200 ||
+          bytes.getUint8(pixel + 3) != 255) {
+        throw StateError(
+          'GPU shader warm-up did not return the expected opaque backdrop sample',
+        );
+      }
+      return {
+        'available': true,
+        'shader_ready': true,
+        'reason': '',
+        'renderer': 'impeller-backdrop-shader',
+        'extension_version': '0.1.0',
+      };
+    } catch (error) {
+      return {
+        'available': false,
+        'shader_ready': false,
+        'reason': '原生玻璃着色器不可用：$error',
+      };
+    } finally {
+      image?.dispose();
+      picture?.dispose();
+      shader?.dispose();
+      highlightShader?.dispose();
+    }
+  }
+
+  static void setUniforms(
+    ui.FragmentShader shader, {
+    required Rect rect,
+    required BorderRadius radii,
+    required double pixelScale,
+    required LiquidSettings settings,
+    List<double> basis = const [1, 0, 0, 1],
+  }) {
+    final values = <double>[
+      rect.left,
+      rect.top,
+      rect.width,
+      rect.height,
+      ...basis,
+      radii.topLeft.x * pixelScale,
+      radii.topRight.x * pixelScale,
+      radii.bottomRight.x * pixelScale,
+      radii.bottomLeft.x * pixelScale,
+      math.max(settings.lensHeight, 0) * pixelScale,
+      math.max(settings.lensAmount, 0) * pixelScale,
+      0,
+      settings.dispersion ? 1.0 : 0,
+      1,
+    ];
+    // Float slots 0/1 and sampler slot 0 belong to the engine, not Dart.
+    for (int i = 0; i < values.length; i++) {
+      shader.setFloat(i + 2, values[i]);
+    }
+  }
+}
+
+class LiquidSurface extends StatefulWidget {
+  const LiquidSurface({
+    super.key,
+    required this.child,
+    this.settings = const LiquidSettings(),
+    this.borderRadius = const BorderRadius.all(Radius.circular(28)),
+    this.transitionCopy = false,
+    this.trackTransform = false,
+    this.backdropKey,
+  });
+
+  final Widget child;
+  final LiquidSettings settings;
+  final BorderRadius borderRadius;
+  final bool transitionCopy;
+  final bool trackTransform;
+  final BackdropKey? backdropKey;
+
+  @override
+  State<LiquidSurface> createState() => _LiquidSurfaceState();
+}
+
+class _LiquidSurfaceState extends State<LiquidSurface>
+    with SingleTickerProviderStateMixin {
+  final _paintKey = GlobalKey();
+  ui.FragmentShader? _shader;
+  ui.FragmentShader? _highlightShader;
+  ui.FragmentShader? _interactiveShader;
+  Object? _error;
+  ScrollPosition? _scrollPosition;
+  late final Ticker _transitionTicker;
+
+  @override
+  void initState() {
+    super.initState();
+    _transitionTicker = createTicker((_) => _repaint());
+    _updateTransitionTicker();
+    if (LiquidProgram.readyProgram != null &&
+        LiquidProgram.readyHighlightProgram != null) {
+      _shader = LiquidProgram.readyProgram!.fragmentShader();
+      _highlightShader = LiquidProgram.readyHighlightProgram!.fragmentShader();
+      _interactiveShader = LiquidProgram.readyHighlightProgram!
+          .fragmentShader();
+      return;
+    }
+    Future.wait([LiquidProgram.load(), LiquidProgram.loadHighlight()]).then(
+      (programs) {
+        if (!mounted) return;
+        setState(() {
+          _shader = programs[0].fragmentShader();
+          _highlightShader = programs[1].fragmentShader();
+          _interactiveShader = programs[1].fragmentShader();
+        });
+      },
+      onError: (Object error) {
+        if (mounted) setState(() => _error = error);
+      },
+    );
+  }
+
+  void _updateTransitionTicker() {
+    if (widget.trackTransform && !_transitionTicker.isActive) {
+      _transitionTicker.start();
+    } else if (!widget.trackTransform && _transitionTicker.isActive) {
+      _transitionTicker.stop();
+    }
+  }
+
+  void _repaint() {
+    final render = _paintKey.currentContext?.findRenderObject();
+    if (render is RenderLiquidSurface) render.markNeedsPaint();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final position = Scrollable.maybeOf(context)?.position;
+    if (position != _scrollPosition) {
+      _scrollPosition?.removeListener(_repaint);
+      _scrollPosition = position;
+      _scrollPosition?.addListener(_repaint);
+    }
+  }
+
+  @override
+  void didUpdateWidget(LiquidSurface oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _updateTransitionTicker();
+  }
+
+  @override
+  void dispose() {
+    _scrollPosition?.removeListener(_repaint);
+    _transitionTicker.dispose();
+    _shader?.dispose();
+    _highlightShader?.dispose();
+    _interactiveShader?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_error != null || !ui.ImageFilter.isShaderFilterSupported) {
+      return ErrorWidget('真实液态玻璃不可用：${_error ?? 'Impeller 未启用'}');
+    }
+    if (_shader == null) {
+      return Opacity(opacity: 0, child: widget.child);
+    }
+    return _LiquidRenderWidget(
+      key: _paintKey,
+      shader: _shader!,
+      highlightShader: _highlightShader!,
+      interactiveShader: _interactiveShader!,
+      settings: widget.settings,
+      borderRadius: widget.borderRadius,
+      dpr: MediaQuery.maybeDevicePixelRatioOf(context) ?? 1,
+      backdropKey: widget.backdropKey,
+      child: widget.child,
+    );
+  }
+}
+
+class _LiquidRenderWidget extends SingleChildRenderObjectWidget {
+  const _LiquidRenderWidget({
+    super.key,
+    required this.shader,
+    required this.highlightShader,
+    required this.interactiveShader,
+    required this.settings,
+    required this.borderRadius,
+    required this.dpr,
+    required this.backdropKey,
+    required super.child,
+  });
+  final ui.FragmentShader shader;
+  final ui.FragmentShader highlightShader;
+  final ui.FragmentShader interactiveShader;
+  final LiquidSettings settings;
+  final BorderRadius borderRadius;
+  final double dpr;
+  final BackdropKey? backdropKey;
+
+  @override
+  RenderLiquidSurface createRenderObject(BuildContext context) =>
+      RenderLiquidSurface(
+        shader,
+        highlightShader,
+        interactiveShader,
+        settings,
+        borderRadius,
+        dpr,
+        backdropKey,
+      );
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    RenderLiquidSurface renderObject,
+  ) {
+    renderObject.update(
+      shader,
+      highlightShader,
+      interactiveShader,
+      settings,
+      borderRadius,
+      dpr,
+      backdropKey,
+    );
+  }
+}
+
+class RenderLiquidSurface extends RenderProxyBox {
+  RenderLiquidSurface(
+    this._shader,
+    this._highlightShader,
+    this._interactiveShader,
+    this._settings,
+    this._radii,
+    this._dpr,
+    this._backdropKey,
+  );
+  ui.FragmentShader _shader;
+  ui.FragmentShader _highlightShader;
+  ui.FragmentShader _interactiveShader;
+  LiquidSettings _settings;
+  BorderRadius _radii;
+  double _dpr;
+  BackdropKey? _backdropKey;
+  final _clipLayer = LayerHandle<ClipRRectLayer>();
+  final _filterLayer = LayerHandle<BackdropFilterLayer>();
+
+  @override
+  bool get alwaysNeedsCompositing => true;
+
+  void update(
+    ui.FragmentShader shader,
+    ui.FragmentShader highlightShader,
+    ui.FragmentShader interactiveShader,
+    LiquidSettings settings,
+    BorderRadius radii,
+    double dpr,
+    BackdropKey? backdropKey,
+  ) {
+    _shader = shader;
+    _highlightShader = highlightShader;
+    _interactiveShader = interactiveShader;
+    _settings = settings;
+    _radii = radii;
+    _dpr = dpr;
+    _backdropKey = backdropKey;
+    markNeedsPaint();
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (child == null || size.isEmpty) return;
+    // Recomputed during paint, including native transforms and scroll offsets.
+    final matrix = getTransformTo(null);
+    final globalOrigin = MatrixUtils.transformPoint(matrix, Offset.zero);
+    final rect = Rect.fromLTWH(
+      globalOrigin.dx * _dpr,
+      globalOrigin.dy * _dpr,
+      size.width * _dpr,
+      size.height * _dpr,
+    );
+    final basis = [
+      matrix.entry(0, 0),
+      matrix.entry(1, 0),
+      matrix.entry(0, 1),
+      matrix.entry(1, 1),
+    ];
+    if ((basis[0] * basis[3] - basis[1] * basis[2]).abs() < 0.00001) return;
+    LiquidProgram.setUniforms(
+      _shader,
+      rect: rect,
+      radii: _radii,
+      pixelScale: _dpr,
+      settings: _settings,
+      basis: basis,
+    );
+    ui.ImageFilter filter = ui.ImageFilter.shader(_shader);
+    ui.ImageFilter? inputFilter;
+    if (_settings.saturation != 1) {
+      final s = math.max(_settings.saturation, 0);
+      final inverse = 1 - s;
+      final r = 0.213 * inverse;
+      final g = 0.715 * inverse;
+      final b = 0.072 * inverse;
+      inputFilter = ui.ColorFilter.matrix([
+        r + s,
+        g,
+        b,
+        0,
+        0,
+        r,
+        g + s,
+        b,
+        0,
+        0,
+        r,
+        g,
+        b + s,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+      ]);
+    }
+    if (_settings.blurRadius > 0) {
+      // Android BlurEffect radius -> equivalent Gaussian sigma, in logical units.
+      final sigma = _settings.blurRadius * 0.57735 + 0.5 / _dpr;
+      final blur = ui.ImageFilter.blur(
+        sigmaX: sigma,
+        sigmaY: sigma,
+        tileMode: ui.TileMode.clamp,
+      );
+      inputFilter = inputFilter == null
+          ? blur
+          : ui.ImageFilter.compose(outer: blur, inner: inputFilter);
+    }
+    // Preserve the original effect order: vibrancy/color filter -> blur -> lens.
+    if (inputFilter != null)
+      filter = ui.ImageFilter.compose(outer: filter, inner: inputFilter);
+    final filterLayer = _filterLayer.layer ??= BackdropFilterLayer();
+    filterLayer.filter = filter;
+    filterLayer.blendMode = ui.BlendMode.src;
+    filterLayer.backdropKey = _backdropKey;
+    _clipLayer.layer = context.pushClipRRect(
+      true,
+      offset,
+      Offset.zero & size,
+      _radii.toRRect(Offset.zero & size),
+      (context, offset) {
+        context.pushLayer(filterLayer, (context, offset) {
+          _paintSurfaceAndInteractive(context.canvas, offset);
+          super.paint(context, offset);
+        }, offset);
+        _paintHighlight(context.canvas, offset);
+        _paintInnerShadow(context.canvas, offset);
+      },
+      oldLayer: _clipLayer.layer,
+      clipBehavior: Clip.antiAlias,
+    );
+  }
+
+  void _paintSurfaceAndInteractive(Canvas canvas, Offset offset) {
+    final rect = offset & size;
+    if (_settings.surfaceColor != null) {
+      canvas.drawRect(rect, Paint()..color = _settings.surfaceColor!);
+    }
+    if (_settings.surfaceOverlayColor != null) {
+      canvas.drawRect(rect, Paint()..color = _settings.surfaceOverlayColor!);
+    }
+    final progress = _settings.press.clamp(0.0, 1.0);
+    if (progress <= 0) return;
+    _configureHighlight(_interactiveShader, 0, interactive: true);
+    canvas.save();
+    canvas.translate(offset.dx, offset.dy);
+    canvas.drawRect(Offset.zero & size, Paint()..shader = _interactiveShader);
+    canvas.restore();
+  }
+
+  void _paintInnerShadow(Canvas canvas, Offset offset) {
+    if (!_settings.innerShadow || _settings.press <= 0) return;
+    final progress = _settings.press.clamp(0.0, 1.0);
+    final rect = Offset.zero & size;
+    final rrect = _radii.toRRect(rect);
+    final inverse = Path.combine(
+      PathOperation.difference,
+      Path()..addRRect(rrect),
+      Path()..addRRect(rrect.shift(Offset(0, 8 * progress))),
+    );
+    canvas.save();
+    canvas.translate(offset.dx, offset.dy);
+    canvas.clipRRect(rrect);
+    canvas.drawPath(
+      inverse,
+      Paint()
+        ..color = const Color(0xff000000).withValues(alpha: 0.15 * progress)
+        ..maskFilter = ui.MaskFilter.blur(
+          ui.BlurStyle.normal,
+          8 * progress * 0.57735 + 0.5 / _dpr,
+        ),
+    );
+    canvas.restore();
+  }
+
+  void _paintHighlight(Canvas canvas, Offset offset) {
+    if (_settings.highlight <= 0) return;
+    final alpha = _settings.highlight.clamp(0.0, 1.0);
+    _configureHighlight(_highlightShader, alpha);
+    canvas.save();
+    canvas.translate(offset.dx, offset.dy);
+    canvas.clipRRect(_radii.toRRect(Offset.zero & size));
+    canvas.drawRRect(
+      _radii.toRRect(Offset.zero & size),
+      Paint()
+        ..shader = _highlightShader
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2 * (0.5 * _dpr).ceil() / _dpr
+        ..maskFilter = ui.MaskFilter.blur(
+          ui.BlurStyle.normal,
+          0.25 * 0.57735 + 0.5 / _dpr,
+        )
+        ..blendMode = ui.BlendMode.plus,
+    );
+    canvas.restore();
+  }
+
+  void _configureHighlight(
+    ui.FragmentShader shader,
+    double alpha, {
+    bool interactive = false,
+  }) {
+    final uniforms = <double>[
+      size.width,
+      size.height,
+      _radii.topLeft.x,
+      _radii.topRight.x,
+      _radii.bottomRight.x,
+      _radii.bottomLeft.x,
+      alpha,
+      alpha,
+      alpha,
+      alpha,
+      math.pi / 4,
+      1,
+      _settings.pointer.dx,
+      _settings.pointer.dy,
+      math.min(size.width, size.height) * 1.5,
+      _settings.press.clamp(0.0, 1.0),
+      interactive ? 1 : 0,
+    ];
+    for (int i = 0; i < uniforms.length; i++) {
+      shader.setFloat(i, uniforms[i]);
+    }
+  }
+
+  @override
+  void dispose() {
+    _clipLayer.layer = null;
+    _filterLayer.layer = null;
+    super.dispose();
+  }
+}

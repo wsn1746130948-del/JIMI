@@ -1,0 +1,26 @@
+import 'package:flet/flet.dart';
+import 'package:flutter/widgets.dart';
+
+import 'liquid_capability.dart';
+import 'liquid_glass.dart';
+import 'liquid_tabs.dart';
+
+class Extension extends FletExtension {
+  @override
+  Widget? createWidget(Key? key, Control control) {
+    switch (control.type) {
+      case 'JimiLiquidGlass':
+        return LiquidGlassControl(key: key, control: control);
+      case 'JimiLiquidTabs':
+        return LiquidTabsControl(key: key, control: control);
+      default:
+        return null;
+    }
+  }
+
+  @override
+  FletService? createService(Control control) =>
+      control.type == 'JimiLiquidCapability'
+      ? LiquidCapabilityService(control: control)
+      : null;
+}

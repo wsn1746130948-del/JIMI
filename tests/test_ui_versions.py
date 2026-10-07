@@ -309,8 +309,8 @@ class UIVersionTests(unittest.TestCase):
                     detector = next(control for control in walk(selector) if isinstance(control, ft.GestureDetector))
                     detector.on_tap(None)
                     menu = ui._active_ui_picker
-                    self.assertEqual([labels(item)[0] for item in menu.items], ["经典", "简约", "千禧年"])
-                    self.assertEqual(len(menu.items), 3)
+                    self.assertEqual([labels(item)[0] for item in menu.items], ["经典", "简约", "千禧年", "液态玻璃"])
+                    self.assertEqual(len(menu.items), 4)
                     index = next(index for index, task in enumerate(ui.page.scheduled)
                                  if task[0].__name__ == "_animate_open")
                     handler, args, kwargs = ui.page.scheduled.pop(index)

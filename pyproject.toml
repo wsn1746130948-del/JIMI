@@ -1,0 +1,24 @@
+[project]
+name = "jimi"
+version = "0.5.1"
+requires-python = ">=3.12"
+dependencies = [
+    "flet==0.86.5",
+    "Pillow>=11,<13",
+    "jimi-liquid-glass==0.1.0",
+]
+
+[tool.flet.app]
+path = "."
+module = "jimitalk_phone"
+
+# Flet packages both the Python controls and their Flutter renderer from this
+# local directory. No global Flet edits or generated build files are required.
+[tool.flet.dev_packages]
+jimi-liquid-glass = "extensions/jimi-liquid-glass"
+
+# Preserve the project's existing generated Flutter dependency resolutions.
+[tool.flet.flutter.pubspec.dependency_overrides]
+flet = "0.86.5"
+jni = "1.0.0"
+screen_retriever = "0.2.1"

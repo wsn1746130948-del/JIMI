@@ -1,0 +1,572 @@
+"""Liquid-glass presentation adapters for the existing mobile controller.
+
+The native extension supplies the glass pixels.  This module only composes
+existing Flet content and forwards the application's existing callbacks; it
+does not import the application or perform network/account-storage IO.
+Native imports are lazy so the other three presentations remain importable
+before a custom Flutter client has been prepared.
+"""
+
+from __future__ import annotations
+
+import importlib
+import sys
+from dataclasses import fields, is_dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+import flet as ft
+
+
+_CLEAR = "#00000000"
+_NATIVE_TYPES: tuple[type, type, type] | None = None
+_ACCENT_CHOICES = {
+    "海蓝": "#2563EB", "天空蓝": "#0EA5E9", "靛青": "#4F46E5",
+    "青绿": "#0F9D88", "薄荷": "#14B8A6", "翡翠": "#10B981",
+    "紫罗兰": "#7C3AED", "薰衣草": "#A855F7", "樱粉": "#DB4B88",
+    "玫瑰红": "#E11D48", "中国红": "#D7000F", "暖橙": "#EA7B24",
+    "琥珀金": "#D97706",
+}
+
+
+def native_controls() -> tuple[type, type, type]:
+    """Load the real, project-local extension without modifying installation.
+
+    Missing native support is reported to the caller, never emulated using a
+    Flet blur.  The caller owns the capability gate and switch rollback.
+    """
+    global _NATIVE_TYPES
+    if _NATIVE_TYPES is None:
+        source = (Path(__file__).resolve().parent / "extensions" /
+                  "jimi-liquid-glass" / "src")
+        if (source / "jimi_liquid_glass" / "__init__.py").is_file():
+            source_text = str(source)
+            if source_text not in sys.path:
+                sys.path.insert(0, source_text)
+        try:
+            native = importlib.import_module("jimi_liquid_glass")
+        except ModuleNotFoundError as exc:
+            if exc.name != "jimi_liquid_glass":
+                raise
+            raise RuntimeError("液态玻璃原生组件尚未准备好，请使用包含该组件的客户端。") from exc
+        _NATIVE_TYPES = native.LiquidGlass, native.LiquidTabs, native.LiquidCapability
+    return _NATIVE_TYPES
+
+
+def apply_palette(p: Any) -> Any:
+    """Choose glass-friendly contrast while retaining the saved accent."""
+    p.liquid = True
+    p.modern = p.millennium = False
+    if p.dark:
+        p.bg, p.card, p.input = "#121212", "#80212730", "#6B303843"
+        p.text, p.subtext = "#F2F5FA", "#B5BFCE"
+        p.border, p.pressed, p.active = "#586F8095", "#B13D4756", "#8042679D"
+    else:
+        p.bg, p.card, p.input = "#FAFAFA", "#A8FFFFFF", "#82F4F8FD"
+        p.text, p.subtext = "#171C25", "#596779"
+        p.border, p.pressed, p.active = "#BFFFFFFF", "#DAFFFFFF", "#66B6D8FF"
+    p.on_accent = "#FFFFFF"
+    p.danger, p.success = "#D93843", "#138568"
+    return p
+
+
+def color_scheme(p: Any) -> ft.ColorScheme:
+    values = {name: p.text if name.startswith("on_") else p.bg
+              for name in ft.ColorScheme.__dataclass_fields__}
+    for role in ("primary", "secondary", "tertiary"):
+        values[role], values[f"on_{role}"] = p.accent, p.on_accent
+    values.update(error=p.danger, on_error="#FFFFFF", surface=p.bg,
+                  on_surface=p.text, on_surface_variant=p.subtext,
+                  outline=p.subtext, outline_variant=p.border,
+                  shadow="#000000", scrim="#000000", surface_tint=_CLEAR,
+                  inverse_surface=p.text, on_inverse_surface=p.bg,
+                  inverse_primary=p.on_accent)
+    return ft.ColorScheme(**values)
+
+
+def liquid_surface(ui: Any, content: ft.Control | None = None,
+                   *, role: str = "card", **kwargs: Any) -> ft.Container:
+    """A native surface with the complete Container/content contract."""
+    glass, _, _ = native_controls()
+    options = dict(bgcolor=ui.palette.card, border_radius=22,
+                   border=ft.Border.all(0.7, ui.palette.border),
+                   blur=None, dark=bool(ui.dark), blur_radius=8.0,
+                   saturation=1.5, lens_height=24.0, lens_amount=24.0,
+                   dispersion=False, transition_copy=False, ink=False)
+    options.update(kwargs)
+    surface = glass(content=content, **options)
+    surface._liquid_role = role
+    return surface
+
+
+def _press(ui: Any, surface: ft.Container, action: Callable[..., Any]) -> ft.Container:
+    return ui._press_feedback(surface, action)
+
+
+def card(ui: Any, content: ft.Control, *, padding: int | ft.Padding = 16,
+         radius: int = 22, height: int | None = None,
+         on_click: Callable[..., Any] | None = None,
+         border_color: str | None = None, **kwargs: Any) -> ft.Container:
+    surface = liquid_surface(ui, normalize_tree(ui, content), padding=padding,
+                             border_radius=radius, height=height,
+                             border=ft.Border.all(0.7, border_color or ui.palette.border),
+                             **kwargs)
+    return _press(ui, surface, on_click) if on_click else surface
+
+
+def icon_button(ui: Any, icon: Any, on_click: Callable[..., Any], *,
+                color: str | None = None, bgcolor: str | None = None,
+                background: str | None = None, size: int = 44,
+                tooltip: str | None = None, **kwargs: Any) -> ft.Container:
+    surface = liquid_surface(ui, ft.Icon(icon, size=21, color=color or ui.palette.text),
+                             role="button", width=size, height=size,
+                             border_radius=size / 2, alignment=ft.Alignment.CENTER,
+                             bgcolor=background or bgcolor or ui.palette.card,
+                             tooltip=tooltip, **kwargs)
+    return _press(ui, surface, on_click)
+
+
+def primary_button(ui: Any, label: str, on_click: Callable[..., Any], *,
+                   icon: Any | None = None, expand: bool = False,
+                   width: float | None = None, height: int = 46,
+                   danger: bool = False, disabled: bool = False,
+                   **kwargs: Any) -> ft.Container:
+    p = ui.palette
+    tint = p.danger if danger else p.accent
+    controls: list[ft.Control] = []
+    if icon is not None:
+        controls.append(ft.Icon(icon, size=19, color=p.on_accent))
+    controls.append(ft.Text(label, size=14, weight=ft.FontWeight.W_600,
+                            color=p.on_accent))
+    surface = liquid_surface(ui, ft.Row(controls=controls, spacing=7,
+        alignment=ft.MainAxisAlignment.CENTER), role="button", width=width,
+        expand=expand, height=height, border_radius=height / 2,
+        alignment=ft.Alignment.CENTER, disabled=disabled,
+        bgcolor=ft.Colors.with_opacity(0.35 if disabled else 0.83, tint),
+        **kwargs)
+    return surface if disabled else _press(ui, surface, on_click)
+
+
+def header(ui: Any, title: str, *, back: Callable[..., Any] | None = None,
+           actions: list[ft.Control] | None = None, subtitle: str | None = None,
+           title_control: ft.Text | None = None, **kwargs: Any) -> ft.Container:
+    p = ui.palette
+    label = title_control or ft.Text(title, max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS)
+    label.color = p.text
+    label.size = 20 if back else 28
+    label.weight = ft.FontWeight.W_600
+    labels = ft.Column(tight=True, spacing=2,
+        horizontal_alignment=ft.CrossAxisAlignment.CENTER if back else ft.CrossAxisAlignment.START,
+        controls=[label, *([ft.Text(subtitle, size=11.5, color=p.subtext,
+                                   max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)]
+                           if subtitle else [])])
+    controls: list[ft.Control] = []
+    if back:
+        controls.append(icon_button(ui, ft.Icons.ARROW_BACK_IOS_NEW_ROUNDED,
+                                     back, tooltip="返回"))
+    controls.extend([ft.Container(expand=True, content=labels,
+        alignment=ft.Alignment.CENTER if back else ft.Alignment.CENTER_LEFT),
+        ft.Row(spacing=8, controls=actions or [ft.Container(width=44)])])
+    return ft.Container(padding=ft.Padding(18, 10 if back else 16, 18, 12),
+                        content=ft.Row(spacing=10, controls=controls,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER), **kwargs)
+
+
+def _preview(item: dict[str, Any]) -> str:
+    for key in ("last_msg", "last_message", "latest_message", "last_message_text"):
+        value = item.get(key)
+        if isinstance(value, dict):
+            kind = str(value.get("type") or "")
+            if kind == "image":
+                return "[图片]"
+            if kind == "share":
+                return "[分享记录]"
+            if kind == "recalled":
+                return "消息已撤回"
+            value = value.get("msg") or value.get("text") or ""
+        if value:
+            return str(value).replace("\n", " ")
+    return ""
+
+
+def contact_card(ui: Any, item: dict[str, Any], is_group: bool) -> ft.Container:
+    p = ui.palette
+    name = str(item.get("name") or "群聊") if is_group else ui._chat_display_name(item)
+    preview = _preview(item) or (f"{int(item.get('member_count') or len(item.get('members', [])))} 位成员"
+                                  if is_group else "暂无消息")
+    unread, mention = int(item.get("unread_count") or 0), int(item.get("mention_count") or 0)
+    trailing: list[ft.Control] = []
+    if unread or mention:
+        trailing.append(ft.Container(height=22, border_radius=11,
+            padding=ft.Padding(8, 2, 8, 2), bgcolor=p.danger if mention else p.accent,
+            alignment=ft.Alignment.CENTER, content=ft.Text(
+                f"@ {mention}" if mention else str(min(unread, 99)),
+                size=11, color=p.on_accent, weight=ft.FontWeight.W_600)))
+    content = ft.Row(spacing=12, controls=[
+        ui.avatar(name, str(item.get("avatar") or ""), radius=24, is_group=is_group),
+        ft.Container(expand=True, content=ft.Column(tight=True, spacing=5, controls=[
+            ft.Text(name, size=15.5, weight=ft.FontWeight.W_600, color=p.text,
+                    max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+            ft.Text(preview, size=12, color=p.subtext, max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS)])), *trailing])
+    return card(ui, content, padding=ft.Padding(14, 12, 14, 12), height=78,
+                on_click=lambda _, target=dict(item), group=is_group: ui.open_chat(target, is_group=group))
+
+
+def mine_menu(ui: Any, title: str, subtitle: str, icon: Any,
+              on_click: Callable[..., Any]) -> ft.Container:
+    p = ui.palette
+    labels: list[ft.Control] = [ft.Text(title, size=15, color=p.text,
+                                       weight=ft.FontWeight.W_500)]
+    if subtitle:
+        labels.append(ft.Text(subtitle, size=11.5, color=p.subtext,
+                              max_lines=1, overflow=ft.TextOverflow.ELLIPSIS))
+    return card(ui, ft.Row(spacing=13, controls=[
+        ft.Icon(icon, size=22, color=p.accent),
+        ft.Column(expand=True, tight=True, spacing=3, controls=labels),
+        ft.Icon(ft.Icons.CHEVRON_RIGHT_ROUNDED, size=19, color=p.subtext)]),
+        height=66 if subtitle else 60, padding=ft.Padding(18, 10, 16, 10),
+        on_click=on_click)
+
+
+def mine_page(ui: Any, version: str = "") -> ft.Control:
+    p = ui.palette
+    # Keep this exact Row/avatar/name path for _refresh_mine_profile().
+    profile = card(ui, ft.Row(spacing=14, controls=[
+        ui.avatar(ui.session.get("nickname") or ui.phone,
+                  ui.session.get("avatar") or "", radius=32),
+        ft.Container(expand=True, content=ft.Column(tight=True, spacing=5, controls=[
+            ft.Text(ui.session.get("nickname") or ui.phone, size=18,
+                    weight=ft.FontWeight.W_600, color=p.text, max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS),
+            ft.Text(f"账号 {ui.phone}", size=12, color=p.subtext)]))]),
+        height=106, padding=20)
+    ui._mine_profile_card = profile
+    menus = [
+        mine_menu(ui, "账号", "", ft.Icons.ACCOUNT_CIRCLE_OUTLINED, lambda _: ui.open_account_page()),
+        mine_menu(ui, "外观", "", ft.Icons.PALETTE_OUTLINED, lambda _: ui.open_appearance_page()),
+        mine_menu(ui, "搜索记录", "", ft.Icons.HISTORY_ROUNDED, lambda _: ui.open_history_page()),
+        mine_menu(ui, "收藏", "", ft.Icons.STAR_BORDER_ROUNDED, lambda _: ui.open_favorites_page()),
+        mine_menu(ui, "软件更新", "", ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
+                  lambda _: ui.page.run_task(ui.check_mobile_update, False)),
+    ]
+    footer = ft.Container(alignment=ft.Alignment.CENTER, padding=ft.Padding(0, 8, 0, 0),
+        content=ft.Text(f"JIMI · {version}" if version else "JIMI", size=11,
+                        color=p.subtext, text_align=ft.TextAlign.CENTER))
+    policies = ft.Container(alignment=ft.Alignment.CENTER, content=ft.TextButton(
+        content=ft.Text("用户协议与隐私政策", size=11, color=p.accent),
+        on_click=ui.open_policies_page,
+        style=ft.ButtonStyle(padding=ft.Padding(4, 0, 4, 0))))
+    return ft.Container(expand=True, bgcolor=_CLEAR,
+        padding=ft.Padding(0, 0, 0, ui._primary_navigation_clearance()),
+        content=ft.Column(expand=True, spacing=0, controls=[header(ui, "我的"),
+            ft.Container(expand=True, padding=ft.Padding(18, 4, 18, 20),
+                content=ft.ListView(expand=True, spacing=11,
+                    controls=[profile, *menus, footer, policies]))]))
+
+
+def decorate_search_box(ui: Any, box: ft.Container) -> ft.Container:
+    """Add native glass to the existing search shell, preserving its identity.
+
+    The controller's original TextField, focus sink, aurora border/glow and
+    gesture callbacks remain mounted.  Native glass paints above the aurora
+    texture but below the input, retaining the colored rim around the lens.
+    """
+    shell = getattr(ui, "aurora_border", None)
+    if not isinstance(shell, ft.Container) or not isinstance(shell.content, ft.Stack):
+        return box
+    if getattr(shell, "_liquid_search_decorated", False):
+        return box
+    p = ui.palette
+    field = getattr(ui, "aurora_input", None)
+    for child in shell.content.controls:
+        if isinstance(child, ft.Container) and child.content is field:
+            child.bgcolor = _CLEAR
+    background = liquid_surface(ui, role="search", left=3, top=3, right=3, bottom=3,
+                                border_radius=18,
+                                ignore_interactions=True)
+    glow = getattr(ui, "aurora_color_border", None)
+    glow_index = next((index for index, child in enumerate(shell.content.controls)
+                       if child is glow), -1)
+    shell.content.controls.insert(glow_index + 1, background)
+    shell.bgcolor, shell.shadow = _CLEAR, None
+    shell._liquid_search_decorated = True
+    shell._liquid_glass_background = background
+    if field is not None:
+        field.color, field.cursor_color = p.text, p.accent
+    return box
+
+
+def search_box(ui: Any) -> ft.Container:
+    """Standalone search builder using the controller's established contract."""
+    p = ui.palette
+    ui.aurora_active = False
+    ui.aurora_generation += 1
+    ui.search_focus_sink = ft.TextButton("", width=1, height=1, opacity=0.0,
+                                        left=-96, top=-96)
+    ui.aurora_input = ft.TextField(value=ui.search_draft,
+        hint_text="搜索内容，或让小基米联网思考", prefix_icon=ft.Icons.SEARCH_ROUNDED,
+        border=ft.InputBorder.NONE, height=56, border_radius=18, bgcolor=_CLEAR,
+        color=p.text, cursor_color=p.accent,
+        hint_style=ft.TextStyle(color=p.subtext, size=14),
+        content_padding=ft.Padding(14, 12, 14, 12), always_call_on_tap=True,
+        on_click=ui.activate_search_input, on_focus=ui.activate_search_input,
+        on_blur=lambda _: ui.set_aurora_focus(False), on_tap_outside=ui.dismiss_search_input,
+        on_submit=lambda _: ui.page.run_task(ui.perform_normal_search))
+    ui.aurora_color_border = ft.Container(left=0, top=0, right=0, bottom=0,
+        border_radius=21, gradient=ui.aurora_gradient(ui._aurora_phase), opacity=0.0,
+        animate_opacity=ft.Animation(320, ft.AnimationCurve.EASE_OUT_CUBIC),
+        shadow=ft.BoxShadow(color=ft.Colors.with_opacity(0.35, p.accent),
+                            blur_radius=28, spread_radius=2))
+    inner = ft.Container(left=3, top=3, right=3, bottom=3, border_radius=18,
+                         bgcolor=_CLEAR, clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                         content=ui.aurora_input)
+    ui.aurora_border = ft.Container(height=62, border_radius=21,
+        clip_behavior=ft.ClipBehavior.NONE, offset=ft.Offset(0, 0),
+        animate_offset=ft.Animation(240, ft.AnimationCurve.EASE_OUT_CUBIC),
+        content=ft.Stack(expand=True, clip_behavior=ft.ClipBehavior.NONE,
+                          controls=[ui.aurora_color_border, inner]))
+    box = ft.Container(padding=ft.Padding(10, 5, 10, 2), content=ft.Stack(
+        height=94, clip_behavior=ft.ClipBehavior.NONE, controls=[ui.search_focus_sink,
+            ft.Container(left=0, right=0, top=17, content=ui.aurora_border)]))
+    return decorate_search_box(ui, box)
+
+
+def set_search_focus(ui: Any, active: bool) -> None:
+    """Retarget existing focus endpoints after the controller advances its token."""
+    shell, glow = ui.aurora_border, getattr(ui, "aurora_color_border", None)
+    if shell is None or glow is None:
+        return
+    shell.offset = ft.Offset(0, -0.052 if active else 0)
+    glow.opacity = 1.0 if active else 0.0
+    if active:
+        glow.gradient = ui.aurora_gradient(ui._aurora_phase)
+        ui.page.run_task(ui.rotate_aurora, ui.aurora_generation)
+    try:
+        shell.update()
+        glow.update()
+    except (AssertionError, RuntimeError):
+        pass
+
+
+def search_page(ui: Any) -> ft.Control:
+    p = ui.palette
+    # These resets match the existing search-page entry behavior.
+    ui.ai_context, ui.current_ai_record = [], None
+    ui.announcement_text = ft.Text(ui._announcement_display_text(), size=13.5,
+                                    color=p.text, selectable=True, no_wrap=False)
+    announcement = card(ui, ft.Column(tight=True, spacing=11, controls=[
+        ft.Row(spacing=8, controls=[ft.Icon(ft.Icons.CAMPAIGN_OUTLINED, size=21, color=p.accent),
+            ft.Text("公告", size=16, weight=ft.FontWeight.W_600, color=p.text)]),
+        ui.announcement_text]), padding=16)
+    ui.search_result_host = ft.Container(expand=True, alignment=ft.Alignment.TOP_CENTER,
+        content=ft.ListView(expand=True, padding=ft.Padding(18, 6, 18, 18),
+                            controls=[announcement]))
+    controls = [header(ui, "搜索"), search_box(ui),
+        ft.Container(padding=ft.Padding(18, 0, 18, 12), content=ft.Row(spacing=12, controls=[
+            primary_button(ui, "搜索", lambda _: ui.page.run_task(ui.perform_normal_search),
+                            icon=ft.Icons.SEARCH_ROUNDED, expand=True),
+            primary_button(ui, "基米思考", lambda _: ui.page.run_task(ui.perform_ai_search),
+                            icon=ft.Icons.AUTO_AWESOME_ROUNDED, expand=True)]))]
+    ui._legacy_search_controls = controls
+    ui._legacy_search_result_host = ui.search_result_host
+    ui._legacy_search_scroll = ft.ListView(expand=True, spacing=0)
+    ui._legacy_search_column = ft.Column(expand=True, spacing=0)
+    ui._legacy_search_compact = None
+    ui._sync_legacy_search_layout(update=False)
+    return ft.Container(expand=True, bgcolor=_CLEAR,
+        padding=ft.Padding(0, 0, 0, ui._primary_navigation_clearance()),
+        content=ui._legacy_search_column)
+
+
+def appearance_page(ui: Any, *, replace: bool = False,
+                     accent_choices: Mapping[str, str] | None = None) -> None:
+    p = ui.palette
+    switch = ft.Switch(value=ui.dark, adaptive=True, active_color=p.accent,
+        on_change=lambda event: ui.change_dark_mode(bool(event.control.value)))
+    dark_row = card(ui, ft.Row(spacing=12, controls=[
+        ft.Icon(ft.Icons.DARK_MODE_OUTLINED, color=p.accent),
+        ft.Text("深色模式", size=15, color=p.text, expand=True), switch]), padding=16)
+    swatches: list[ft.Control] = []
+    for name, value in (accent_choices or _ACCENT_CHOICES).items():
+        selected = value == p.accent
+        swatches.append(ft.Container(width=48, height=48, border_radius=24,
+            bgcolor=value, alignment=ft.Alignment.CENTER, tooltip=name,
+            border=ft.Border.all(3 if selected else 1, "#FFFFFF"),
+            on_click=lambda _, color=value: ui.change_accent(color),
+            content=ft.Icon(ft.Icons.CHECK_ROUNDED, color="#FFFFFF", size=24,
+                            opacity=1.0 if selected else 0.0)))
+    colors = card(ui, ft.Column(tight=True, spacing=13, controls=[
+        ft.Text("主题颜色", size=16, weight=ft.FontWeight.W_600, color=p.text),
+        ft.Row(wrap=True, spacing=10, run_spacing=10, controls=swatches)]), padding=16)
+    choices: list[ft.Control] = []
+    for value, label, icon in (("dock", "悬浮方块", ft.Icons.VIEW_WEEK_ROUNDED),
+                                ("orb", "独立圆球", ft.Icons.CIRCLE_OUTLINED)):
+        selected = value == ui.navigation_style
+        choices.append(ft.Container(padding=12, border_radius=16,
+            bgcolor=p.active if selected else _CLEAR,
+            on_click=lambda _, style=value: ui.change_navigation_style(style),
+            content=ft.Row(spacing=12, controls=[ft.Icon(icon, color=p.accent),
+                ft.Text(label, color=p.text, size=14, expand=True),
+                ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED if selected else
+                        ft.Icons.RADIO_BUTTON_UNCHECKED, size=22,
+                        color=p.accent if selected else p.subtext)])))
+    navigation = card(ui, ft.Column(tight=True, spacing=8, controls=[
+        ft.Text("底部导航栏样式", size=16, weight=ft.FontWeight.W_600, color=p.text),
+        *choices]), padding=16)
+    view = ft.Container(expand=True, bgcolor=_CLEAR, content=ft.Column(expand=True,
+        spacing=0, controls=[header(ui, "外观", back=ui.go_back),
+            ft.Container(expand=True, padding=ft.Padding(18, 4, 18, 20),
+                content=ft.ListView(expand=True, spacing=12, controls=[
+                    ui._ui_version_selector(), dark_row, colors, navigation,
+                    ui.wallpaper_settings_card()]))]))
+    ui.show_secondary(view, origin=ft.Alignment(-0.68, 0.04), kind="appearance",
+                       replace=replace, animate=not replace)
+
+
+def _message_surface(control: ft.Container) -> bool:
+    """Recognize the existing chat/AI bubble structures, not layout boxes."""
+    if control.bgcolor in (None, _CLEAR) or control.expand or control.image is not None:
+        return False
+    content = control.content
+    if isinstance(content, ft.Column) and content.controls:
+        stamp = content.controls[-1]
+        if isinstance(stamp, ft.Text) and stamp.size == 9.5 and stamp.no_wrap:
+            return True
+    return (isinstance(content, ft.Text) and content.selectable
+            and control.padding == 13 and control.border_radius == 17
+            and control.width is not None)
+
+
+def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
+    """Change only explicitly identified message surfaces and visual colors.
+
+    Inputs, lists, images, event handlers, business data and controller-held
+    structure stay alive.  Replacement bubbles reuse their original children.
+    """
+    glass, _, _ = native_controls()
+    protected = {id(value) for name in ("aurora_border", "aurora_color_border",
+        "aurora_input", "search_focus_sink", "search_result_host", "_mine_profile_card")
+        if (value := getattr(ui, name, None)) is not None}
+    visited: dict[int, Any] = {}
+
+    def walk(control: Any) -> Any:
+        if not isinstance(control, ft.BaseControl):
+            return control
+        if id(control) in visited:
+            return visited[id(control)]
+        visited[id(control)] = control
+        if isinstance(control, ft.Image):
+            return control
+        if is_dataclass(control):
+            for item in fields(control):
+                name = item.name
+                if not item.init or name.startswith(("_", "on_")) or name in {"data", "key", "ref"}:
+                    continue
+                value = getattr(control, name, None)
+                if isinstance(value, ft.BaseControl):
+                    setattr(control, name, walk(value))
+                elif isinstance(value, list):
+                    for index, child in enumerate(value):
+                        if isinstance(child, ft.BaseControl):
+                            value[index] = walk(child)
+                elif isinstance(value, tuple) and any(isinstance(child, ft.BaseControl) for child in value):
+                    setattr(control, name, tuple(walk(child) for child in value))
+        if isinstance(control, glass):
+            control.dark = bool(ui.dark)
+            control.glass_enabled = True
+        elif (type(control) is ft.Container and id(control) not in protected
+              and _message_surface(control)):
+            options = {item.name: getattr(control, item.name) for item in fields(control)
+                       if item.init and not item.name.startswith("_")}
+            content = options.pop("content", None)
+            # Inherit the bubble's accent/shape/callbacks, but all glass filtering
+            # comes from the native shader rather than Container.blur.
+            options["blur"] = None
+            replacement = liquid_surface(ui, content, role="message", **options)
+            visited[id(control)] = replacement
+            return replacement
+        return control
+
+    return walk(root)
+
+
+def wallpaper_art(ui: Any, path: str = "", *, chat: bool = False) -> ft.Control:
+    """A persistent color veil (or saved photograph) behind native refraction."""
+    p = ui.palette
+    if path:
+        content: ft.Control = ft.Stack(fit=ft.StackFit.EXPAND, controls=[
+            ft.Image(src=path, fit=ft.BoxFit.COVER, cache_width=1440, gapless_playback=True,
+                     error_content=ft.Container(bgcolor=p.bg)),
+            ft.Container(bgcolor=ft.Colors.with_opacity(0.20 if chat else 0.30,
+                          "#121212" if ui.dark else "#FAFAFA"))])
+    else:
+        colors = (["#121212", "#17283A", "#211C31", "#121212"] if ui.dark else
+                  ["#FAFAFA", "#DCEEFF", "#E9E4FA", "#F3FBFC"])
+        content = ft.Container(gradient=ft.LinearGradient(begin=ft.Alignment.TOP_LEFT,
+            end=ft.Alignment.BOTTOM_RIGHT, colors=colors, stops=[0.0, 0.34, 0.70, 1.0]))
+    result = ft.Container(expand=True, bgcolor=p.bg, ignore_interactions=True, content=content)
+    result._liquid_role = "wallpaper"
+    return result
+
+
+def track_motion(root: Any, moving: bool) -> None:
+    """Recompute screen-anchored lenses only while an ancestor is moving.
+
+    A compositor-only parent transform need not repaint a child. Native glass
+    therefore gets a bounded frame clock during route/picker transitions; idle
+    cards do not run a permanent animation loop. No events cross into Python.
+    """
+    visited: set[int] = set()
+
+    def visit(value: Any) -> None:
+        if not isinstance(value, ft.BaseControl) or id(value) in visited:
+            return
+        visited.add(id(value))
+        if getattr(value, "_c", "") in {"JimiLiquidGlass", "JimiLiquidTabs"}:
+            value.track_transform = bool(moving)
+        if is_dataclass(value):
+            for item in fields(value):
+                if not item.init or item.name.startswith(("_", "on_")) or item.name in {"data", "key", "ref"}:
+                    continue
+                child = getattr(value, item.name, None)
+                if isinstance(child, ft.BaseControl):
+                    visit(child)
+                elif isinstance(child, (list, tuple)):
+                    for node in child:
+                        visit(node)
+
+    visit(root)
+
+
+def enable_glass(root: Any, enabled: bool) -> None:
+    """Restyle retained AI results without unmounting their referenced controls."""
+    visited: set[int] = set()
+
+    def visit(value: Any) -> None:
+        if not isinstance(value, ft.BaseControl) or id(value) in visited:
+            return
+        visited.add(id(value))
+        if getattr(value, "_c", "") == "JimiLiquidGlass":
+            value.glass_enabled = bool(enabled)
+            if not enabled:
+                value.track_transform = False
+        if is_dataclass(value):
+            for item in fields(value):
+                if not item.init or item.name.startswith(("_", "on_")) or item.name in {"data", "key", "ref"}:
+                    continue
+                child = getattr(value, item.name, None)
+                if isinstance(child, ft.BaseControl):
+                    visit(child)
+                elif isinstance(child, (list, tuple)):
+                    for node in child:
+                        visit(node)
+
+    visit(root)
+
+
+__all__ = ["native_controls", "apply_palette", "color_scheme", "liquid_surface",
+    "card", "icon_button", "primary_button", "header", "contact_card", "mine_page",
+    "mine_menu", "search_box", "decorate_search_box", "set_search_focus", "search_page",
+    "appearance_page", "normalize_tree", "wallpaper_art", "track_motion", "enable_glass"]

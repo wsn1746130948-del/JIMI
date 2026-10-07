@@ -143,7 +143,7 @@ class PickerArrowReturnTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(picker.panel.animate_opacity.duration, 320)
             self.assertEqual(picker.panel.opacity, 0)
             self.assertFalse(picker.panel.ignore_interactions)
-            self.assertEqual([item.opacity for item in picker.items], [0, 0, 0])
+            self.assertEqual([item.opacity for item in picker.items], [0, 0, 0, 0])
             self.assertEqual(changes, [])
             gate.set()
             await closing

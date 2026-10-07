@@ -11,6 +11,10 @@ __pycache__/
 *.apk
 *.aab
 *.exe
+**/.dart_tool/
+**/pubspec.lock
+**/*.egg-info/
+**/.pytest_cache/
 
 # Private/runtime data; do not publish these files
 .env

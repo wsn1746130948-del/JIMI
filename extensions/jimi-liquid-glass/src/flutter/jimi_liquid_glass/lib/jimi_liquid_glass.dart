@@ -1,0 +1,6 @@
+library jimi_liquid_glass;
+
+export 'src/extension.dart' show Extension;
+export 'src/liquid_surface.dart'
+    show LiquidProgram, LiquidSurface, LiquidSettings;
+export 'src/liquid_tabs.dart' show NativeLiquidTabs;

@@ -324,7 +324,7 @@ class MillenniumUITests(unittest.TestCase):
                     open_chat.assert_called_with(item, is_group)
         self.assert_offline(ui)
 
-    def test_selector_has_ordered_three_styles_and_real_handlers(self):
+    def test_selector_has_ordered_four_styles_and_real_handlers(self):
         for version in VERSIONS:
             with self.subTest(version=version):
                 ui = self.make_ui(version)
@@ -340,9 +340,9 @@ class MillenniumUITests(unittest.TestCase):
                 self.assertIsNotNone(picker)
                 self.assertIn(picker.overlay, ui._scene_host.controls)
                 choices = [next(label for label in labels(item)
-                                if label in ("经典", "简约", "千禧年")) for item in picker.items]
-                self.assertEqual(choices, ["经典", "简约", "千禧年"])
-                self.assertEqual([item.data for item in picker.items], list(VERSIONS))
+                                if label in ("经典", "简约", "千禧年", "液态玻璃")) for item in picker.items]
+                self.assertEqual(choices, ["经典", "简约", "千禧年", "液态玻璃"])
+                self.assertEqual([item.data for item in picker.items], [*VERSIONS, "liquid"])
                 self.assertFalse(any(isinstance(control, ft.Image) for control in walk(selector)))
                 self.assertTrue(all(callable(getattr(item, "on_click", None)) for item in picker.items))
                 self.assertTrue(picker.blur_layer.ignore_interactions)

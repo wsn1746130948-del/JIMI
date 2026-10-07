@@ -1,0 +1,49 @@
+# JIMI native liquid glass
+
+Project-local Flet 0.86.5 extension for Flutter 3.44.8 or later. It ports Kyant
+Backdrop's rounded-rectangle lens, seven-sample chromatic dispersion, vibrancy,
+directional clipped/blurred highlight and native press/drag spring parameters.
+
+The Flutter engine supplies the current GPU backdrop texture to
+`ImageFilter.shader`; no wallpaper crops, screenshots, WebView renderer, Python
+animation frames or Gaussian-blur replacement are used for refraction. Each
+surface has its own shader uniforms. Its physical global origin and the exact
+2x2 local-to-global basis are recomputed during native paint. The shader uses the
+inverse basis for SDF/lens geometry and the forward basis for sampling displacement,
+including DPR, scrolling, rotation and nonuniform scale without stretching the backdrop.
+
+Call `await LiquidCapability().capabilities()` before creating either visual
+control. A successful probe loads both packaged shaders and renders a small GPU
+sample. Unsupported clients return `available=False` and a reason. Standard
+precompiled `flet run` clients do not contain this extension; retain the existing
+theme if the capability probe fails. Never relabel a blur fallback as this mode.
+
+`LiquidGlass` subclasses `ft.Container`, retaining its content, padding,
+alignment, ink, styling and event handling through the pinned native Flet
+Container renderer. `LiquidTabs` sends only the final changed index to Python;
+pointer positions, continuously retargeted springs and capsule deformation stay
+inside Flutter. Transition copies disable interactions and freeze tab springs.
+Set `track_transform=True` only during an externally animated ancestor transform;
+disable it when settled so retained transition copies do not keep a frame ticker.
+`glass_enabled=False` explicitly renders the ordinary Container for another theme;
+it is not an unsupported-renderer fallback.
+
+The tabs compose three live GPU layers: glass base and neutral labels, a blue
+icon/label glass map (vibrancy, blur8, lens24*p/24*p and tint0.4) clipped to the moving capsule, then a refractive capsule sampling
+their combined painted backdrop. This replaces Compose's hidden layerBackdrop
+with Flutter's painted/clipped layer composition while preserving real sampling.
+Optical formulas and spring parameters follow the pinned source; independent
+Compose layerBackdrop selection is represented by explicit Flutter paint order.
+Flutter and Compose rasterizers are not claimed to produce bit-identical pixels.
+
+Root `pyproject.toml` must list `jimi-liquid-glass` as a dependency and map it in
+`[tool.flet.dev_packages]` to `extensions/jimi-liquid-glass`. Future ordinary
+`flet build` packaging then bundles the Python module, Dart extension and shaders
+automatically. No global Flet/Flutter source patch is required.
+
+Offline native verification uses `flutter test --enable-impeller`. For a custom
+Windows native executable, `--enable-impeller=true` is an engine launch argument;
+it is not a `flet build windows` build flag. Android is tested separately only
+when an APK build is explicitly authorized.
+
+License and upstream attribution: [ATTRIBUTION.md](ATTRIBUTION.md), [LICENSE](LICENSE).

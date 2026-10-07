@@ -1,0 +1,18 @@
+name: jimi_liquid_glass
+description: Native JIMI liquid-glass controls, with Kyant Backdrop shader ports.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: '>=3.12.0 <4.0.0'
+  flutter: '>=3.44.8'
+dependencies:
+  flet: 0.86.5
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  shaders:
+    - shaders/liquid.frag
+    - shaders/highlight.frag
