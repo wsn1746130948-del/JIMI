@@ -4,6 +4,7 @@ import 'package:flutter/widgets.dart';
 import 'liquid_capability.dart';
 import 'liquid_glass.dart';
 import 'liquid_tabs.dart';
+import 'liquid_contacts.dart';
 
 class Extension extends FletExtension {
   @override
@@ -13,6 +14,8 @@ class Extension extends FletExtension {
         return LiquidGlassControl(key: key, control: control);
       case 'JimiLiquidTabs':
         return LiquidTabsControl(key: key, control: control);
+      case 'JimiLiquidContacts':
+        return LiquidContactsControl(key: key, control: control);
       default:
         return null;
     }

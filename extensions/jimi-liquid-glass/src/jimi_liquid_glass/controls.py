@@ -42,6 +42,36 @@ class LiquidTabs(ft.LayoutControl):
     on_change: Optional[ft.EventHandler[LiquidTabChangeEvent]] = None
 
 
+@ft.control("JimiLiquidContacts")
+class LiquidContacts(ft.LayoutControl):
+    """Native frosted segment and two live pages sharing one scroll position."""
+
+    friend_content: ft.Control
+    group_content: ft.Control
+    selected_index: int = 0
+    dark: bool = False
+    accent: str = "#0088FF"
+    animation_duration: ft.DurationValue = field(
+        default_factory=lambda: ft.Duration(milliseconds=330))
+    transition_copy: bool = False
+    track_transform: bool = False
+    on_change: Optional[ft.EventHandler[ft.Event["LiquidContacts"]]] = None
+
+    async def move_to(self, index: int,
+                      animation_curve: ft.AnimationCurve = ft.AnimationCurve.EASE_OUT_CUBIC,
+                      animation_duration: Optional[ft.DurationValue] = None):
+        if type(index) is not int or not -2 <= index < 2:
+            raise IndexError("contact index must be between -2 and 1")
+        resolved = index % 2
+        if self.selected_index == resolved:
+            return
+        await self._invoke_method("move_to", {
+            "index": resolved, "curve": animation_curve,
+            "duration": animation_duration if animation_duration is not None
+            else self.animation_duration,
+        })
+
+
 @ft.control("JimiLiquidCapability")
 class LiquidCapability(ft.Service):
     """Probe the actual client renderer and warm its packaged glass shader."""

@@ -222,6 +222,22 @@ class LiquidProgram {
   }
 }
 
+/// Ancestor-driven motion (for example PageView) repaints optical geometry
+/// directly without rebuilding Flet content or spawning idle frame clocks.
+class LiquidMotionScope extends InheritedWidget {
+  const LiquidMotionScope({
+    super.key,
+    required this.motion,
+    required super.child,
+  });
+  final Listenable motion;
+  static Listenable? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<LiquidMotionScope>()?.motion;
+  @override
+  bool updateShouldNotify(LiquidMotionScope oldWidget) =>
+      oldWidget.motion != motion;
+}
+
 class LiquidSurface extends StatefulWidget {
   const LiquidSurface({
     super.key,
@@ -252,6 +268,7 @@ class _LiquidSurfaceState extends State<LiquidSurface>
   ui.FragmentShader? _interactiveShader;
   Object? _error;
   ScrollPosition? _scrollPosition;
+  Listenable? _ancestorMotion;
   late final Ticker _transitionTicker;
   final _budget = LiquidMotionBudget();
 
@@ -301,6 +318,12 @@ class _LiquidSurfaceState extends State<LiquidSurface>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final ancestor = LiquidMotionScope.maybeOf(context);
+    if (ancestor != _ancestorMotion) {
+      _ancestorMotion?.removeListener(_repaint);
+      _ancestorMotion = ancestor;
+      _ancestorMotion?.addListener(_repaint);
+    }
     final position = Scrollable.maybeOf(context)?.position;
     if (position != _scrollPosition) {
       _scrollPosition?.removeListener(_repaint);
@@ -317,6 +340,7 @@ class _LiquidSurfaceState extends State<LiquidSurface>
 
   @override
   void dispose() {
+    _ancestorMotion?.removeListener(_repaint);
     LiquidRefreshBudget.release();
     _budget.dispose();
     _scrollPosition?.removeListener(_repaint);

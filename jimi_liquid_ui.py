@@ -53,6 +53,11 @@ def native_controls() -> tuple[type, type, type]:
     return _NATIVE_TYPES
 
 
+def contact_pages_type() -> type:
+    native_controls()  # Same lazy project-local import and capability contract.
+    return importlib.import_module("jimi_liquid_glass").LiquidContacts
+
+
 def apply_palette(p: Any) -> Any:
     """Choose glass-friendly contrast while retaining the saved accent."""
     p.liquid = True
@@ -524,7 +529,7 @@ def track_motion(root: Any, moving: bool) -> None:
         if not isinstance(value, ft.BaseControl) or id(value) in visited:
             return
         visited.add(id(value))
-        if getattr(value, "_c", "") in {"JimiLiquidGlass", "JimiLiquidTabs"}:
+        if getattr(value, "_c", "") in {"JimiLiquidGlass", "JimiLiquidTabs", "JimiLiquidContacts"}:
             value.track_transform = bool(moving)
         if is_dataclass(value):
             for item in fields(value):
@@ -566,7 +571,7 @@ def enable_glass(root: Any, enabled: bool) -> None:
     visit(root)
 
 
-__all__ = ["native_controls", "apply_palette", "color_scheme", "liquid_surface",
+__all__ = ["native_controls", "contact_pages_type", "apply_palette", "color_scheme", "liquid_surface",
     "card", "icon_button", "primary_button", "header", "contact_card", "mine_page",
     "mine_menu", "search_box", "decorate_search_box", "set_search_focus", "search_page",
     "appearance_page", "normalize_tree", "wallpaper_art", "track_motion", "enable_glass"]

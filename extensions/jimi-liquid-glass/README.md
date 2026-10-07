@@ -23,6 +23,13 @@ alignment, ink, styling and event handling through the pinned native Flet
 Container renderer. `LiquidTabs` sends only the final changed index to Python;
 pointer positions, continuously retargeted springs and capsule deformation stay
 inside Flutter. Transition copies disable interactions and freeze tab springs.
+`LiquidContacts` owns a two-page native controller while projecting the existing
+Flet friend/group list hosts. Its frosted base has no lens; the movable selector
+has real refractive optics. Tap, horizontal drag, long-press drag and body swipes
+share continuous page progress. A held finger never starts ballistic page snapping,
+and only a settled integer page emits `change`. Keep-alive retains each list's
+vertical scroll position. `LiquidMotionScope` repaints retained cards when an
+ancestor PageView moves, so backdrop coordinates remain current without Python frames.
 Set `track_transform=True` only during an externally animated ancestor transform;
 disable it when settled so retained transition copies do not keep a frame ticker.
 `glass_enabled=False` explicitly renders the ordinary Container for another theme;

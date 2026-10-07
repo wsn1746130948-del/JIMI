@@ -1072,7 +1072,7 @@ class MobileUI:
         self._secondary_closing = False
         self._secondary_serial = 0
         self._secondary_stack: list[dict[str, Any]] = []
-        self.contacts_tabs: ft.Tabs | None = None
+        self.contacts_tabs: Any = None  # ft.Tabs or the compatible native contact pager.
         self.friends_list_host: ft.Container | None = None
         self.groups_list_host: ft.Container | None = None
         self._startup_update_checked = False
@@ -3996,7 +3996,7 @@ class MobileUI:
             })
             # Transition thumbnails contain visuals only, not a second active
             # shader gesture controller competing with the real source card.
-            if getattr(value, "_c", "") in {"JimiLiquidGlass", "JimiLiquidTabs"}:
+            if getattr(value, "_c", "") in {"JimiLiquidGlass", "JimiLiquidTabs", "JimiLiquidContacts"}:
                 copied.transition_copy = True
                 copied.track_transform = True
             return copied
@@ -4542,25 +4542,46 @@ class MobileUI:
                 ),
             ],
         )
-        self.contacts_tabs = ft.Tabs(
-            expand=True,
-            length=2,
-            selected_index=0 if self.contact_mode == "friends" else 1,
-            animation_duration=ft.Duration(milliseconds=330),
-            on_change=self._contact_tab_changed,
-            content=ft.Column(
+        if self.liquid_ui:
+            if not self._liquid_ready:
+                raise RuntimeError("液态玻璃原生组件尚未就绪")
+            tabs = liquid_design.contact_pages_type()(
+                expand=True, friend_content=self.friends_list_host,
+                group_content=self.groups_list_host,
+                selected_index=0 if self.contact_mode == "friends" else 1,
+                dark=self.dark, accent=self.palette.accent)
+
+            def changed(event: Any) -> None:
+                index = getattr(event, "data", None)
+                if (tabs is not self.contacts_tabs or not self.liquid_ui
+                        or self._stopped or self._ui_switch_pending
+                        or type(index) is not int or index not in (0, 1)):
+                    return
+                tabs.selected_index = index
+                self._contact_tab_changed(event)
+
+            tabs.on_change = changed
+            self.contacts_tabs = tabs
+        else:
+            self.contacts_tabs = ft.Tabs(
                 expand=True,
-                spacing=0,
-                controls=[
-                    self.build_contact_segment(),
-                    ft.TabBarView(
-                        expand=True,
-                        clip_behavior=ft.ClipBehavior.HARD_EDGE,
-                        controls=[self.friends_list_host, self.groups_list_host],
-                    ),
-                ],
-            ),
-        )
+                length=2,
+                selected_index=0 if self.contact_mode == "friends" else 1,
+                animation_duration=ft.Duration(milliseconds=330),
+                on_change=self._contact_tab_changed,
+                content=ft.Column(
+                    expand=True,
+                    spacing=0,
+                    controls=[
+                        self.build_contact_segment(),
+                        ft.TabBarView(
+                            expand=True,
+                            clip_behavior=ft.ClipBehavior.HARD_EDGE,
+                            controls=[self.friends_list_host, self.groups_list_host],
+                        ),
+                    ],
+                ),
+            )
         self.render_contact_list()
         return ft.Container(
             expand=True,
@@ -4674,6 +4695,8 @@ class MobileUI:
                 animation_curve=ft.AnimationCurve.EASE_OUT_CUBIC,
             )
         except Exception:
+            if tabs is not self.contacts_tabs or self._stopped:
+                return
             tabs.selected_index = 0 if mode == "friends" else 1
             try:
                 tabs.update()

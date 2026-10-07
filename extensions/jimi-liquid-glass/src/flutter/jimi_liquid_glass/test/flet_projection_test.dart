@@ -13,6 +13,7 @@ class OfflineBackend extends FletBackend {
         extensions: [Extension()],
       );
   final events = <String>[];
+  final data = <dynamic>[];
   @override
   void triggerControlEvent(
     Control control,
@@ -20,6 +21,7 @@ class OfflineBackend extends FletBackend {
     dynamic eventData,
   ]) {
     events.add('${control.id}:$eventName');
+    data.add(eventData);
   }
 }
 
@@ -99,6 +101,80 @@ void main() {
       expect(find.byType(LiquidSurface), findsNothing);
       expect(find.text('离线控件'), findsOneWidget);
       await tester.pumpWidget(const SizedBox.shrink());
+      backend.dispose();
+    },
+  );
+
+  testWidgets(
+    'actual contact control delegates both Flet pages and native move_to',
+    (tester) async {
+      await tester.runAsync(() => LiquidProgram.capabilities());
+      final backend = OfflineBackend();
+      final friend = Control(
+        id: 31,
+        type: 'Text',
+        properties: {'value': 'offline-friends'},
+        backend: backend,
+      );
+      final group = Control(
+        id: 32,
+        type: 'Text',
+        properties: {'value': 'offline-groups'},
+        backend: backend,
+      );
+      final control = Control(
+        id: 30,
+        type: 'JimiLiquidContacts',
+        properties: {
+          'width': 390.0,
+          'height': 500.0,
+          'selected_index': 0,
+          'friend_content': friend,
+          'group_content': group,
+          'on_change': true,
+        },
+        backend: backend,
+      );
+      for (final node in [control, friend, group]) {
+        backend.controlsIndex.set(node.id, node);
+      }
+      await tester.pumpWidget(
+        ChangeNotifierProvider<FletBackend>.value(
+          value: backend,
+          child: MaterialApp(
+            home: Center(child: ControlWidget(control: control)),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(find.text('offline-friends'), findsOneWidget);
+      expect(find.byType(NativeLiquidContacts), findsOneWidget);
+      expect(find.byType(LiquidSurface), findsNWidgets(2));
+      final moved = control.invokeMethod('move_to', {
+        'index': 1,
+        'duration': 330,
+        'curve': 'easeOutCubic',
+      }, const Duration(seconds: 2));
+      await tester.pumpAndSettle();
+      await moved;
+      expect(
+        tester.widget<PageView>(find.byType(PageView)).controller!.page,
+        1,
+      );
+      expect(find.text('offline-groups'), findsOneWidget);
+      expect(backend.events, ['30:change']);
+      expect(backend.data, [1]);
+      expect(control.getInt('selected_index'), 1);
+      await expectLater(
+        control.invokeMethod('move_to', {
+          'index': true,
+        }, const Duration(seconds: 2)),
+        throwsArgumentError,
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(tester.binding.transientCallbackCount, 0);
       backend.dispose();
     },
   );
