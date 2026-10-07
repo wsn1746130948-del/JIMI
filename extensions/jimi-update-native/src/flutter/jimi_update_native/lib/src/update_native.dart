@@ -1,0 +1,93 @@
+import 'package:flet/flet.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+/// The platform guard is evaluated in the client, not on the Python host.
+class UpdateNativeBridge {
+  UpdateNativeBridge({MethodChannel? channel, bool? isAndroid})
+    : _channel = channel ?? const MethodChannel('jimi/update_native'),
+      _isAndroid =
+          isAndroid ??
+          (!kIsWeb && defaultTargetPlatform == TargetPlatform.android);
+
+  final MethodChannel _channel;
+  final bool _isAndroid;
+
+  Future<Map<String, dynamic>> installedPackage() =>
+      _invoke('installed_package');
+
+  Future<Map<String, dynamic>> installApk(String path, String expectedSha256) =>
+      _invoke('install_apk', {'path': path, 'expected_sha256': expectedSha256});
+
+  Future<Map<String, dynamic>> installStatus() => _invoke('install_status');
+
+  Future<Map<String, dynamic>> _invoke(
+    String method, [
+    Map<String, dynamic>? arguments,
+  ]) async {
+    Map<String, dynamic> unavailable(String reason) => method == 'install_apk'
+        ? {'status': 'unsupported', 'reason': reason}
+        : {'available': false, 'reason': reason};
+    if (!_isAndroid) return unavailable('android_only');
+    try {
+      final value = await _channel.invokeMapMethod<String, dynamic>(
+        method,
+        arguments,
+      );
+      if (value == null) return unavailable('invalid_native_result');
+      if (method == 'install_apk' &&
+          !const {
+            'submitted',
+            'permission_required',
+            'unsupported',
+          }.contains(value['status'])) {
+        return unavailable('invalid_native_result');
+      }
+      return value;
+    } on MissingPluginException {
+      return unavailable('native_plugin_missing');
+    } on PlatformException catch (error) {
+      return unavailable(error.code);
+    }
+  }
+}
+
+class UpdateNativeService extends FletService {
+  UpdateNativeService({required super.control})
+    : _bridge = UpdateNativeBridge();
+
+  final UpdateNativeBridge _bridge;
+
+  @override
+  void init() {
+    super.init();
+    control.addInvokeMethodListener(_invoke);
+  }
+
+  Future<dynamic> _invoke(String method, dynamic arguments) async {
+    switch (method) {
+      case 'installed_package':
+        return _bridge.installedPackage();
+      case 'install_status':
+        return _bridge.installStatus();
+      case 'install_apk':
+        if (arguments is! Map ||
+            arguments['path'] is! String ||
+            arguments['expected_sha256'] is! String) {
+          return {'status': 'unsupported', 'reason': 'invalid_arguments'};
+        }
+        return _bridge.installApk(
+          arguments['path'] as String,
+          arguments['expected_sha256'] as String,
+        );
+      default:
+        throw ArgumentError('Unknown update service method: $method');
+    }
+  }
+
+  @override
+  void dispose() {
+    control.removeInvokeMethodListener(_invoke);
+    super.dispose();
+  }
+}

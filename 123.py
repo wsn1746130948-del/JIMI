@@ -15,7 +15,8 @@ import calendar
 import unicodedata
 from datetime import datetime, timedelta
 from urllib.parse import unquote, urlparse
-from flask import Flask, request, jsonify, send_from_directory, redirect
+from flask import Flask, request, jsonify, send_from_directory, send_file, redirect
+from jimi_update_server import HybridPublisher, install_update_routes
 import customtkinter
 from tkinter import messagebox, filedialog
 from PIL import Image, ImageOps, ImageTk
@@ -52,6 +53,11 @@ READ_DB = os.path.join(BASE_DIR, "read_state_db.json")
 
 UPDATE_DIR = os.path.join(BASE_DIR, "updates")
 VERSION_FILE = os.path.join(BASE_DIR, "version.json")
+mobile_update_publisher = HybridPublisher(
+    UPDATE_DIR,
+    os.environ.get("JIMI_UPDATE_SIGNING_KEY") or os.path.join(BASE_DIR, "update-signing-private.pem"),
+)
+install_update_routes(app, mobile_update_publisher)
 COMPLIANCE_DIR = os.path.join(BASE_DIR, "uploads", "compliance")
 MEDIA_DIR = os.path.join(BASE_DIR, "uploads", "media")
 
@@ -254,6 +260,7 @@ def empty_update_entry():
         "published_at": "",
         "enabled": False,
         "bundle_fingerprint": "",
+        "hybrid_release_id": "",
     }
 
 
@@ -281,6 +288,7 @@ def normalize_update_entry(value, channel):
         "published_at": str(source.get("published_at", "") or ""),
         "enabled": enabled,
         "bundle_fingerprint": str(source.get("bundle_fingerprint", "") or ""),
+        "hybrid_release_id": str(source.get("hybrid_release_id", "") or ""),
     })
     return entry
 
@@ -2029,6 +2037,8 @@ def check_update():
         "platform": channel,
         "download_path": download_path,
         "download_url": external_url or download_path,
+        "hybrid_available": bool(channel == "mobile" and release.get("hybrid_release_id")
+                                  and release.get("enabled")),
     })
 
 
@@ -2058,6 +2068,12 @@ def download_update():
         return "Invalid update configuration", 500
     if requested_filename and requested_filename != current_filename:
         return "The requested package is no longer current", 404
+
+    if channel == "mobile" and release.get("hybrid_release_id"):
+        hybrid_path = mobile_update_publisher.artifact_path(release["hybrid_release_id"], current_filename)
+        if hybrid_path is not None:
+            return send_file(hybrid_path, as_attachment=True, conditional=True)
+        return "File not found", 404
 
     if current_filename and os.path.isfile(os.path.join(UPDATE_DIR, current_filename)):
         return send_from_directory(UPDATE_DIR, current_filename, as_attachment=True)
@@ -2885,6 +2901,24 @@ lbl_release_status = customtkinter.CTkLabel(
 )
 lbl_release_status.grid(row=5, column=1, padx=(0, 8), pady=(1, 6), sticky="ew")
 
+mobile_update_mode_var = customtkinter.StringVar(value="自动（热更新 / 差分APK）")
+mobile_update_mode_picker = customtkinter.CTkOptionMenu(
+    update_form,
+    variable=mobile_update_mode_var,
+    values=["自动（热更新 / 差分APK）", "仅完整APK"],
+    width=260,
+)
+mobile_update_mode_picker.grid(row=6, column=1, padx=(0, 8), pady=(4, 2), sticky="w")
+lbl_mobile_update_help = customtkinter.CTkLabel(
+    update_form,
+    text="",
+    font=("Microsoft YaHei", 11),
+    text_color="#8E8E93",
+    anchor="w",
+    wraplength=500,
+)
+lbl_mobile_update_help.grid(row=7, column=1, padx=(0, 8), pady=(1, 6), sticky="ew")
+
 
 def current_update_channel():
     selected_label = update_channel_var.get()
@@ -2934,32 +2968,58 @@ def refresh_update_form(_selected_label=None):
     else:
         lbl_release_status.configure(text="当前渠道尚未发布", text_color="#8E8E93")
 
+    mobile_update_mode_picker.configure(state="normal" if channel == "mobile" else "disabled")
+    lbl_mobile_update_help.configure(text=(
+        "手机端只需选择新版APK：自动分析可安全热更新的界面 / 素材，其余生成差分APK。"
+        "APK仍需系统确认安装；仅外链发布只支持旧式完整包提示。"
+    ) if channel == "mobile" else "手机发布方式仅对手机端本地APK生效。")
+
 
 def choose_update_file():
     channel = current_update_channel()
-    filepath = filedialog.askopenfilename(title=f"选择{UPDATE_CHANNEL_LABELS[channel]}更新文件", filetypes=[("所有文件", "*.*")])
+    filetypes = [("Android APK", "*.apk"), ("所有文件", "*.*")] if channel == "mobile" else [("所有文件", "*.*")]
+    filepath = filedialog.askopenfilename(title=f"选择{UPDATE_CHANNEL_LABELS[channel]}更新文件", filetypes=filetypes)
     if filepath:
         selected_update_files[channel] = filepath
         lbl_file_status.configure(text=f"待发布文件：{os.path.basename(filepath)}", text_color="#34C759")
 
 
-def publish_update():
-    channel = current_update_channel()
-    display_version = entry_version.get().strip()
-    notes = update_notes_textbox.get("1.0", "end").rstrip()
-    download_url = entry_download_url.get().strip()
-    selected_file_path = selected_update_files.get(channel, "")
-    if not display_version:
-        messagebox.showwarning("提示", "展示版本不能为空。它可以是任意文字。")
-        return
-    if not selected_file_path and not download_url:
-        messagebox.showwarning("提示", "请选择一个更新文件，或填写一个下载地址。")
-        return
-
+def perform_update_publication(channel, display_version, notes, download_url, selected_file_path, allow_hot):
+    """Only update files/state here; all GUI work remains on Tk's main thread."""
     temp_path = None
     filename = ""
     try:
-        if selected_file_path:
+        hybrid_envelope = None
+        hybrid_apk_path = None
+        if channel == "mobile" and selected_file_path:
+            def commit_mobile_legacy(envelope, local_apk_path):
+                previous_manifest = load_update_manifest()
+                manifest = dict(previous_manifest)
+                payload = envelope["payload"]
+                manifest[channel] = normalize_update_entry({
+                    "display_version": display_version,
+                    "version": display_version,
+                    "release_id": payload["release_id"],
+                    "filename": payload["apk"]["url"].rsplit("/", 1)[-1],
+                    "download_url": download_url,
+                    "notes": notes,
+                    "published_at": payload["published_at"],
+                    "enabled": True,
+                    "bundle_fingerprint": mobile_bundle_fingerprint(local_apk_path),
+                    "hybrid_release_id": payload["release_id"],
+                }, channel)
+                save_db(VERSION_FILE, manifest)
+                return lambda: save_db(VERSION_FILE, previous_manifest)
+
+            hybrid_envelope = mobile_update_publisher.publish(
+                selected_file_path, display_version, notes,
+                allow_hot=allow_hot,
+                commit_callback=commit_mobile_legacy,
+            )
+            hybrid_payload = hybrid_envelope["payload"]
+            filename = hybrid_payload["apk"]["url"].rsplit("/", 1)[-1]
+            hybrid_apk_path = mobile_update_publisher.artifact_path(hybrid_payload["release_id"], filename)
+        elif selected_file_path:
             original_suffix = os.path.splitext(os.path.basename(selected_file_path))[1]
             filename = f"{channel}-{int(time.time())}-{uuid.uuid4().hex[:12]}{original_suffix}"
             fd, temp_path = tempfile.mkstemp(prefix=f".{channel}-upload-", suffix=".tmp", dir=UPDATE_DIR)
@@ -2968,33 +3028,44 @@ def publish_update():
             os.replace(temp_path, os.path.join(UPDATE_DIR, filename))
             temp_path = None
 
-        release_id = uuid.uuid4().hex
-        published_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
-        manifest = load_update_manifest()
-        manifest[channel] = normalize_update_entry({
-            "display_version": display_version,
-            "version": display_version,
-            "release_id": release_id,
-            "filename": filename,
-            "download_url": download_url,
-            "notes": notes,
-            "published_at": published_at,
-            "enabled": True,
-            "bundle_fingerprint": mobile_bundle_fingerprint(
-                os.path.join(UPDATE_DIR, filename)) if channel == "mobile" and filename else "",
-        }, channel)
-        save_db(VERSION_FILE, manifest)
-        selected_update_files[channel] = ""
-        refresh_update_form()
+        release_id = hybrid_envelope["payload"]["release_id"] if hybrid_envelope else uuid.uuid4().hex
+        published_at = (hybrid_envelope["payload"]["published_at"] if hybrid_envelope
+                        else time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()))
+        if not hybrid_envelope:
+            previous_manifest = load_update_manifest()
+            manifest = dict(previous_manifest)
+            manifest[channel] = normalize_update_entry({
+                "display_version": display_version,
+                "version": display_version,
+                "release_id": release_id,
+                "filename": filename,
+                "download_url": download_url,
+                "notes": notes,
+                "published_at": published_at,
+                "enabled": True,
+                "bundle_fingerprint": "",
+                "hybrid_release_id": "",
+            }, channel)
+            if channel == "mobile":
+                def commit_mobile_external(_envelope, _apk_path):
+                    save_db(VERSION_FILE, manifest)
+                    return lambda: save_db(VERSION_FILE, previous_manifest)
+                mobile_update_publisher.withdraw(commit_callback=commit_mobile_external, legacy_fallback=True)
+            else:
+                save_db(VERSION_FILE, manifest)
         source_text = filename or download_url
-        messagebox.showinfo(
-            "发布成功",
-            f"{UPDATE_CHANNEL_LABELS[channel]}更新已发布。\n\n"
-            f"展示版本：{display_version}\n发布批次：{release_id}\n来源：{source_text}\n\n"
-            "已处理该批次的客户端不会重复更新；再次发布会生成新的批次。",
+        method_text = ""
+        if hybrid_envelope:
+            payload = hybrid_envelope["payload"]
+            method_text = (f"\n已生成签名完整APK、{len(payload['deltas'])}个可用差分APK"
+                           + ("和界面 / 素材热更新。" if payload["hot"] else "。")
+                           + "\n发布文件不代表手机已安装；APK由用户在系统中确认安装。")
+        elif channel == "mobile":
+            method_text = "\n仅外链：客户端可提示下载完整包，不支持自动热更新 / 差分。"
+        return (f"{UPDATE_CHANNEL_LABELS[channel]}更新已发布。\n\n"
+            f"展示版本：{display_version}\n发布批次：{release_id}\n来源：{source_text}{method_text}\n\n"
+            "已处理该批次的客户端不会重复更新；再次发布会生成新的批次。"
         )
-    except Exception as e:
-        messagebox.showerror("发布失败", f"发布过程中出错：\n{e}")
     finally:
         if temp_path and os.path.exists(temp_path):
             try:
@@ -3003,15 +3074,84 @@ def publish_update():
                 pass
 
 
+update_publication_busy = False
+
+
+def set_update_publication_busy(busy):
+    global update_publication_busy
+    update_publication_busy = busy
+    state = "disabled" if busy else "normal"
+    for widget in (update_publish_button, update_revoke_button, update_choose_button,
+                   update_channel_picker, entry_version, entry_download_url, update_notes_textbox):
+        widget.configure(state=state)
+    mobile_update_mode_picker.configure(state=("normal" if not busy and current_update_channel() == "mobile"
+                                               else "disabled"))
+    if busy:
+        lbl_release_status.configure(text="正在分析APK、验证差分并生成签名发布，请稍候…", text_color="#FF9500")
+
+
+def publish_update():
+    if update_publication_busy:
+        return
+    channel = current_update_channel()
+    display_version = entry_version.get().strip()
+    notes = update_notes_textbox.get("1.0", "end").rstrip()
+    download_url = entry_download_url.get().strip()
+    selected_file_path = selected_update_files.get(channel, "")
+    allow_hot = mobile_update_mode_var.get() != "仅完整APK"
+    if not display_version:
+        messagebox.showwarning("提示", "展示版本不能为空。它可以是任意文字。")
+        return
+    if not selected_file_path and not download_url:
+        messagebox.showwarning("提示", "请选择一个更新文件，或填写一个下载地址。")
+        return
+    set_update_publication_busy(True)
+    result = []
+
+    def work():
+        try:
+            result.append((True, perform_update_publication(
+                channel, display_version, notes, download_url, selected_file_path, allow_hot)))
+        except Exception as error:
+            result.append((False, str(error)))
+
+    def finish_when_ready():
+        if not result:
+            root.after(150, finish_when_ready)
+            return
+        success, message = result[0]
+        set_update_publication_busy(False)
+        if success:
+            selected_update_files[channel] = ""
+        refresh_update_form()
+        if success:
+            messagebox.showinfo("发布成功", message)
+        else:
+            messagebox.showerror("发布失败", f"发布过程中出错：\n{message}")
+
+    threading.Thread(target=work, name="jimi-update-publication", daemon=True).start()
+    root.after(150, finish_when_ready)
+
+
 def revoke_update():
+    if update_publication_busy:
+        return
     channel = current_update_channel()
     channel_label = UPDATE_CHANNEL_LABELS[channel]
     if not messagebox.askyesno("撤回更新", f"确定撤回{channel_label}当前更新吗？\n其他渠道不会受到影响。"):
         return
     try:
-        manifest = load_update_manifest()
+        previous_manifest = load_update_manifest()
+        manifest = {key: dict(value) if isinstance(value, dict) else value
+                    for key, value in previous_manifest.items()}
         manifest[channel]["enabled"] = False
-        save_db(VERSION_FILE, manifest)
+        if channel == "mobile":
+            def commit_mobile_revoke(_envelope, _apk_path):
+                save_db(VERSION_FILE, manifest)
+                return lambda: save_db(VERSION_FILE, previous_manifest)
+            mobile_update_publisher.withdraw(commit_callback=commit_mobile_revoke)
+        else:
+            save_db(VERSION_FILE, manifest)
         selected_update_files[channel] = ""
         refresh_update_form()
         messagebox.showinfo("撤回成功", f"{channel_label}更新已撤回，其他渠道保持不变。")
@@ -3020,16 +3160,17 @@ def revoke_update():
 
 
 update_channel_picker.configure(command=refresh_update_form)
-customtkinter.CTkButton(
+update_choose_button = customtkinter.CTkButton(
     update_form,
     text="📂 选择任意更新文件",
     command=choose_update_file,
     fg_color="#007AFF",
-).grid(row=6, column=1, padx=(0, 8), pady=(6, 4), sticky="w")
+)
+update_choose_button.grid(row=8, column=1, padx=(0, 8), pady=(6, 4), sticky="w")
 
 update_action_row = customtkinter.CTkFrame(update_form, fg_color="transparent")
-update_action_row.grid(row=7, column=1, padx=(0, 8), pady=(6, 12), sticky="w")
-customtkinter.CTkButton(
+update_action_row.grid(row=9, column=1, padx=(0, 8), pady=(6, 12), sticky="w")
+update_publish_button = customtkinter.CTkButton(
     update_action_row,
     text="🚀 发布新批次",
     height=40,
@@ -3037,8 +3178,9 @@ customtkinter.CTkButton(
     fg_color="#FF9500",
     hover_color="#D97D00",
     command=publish_update,
-).pack(side="left", padx=(0, 10))
-customtkinter.CTkButton(
+)
+update_publish_button.pack(side="left", padx=(0, 10))
+update_revoke_button = customtkinter.CTkButton(
     update_action_row,
     text="撤回当前渠道",
     height=40,
@@ -3048,7 +3190,8 @@ customtkinter.CTkButton(
     text_color="#FF3B30",
     hover_color="#331818",
     command=revoke_update,
-).pack(side="left")
+)
+update_revoke_button.pack(side="left")
 
 refresh_update_form()
 

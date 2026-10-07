@@ -1,0 +1,246 @@
+"""Offline update integration: real phone controller and dialogs, fake native/runtime."""
+
+import asyncio
+import copy
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPOSITORY))
+sys.path.insert(0, str(REPOSITORY / "tests"))
+
+import jimitalk_phone as app
+import jimi_update_boot as boot
+import jimi_update_client as update_client
+from test_ui_versions import FakePage
+
+
+def envelope(*, enabled=True, hot=False):
+    payload = {"schema": 1, "release_id": "b" * 32, "sequence": 2, "enabled": enabled,
+               "display_version": "离线测试版", "notes": "测试更新",
+               "native_id": "c" * 64, "apk": {"sha256": "d" * 64, "size": 64,
+               "bundle_fingerprint": "e" * 64, "url": "/api/mobile_update/artifact/" + "b" * 32 + "/mobile.apk"},
+               "deltas": [], "hot": {"id": "e" * 64} if hot else None}
+    return {"payload": payload, "key_id": "f" * 64, "signature": "fake-for-UI-mock-only"}
+
+
+class UpdateUITests(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory(prefix="jimi-update-ui-tests-", dir=REPOSITORY.anchor)
+        self.addCleanup(self.scratch.cleanup)
+        environment = patch.dict("os.environ", {"FLET_APP_STORAGE_DATA": self.scratch.name,
+                                                 "JIMITALK_SERVER_URL": "http://127.0.0.1:1"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.network = patch("urllib.request.urlopen", side_effect=AssertionError("UI test attempted network IO"))
+        self.network.start()
+        self.addCleanup(self.network.stop)
+        self.sockets = patch.object(socket, "create_connection", side_effect=AssertionError("UI test attempted socket IO"))
+        self.sockets.start()
+        self.addCleanup(self.sockets.stop)
+        store = app.LocalStore()
+        store.settings.update(ui_version="new", server_url="http://127.0.0.1:1", phone="", nickname="")
+        store.save_settings()
+        self.page = FakePage()
+        self.ui = app.MobileUI(self.page)
+        self.ui._mount_scene_host()
+        self.ui.show_primary("chat", animate=False)
+        self.addCleanup(self.ui.stop)
+        self.ui.show_snack = MagicMock()
+        self.ui.call_api = AsyncMock(return_value={"channel": "mobile", "update_available": False})
+        self.updater = SimpleNamespace(cancel=threading.Event(), server_url="http://127.0.0.1:1",
+            fetch_manifest=MagicMock(return_value=envelope()), is_current=MagicMock(return_value=False),
+            can_hot_update=MagicMock(return_value=False), state=MagicMock(return_value={}),
+            stage_hot=MagicMock(), prepare_apk=MagicMock(return_value=Path(self.scratch.name) / "prepared.apk"),
+            record_install_request=MagicMock(), set_runtime=MagicMock(), consume_notice=MagicMock(return_value=""))
+        self.native = SimpleNamespace(installed_package=AsyncMock(return_value={"available": False}),
+                                      install_apk=AsyncMock(return_value={"status": "submitted"}))
+        self.ui._native_updater = self.native
+        self.ui._hybrid_updater = self.updater
+        self.ui._hybrid_runtime_ready = True
+
+    def run_check(self, *, silent=False):
+        asyncio.run(self.ui.check_mobile_update(silent=silent))
+        self.assertFalse(self.ui._checking_mobile_update)
+
+    def install_action(self, value=None):
+        self.ui.show_hybrid_update_dialog(value or envelope())
+        dialog = self.page._dialogs.controls[-1]
+        return dialog.actions[-1].on_click
+
+    def test_missing_signed_endpoint_falls_back_to_legacy(self):
+        self.updater.fetch_manifest.return_value = None
+        self.run_check()
+        self.ui.call_api.assert_awaited_once()
+        self.ui.show_snack.assert_called_with("已经是最新版本")
+
+    def test_native_unavailable_falls_back_to_legacy(self):
+        self.ui._hybrid_runtime_ready = False
+        self.run_check()
+        self.native.installed_package.assert_awaited_once()
+        self.ui.call_api.assert_awaited_once()
+        self.updater.fetch_manifest.assert_not_called()
+
+    def test_native_probe_failure_still_uses_legacy(self):
+        self.ui._hybrid_runtime_ready = False
+        self.native.installed_package.side_effect = RuntimeError("native extension unavailable")
+        self.run_check()
+        self.ui.call_api.assert_awaited_once()
+
+    def test_signature_failure_never_falls_back_to_unsigned_api(self):
+        self.updater.fetch_manifest.side_effect = update_client.UpdateError("更新签名或内容校验失败")
+        self.run_check()
+        self.ui.call_api.assert_not_awaited()
+        self.ui.show_snack.assert_called_once()
+        self.assertIn("签名", self.ui.show_snack.call_args.args[0])
+
+    def test_signed_cancellation_and_current_apk_do_not_open_legacy(self):
+        self.updater.fetch_manifest.return_value = envelope(enabled=False)
+        self.run_check()
+        self.ui.call_api.assert_not_awaited()
+        self.ui.show_snack.assert_called_with("当前没有发布更新")
+        self.updater.fetch_manifest.return_value = envelope()
+        self.updater.is_current.return_value = True
+        self.run_check()
+        self.ui.show_snack.assert_called_with("已经是最新版本")
+
+    def test_signed_external_link_cancellation_allows_legacy_download(self):
+        value = envelope(enabled=False)
+        value["payload"]["legacy_fallback"] = True
+        self.updater.fetch_manifest.return_value = value
+        self.run_check()
+        self.ui.call_api.assert_awaited_once()
+        self.native.install_apk.assert_not_awaited()
+
+    def test_hot_update_stages_without_installation_or_changing_user_data(self):
+        value = envelope(hot=True)
+        self.updater.fetch_manifest.return_value = value
+        self.updater.can_hot_update.return_value = True
+        before_settings = copy.deepcopy(self.ui.store.settings)
+        self.run_check(silent=True)
+        self.updater.stage_hot.assert_called_once_with(value)
+        self.native.install_apk.assert_not_awaited()
+        self.ui.call_api.assert_not_awaited()
+        self.assertEqual(self.ui.store.settings, before_settings)
+        self.ui.show_snack.assert_called_with("更新已准备好，下次打开生效")
+
+    def test_pending_and_failed_hot_snapshot_is_not_repeated(self):
+        value = envelope(hot=True)
+        self.updater.fetch_manifest.return_value = value
+        self.updater.can_hot_update.return_value = True
+        self.updater.state.return_value = {"pending": {"hot_id": value["payload"]["hot"]["id"],
+                                                         "slot": value["payload"]["release_id"]}}
+        self.run_check(silent=True)
+        self.updater.stage_hot.assert_not_called()
+        self.updater.state.return_value = {"failed_hot_ids": [value["payload"]["hot"]["id"]]}
+        self.run_check()
+        self.updater.stage_hot.assert_not_called()
+        self.assertIn("启动失败", self.ui.show_snack.call_args.args[0])
+
+    def test_runtime_is_initialized_using_native_installed_source(self):
+        self.ui._hybrid_runtime_ready = False
+        self.native.installed_package.return_value = {"available": True, "source_path": "/data/app/fixture/base.apk"}
+        self.updater.fetch_manifest.return_value = None
+        with patch.object(update_client, "HybridUpdateClient", return_value=self.updater) as constructor, \
+                patch.object(boot, "public_key", return_value={"n": "b" * 512, "e": 65537}):
+            self.run_check()
+        constructor.assert_called_once()
+        self.updater.set_runtime.assert_called_once_with("/data/app/fixture/base.apk")
+        self.assertTrue(self.ui._hybrid_runtime_ready)
+
+    def test_native_install_status_does_not_claim_actual_installation(self):
+        for native_result, expected_notice in (
+            ({"status": "submitted"}, "安装请求已提交，请完成系统确认"),
+            ({"status": "permission_required"}, "请允许 JIMI 安装更新，然后再次点击更新"),
+            ({"status": "unsupported", "reason": "fixture"}, "无法安装更新：fixture"),
+        ):
+            with self.subTest(status=native_result["status"]):
+                self.native.install_apk.return_value = native_result
+                before = copy.deepcopy(self.ui.store.settings)
+                action = self.install_action()
+                asyncio.run(action(None))
+                self.assertFalse(self.ui._installing_mobile_update)
+                self.assertEqual(self.ui.store.settings, before)
+                self.assertEqual(self.ui.show_snack.call_args.args[0], expected_notice)
+        self.assertEqual(self.native.install_apk.await_count, 3)
+
+    def test_changed_release_does_not_download_or_install(self):
+        action = self.install_action()
+        self.updater.fetch_manifest.return_value = envelope(enabled=False)
+        asyncio.run(action(None))
+        self.updater.prepare_apk.assert_not_called()
+        self.native.install_apk.assert_not_awaited()
+        self.assertFalse(self.ui._installing_mobile_update)
+        self.assertIn("发布已改变", self.ui.show_snack.call_args.args[0])
+
+    def test_progress_dialog_failure_releases_install_guard(self):
+        action = self.install_action()
+        with patch.object(self.ui, "show_dialog", side_effect=RuntimeError("page disconnected")):
+            try:
+                asyncio.run(action(None))
+            except RuntimeError:
+                pass
+        self.assertFalse(self.ui._installing_mobile_update)
+        self.updater.prepare_apk.assert_not_called()
+
+    def test_disconnect_during_manifest_fetch_never_shows_dialog_or_snackbar(self):
+        def disconnect():
+            self.ui.stop()
+            return envelope(enabled=False)
+        self.updater.fetch_manifest.side_effect = disconnect
+        self.run_check()
+        self.ui.show_snack.assert_not_called()
+        self.ui.call_api.assert_not_awaited()
+
+    def test_main_does_not_confirm_logged_in_placeholder_as_successful_hot_start(self):
+        self.ui.session["phone"] = "13800000000"
+        self.ui._startup_access_ready = False
+        self.ui._startup_access_checking = False
+
+        async def run():
+            task = asyncio.create_task(app.main(self.page))
+            try:
+                await asyncio.sleep(0.03)
+                confirm.assert_not_called()
+                self.assertTrue(any(handler.__name__ == "_check_startup_account"
+                                    for handler, _args, _kwargs in self.page.scheduled))
+                self.assertFalse(any(handler.__name__ == "_confirm_update_start"
+                                     for handler, _args, _kwargs in self.page.scheduled))
+                startup = next(task for task in self.page.scheduled
+                               if task[0].__name__ == "_check_startup_account")
+                await startup[0](*startup[1], **startup[2])
+                confirmation = next(task for task in self.page.scheduled
+                                    if task[0].__name__ == "_confirm_update_start")
+                await confirmation[0](*confirmation[1], **confirmation[2])
+                confirm.assert_called_once_with(self.ui.store.root)
+            finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        with patch.object(app, "MobileUI", return_value=self.ui), \
+                patch.object(boot, "confirm_started", return_value="") as confirm:
+            asyncio.run(run())
+
+    def test_main_confirms_auth_ui_after_real_mount(self):
+        with patch.object(app, "MobileUI", return_value=self.ui), \
+                patch.object(boot, "confirm_started", return_value="") as confirm:
+            asyncio.run(app.main(self.page))
+            confirm.assert_not_called()
+            confirmation = next(task for task in self.page.scheduled
+                                if task[0].__name__ == "_confirm_update_start")
+            asyncio.run(confirmation[0](*confirmation[1], **confirmation[2]))
+        confirm.assert_called_once_with(self.ui.store.root)
+        self.assertTrue(self.page.controls)
+
+
+if __name__ == "__main__":
+    unittest.main()

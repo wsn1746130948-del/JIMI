@@ -1,0 +1,26 @@
+[project]
+name = "jimi-update-native"
+version = "0.1.0"
+description = "Private-file Android self-update service for JIMI"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["flet==0.86.5"]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["jimi_update_native", "flutter.jimi_update_native"]
+
+[tool.setuptools.package-data]
+"flutter.jimi_update_native" = [
+    "pubspec.yaml",
+    "lib/**/*.dart",
+    "android/build.gradle",
+    "android/src/main/AndroidManifest.xml",
+    "android/src/main/java/**/*.java",
+    "test/**/*.dart",
+    "test/java/*.java",
+]

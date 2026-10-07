@@ -14,6 +14,13 @@ AI 搜索、追问和群聊小基米直接复用电脑端的智谱 API 配置与
 
 from __future__ import annotations
 
+# The packaged, immutable bootstrap runs before any replaceable UI imports.
+# Existing flet build/run entry-point commands stay unchanged.
+if __name__ == "__main__":
+    from jimi_update_boot import dispatch_if_active
+    if dispatch_if_active(__file__):
+        raise SystemExit(0)
+
 import asyncio
 import base64
 import datetime as _dt
@@ -1077,6 +1084,11 @@ class MobileUI:
         self.groups_list_host: ft.Container | None = None
         self._startup_update_checked = False
         self._checking_mobile_update = False
+        self._hybrid_updater = None
+        self._native_updater = None
+        self._hybrid_runtime_ready = False
+        self._installing_mobile_update = False
+        self._update_start_confirmed = False
         self._favorite_stars: dict[str, list[Any]] = {}
         self._favorites_dirty = False
         self._recalling_messages: set[tuple[str, str, str, str]] = set()
@@ -1463,7 +1475,10 @@ class MobileUI:
         if self.modern_ui:
             self.page.theme.color_scheme = modern_design.neutral_color_scheme(self.palette)
             fonts = dict(self.page.fonts or {})
-            fonts["Geist"] = "fonts/Geist-Regular.ttf"
+            # Hot snapshots use their own verified resources; Flutter otherwise
+            # keeps the APK's original relative assets directory.
+            from jimi_update_boot import asset_path
+            fonts["Geist"] = asset_path("fonts/Geist-Regular.ttf")
             self.page.fonts = fonts
             cjk_font = _preferred_chinese_font(platform_text)
             self.page.theme.font_family = "Geist"
@@ -1561,6 +1576,8 @@ class MobileUI:
         ui_picker.dispose_active_picker(self, update=False)
         self._last_exit_back_at = None
         self._stopped = True
+        if self._hybrid_updater is not None:
+            self._hybrid_updater.cancel.set()
         self._contacts_poll_started = False
         self._heartbeat_started = False
         self._heartbeat_generation += 1
@@ -1644,6 +1661,8 @@ class MobileUI:
                     millennium_design.wallpaper_art(self), auth])
             self.page.add(auth)
         self.page.update()
+        if not self.phone or self._startup_access_ready or self._full_account_ban:
+            self._mark_update_ui_ready()
         if not self._startup_policies_requested:
             self._startup_policies_requested = True
             self.page.run_task(self.refresh_policies)
@@ -1657,10 +1676,12 @@ class MobileUI:
     def mount_shell(self) -> None:
         if self._full_account_ban:
             self._show_full_ban_page()
+            self._mark_update_ui_ready()
             self._start_heartbeat()
             return
         if self._policy_pending():
             self._show_policy_gate()
+            self._mark_update_ui_ready()
             self._start_heartbeat()
             return
         self._auth_policy_changed = None
@@ -1678,6 +1699,7 @@ class MobileUI:
         )
         self._mount_scene_host()
         self.show_primary("chat", animate=False)
+        self._mark_update_ui_ready()
         self.page.run_task(self._allow_system_orientation)
         if not self._contacts_poll_started:
             self._contacts_poll_started = True
@@ -1685,6 +1707,17 @@ class MobileUI:
             self.page.run_task(self.contacts_poll_loop, self._poll_generation)
 
         self._start_heartbeat()
+
+    def _mark_update_ui_ready(self) -> None:
+        if not self._update_start_confirmed:
+            self._update_start_confirmed = True
+            self.page.run_task(self._confirm_update_start)
+
+    async def _confirm_update_start(self) -> None:
+        from jimi_update_boot import confirm_started
+        notice = await asyncio.to_thread(confirm_started, self.store.root)
+        if notice and not self._stopped:
+            self.show_snack(notice)
 
     def rebuild_shell(self) -> None:
         if self._full_account_ban:
@@ -2210,6 +2243,8 @@ class MobileUI:
             return
         self._checking_mobile_update = True
         try:
+            if await self._check_hybrid_mobile_update(silent):
+                return
             handled_release_id = str(
                 self.store.settings.get("opened_mobile_release")
                 or self.store.settings.get("installed_mobile_release") or ""
@@ -2270,13 +2305,157 @@ class MobileUI:
                 return
             self.show_mobile_update_dialog(release)
         except ApiError as exc:
-            if not silent:
+            if not silent and not self._stopped:
                 self.show_snack(f"检查更新失败：{exc}", True)
         except Exception as exc:
-            if not silent:
+            if not silent and not self._stopped:
                 self.show_snack(f"检查更新失败：{exc}", True)
         finally:
             self._checking_mobile_update = False
+
+    async def _check_hybrid_mobile_update(self, silent: bool) -> bool:
+        """Signed channel first; old servers/developer preview keep legacy behavior."""
+        from jimi_update_boot import public_key
+        from jimi_update_client import HybridUpdateClient, UpdateError
+        if self._native_updater is None:
+            try:
+                from jimi_update_native import UpdateNative
+            except ImportError:
+                # Source preview without pip installing the local extension.
+                import jimi_update_boot
+                package = jimi_update_boot._BUNDLE_ROOT / "extensions" / "jimi-update-native" / "src"
+                if not package.is_dir():
+                    return False
+                if str(package) not in sys.path:
+                    sys.path.append(str(package))
+                from jimi_update_native import UpdateNative
+            self._native_updater = UpdateNative()
+        if not self._hybrid_runtime_ready:
+            try:
+                installed = await self._native_updater.installed_package()
+            except Exception:
+                return False  # Missing service in source previews/older clients.
+            if not installed.get("available") or not installed.get("source_path"):
+                return False
+            self._hybrid_updater = HybridUpdateClient(self.store.root, self.api.base_url, public_key())
+            await asyncio.to_thread(self._hybrid_updater.set_runtime, installed["source_path"])
+            self._hybrid_runtime_ready = True
+            notice = await asyncio.to_thread(self._hybrid_updater.consume_notice)
+            if notice:
+                self.show_snack(notice)
+        updater = self._hybrid_updater
+        if self._stopped:
+            return True
+        updater.cancel.clear()
+        updater.server_url = self.api.base_url.rstrip("/")
+        envelope = await asyncio.to_thread(updater.fetch_manifest)
+        if self._stopped:
+            return True
+        if envelope is None:
+            return False
+        payload = envelope["payload"]  # Already authenticated and strictly validated.
+        if not payload["enabled"]:
+            # Only an authenticated external-link publication permits the old
+            # download channel. A plain withdrawal still stops here.
+            if payload.get("legacy_fallback") is True:
+                return False
+            if not silent:
+                self.show_snack("当前没有发布更新")
+            return True
+        if await asyncio.to_thread(updater.is_current, payload):
+            if not silent and not self._stopped:
+                self.show_snack("已经是最新版本")
+            return True
+        if updater.can_hot_update(payload):
+            state = updater.state()
+            if payload["hot"]["id"] in state.get("failed_hot_ids", []):
+                if not silent:
+                    self.show_snack("此更新上次启动失败，已回退，等待修复版本", True)
+                return True
+            if ((state.get("pending") or {}).get("hot_id") == payload["hot"]["id"] and
+                    (state.get("pending") or {}).get("slot") == payload["release_id"]):
+                if not silent:
+                    self.show_snack("更新已准备好，下次打开生效")
+                return True
+            await asyncio.to_thread(updater.stage_hot, envelope)
+            if not self._stopped:
+                self.show_snack("更新已准备好，下次打开生效")
+        elif not self._stopped:
+            self.show_hybrid_update_dialog(envelope)
+        return True
+
+    def show_hybrid_update_dialog(self, envelope: dict[str, Any]) -> None:
+        payload = envelope["payload"]
+        title = str(payload.get("display_version") or "新版本")
+        notes = str(payload.get("notes") or "本次包含原生组件更新，下载后由系统确认安装。")
+
+        async def install(_: Any = None) -> None:
+            if self._installing_mobile_update:
+                return
+            self._installing_mobile_update = True
+            status = ft.Text("正在准备更新…", size=14)
+            ring = ft.ProgressRing(width=26, height=26, stroke_width=3)
+            try:
+                self.close_dialog()
+                progress_dialog = self.show_dialog("更新", ft.Row([ring, status], spacing=14), [])
+            except Exception:
+                self._installing_mobile_update = False
+                return
+            loop = asyncio.get_running_loop()
+            last = [0.0]
+
+            def paint_progress(done: int, total: int) -> None:
+                now = time.monotonic()
+                if now - last[0] < 0.15 and done != total:
+                    return
+                last[0] = now
+                def paint():
+                    if self._stopped or not self._installing_mobile_update:
+                        return
+                    status.value = f"正在下载更新 {round(done / max(1, total) * 100)}%"
+                    try:
+                        status.update()
+                    except Exception:
+                        pass
+                loop.call_soon_threadsafe(paint)
+
+            try:
+                # A withdrawn/replaced release must not start a new installation.
+                newest = await asyncio.to_thread(self._hybrid_updater.fetch_manifest)
+                if not newest or newest["payload"].get("release_id") != payload["release_id"] or not newest["payload"]["enabled"]:
+                    raise ValueError("更新发布已改变，请重新检查")
+                path = await asyncio.to_thread(self._hybrid_updater.prepare_apk, newest, paint_progress)
+                latest = await asyncio.to_thread(self._hybrid_updater.fetch_manifest)
+                if not latest or not latest["payload"]["enabled"] or latest["payload"].get("release_id") != payload["release_id"]:
+                    raise ValueError("下载期间更新发布已改变，请重新检查")
+                if self._stopped:
+                    return
+                status.value = "正在校验并交给系统安装…"
+                status.update()
+                await asyncio.to_thread(self._hybrid_updater.record_install_request, payload["apk"]["sha256"])
+                result = await self._native_updater.install_apk(str(path), payload["apk"]["sha256"])
+                if result.get("status") == "submitted":
+                    self.show_snack("安装请求已提交，请完成系统确认")
+                elif result.get("status") == "permission_required":
+                    self.show_snack("请允许 JIMI 安装更新，然后再次点击更新")
+                else:
+                    self.show_snack(f"无法安装更新：{result.get('reason') or '系统未支持'}", True)
+            except Exception as exc:
+                if not self._stopped:
+                    self.show_snack(f"更新未完成：{exc}", True)
+            finally:
+                self._installing_mobile_update = False
+                self._close_removal_progress(progress_dialog)
+
+        self.show_dialog(
+            "发现更新",
+            ft.Column([ft.Text(title, size=19, weight=ft.FontWeight.BOLD),
+                       ft.Text(notes, size=14),
+                       ft.Text("优先下载差分；无法还原时自动下载完整包。", size=12, color=self.palette.subtext)],
+                      tight=True, spacing=10),
+            [ft.TextButton("稍后", on_click=lambda _: self.close_dialog()),
+             ft.FilledButton("下载并安装", on_click=install)],
+        )
 
     def show_mobile_update_dialog(
         self, release: dict[str, Any], *, same_release: bool = False

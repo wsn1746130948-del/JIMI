@@ -1,0 +1,171 @@
+import 'package:flet/flet.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:jimi_update_native/jimi_update_native.dart';
+
+class OfflineBackend extends FletBackend {
+  OfflineBackend()
+    : super(
+        pageUri: Uri.parse('http://127.0.0.1/offline-update-test'),
+        assetsDir: '',
+        multiView: false,
+        extensions: [Extension()],
+      );
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  const channel = MethodChannel('jimi/update_native');
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+  tearDown(() {
+    messenger.setMockMethodCallHandler(channel, null);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  test(
+    'installed metadata comes from Android channel without desktop claims',
+    () async {
+      MethodCall? call;
+      messenger.setMockMethodCallHandler(channel, (value) async {
+        call = value;
+        return {
+          'available': true,
+          'source_path': '/data/app/test/base.apk',
+          'package_name': 'com.jimi.app',
+          'version_name': '1.2',
+          'version_code': 12,
+          'abi': ['arm64-v8a', 'armeabi-v7a'],
+        };
+      });
+      final result = await UpdateNativeBridge(
+        isAndroid: true,
+      ).installedPackage();
+      expect(call!.method, 'installed_package');
+      expect(result['source_path'], '/data/app/test/base.apk');
+      expect(result['package_name'], 'com.jimi.app');
+      expect(result['version_code'], 12);
+      expect(result['abi'], ['arm64-v8a', 'armeabi-v7a']);
+    },
+  );
+
+  test(
+    'installation forwards private path and hash and preserves intent results',
+    () async {
+      final calls = <MethodCall>[];
+      var status = 'submitted';
+      messenger.setMockMethodCallHandler(channel, (value) async {
+        calls.add(value);
+        return {'status': status, 'session_id': 41};
+      });
+      final bridge = UpdateNativeBridge(isAndroid: true);
+      final hash = 'a' * 64;
+      final value = await bridge.installApk(
+        '/data/user/0/app/files/jimi_updates/apk/new.apk',
+        hash,
+      );
+      expect(value['status'], 'submitted');
+      expect(value.containsKey('installed'), false);
+      expect(calls.single.method, 'install_apk');
+      expect(calls.single.arguments, {
+        'path': '/data/user/0/app/files/jimi_updates/apk/new.apk',
+        'expected_sha256': hash,
+      });
+      status = 'permission_required';
+      expect(
+        (await bridge.installApk('/unused.apk', hash))['status'],
+        'permission_required',
+      );
+      status = 'success'; // Completion is only legal in install_status.
+      expect(
+        (await bridge.installApk('/unused.apk', hash))['status'],
+        'unsupported',
+      );
+    },
+  );
+
+  test('persisted installer success is queried separately', () async {
+    messenger.setMockMethodCallHandler(channel, (value) async {
+      expect(value.method, 'install_status');
+      return {
+        'available': true,
+        'status': 'success',
+        'session_id': 41,
+        'installer_status': 0,
+      };
+    });
+    final result = await UpdateNativeBridge(isAndroid: true).installStatus();
+    expect(result['status'], 'success');
+    expect(result['installer_status'], 0);
+  });
+
+  test(
+    'non-Android refuses all native calls including fake installations',
+    () async {
+      var calls = 0;
+      messenger.setMockMethodCallHandler(channel, (value) async {
+        calls++;
+        return {'available': true};
+      });
+      final bridge = UpdateNativeBridge(isAndroid: false);
+      expect(await bridge.installedPackage(), {
+        'available': false,
+        'reason': 'android_only',
+      });
+      expect(await bridge.installStatus(), {
+        'available': false,
+        'reason': 'android_only',
+      });
+      expect(await bridge.installApk('/test.apk', 'a' * 64), {
+        'status': 'unsupported',
+        'reason': 'android_only',
+      });
+      expect(calls, 0);
+    },
+  );
+
+  test('missing native plugin has a structured unavailable result', () async {
+    expect(await UpdateNativeBridge(isAndroid: true).installedPackage(), {
+      'available': false,
+      'reason': 'native_plugin_missing',
+    });
+  });
+
+  test(
+    'Flet service dispatches its control and removes listeners on dispose',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      messenger.setMockMethodCallHandler(
+        channel,
+        (value) async => {'available': true, 'status': 'none'},
+      );
+      final backend = OfflineBackend();
+      final control = Control(
+        id: 7,
+        type: 'JimiUpdateNative',
+        properties: {},
+        backend: backend,
+      );
+      final service = Extension().createService(control)!;
+      service.init();
+      expect(
+        await control.invokeMethod(
+          'install_status',
+          null,
+          const Duration(seconds: 2),
+        ),
+        {'available': true, 'status': 'none'},
+      );
+      expect(
+        await control.invokeMethod('install_apk', {
+          'path': 7,
+        }, const Duration(seconds: 2)),
+        {'status': 'unsupported', 'reason': 'invalid_arguments'},
+      );
+      service.dispose();
+      backend.dispose();
+    },
+  );
+}

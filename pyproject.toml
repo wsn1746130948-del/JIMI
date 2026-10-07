@@ -6,16 +6,24 @@ dependencies = [
     "flet==0.86.5",
     "Pillow>=11,<13",
     "jimi-liquid-glass==0.1.0",
+    "jimi-update-native==0.1.0",
 ]
 
 [tool.flet.app]
 path = "."
 module = "jimitalk_phone"
 
+# Flet's app compiler embeds a random temporary path in every code object.
+# Keep app sources stable for signed hot snapshots; dependencies can still be
+# compiled/cached normally. Existing build commands need no extra flag.
+[tool.flet.compile]
+app = false
+
 # Flet packages both the Python controls and their Flutter renderer from this
 # local directory. No global Flet edits or generated build files are required.
 [tool.flet.dev_packages]
 jimi-liquid-glass = "extensions/jimi-liquid-glass"
+jimi-update-native = "extensions/jimi-update-native"
 
 # Preserve the project's existing generated Flutter dependency resolutions.
 [tool.flet.flutter.pubspec.dependency_overrides]

@@ -1,0 +1,422 @@
+"""Signed, immutable mobile update publication; importing this module starts no server."""
+
+import base64
+import contextlib
+import gzip
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import tempfile
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+
+from jimi_update_protocol import (
+    apk_inventory, canonical_json, create_apk_delta, key_id, sha256_file,
+    verify_envelope,
+)
+
+
+class UpdatePublicationError(ValueError):
+    """A safe, administrator-facing publication/configuration error."""
+
+
+_LOCKS = {}
+_LOCKS_GUARD = threading.Lock()
+_RELEASE_ID = re.compile(r"[0-9a-f]{32}\Z")
+_FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}\Z")
+
+
+def _atomic_json(path, value):
+    path = Path(path)
+    fd, temporary = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(canonical_json(value))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+
+
+def _public_numbers(value):
+    if not isinstance(value, dict):
+        raise UpdatePublicationError("更新公钥配置无效，请恢复 jimi_update_trust.json。")
+    # Accept the minimal public-key file and its explicitly named wrapper.
+    value = value.get("public_key", value)
+    try:
+        modulus = int(str(value["n"]), 16)
+        exponent = int(value["e"])
+        if modulus.bit_length() < 2048 or exponent != 65537:
+            raise ValueError("unsupported RSA key")
+        return {"n": format(modulus, "x"), "e": exponent}
+    except (KeyError, TypeError, ValueError):
+        raise UpdatePublicationError("更新公钥配置无效，请恢复 jimi_update_trust.json。") from None
+
+
+class HybridPublisher:
+    """Keep full APKs, signed snapshots and worthwhile patches in release directories.
+
+    ``root`` is the existing UPDATE_DIR. Only state-registered releases and signed
+    artifact names can be served. The private key must remain outside this root.
+    """
+
+    def __init__(self, root, private_key_path=None, public_key=None):
+        self.root = Path(root).resolve()
+        self.directory = self.root / "hybrid"
+        self.state_path = self.directory / "state.json"
+        self.private_key_path = Path(
+            private_key_path or os.environ.get("JIMI_UPDATE_SIGNING_KEY")
+            or (self.root.parent / "update-signing-private.pem")
+        ).resolve()
+        self._public_key = _public_numbers(public_key) if public_key is not None else None
+        with _LOCKS_GUARD:
+            self._lock = _LOCKS.setdefault(str(self.directory), threading.RLock())
+
+    def _trust(self):
+        if self._public_key is not None:
+            return self._public_key
+        try:
+            with (self.root.parent / "jimi_update_trust.json").open("r", encoding="utf-8") as stream:
+                return _public_numbers(json.load(stream))
+        except (OSError, json.JSONDecodeError):
+            raise UpdatePublicationError(
+                "缺少固定更新公钥 jimi_update_trust.json，请使用与手机安装包相同的公钥配置。"
+            ) from None
+
+    def _signing_key(self):
+        try:
+            self.private_key_path.relative_to(self.root)
+        except ValueError:
+            pass
+        else:
+            raise UpdatePublicationError("签名私钥必须放在 updates 下载目录之外。")
+        try:
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric import rsa
+        except ImportError:
+            raise UpdatePublicationError(
+                "服务端缺少签名依赖，请安装 requirements-server.txt 中的 cryptography。"
+            ) from None
+        try:
+            private_key = serialization.load_pem_private_key(
+                self.private_key_path.read_bytes(), password=None
+            )
+        except (OSError, ValueError, TypeError):
+            raise UpdatePublicationError(
+                "未找到可用的更新签名私钥。请将与 jimi_update_trust.json 匹配的私钥复制到 "
+                "update-signing-private.pem，或配置 JIMI_UPDATE_SIGNING_KEY 指向私钥；"
+                "不要生成另一把密钥替换手机已固定的公钥。"
+            ) from None
+        if not isinstance(private_key, rsa.RSAPrivateKey) or private_key.key_size < 2048:
+            raise UpdatePublicationError("更新签名私钥必须是至少 2048 位的 RSA 私钥。")
+        numbers = private_key.public_key().public_numbers()
+        if {"n": format(numbers.n, "x"), "e": numbers.e} != self._trust():
+            raise UpdatePublicationError("更新私钥与手机固定公钥不匹配，请配置原来的 matching 签名私钥。")
+        return private_key
+
+    @contextlib.contextmanager
+    def _publication_lock(self):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with self._lock, (self.directory / ".publish.lock").open("a+b") as lock_file:
+            if os.name == "nt":
+                import msvcrt
+                lock_file.seek(0, os.SEEK_END)
+                if lock_file.tell() == 0:
+                    lock_file.write(b"\0")
+                    lock_file.flush()
+                deadline = time.monotonic() + 60
+                while True:
+                    try:
+                        lock_file.seek(0)
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise UpdatePublicationError("另一个更新发布仍在处理中，请稍后重试。") from None
+                        time.sleep(0.05)
+                try:
+                    yield
+                finally:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_file, fcntl.LOCK_UN)
+
+    def _state(self):
+        if not self.state_path.exists():
+            return {"sequence": 0, "current": "", "releases": [], "bases": [], "revoked": []}
+        try:
+            with self.state_path.open("r", encoding="utf-8") as stream:
+                state = json.load(stream)
+            if (not isinstance(state, dict) or type(state.get("sequence")) is not int
+                    or state["sequence"] < 0
+                    or not all(isinstance(state.get(name), list)
+                               and all(isinstance(item, str) and _RELEASE_ID.fullmatch(item)
+                                       for item in state[name])
+                               for name in ("releases", "bases", "revoked"))
+                    or (state.get("current") and state["current"] not in state["releases"])):
+                raise ValueError("invalid state")
+            return state
+        except (OSError, ValueError, TypeError):
+            raise UpdatePublicationError("更新发布状态损坏，请恢复 hybrid/state.json 后再发布。") from None
+
+    def _read_release(self, release_id):
+        if not isinstance(release_id, str) or not _RELEASE_ID.fullmatch(release_id):
+            raise ValueError("invalid release ID")
+        release_dir = self.directory / release_id
+        if release_dir.is_symlink() or release_dir.resolve().parent != self.directory.resolve():
+            raise ValueError("invalid release directory")
+        with (release_dir / "manifest.json").open("r", encoding="utf-8") as stream:
+            envelope = json.load(stream)
+        payload = verify_envelope(envelope, self._trust())
+        if payload["release_id"] != release_id:
+            raise ValueError("release ID does not match directory")
+        return envelope
+
+    @staticmethod
+    def _url(release_id, filename):
+        return f"/api/mobile_update/artifact/{release_id}/{filename}"
+
+    def latest_manifest(self):
+        """Return an anchored, verified descriptor, or None after withdrawal."""
+        with self._lock:
+            state = self._state()
+            if not state["current"] or state["current"] in state["revoked"]:
+                return None
+            return self._read_release(state["current"])
+
+    def artifact_path(self, release_id, filename):
+        """Resolve only an immutable file explicitly listed by a signed manifest."""
+        if (not isinstance(filename, str) or not _FILENAME.fullmatch(filename)
+                or ".." in filename or not _RELEASE_ID.fullmatch(str(release_id))):
+            return None
+        try:
+            state = self._state()
+            if release_id not in state["releases"] or release_id in state["revoked"]:
+                return None
+            payload = self._read_release(release_id)["payload"]
+            if not payload.get("enabled"):
+                return None
+            candidates = [payload["apk"]] + list(payload.get("deltas", []))
+            if payload.get("hot"):
+                candidates += payload["hot"]["files"]
+            expected_url = self._url(release_id, filename)
+            if not any(item.get("url") == expected_url for item in candidates):
+                return None
+            candidate = self.directory / release_id / filename
+            if (candidate.is_symlink() or not candidate.is_file()
+                    or candidate.resolve().parent != (self.directory / release_id).resolve()):
+                return None
+            return candidate
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def _sign(self, payload, private_key):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+        envelope = {"key_id": key_id(self._trust()), "payload": payload,
+                    "signature": base64.b64encode(private_key.sign(
+                        canonical_json(payload), padding.PKCS1v15(), hashes.SHA256()
+                    )).decode("ascii")}
+        verify_envelope(envelope, self._trust())
+        return envelope
+
+    def withdraw(self, commit_callback=None, *, legacy_fallback=False):
+        """Publish a signed cancellation; an empty installation has nothing to cancel."""
+        with self._publication_lock():
+            state = self._state()
+            if state["current"]:
+                previous = self._read_release(state["current"])["payload"]
+                if not previous.get("enabled") and bool(previous.get("legacy_fallback")) == bool(legacy_fallback):
+                    if commit_callback is not None:
+                        commit_callback(self._read_release(state["current"]), None)
+                    return self._read_release(state["current"])
+                private_key = self._signing_key()
+                release_id = uuid.uuid4().hex
+                payload = {
+                    "schema": 1, "release_id": release_id, "sequence": state["sequence"] + 1,
+                    "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "display_version": previous.get("display_version", ""), "notes": "当前手机更新已撤回",
+                    "native_id": previous.get("native_id", ""), "apk": None,
+                    "hot": None, "deltas": [], "enabled": False,
+                    "legacy_fallback": bool(legacy_fallback),
+                }
+                envelope = self._sign(payload, private_key)
+                stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=self.directory))
+                final_directory = self.directory / release_id
+                committed = False
+                rollback = None
+                try:
+                    _atomic_json(stage / "manifest.json", envelope)
+                    os.replace(stage, final_directory)
+                    if commit_callback is not None:
+                        rollback = commit_callback(envelope, None)
+                    next_state = dict(state, sequence=payload["sequence"], current=release_id,
+                                      releases=state["releases"] + [release_id],
+                                      revoked=list(dict.fromkeys(state["revoked"] + [state["current"]])))
+                    _atomic_json(self.state_path, next_state)
+                    committed = True
+                    return envelope
+                except Exception:
+                    if callable(rollback):
+                        rollback()
+                    raise
+                finally:
+                    if stage.exists():
+                        shutil.rmtree(stage)
+                    if not committed and final_directory.exists():
+                        shutil.rmtree(final_directory)
+            elif commit_callback is not None:
+                commit_callback(None, None)
+
+    def publish(self, apk_path, display_version, notes="", allow_hot=True, commit_callback=None):
+        if not str(display_version).strip():
+            raise UpdatePublicationError("展示版本不能为空。")
+        private_key = self._signing_key()
+        source = Path(apk_path)
+        if not source.is_file() or source.suffix.lower() != ".apk":
+            raise UpdatePublicationError("手机自动发布需要选择新版 .apk 文件。")
+        with self._publication_lock():
+            state = self._state()
+            release_id = uuid.uuid4().hex
+            stage = Path(tempfile.mkdtemp(prefix=".staging-", dir=self.directory))
+            final_directory = self.directory / release_id
+            committed = False
+            rollback = None
+            try:
+                filename = f"mobile-{release_id}.apk"
+                apk_path = stage / filename
+                shutil.copyfile(source, apk_path)
+                inventory = apk_inventory(apk_path)
+                apk_item = {name: inventory[name] for name in ("sha256", "size", "bundle_fingerprint")}
+                apk_item["url"] = self._url(release_id, filename)
+                hot = None
+                previous = None
+                if state["bases"]:
+                    previous = self._read_release(state["bases"][0])["payload"]
+                files = inventory.get("files", {})
+                entry = next((name for name in ("jimitalk_phone.py", "jimitalk_phone.pyc")
+                              if name in files), None)
+                if (allow_hot and previous and previous["native_id"] == inventory["native_id"]
+                        and files and entry):
+                    hot_files = []
+                    for index, name in enumerate(sorted(files)):
+                        item = files[name]
+                        data = item["data"]
+                        compressed = gzip.compress(data, compresslevel=9, mtime=0)
+                        encoding = "gzip" if len(compressed) < len(data) else "identity"
+                        wire = compressed if encoding == "gzip" else data
+                        wire_name = f"hot-{index:04d}.{'gz' if encoding == 'gzip' else 'bin'}"
+                        (stage / wire_name).write_bytes(wire)
+                        hot_files.append({"path": name, "sha256": item["sha256"], "size": item["size"],
+                                          "url": self._url(release_id, wire_name), "encoding": encoding,
+                                          "wire_sha256": sha256_file(stage / wire_name), "wire_size": len(wire)})
+                    hot = {"id": inventory["bundle_fingerprint"], "entry": entry, "files": hot_files}
+                deltas = []
+                # The full-APK choice intentionally publishes no automatic hot/patch alternative.
+                if allow_hot:
+                    seen_hashes = set()
+                    for base_id in state["bases"][:3]:
+                        old = self._read_release(base_id)["payload"]["apk"]
+                        if old["sha256"] in seen_hashes or old["sha256"] == inventory["sha256"]:
+                            continue
+                        seen_hashes.add(old["sha256"])
+                        old_filename = old["url"].rsplit("/", 1)[-1]
+                        delta_name = f"delta-{old['sha256'][:24]}.jdp"
+                        delta_path = stage / delta_name
+                        metadata = create_apk_delta(self.directory / base_id / old_filename, apk_path, delta_path)
+                        if (metadata["from_sha256"] != old["sha256"]
+                                or metadata["to_sha256"] != inventory["sha256"]
+                                or metadata["output_size"] != inventory["size"]):
+                            raise UpdatePublicationError("差分验证失败，当前发布未替换。")
+                        if metadata["size"] < inventory["size"] * 0.90:
+                            deltas.append({name: metadata[name] for name in (
+                                "from_sha256", "to_sha256", "sha256", "size", "output_size"
+                            )})
+                            deltas[-1]["url"] = self._url(release_id, delta_name)
+                        else:
+                            delta_path.unlink()
+                payload = {
+                    "schema": 1, "release_id": release_id, "sequence": state["sequence"] + 1,
+                    "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "display_version": str(display_version).strip(), "notes": str(notes),
+                    "native_id": inventory["native_id"], "apk": apk_item,
+                    "hot": hot, "deltas": deltas, "enabled": True,
+                }
+                envelope = self._sign(payload, private_key)
+                _atomic_json(stage / "manifest.json", envelope)
+                os.replace(stage, final_directory)
+                if commit_callback is not None:
+                    rollback = commit_callback(envelope, final_directory / filename)
+                    if rollback is not None and not callable(rollback):
+                        raise UpdatePublicationError("更新事务回滚回调无效，当前签名更新未替换。")
+                next_bases = [release_id]
+                base_hashes = {inventory["sha256"]}
+                for base_id in state["bases"]:
+                    base_hash = self._read_release(base_id)["payload"]["apk"]["sha256"]
+                    if base_hash not in base_hashes:
+                        next_bases.append(base_id)
+                        base_hashes.add(base_hash)
+                    if len(next_bases) == 3:
+                        break
+                next_state = dict(state, sequence=payload["sequence"], current=release_id,
+                                  releases=state["releases"] + [release_id],
+                                  bases=next_bases)
+                _atomic_json(self.state_path, next_state)
+                committed = True
+                return envelope
+            except Exception as error:
+                if callable(rollback):
+                    try:
+                        rollback()
+                    except Exception as rollback_error:
+                        raise UpdatePublicationError(
+                            f"签名更新未替换，但旧式发布记录恢复失败，请检查 version.json：{rollback_error}"
+                        ) from error
+                if isinstance(error, UpdatePublicationError):
+                    raise
+                raise UpdatePublicationError(f"APK 分析或签名发布失败，当前更新保持原样：{error}") from error
+            finally:
+                if stage.exists():
+                    shutil.rmtree(stage)
+                # A state commit failure must not leave publicly registered or partially usable files.
+                if not committed and final_directory.exists():
+                    shutil.rmtree(final_directory)
+
+
+def install_update_routes(app, publisher):
+    """Register isolated Flask routes without importing the admin GUI or databases."""
+    from flask import Response, abort, jsonify, send_file
+
+    @app.get("/api/mobile_update/manifest")
+    def mobile_update_manifest():
+        try:
+            envelope = publisher.latest_manifest()
+        except (OSError, ValueError, KeyError, TypeError):
+            app.logger.warning("Mobile update descriptor unavailable or failed verification")
+            return Response(status=204, headers={"Cache-Control": "no-store"})
+        if envelope is None:
+            return Response(status=204, headers={"Cache-Control": "no-store"})
+        response = jsonify(envelope)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.get("/api/mobile_update/artifact/<release_id>/<filename>")
+    def mobile_update_artifact(release_id, filename):
+        path = publisher.artifact_path(release_id, filename)
+        if path is None:
+            abort(404)
+        response = send_file(path, as_attachment=True, conditional=True)
+        response.headers["Cache-Control"] = "private, max-age=0, must-revalidate"
+        return response

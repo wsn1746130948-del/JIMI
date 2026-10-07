@@ -1,0 +1,365 @@
+"""Offline signed publication tests. No admin GUI, real DB or listener is imported."""
+
+import ast
+import copy
+import gzip
+import hashlib
+import io
+import json
+from pathlib import Path
+import random
+import sys
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+import zipfile
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPOSITORY))
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from flask import Flask, jsonify, redirect, request, send_file, send_from_directory
+from flask.testing import FlaskClient
+
+import jimi_update_server as server
+from jimi_update_protocol import apk_inventory, apply_apk_delta, canonical_json, sha256_file, verify_envelope
+
+
+class ClosingFlaskClient(FlaskClient):
+    """Consume and close file wrappers so Windows can clean temporary fixtures."""
+    def open(self, *args, **kwargs):
+        response = super().open(*args, **kwargs)
+        response.get_data()
+        response.close()
+        return response
+
+
+def load_legacy_functions(app, publisher, update_dir, entries):
+    """Compile only named update functions; never execute 123.py top-level code."""
+    import os
+    import shutil
+    import time
+    import uuid
+    names = {"empty_update_entry", "normalize_update_channel", "normalize_update_entry",
+             "mobile_bundle_fingerprint", "check_update", "download_update", "perform_update_publication"}
+    tree = ast.parse((REPOSITORY / "123.py").read_text(encoding="utf-8"))
+    selected = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    assert {node.name for node in selected} == names
+    env = {"os": os, "shutil": shutil, "time": time, "uuid": uuid, "tempfile": tempfile,
+           "hashlib": hashlib, "zipfile": zipfile, "app": app, "request": request,
+           "jsonify": jsonify, "redirect": redirect, "send_file": send_file,
+           "send_from_directory": send_from_directory, "UPDATE_DIR": str(update_dir),
+           "VERSION_FILE": "fake-version-db", "mobile_update_publisher": publisher,
+           "UPDATE_CHANNELS": ("desktop", "mobile", "server"),
+           "UPDATE_CHANNEL_LABELS": {"desktop": "电脑端", "mobile": "手机端", "server": "服务端"},
+           "UPDATE_CHANNEL_ALIASES": {"desktop": "desktop", "pc": "desktop", "mobile": "mobile",
+                                      "phone": "mobile", "android": "mobile", "server": "server"},
+           "get_update_entry": lambda channel: copy.deepcopy(entries.get(channel, {})),
+           "load_update_manifest": lambda: copy.deepcopy(entries),
+           "save_db": lambda _name, value: (entries.clear(), entries.update(copy.deepcopy(value)))}
+    exec(compile(ast.Module(body=selected, type_ignores=[]), "isolated-123-update-functions", "exec"), env)
+    return env
+
+
+class HybridServerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Every fixture, including its RSA private key, stays on the repository's D: drive.
+        cls.shared = tempfile.TemporaryDirectory(prefix="jimi-update-server-tests-", dir=REPOSITORY.anchor)
+        cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        numbers = cls.key.public_key().public_numbers()
+        cls.public_key = {"n": format(numbers.n, "x"), "e": numbers.e}
+        cls.private_bytes = cls.key.private_bytes(serialization.Encoding.PEM,
+                                                  serialization.PrivateFormat.PKCS8,
+                                                  serialization.NoEncryption())
+        cls.native_bytes = random.Random(17).randbytes(192 * 1024)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.shared.cleanup()
+
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory(prefix="case-", dir=self.shared.name)
+        self.addCleanup(self.scratch.cleanup)
+        self.directory = Path(self.scratch.name)
+        self.private = self.directory / "private.pem"
+        self.private.write_bytes(self.private_bytes)
+        self.update_dir = self.directory / "updates"
+        self.publisher = server.HybridPublisher(self.update_dir, self.private, self.public_key)
+        self.app = Flask(__name__)
+        self.app.testing = True
+        self.app.test_client_class = ClosingFlaskClient
+        server.install_update_routes(self.app, self.publisher)
+        self.client = self.app.test_client()
+
+    def make_apk(self, filename, code=b"print('one')\n", native=b"native-v1", core=b"# fixed core\n", assets=None,
+                 with_core=True):
+        bundle = io.BytesIO()
+        with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr("jimitalk_phone.py", code)
+            archive.writestr("jimi_phone_ui.py", b"# common UI\n" * 100)
+            archive.writestr("pyproject.toml", b"[project]\nname='fixture'\nversion='1.0'\ndependencies=['flet==0.85.3']\n")
+            if with_core:
+                for name in ("jimi_update_boot.py", "jimi_update_protocol.py", "jimi_update_client.py"):
+                    archive.writestr(name, core)
+                archive.writestr("jimi_update_trust.json", canonical_json(self.public_key))
+            for name, data in (assets if assets is not None else {"assets/theme.json": b'{"color":"blue"}'}).items():
+                archive.writestr(name, data)
+        path = self.directory / filename
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr("assets/app.zip", bundle.getvalue())
+            archive.writestr("lib/arm64-v8a/libpython.so", self.native_bytes)
+            archive.writestr("classes.dex", native)
+            archive.writestr("AndroidManifest.xml", b"fixture-package-manifest")
+        return path
+
+    def publish(self, filename="one.apk", **kwargs):
+        return self.publisher.publish(self.make_apk(filename, **kwargs), "秋季版", "fixture notes")
+
+    def test_signed_publication_and_fixed_trust_file(self):
+        (self.directory / "jimi_update_trust.json").write_bytes(canonical_json(self.public_key))
+        publisher = server.HybridPublisher(self.update_dir, self.private)
+        envelope = publisher.publish(self.make_apk("one.apk"), "秋季版")
+        payload = verify_envelope(envelope, self.public_key)
+        self.assertEqual(payload["sequence"], 1)
+        self.assertIsNone(payload["hot"])
+        self.assertEqual(self.client.get("/api/mobile_update/manifest").json, envelope)
+        self.assertEqual(self.client.get(payload["apk"]["url"]).data, (self.directory / "one.apk").read_bytes())
+        self.assertEqual(list(self.update_dir.iterdir()), [self.update_dir / "hybrid"])
+
+    def test_only_python_and_assets_change_produces_complete_hot_snapshot(self):
+        old = self.publish()
+        newer = self.publish("two.apk", code=b"print('second')\n" * 400)
+        payload = newer["payload"]
+        self.assertEqual(old["payload"]["native_id"], payload["native_id"])
+        hot = payload["hot"]
+        self.assertEqual(hot["entry"], "jimitalk_phone.py")
+        inventory = apk_inventory(self.directory / "two.apk")
+        self.assertEqual(hot["id"], inventory["bundle_fingerprint"])
+        self.assertEqual({file["path"] for file in hot["files"]}, set(inventory["files"]))
+        self.assertTrue(any(file["encoding"] == "gzip" for file in hot["files"]))
+        for file in hot["files"]:
+            wire = self.client.get(file["url"]).data
+            self.assertEqual(hashlib.sha256(wire).hexdigest(), file["wire_sha256"])
+            data = gzip.decompress(wire) if file["encoding"] == "gzip" else wire
+            self.assertEqual(data, inventory["files"][file["path"]]["data"])
+            self.assertEqual(hashlib.sha256(data).hexdigest(), file["sha256"])
+
+    def test_removed_asset_is_absent_from_new_full_snapshot(self):
+        self.publish(assets={"assets/old.json": b"old", "assets/kept.json": b"same"})
+        payload = self.publish("two.apk", assets={"assets/kept.json": b"same"})["payload"]
+        self.assertNotIn("assets/old.json", {file["path"] for file in payload["hot"]["files"]})
+
+    def test_native_or_immutable_core_change_requires_apk_and_exact_delta(self):
+        old = self.publish()
+        newer = self.publish("two.apk", native=b"native-v2")
+        payload = newer["payload"]
+        self.assertNotEqual(payload["native_id"], old["payload"]["native_id"])
+        self.assertIsNone(payload["hot"])
+        self.assertEqual(len(payload["deltas"]), 1)
+        delta = payload["deltas"][0]
+        patch_path = self.directory / "download.jdp"
+        patch_path.write_bytes(self.client.get(delta["url"]).data)
+        result = self.directory / "reconstructed.apk"
+        apply_apk_delta(self.directory / "one.apk", patch_path, result, payload["apk"]["sha256"])
+        self.assertEqual(result.read_bytes(), (self.directory / "two.apk").read_bytes())
+        third = self.publish("three.apk", core=b"# changed fixed updater\n")
+        self.assertIsNone(third["payload"]["hot"])
+        self.assertNotEqual(third["payload"]["native_id"], old["payload"]["native_id"])
+
+    def test_missing_bootstrap_core_and_explicit_full_apk_disable_hot(self):
+        self.publish(with_core=False)
+        self.assertIsNone(self.publish("two.apk", code=b"changed", with_core=False)["payload"]["hot"])
+        full = self.publisher.publish(self.make_apk("three.apk"), "完整版", allow_hot=False)["payload"]
+        self.assertIsNone(full["hot"])
+        self.assertEqual(full["deltas"], [])
+
+    def test_old_artifact_is_immutable_and_range_download_works(self):
+        old = self.publish()["payload"]
+        data = self.client.get(old["apk"]["url"]).data
+        self.publish("two.apk", native=b"changed")
+        response = self.client.get(old["apk"]["url"], headers={"Range": "bytes=13-48"})
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(response.data, data[13:49])
+        self.assertEqual(self.client.get(old["apk"]["url"]).data, data)
+        self.assertEqual(self.client.get(old["apk"]["url"], headers={"Range": "bytes=99999999-"}).status_code, 416)
+
+    def test_only_manifest_listed_files_can_be_downloaded(self):
+        payload = self.publish()["payload"]
+        release_id = payload["release_id"]
+        prefix = f"/api/mobile_update/artifact/{release_id}/"
+        (self.update_dir / "hybrid" / release_id / "private.pem").write_bytes(b"fake secret")
+        for name in ("manifest.json", "state.json", "private.pem", "..%2fstate.json",
+                     "%2e%2e%5cstate.json", "unlisted.apk", ".publish.lock"):
+            self.assertEqual(self.client.get(prefix + name).status_code, 404, name)
+        self.assertEqual(self.client.get("/api/mobile_update/artifact/" + "0" * 32 + "/mobile.apk").status_code, 404)
+        self.assertEqual(self.client.get("/api/mobile_update/artifact/not-a-release/mobile.apk").status_code, 404)
+
+    def test_failed_analysis_and_state_commit_preserve_latest(self):
+        original = self.publish()
+        invalid = self.directory / "bad.apk"
+        invalid.write_bytes(b"not an APK")
+        with self.assertRaises(server.UpdatePublicationError):
+            self.publisher.publish(invalid, "invalid")
+        self.assertEqual(self.publisher.latest_manifest(), original)
+        original_atomic = server._atomic_json
+
+        def fail_state(path, value):
+            if Path(path) == self.publisher.state_path:
+                raise OSError("simulated disk error")
+            return original_atomic(path, value)
+
+        with patch.object(server, "_atomic_json", side_effect=fail_state):
+            with self.assertRaises(server.UpdatePublicationError):
+                self.publish("two.apk", native=b"changed")
+        self.assertEqual(self.publisher.latest_manifest(), original)
+        directories = [path.name for path in self.publisher.directory.iterdir() if path.is_dir()]
+        self.assertEqual(directories, [original["payload"]["release_id"]])
+
+    def test_legacy_callback_failure_and_state_failure_preserve_both_publications(self):
+        original = self.publish()
+        entries = {"desktop": {}, "server": {}, "mobile": {"display_version": "old", "enabled": True}}
+        legacy_app = Flask("legacy-transaction-test")
+        env = load_legacy_functions(legacy_app, self.publisher, self.update_dir, entries)
+        saved_entries = copy.deepcopy(entries)
+        next_apk = self.make_apk("two.apk", native=b"changed")
+        with patch.dict(env, {"save_db": lambda *_args: (_ for _ in ()).throw(OSError("legacy write failed"))}):
+            with self.assertRaises(server.UpdatePublicationError):
+                env["perform_update_publication"]("mobile", "new", "", "", str(next_apk), True)
+        self.assertEqual(self.publisher.latest_manifest(), original)
+        self.assertEqual(entries, saved_entries)
+        original_atomic = server._atomic_json
+
+        def fail_state(path, value):
+            if Path(path) == self.publisher.state_path:
+                raise OSError("state write failed")
+            return original_atomic(path, value)
+
+        with patch.object(server, "_atomic_json", side_effect=fail_state):
+            with self.assertRaises(server.UpdatePublicationError):
+                env["perform_update_publication"]("mobile", "new", "", "", str(next_apk), True)
+            with self.assertRaises(OSError):
+                env["perform_update_publication"]("mobile", "external", "", "https://example.invalid/phone.apk", "", True)
+        self.assertEqual(self.publisher.latest_manifest(), original)
+        self.assertEqual(entries, saved_entries)
+
+    def test_missing_or_nonmatching_private_key_never_changes_latest(self):
+        original = self.publish()
+        missing = server.HybridPublisher(self.update_dir, self.directory / "missing.pem", self.public_key)
+        with self.assertRaisesRegex(server.UpdatePublicationError, "JIMI_UPDATE_SIGNING_KEY"):
+            missing.publish(self.directory / "one.apk", "new")
+        another = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        other_path = self.directory / "other.pem"
+        other_path.write_bytes(another.private_bytes(serialization.Encoding.PEM,
+                                                      serialization.PrivateFormat.PKCS8,
+                                                      serialization.NoEncryption()))
+        mismatch = server.HybridPublisher(self.update_dir, other_path, self.public_key)
+        with self.assertRaisesRegex(server.UpdatePublicationError, "不匹配"):
+            mismatch.publish(self.directory / "one.apk", "new")
+        bad_location = server.HybridPublisher(self.update_dir, self.update_dir / "private.pem", self.public_key)
+        with self.assertRaisesRegex(server.UpdatePublicationError, "下载目录之外"):
+            bad_location.publish(self.directory / "one.apk", "new")
+        self.assertEqual(self.publisher.latest_manifest(), original)
+
+    def test_manifest_tampering_fails_closed(self):
+        envelope = self.publish()
+        path = self.publisher.directory / envelope["payload"]["release_id"] / "manifest.json"
+        changed = copy.deepcopy(envelope)
+        changed["payload"]["notes"] = "attacker"
+        path.write_bytes(canonical_json(changed))
+        self.assertEqual(self.client.get("/api/mobile_update/manifest").status_code, 204)
+        self.assertEqual(self.client.get(envelope["payload"]["apk"]["url"]).status_code, 404)
+
+    def test_withdrawal_has_signed_new_sequence_and_revoked_files_404(self):
+        from jimi_update_client import validate_payload
+        self.assertEqual(self.client.get("/api/mobile_update/manifest").status_code, 204)
+        old = self.publish()["payload"]
+        cancellation = self.publisher.withdraw()
+        payload = verify_envelope(cancellation, self.public_key)
+        self.assertEqual(validate_payload(payload), payload)
+        self.assertFalse(payload["enabled"])
+        self.assertEqual(payload["sequence"], old["sequence"] + 1)
+        self.assertIsNone(payload["apk"])
+        self.assertEqual(self.client.get("/api/mobile_update/manifest").json, cancellation)
+        self.assertEqual(self.client.get(old["apk"]["url"]).status_code, 404)
+        self.assertEqual(self.publisher.withdraw(), cancellation)
+        next_release = self.publish("two.apk", native=b"changed")
+        self.assertEqual(next_release["payload"]["sequence"], payload["sequence"] + 1)
+        self.assertEqual(validate_payload(next_release["payload"]), next_release["payload"])
+
+    def test_external_fallback_and_real_withdrawal_use_distinct_signed_sequences(self):
+        from jimi_update_client import validate_payload
+        self.publish()
+        external = self.publisher.withdraw(legacy_fallback=True)
+        payload = verify_envelope(external, self.public_key)
+        self.assertIs(payload["legacy_fallback"], True)
+        self.assertEqual(validate_payload(payload), payload)
+        self.assertEqual(self.publisher.withdraw(legacy_fallback=True), external)
+        cancellation = self.publisher.withdraw()
+        self.assertIs(cancellation["payload"]["legacy_fallback"], False)
+        self.assertEqual(cancellation["payload"]["sequence"], payload["sequence"] + 1)
+        self.assertEqual(self.publisher.withdraw(), cancellation)
+
+    def test_enabled_hot_descriptor_passes_phone_validation(self):
+        from jimi_update_client import validate_payload
+        self.publish()
+        envelope = self.publish("two.apk", code=b"print('new')\n")
+        self.assertEqual(validate_payload(envelope["payload"]), envelope["payload"])
+
+    def test_concurrent_publishers_share_persisted_sequence_and_no_more_than_three_bases(self):
+        paths = [self.make_apk(f"{index}.apk", native=f"native-{index}".encode()) for index in range(4)]
+        publishers = [server.HybridPublisher(self.update_dir, self.private, self.public_key) for _ in paths]
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            envelopes = list(executor.map(lambda pair: pair[0].publish(pair[1], "concurrent"), zip(publishers, paths)))
+        self.assertEqual(sorted(value["payload"]["sequence"] for value in envelopes), [1, 2, 3, 4])
+        state = json.loads(self.publisher.state_path.read_text())
+        self.assertEqual(len(state["bases"]), 3)
+        restored = server.HybridPublisher(self.update_dir, self.private, self.public_key)
+        self.assertEqual(restored.latest_manifest()["payload"]["sequence"], 4)
+
+    def test_republishing_identical_apk_has_new_legacy_release_but_one_delta_base(self):
+        original = self.publish()
+        repeated = self.publisher.publish(self.directory / "one.apk", "再次发布同一个文件")
+        self.assertNotEqual(original["payload"]["release_id"], repeated["payload"]["release_id"])
+        self.assertEqual(original["payload"]["apk"]["sha256"], repeated["payload"]["apk"]["sha256"])
+        self.assertEqual(original["payload"]["apk"]["bundle_fingerprint"], repeated["payload"]["hot"]["id"])
+        self.assertEqual(repeated["payload"]["deltas"], [])
+        state = json.loads(self.publisher.state_path.read_text())
+        self.assertEqual(state["bases"], [repeated["payload"]["release_id"]])
+
+    def test_legacy_three_channels_external_urls_and_new_mobile_artifact(self):
+        entries = {"desktop": {"display_version": "PC", "release_id": "desktop-old", "enabled": True,
+                               "download_url": "https://example.invalid/desktop.exe"},
+                   "mobile": {}, "server": {"display_version": "服务器", "release_id": "server-old",
+                                            "enabled": True, "download_url": "https://example.invalid/server.exe"}}
+        legacy_app = Flask("legacy-tests")
+        legacy_app.testing = True
+        legacy_app.test_client_class = ClosingFlaskClient
+        env = load_legacy_functions(legacy_app, self.publisher, self.update_dir, entries)
+        client = legacy_app.test_client()
+        self.assertEqual(client.get("/api/download_update?channel=server").headers["Location"],
+                         "https://example.invalid/server.exe")
+        self.assertTrue(client.get("/api/check_update?channel=pc&current_version=older").json["update_available"])
+        self.assertFalse(client.get("/api/check_update?channel=pc&release_tracking=1&installed_release=desktop-old").json["update_available"])
+        old_desktop = copy.deepcopy(entries["desktop"])
+        old_server = copy.deepcopy(entries["server"])
+        apk = self.make_apk("one.apk")
+        message = env["perform_update_publication"]("mobile", "手机版", "notes", "", str(apk), True)
+        self.assertIn("不代表手机已安装", message)
+        self.assertEqual(entries["desktop"], old_desktop)
+        self.assertEqual(entries["server"], old_server)
+        self.assertTrue(entries["mobile"]["bundle_fingerprint"])
+        self.assertTrue(client.get("/api/check_update?channel=mobile").json["hybrid_available"])
+        self.assertEqual(client.get("/api/download_update?channel=mobile").data, apk.read_bytes())
+        self.assertEqual(client.get("/api/download_update?channel=mobile&release_id=stale").status_code, 409)
+        env["perform_update_publication"]("mobile", "外链版", "", "https://example.invalid/phone.apk", "", True)
+        self.assertFalse(self.publisher.latest_manifest()["payload"]["enabled"])
+        self.assertIs(self.publisher.latest_manifest()["payload"]["legacy_fallback"], True)
+        self.assertEqual(client.get("/api/download_update?channel=mobile").status_code, 302)
+
+
+if __name__ == "__main__":
+    unittest.main()

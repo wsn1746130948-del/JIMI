@@ -1,0 +1,296 @@
+"""Offline client/publisher interoperability; all fixture data lives on D:."""
+import base64
+import copy
+import gzip
+import hashlib
+import io
+import json
+from pathlib import Path
+import random
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import urllib.error
+import zipfile
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPOSITORY))
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives import hashes
+from jimi_update_client import HybridUpdateClient, UpdateError, atomic_json, validate_payload
+from jimi_update_protocol import canonical_json, key_id, sha256_file
+from jimi_update_server import HybridPublisher
+from jimi_update_boot import select_slot
+
+
+class Response(io.BytesIO):
+    def __init__(self, data, url, status=200, headers=None):
+        super().__init__(data)
+        self.url, self.status, self.headers = url, status, headers or {}
+
+
+class Fixture:
+    def __init__(self, directory, key):
+        self.directory, self.key = Path(directory), key
+        self.public = {"n": format(key.public_key().public_numbers().n, "x"), "e": 65537}
+        private = self.directory / "private.pem"
+        private.write_bytes(key.private_bytes(serialization.Encoding.PEM,
+                            serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        self.publisher = HybridPublisher(self.directory / "updates", private, self.public)
+        self.calls = []
+        self.bad_urls = set()
+        self.ignore_range = False
+        self.force_range = None
+        self.engine = HybridUpdateClient(self.directory / "data", "https://fixture.invalid", self.public, opener=self.open)
+
+    def make_apk(self, name, code=b"MARKER='one'\n", native=b"native one", core=b"# immutable\n", assets=None):
+        bundle = io.BytesIO()
+        with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr("jimitalk_phone.py", code)
+            archive.writestr("jimi_fixture.py", b"VALUE='helper'\n")
+            archive.writestr("pyproject.toml", b"[project]\nname='fixture'\nversion='1.0'\ndependencies=['flet==0.86.5']\n")
+            for module in ("jimi_update_boot.py", "jimi_update_client.py", "jimi_update_protocol.py"):
+                archive.writestr(module, core)
+            archive.writestr("jimi_update_trust.json", canonical_json(self.public))
+            for path, value in (assets or {"assets/data.txt": b"same asset"}).items():
+                archive.writestr(path, value)
+        path = self.directory / name
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr("assets/app.zip", bundle.getvalue())
+            archive.writestr("lib/arm64-v8a/libpython.so", random.Random(71).randbytes(128 * 1024))
+            archive.writestr("classes.dex", native)
+            archive.writestr("AndroidManifest.xml", b"manifest fixture")
+        return path
+
+    def setup(self, **kwargs):
+        old = self.make_apk("old.apk")
+        self.publisher.publish(old, "旧发布")
+        self.engine.set_runtime(old)
+        new = self.make_apk("new.apk", code=b"MARKER='new'\n" * 50, **kwargs)
+        envelope = self.publisher.publish(new, "任意显示名字，不是APP_VERSION")
+        return old, new, envelope
+
+    def sign(self, payload):
+        return {"payload": payload, "key_id": key_id(self.public), "signature": base64.b64encode(
+            self.key.sign(canonical_json(payload), padding.PKCS1v15(), hashes.SHA256())).decode("ascii")}
+
+    def open(self, request, timeout=None):
+        self.calls.append((request.full_url, dict(request.headers)))
+        path = request.full_url.removeprefix("https://fixture.invalid")
+        if path == "/api/mobile_update/manifest":
+            envelope = self.publisher.latest_manifest()
+            if envelope is None:
+                raise urllib.error.HTTPError(request.full_url, 404, "none", {}, None)
+            return Response(canonical_json(envelope), request.full_url)
+        parts = path.rsplit("/", 2)
+        target = self.publisher.artifact_path(parts[-2], parts[-1])
+        if target is None:
+            raise urllib.error.HTTPError(request.full_url, 404, "none", {}, None)
+        data = target.read_bytes()
+        if path in self.bad_urls:
+            data = b"X" * len(data)
+        ranged = request.get_header("Range")
+        if ranged and not self.ignore_range:
+            offset = int(ranged[6:-1])
+            header = self.force_range or f"bytes {offset}-{len(data)-1}/{len(data)}"
+            return Response(data[offset:], request.full_url, 206, {"Content-Range": header})
+        return Response(data, request.full_url)
+
+
+class UpdateClientTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="jimi-client-", dir=REPOSITORY.anchor)
+        self.addCleanup(self.temp.cleanup)
+        self.f = Fixture(self.temp.name, self.key)
+
+    def test_only_changed_hot_files_are_downloaded_and_not_yet_active(self):
+        old, new, envelope = self.f.setup()
+        self.f.engine.fetch_manifest()
+        record = self.f.engine.stage_hot(envelope)
+        requests = [url for url, _ in self.f.calls if "/artifact/" in url]
+        self.assertEqual(len(requests), 1)
+        self.assertLess(sum(item["wire_size"] for item in envelope["payload"]["hot"]["files"]), new.stat().st_size)
+        self.assertNotIn("active", self.f.engine.state())
+        self.assertEqual(self.f.engine.state()["pending"], record)
+        self.assertTrue(self.f.engine.verify_slot(record))
+        self.assertFalse(self.f.engine.is_current(envelope["payload"]))
+        entry = select_slot(self.f.engine, self.f.engine.state()["runtime"])
+        self.assertEqual(entry.read_bytes(), b"MARKER='new'\n" * 50)
+        self.assertTrue(self.f.engine.is_current(envelope["payload"]))
+
+    def test_identical_installed_apk_is_current_even_after_app_data_clear(self):
+        _, new, envelope = self.f.setup()
+        fresh = HybridUpdateClient(Path(self.temp.name) / "fresh", "https://fixture.invalid", self.f.public)
+        fresh.set_runtime(new)
+        self.assertTrue(fresh.is_current(envelope["payload"]))
+
+    def test_changed_core_requires_apk_and_delta_is_exact(self):
+        old, new, envelope = self.f.setup(core=b"# core v2\n")
+        self.assertFalse(self.f.engine.can_hot_update(envelope["payload"]))
+        self.assertTrue(envelope["payload"]["deltas"])
+        result = self.f.engine.prepare_apk(envelope)
+        self.assertEqual(result.read_bytes(), new.read_bytes())
+        urls = [url for url, _ in self.f.calls]
+        self.assertIn(envelope["payload"]["deltas"][0]["url"], urls[0])
+        self.assertFalse(any(url.endswith(".apk") for url in urls))
+        self.assertEqual(old.read_bytes(), (self.f.directory / "old.apk").read_bytes())
+
+    def test_bad_delta_download_falls_back_to_full(self):
+        _, new, envelope = self.f.setup(native=b"native changed")
+        self.f.bad_urls.add(envelope["payload"]["deltas"][0]["url"])
+        result = self.f.engine.prepare_apk(envelope)
+        self.assertEqual(sha256_file(result), sha256_file(new))
+        self.assertEqual(len(self.f.calls), 2)
+
+    def test_resume_range_and_200_reset_never_append_wrong_content(self):
+        for ignore in (False, True):
+            with self.subTest(ignore=ignore):
+                _, new, envelope = self.f.setup(native=b"changed native")
+                descriptor = envelope["payload"]["apk"]
+                folder = self.f.engine.root / "apk"
+                folder.mkdir(exist_ok=True)
+                part = folder / (descriptor["sha256"] + ".part")
+                part.write_bytes(new.read_bytes()[:87])
+                self.f.ignore_range = ignore
+                output = self.f.engine._download(descriptor, folder / "result.apk")
+                self.assertEqual(output.read_bytes(), new.read_bytes())
+                output.unlink()
+
+    def test_invalid_range_rejected_without_committing_output(self):
+        _, new, envelope = self.f.setup(native=b"changed")
+        folder = self.f.engine.root / "apk"
+        folder.mkdir()
+        descriptor = envelope["payload"]["apk"]
+        (folder / (descriptor["sha256"] + ".part")).write_bytes(new.read_bytes()[:5])
+        self.f.force_range = "bytes 0-3/4"
+        with self.assertRaises(UpdateError):
+            self.f.engine._download(descriptor, folder / "result.apk")
+        self.assertFalse((folder / "result.apk").exists())
+
+    def test_bad_signature_never_falls_back_to_unsigned_download(self):
+        self.f.setup()
+        envelope = self.f.publisher.latest_manifest()
+        envelope["payload"]["notes"] = "tampered"
+        with patch.object(self.f.publisher, "latest_manifest", return_value=envelope):
+            with self.assertRaises(UpdateError):
+                self.f.engine.fetch_manifest()
+        self.assertNotIn("pending", self.f.engine.state())
+
+    def test_withdraw_clears_pending_and_download_race_cannot_restore_it(self):
+        _, _, envelope = self.f.setup()
+        original = self.f.engine._download
+        def withdraw(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.f.publisher.withdraw()
+            self.f.engine.fetch_manifest()
+            return result
+        with patch.object(self.f.engine, "_download", side_effect=withdraw):
+            with self.assertRaises(UpdateError):
+                self.f.engine.stage_hot(envelope)
+        self.assertNotIn("pending", self.f.engine.state())
+
+    def test_corrupt_hot_download_never_commits_and_chat_data_untouched(self):
+        _, _, envelope = self.f.setup()
+        user_file = self.f.engine.root.parent / "chats.json"
+        user_file.write_text("saved messages", encoding="utf-8")
+        changed = next(i for i in envelope["payload"]["hot"]["files"] if i["path"] == "jimitalk_phone.py")
+        self.f.bad_urls.add(changed["url"])
+        with self.assertRaises(UpdateError):
+            self.f.engine.stage_hot(envelope)
+        self.assertNotIn("pending", self.f.engine.state())
+        self.assertEqual(user_file.read_text(), "saved messages")
+        self.assertFalse(list((self.f.engine.root / "releases").glob(".stage-*")))
+
+    def test_zero_byte_hot_asset_supported(self):
+        self.f.setup(assets={"assets/empty.txt": b""})
+        envelope = self.f.engine.fetch_manifest()
+        record = self.f.engine.stage_hot(envelope)
+        self.assertTrue(self.f.engine.verify_slot(record))
+
+    def test_extra_importable_file_and_tampered_file_invalidate_slot(self):
+        _, _, envelope = self.f.setup()
+        record = self.f.engine.stage_hot(envelope)
+        folder = self.f.engine.root / "releases" / record["slot"]
+        extra = folder / "evil.py"
+        extra.write_text("evil=1")
+        self.assertIsNone(self.f.engine.verify_slot(record))
+        extra.unlink()
+        (folder / "jimitalk_phone.py").write_text("changed")
+        self.assertIsNone(self.f.engine.verify_slot(record))
+
+    def test_cancel_and_anti_rollback(self):
+        _, _, old = self.f.setup()
+        self.f.engine.cancel.set()
+        with self.assertRaises(UpdateError):
+            self.f.engine.stage_hot(old)
+        self.f.engine.cancel.clear()
+        self.f.publisher.withdraw()
+        self.f.engine.fetch_manifest()
+        with patch.object(self.f.publisher, "latest_manifest", return_value=old):
+            with self.assertRaises(UpdateError):
+                self.f.engine.fetch_manifest()
+
+    def test_install_notice_requires_actual_hash_and_is_once(self):
+        old, new, envelope = self.f.setup()
+        self.f.engine.record_install_request(envelope["payload"]["apk"]["sha256"])
+        self.f.engine.set_runtime(old)
+        self.assertEqual(self.f.engine.consume_notice(), "")
+        self.f.engine.set_runtime(new)
+        self.assertEqual(self.f.engine.consume_notice(), "更新已完成")
+        self.assertEqual(self.f.engine.consume_notice(), "")
+        state = self.f.engine.state()
+        state["notice"] = "rollback"
+        self.f.engine._save(state)
+        self.assertEqual(self.f.engine.consume_notice(), "")
+        self.assertEqual(self.f.engine.state()["notice"], "rollback")
+
+    def test_unsafe_hot_paths_and_metadata_are_rejected(self):
+        _, _, envelope = self.f.setup()
+        for name in ("../x.py", "jimi_update_boot.py", "assets/run.js", "assets/.hidden.py", "C:/x.py"):
+            payload = copy.deepcopy(envelope["payload"])
+            payload["hot"]["files"][0]["path"] = name
+            with self.subTest(name=name), self.assertRaises(UpdateError):
+                validate_payload(payload)
+        payload = copy.deepcopy(envelope["payload"])
+        payload["hot"]["id"] = "0" * 64
+        with self.assertRaises(UpdateError):
+            validate_payload(payload)
+
+    def test_cache_cleanup_is_bounded_and_never_removes_user_files(self):
+        _, _, envelope = self.f.setup()
+        user = self.f.engine.root.parent / "chats.json"
+        user.write_text("mine")
+        folder = self.f.engine.root / "apk"
+        folder.mkdir()
+        for value in ("1", "2", "3"):
+            (folder / (value * 64 + ".apk")).write_bytes(value.encode())
+        unrelated = folder / "notes.txt"
+        unrelated.write_text("keep")
+        self.f.engine.stage_hot(envelope)
+        self.assertEqual(len(list(folder.glob("*.apk"))), 2)
+        self.assertEqual(user.read_text(), "mine")
+        self.assertTrue(unrelated.exists())
+
+    def test_download_never_follows_cache_parent_symlink(self):
+        _, _, envelope = self.f.setup(native=b"changed")
+        outside = self.f.directory / "outside"
+        outside.mkdir()
+        alias = self.f.engine.root / "apk"
+        try:
+            alias.symlink_to(outside, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        self.addCleanup(lambda: alias.unlink(missing_ok=True))
+        with self.assertRaises(UpdateError):
+            self.f.engine._download(envelope["payload"]["apk"], alias / "update.apk")
+        self.assertEqual(list(outside.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
