@@ -998,6 +998,7 @@ class MobileUI:
             self.ui_version = "new"
         self._requested_ui_version = self.ui_version
         self._liquid_ready = False
+        self._liquid_native_page_motion = False
         self._liquid_capability_service = None
         self._liquid_unavailable_reason = ""
         # Never send an unknown visual control to the stock Flet preview. A
@@ -1136,8 +1137,11 @@ class MobileUI:
                 self._liquid_capability_service.capabilities(), timeout=4.0)
             self._liquid_ready = (isinstance(result, dict)
                 and result.get("available") is True and result.get("shader_ready") is True)
+            self._liquid_native_page_motion = bool(self._liquid_ready
+                and result.get("native_page_motion") is True)
         except (Exception, asyncio.TimeoutError):
             self._liquid_ready = False
+            self._liquid_native_page_motion = False
         if not self._liquid_ready:
             self._liquid_unavailable_reason = (
                 "液态玻璃需要包含原生扩展且支持 Impeller 的客户端，当前预览不支持；原界面已保留")
@@ -3965,6 +3969,8 @@ class MobileUI:
             self._restore_secondary_source(entry)
             entry["closing"] = True
             entry["ready"].set()
+            if entry.get("native_done") is not None:
+                entry["native_done"].set()
         if hasattr(self, "_scene_host"):
             self._scene_host.controls = [self._root_scene]
         self._secondary_stack.clear()
@@ -3998,8 +4004,11 @@ class MobileUI:
         self._restore_secondary_source(entry)
         entry["closing"] = True
         entry["ready"].set()
+        if entry.get("native_done") is not None:
+            entry["native_done"].set()
         self._scene_host.controls.remove(entry["wrapper"])
-        if self._secondary_stack and not self._secondary_stack[-1]["ready"].is_set():
+        if (self._secondary_stack and not self._secondary_stack[-1]["ready"].is_set()
+                and not self._secondary_stack[-1].get("native_frame")):
             # 在父页面展开途中进入更深一层时，恢复父页面的弹性布局。
             parent = self._secondary_stack[-1]
             self._settle_secondary_canvas(parent)
@@ -4016,7 +4025,7 @@ class MobileUI:
             # Only remove the photo overlay. Do not diff the whole page and
             # its retained conversation at the end of this animation.
             self._scene_host.update()
-        elif entry["kind"] == "chat":
+        elif entry["kind"] == "chat" or entry.get("native_frame"):
             self._update_transition_layer(self._scene_host)
         else:
             self.page.update()
@@ -4047,7 +4056,7 @@ class MobileUI:
             self._secondary_closing = True
             if self._secondary_stack:
                 self._secondary_stack[-1]["closing"] = True
-                if self.liquid_ui:
+                if self.liquid_ui and not self._secondary_stack[-1].get("native_frame"):
                     liquid_design.track_motion(self._secondary_stack[-1]["wrapper"], True)
             self.page.run_task(self._animate_secondary_out)
 
@@ -4081,6 +4090,8 @@ class MobileUI:
 
     def _settle_secondary_canvas(self, entry: dict[str, Any]) -> None:
         """恢复弹性视口，但不删除 Flutter 的尺寸约束/动画包装。"""
+        if entry.get("native_frame"):
+            return
         body = entry["body"]
         if self.liquid_ui:
             liquid_design.track_motion(entry["wrapper"], False)
@@ -4273,6 +4284,11 @@ class MobileUI:
 
     async def _animate_liquid_secondary_out(self, entry: dict[str, Any]) -> None:
         """Reverse the full-page miniature without a frosted/opacity buffer."""
+        if entry.get("native_frame"):
+            entry["surface"].opened = False
+            self._update_transition_layer(entry["surface"])
+            await entry["native_done"].wait()
+            return
         width, height = float(self.page.width or 390), float(self.page.height or 844)
         left, top, right, bottom = self._chat_return_bounds(entry)
         source_width, source_height = width - left - right, height - top - bottom
@@ -4320,7 +4336,7 @@ class MobileUI:
                 self._restore_secondary_source(entry)
                 self._secondary_closing = False
             return
-        if self.liquid_ui:
+        if self.liquid_ui or entry.get("native_frame"):
             try:
                 await self._animate_liquid_secondary_out(entry)
             finally:
@@ -4507,7 +4523,8 @@ class MobileUI:
             return
         if self.liquid_ui and kind != "image":
             view = liquid_design.normalize_tree(self, view)
-            liquid_design.track_motion(view, animate and not replace)
+            liquid_design.track_motion(view, animate and not replace
+                                       and not self._liquid_native_page_motion)
         elif self.modern_ui and kind != "image":
             modern_design.normalize_tree(self, view)
         elif self.millennium_ui and kind != "image":
@@ -4525,9 +4542,15 @@ class MobileUI:
             entry = self._secondary_stack[-1]
             entry["body"].content = wrapped
             entry["surface"].bgcolor = self.palette.bg
-            self.page.update()
+            if entry.get("native_frame"):
+                entry["surface"].dark = self.dark
+            self._update_transition_layer(entry["wrapper"])
             return
         if self._secondary_closing:
+            return
+        if self.liquid_ui and self._liquid_native_page_motion and kind != "image":
+            self._show_native_liquid_secondary(wrapped, origin=origin, kind=kind,
+                                               fullscreen=fullscreen, animate=animate)
             return
         self._secondary_serial += 1
         width, height = float(self.page.width or 390), float(self.page.height or 844)
@@ -4662,7 +4685,45 @@ class MobileUI:
         else:
             entry["ready"].set()
 
+    def _show_native_liquid_secondary(self, wrapped: ft.Control, *, origin: ft.Alignment,
+                                     kind: str, fullscreen: bool, animate: bool) -> None:
+        """One native clock owns layout-independent entry, reversal and completion."""
+        bounds, radius, source = self._transition_source(origin, fullscreen)
+        width, height = float(self.page.width or 390), float(self.page.height or 844)
+        body = ft.Container(expand=True, content=wrapped)
+        entry: dict[str, Any] = {}
+
+        async def settled(event: Any) -> None:
+            if not any(item is entry for item in self._secondary_stack) or self._stopped:
+                return
+            if event.opened:
+                if not entry["closing"]:
+                    entry["ready"].set()
+            elif entry["closing"] and self._secondary_stack[-1] is entry:
+                self._pop_secondary_now()
+
+        frame = liquid_design.page_frame(
+            content=body, left=0, top=0, right=0, bottom=0,
+            source_left=bounds[0] / width, source_top=bounds[1] / height,
+            source_right=bounds[2] / width, source_bottom=bounds[3] / height,
+            source_radius=radius, bgcolor=self.palette.bg, dark=self.dark,
+            animate_entry=animate, on_settled=settled,
+        )
+        entry.update(kind=kind, origin=origin, wrapper=frame, surface=frame, body=body,
+                     fullscreen=fullscreen, underlay=self._scene_host.controls[-1],
+                     source_control=source, bounds=bounds, radius=radius, closing=False,
+                     ready=asyncio.Event(), native_done=asyncio.Event(), native_frame=True,
+                     photo_viewport=(width, height), chat_content="body")
+        self._secondary_serial += 1
+        self._secondary_stack.append(entry)
+        self._scene_host.controls.append(frame)
+        self._update_transition_layer(self._scene_host)
+        if not animate:
+            entry["ready"].set()
+
     async def _animate_secondary_in(self, entry: dict[str, Any]) -> None:
+        if entry.get("native_frame"):
+            return
         def current() -> bool:
             return (
                 bool(self._secondary_stack) and self._secondary_stack[-1] is entry

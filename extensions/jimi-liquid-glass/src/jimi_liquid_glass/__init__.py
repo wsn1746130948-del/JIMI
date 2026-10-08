@@ -1,6 +1,6 @@
 """JIMI native liquid glass. Requires a client containing the Dart extension."""
 
-from .controls import LiquidCapability, LiquidContacts, LiquidGlass, LiquidTabChangeEvent, LiquidTabs
+from .controls import LiquidCapability, LiquidContacts, LiquidGlass, LiquidTabChangeEvent, LiquidTabs, LiquidPageFrame
 from .dialog import LiquidDialog
 
-__all__ = ["LiquidCapability", "LiquidContacts", "LiquidDialog", "LiquidGlass", "LiquidTabChangeEvent", "LiquidTabs"]
+__all__ = ["LiquidCapability", "LiquidContacts", "LiquidDialog", "LiquidGlass", "LiquidTabChangeEvent", "LiquidTabs", "LiquidPageFrame"]

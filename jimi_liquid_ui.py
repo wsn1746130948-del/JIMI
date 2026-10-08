@@ -576,6 +576,11 @@ def track_motion(root: Any, moving: bool) -> None:
     visit(root)
 
 
+def page_frame(**kwargs: Any) -> ft.Control:
+    native_controls()
+    return importlib.import_module("jimi_liquid_glass").LiquidPageFrame(**kwargs)
+
+
 def enable_glass(root: Any, enabled: bool) -> None:
     """Restyle retained AI results without unmounting their referenced controls."""
     visited: set[int] = set()

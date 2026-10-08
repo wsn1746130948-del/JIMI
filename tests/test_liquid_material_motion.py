@@ -136,6 +136,108 @@ class LiquidMaterialMotionTests(unittest.TestCase):
             asyncio.run(navigation.on_change(SimpleNamespace(index=2)))
         update.assert_not_called()
 
+    def test_native_page_retains_tree_until_client_confirms_return(self):
+        ui = self.make_ui()
+        ui._liquid_native_page_motion = True
+        contacts = ui.contacts_tabs
+        ui.open_account_page()
+        entry = ui._secondary_stack[-1]
+        frame = entry["surface"]
+        self.assertEqual(frame._c, "JimiLiquidPageFrame")
+        self.assertFalse(entry["ready"].is_set())
+        self.assertFalse(any(getattr(c, "track_transform", False) for c in walk(frame)))
+        body = entry["body"]
+        self.assertIsNone(body.animate_position)
+        asyncio.run(frame.on_settled(SimpleNamespace(opened=True)))
+        self.assertTrue(entry["ready"].is_set())
+        ui.show_secondary(ft.Container(content=ft.Text("更新后的账号内容")), replace=True)
+        self.assertIs(ui._secondary_stack[-1], entry)
+        self.assertIs(entry["body"], body)
+
+        async def close():
+            task = asyncio.create_task(ui._animate_secondary_out())
+            await asyncio.sleep(0)
+            self.assertFalse(frame.opened)
+            self.assertFalse(task.done())
+            self.assertIs(ui._secondary_stack[-1], entry)
+            # A late entry acknowledgement must not override a pending return.
+            await frame.on_settled(SimpleNamespace(opened=True))
+            self.assertFalse(task.done())
+            await frame.on_settled(SimpleNamespace(opened=False))
+            await asyncio.wait_for(task, 1)
+        asyncio.run(close())
+        self.assertFalse(ui._secondary_stack)
+        self.assertFalse(ui._secondary_closing)
+        self.assertIs(ui.contacts_tabs, contacts)
+        # Events from disposed native pages are ignored.
+        asyncio.run(frame.on_settled(SimpleNamespace(opened=False)))
+        self.assertFalse(ui._secondary_stack)
+
+    def test_native_nested_page_and_clear_release_pending_returns(self):
+        ui = self.make_ui()
+        ui._liquid_native_page_motion = True
+        ui.open_account_page()
+        parent = ui._secondary_stack[-1]
+        ui.open_appearance_page()
+        child = ui._secondary_stack[-1]
+        asyncio.run(child["surface"].on_settled(SimpleNamespace(opened=True)))
+        async def back():
+            task = asyncio.create_task(ui._animate_secondary_out())
+            await asyncio.sleep(0)
+            await child["surface"].on_settled(SimpleNamespace(opened=False))
+            await asyncio.wait_for(task, 1)
+        asyncio.run(back())
+        self.assertIs(ui._secondary_stack[-1], parent)
+        self.assertTrue(parent["surface"].opened)
+        asyncio.run(parent["surface"].on_settled(SimpleNamespace(opened=True)))
+        self.assertTrue(parent["ready"].is_set())
+        async def clear():
+            task = asyncio.create_task(ui._animate_secondary_out())
+            await asyncio.sleep(0)
+            ui._clear_secondary_views()
+            await asyncio.wait_for(task, 1)
+        asyncio.run(clear())
+        self.assertFalse(ui._secondary_stack)
+        self.assertFalse(ui._secondary_closing)
+
+    def test_old_native_client_keeps_compatible_page_controls(self):
+        ui = self.make_ui()
+        self.assertFalse(ui._liquid_native_page_motion)
+        ui.open_account_page()
+        self.assertNotIn("native_frame", ui._secondary_stack[-1])
+
+    def test_native_friend_and_group_chat_survive_nested_profile_return(self):
+        for group in (False, True):
+            ui = self.make_ui()
+            ui._liquid_native_page_motion = True
+            contacts = ui.contacts_tabs
+            ui.open_chat(ui.groups[0] if group else ui.friends[0], is_group=group)
+            chat = ui._secondary_stack[-1]
+            messages, field = ui.chat_list, ui.chat_input
+            field.value = "未发送草稿"
+            asyncio.run(chat["surface"].on_settled(SimpleNamespace(opened=True)))
+            ui.open_user_profile(ui.friends[0])
+            profile = ui._secondary_stack[-1]
+            async def close_profile():
+                task = asyncio.create_task(ui._animate_secondary_out())
+                await asyncio.sleep(0)
+                await profile["surface"].on_settled(SimpleNamespace(opened=False))
+                await asyncio.wait_for(task, 1)
+            asyncio.run(close_profile())
+            self.assertIs(ui._secondary_stack[-1], chat)
+            self.assertIs(ui.chat_list, messages)
+            self.assertIs(ui.chat_input, field)
+            self.assertEqual(field.value, "未发送草稿")
+            async def close_chat():
+                task = asyncio.create_task(ui._animate_secondary_out())
+                await asyncio.sleep(0)
+                await chat["surface"].on_settled(SimpleNamespace(opened=False))
+                await asyncio.wait_for(task, 1)
+            asyncio.run(close_chat())
+            self.assertFalse(ui._secondary_stack)
+            self.assertIs(ui.contacts_tabs, contacts)
+            self.assertIsNone(ui.active_chat)
+
 
 if __name__ == "__main__":
     unittest.main()

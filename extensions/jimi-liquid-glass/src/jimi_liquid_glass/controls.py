@@ -33,6 +33,28 @@ class LiquidTabChangeEvent(ft.Event["LiquidTabs"]):
     index: int = 0
 
 
+@dataclass
+class LiquidPageSettledEvent(ft.Event["LiquidPageFrame"]):
+    opened: bool = True
+
+
+@ft.control("JimiLiquidPageFrame")
+class LiquidPageFrame(ft.LayoutControl):
+    """Full-size retained page, transformed and clipped entirely on the client."""
+
+    content: ft.Control
+    opened: bool = True
+    animate_entry: bool = True
+    source_left: float = 0.0
+    source_top: float = 0.0
+    source_right: float = 0.0
+    source_bottom: float = 0.0
+    source_radius: float = 24.0
+    bgcolor: str = "#FAFAFA"
+    dark: bool = False
+    on_settled: Optional[ft.EventHandler[LiquidPageSettledEvent]] = None
+
+
 @ft.control("JimiLiquidTabs")
 class LiquidTabs(ft.LayoutControl):
     """Three-layer glass tabs; pointer tracking and springs run inside Flutter."""

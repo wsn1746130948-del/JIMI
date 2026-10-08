@@ -145,4 +145,16 @@ traces are still needed to verify missed deadlines and stable delivered cadence.
 Synthetic widget tests validate correctness and avoided work, not physical
 120-fps performance. An older APK cannot validate these native optimizations.
 
+Full-page entry/return now uses `JimiLiquidPageFrame` when the client advertises
+`native_page_motion`. Its render object lays out a full-size page, then drives
+only clipping and transform layers with one reversible native spring. Descendant
+glass listens to that motion directly; it keeps live optical sampling without a
+Python frame loop or animated layout constraints. Native completion events own
+the final pop, replacing wall-clock sleeps. A low-latency Dart performance lease
+is active during motion, alongside the existing Android high-refresh preference.
+Old clients retain the compatible transition path until their APK is rebuilt.
+The page-motion tests cover 120-Hz time steps with no additional page layouts,
+live filters, reversals, disposal, resizing, reduced motion and the Flet event
+bridge; they do not establish device frame rate.
+
 License and upstream attribution: [ATTRIBUTION.md](ATTRIBUTION.md), [LICENSE](LICENSE).

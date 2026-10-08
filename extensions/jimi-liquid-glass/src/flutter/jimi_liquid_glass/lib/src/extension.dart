@@ -6,11 +6,14 @@ import 'liquid_glass.dart';
 import 'liquid_tabs.dart';
 import 'liquid_contacts.dart';
 import 'liquid_dialog.dart';
+import 'liquid_page_frame.dart';
 
 class Extension extends FletExtension {
   @override
   Widget? createWidget(Key? key, Control control) {
     switch (control.type) {
+      case 'JimiLiquidPageFrame':
+        return LiquidPageFrameControl(key: key, control: control);
       case 'JimiLiquidGlass':
         return LiquidGlassControl(key: key, control: control);
       case 'JimiLiquidTabs':
