@@ -315,12 +315,16 @@ class _ContactPage extends StatefulWidget {
 
 class _ContactPageState extends State<_ContactPage>
     with AutomaticKeepAliveClientMixin {
+  // Each retained page owns its input. During a horizontal swipe both pages
+  // can be painted, but they must never sample each other's contact cards.
+  final _backdropKey = BackdropKey();
+
   @override
   bool get wantKeepAlive => true;
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    return widget.child;
+    return BackdropGroup(backdropKey: _backdropKey, child: widget.child);
   }
 }
 

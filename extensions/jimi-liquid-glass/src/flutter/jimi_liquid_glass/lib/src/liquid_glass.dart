@@ -111,6 +111,7 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
             child: LiquidSurface(
               transitionCopy: copy,
               trackTransform: control.getBool('track_transform', false)!,
+              backdropGrouped: control.getBool('backdrop_grouped', false)!,
               borderRadius: radius,
               settings: LiquidSettings(
                 blurRadius: control.getDouble('blur_radius', 8)!,

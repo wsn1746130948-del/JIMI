@@ -212,23 +212,33 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         positions = [self.tabs.index(marker) for marker in markers]
         self.assertEqual(positions, sorted(positions))
         self.assertTrue(all(self.tabs.count(marker) == 1 for marker in markers))
-        self.assertRegex(self.tabs, r"lensHeight:\s*24\b")
-        self.assertRegex(self.tabs, r"lensAmount:\s*24\b")
-        self.assertRegex(self.tabs, r"lensHeight:\s*10\s*\*\s*progress")
-        self.assertRegex(self.tabs, r"lensAmount:\s*14\s*\*\s*progress")
-        self.assertRegex(self.tabs, r"dispersion:\s*true")
+        settings = function_body(self.tabs, "_settings")
+        self.assertRegex(settings, r"lensHeight:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress")
+        self.assertRegex(settings, r"lensAmount:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress")
+        self.assertRegex(settings, r"lensHeight:\s*10\s*\*\s*progress")
+        self.assertRegex(settings, r"lensAmount:\s*14\s*\*\s*progress")
+        self.assertRegex(settings, r"dispersion:\s*true")
+        for layer in range(3):
+            self.assertRegex(self.tabs, rf"paintSettings:\s*\(\)\s*=>\s*_settings\({layer},\s*width,\s*ltr\)")
         self.assertRegex(self.tabs, r"\(width\s*-\s*8\)\s*/\s*widget\.labels\.length")
 
     def test_blue_map_has_its_own_reference_effects_and_whole_column_scale(self):
         base = self.tabs[self.tabs.index("liquid-tabs-base"):self.tabs.index("liquid-tabs-blue-map")]
         blue = self.tabs[self.tabs.index("liquid-tabs-blue-map"):self.tabs.index("liquid-tabs-lens")]
-        self.assertRegex(base, r"surfaceColor:\s*tint")
+        self.assertIn("_settings(0, width, ltr)", base)
+        self.assertIn("_settings(1, width, ltr)", blue)
+        settings = function_body(self.tabs, "_settings")
         for pattern in (r"blurRadius:\s*8\b", r"saturation:\s*1\.5\b",
-                        r"lensHeight:\s*24\s*\*\s*progress",
-                        r"lensAmount:\s*24\s*\*\s*progress",
-                        r"surfaceColor:\s*tint", r"highlight:\s*0\.5\s*\*\s*progress"):
-            self.assertRegex(blue, pattern)
+                        r"lensHeight:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress",
+                        r"lensAmount:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress",
+                        r"withValues\(alpha:\s*0\.4\)",
+                        r"highlight:\s*layer\s*==\s*0\s*\?\s*0\.5\s*:\s*0\.5\s*\*\s*progress"):
+            self.assertRegex(settings, pattern)
+        self.assertIn("const Color(0xff121212)", settings)
+        self.assertIn("const Color(0xfffafafa)", settings)
         self.assertRegex(self.tabs, r"Transform\.scale\(\s*scale:\s*1\s*\+\s*0\.2\s*\*\s*progress,\s*child:\s*glyphs\[index\]")
+        self.assertIn("_LiquidGlyphScale(scale: paintScale, child: glyphs[index])", self.tabs)
+        self.assertRegex(blue, r"paintScale:\s*\(\)\s*=>\s*1\s*\+\s*0\.2\s*\*\s*_press\.value\.clamp\(0\.0,\s*1\.0\)")
         glyphs = self.tabs[self.tabs.index("_glyphs(Color color)"):
                           self.tabs.index("Widget _icons(")]
         self.assertIn("Column(", glyphs)
@@ -241,7 +251,7 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         self.assertRegex(self.tabs, r"blurRadius:\s*24\b")
         self.assertRegex(self.tabs, r"offset:\s*(?:const\s+)?Offset\(0,\s*4\)")
         self.assertNotRegex(self.tabs, r"offset:\s*Offset\(0,\s*4\s*\*\s*progress\)")
-        lens = self.tabs[self.tabs.index("liquid-tabs-lens"):]
+        lens = function_body(self.tabs, "_settings").split("if (layer == 2)", 1)[1].split("return LiquidSettings(", 2)[1]
         self.assertRegex(lens, r"innerShadow:\s*true")
         self.assertRegex(lens, r"alpha:\s*0\.1\s*\*\s*\(1\s*-\s*progress\)")
         self.assertRegex(lens, r"surfaceOverlayColor:\s*(?:const\s+)?Color\(\s*0xff000000\s*,?\s*\)\.withValues\(alpha:\s*0\.03\s*\*\s*progress\)")
@@ -413,13 +423,21 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         self.assertNotIn("LiquidSurface", disabled.group(1))
 
     def test_transform_frame_clock_is_bounded_and_disposed(self):
-        update = function_body(self.surface, "_updateTransitionTicker")
+        update = function_body(self.surface, "_updateTransformTracking")
         self.assertIn("widget.trackTransform", update)
-        self.assertIn("!widget.trackTransform", update)
+        self.assertIn("TickerMode.valuesOf(context)", update)
+        self.assertIn("values.enabled", update)
         self.assertNotIn("widget.transitionCopy", update)
-        self.assertIn("_transitionTicker.start()", update)
-        self.assertIn("_transitionTicker.stop()", update)
-        self.assertIn("_transitionTicker.dispose()", self.surface)
+        self.assertRegex(update, r"LiquidTransformClock\.addListener\(\s*_repaint,\s*forceFrames:\s*values\.forceFrames")
+        self.assertIn("LiquidTransformClock.removeListener(_repaint)", update)
+        add = function_body(self.surface, "addListener")
+        remove = function_body(self.surface, "removeListener")
+        self.assertIn("_ticker.start()", add)
+        self.assertIn("_ticker.forceFrames", add)
+        self.assertIn("_listeners.isEmpty", remove)
+        self.assertIn("_ticker.stop()", remove)
+        self.assertIn("if (_trackingTransform) LiquidTransformClock.removeListener(_repaint)", self.surface)
+        self.assertNotIn("_transitionTicker", self.surface)
         self.assertIn("_scrollPosition?.removeListener(_repaint)", self.surface)
         self.assertIn("render.markNeedsPaint()", self.surface)
 

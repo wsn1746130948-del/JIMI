@@ -238,6 +238,45 @@ class LiquidMotionScope extends InheritedWidget {
       oldWidget.motion != motion;
 }
 
+/// One display-frame callback serves all mounted transform-tracking surfaces.
+/// It stops as soon as the final tracked surface leaves the transition.
+class LiquidTransformClock {
+  static final _listeners = <VoidCallback, bool>{};
+  static final _budget = LiquidMotionBudget();
+  static final _ticker = Ticker((_) {
+    _tickCount++;
+    for (final listener in List<VoidCallback>.of(_listeners.keys)) {
+      if (_listeners.containsKey(listener)) listener();
+    }
+  });
+  static int _tickCount = 0;
+
+  @visibleForTesting
+  static int get debugListenerCount => _listeners.length;
+  @visibleForTesting
+  static int get debugTickCount => _tickCount;
+  @visibleForTesting
+  static bool get debugActive => _ticker.isActive;
+
+  static void addListener(VoidCallback listener, {bool forceFrames = false}) {
+    _listeners[listener] = forceFrames;
+    _ticker.forceFrames = _listeners.values.any((force) => force);
+    if (!_ticker.isActive) {
+      _budget.setActive(true);
+      _ticker.start();
+    }
+  }
+
+  static void removeListener(VoidCallback listener) {
+    _listeners.remove(listener);
+    _ticker.forceFrames = _listeners.values.any((force) => force);
+    if (_listeners.isEmpty && _ticker.isActive) {
+      _ticker.stop();
+      _budget.setActive(false);
+    }
+  }
+}
+
 class LiquidSurface extends StatefulWidget {
   const LiquidSurface({
     super.key,
@@ -247,6 +286,8 @@ class LiquidSurface extends StatefulWidget {
     this.transitionCopy = false,
     this.trackTransform = false,
     this.backdropKey,
+    this.backdropGrouped = false,
+    this.paintSettings,
   });
 
   final Widget child;
@@ -256,12 +297,18 @@ class LiquidSurface extends StatefulWidget {
   final bool trackTransform;
   final BackdropKey? backdropKey;
 
+  /// Opt in only for independent, non-overlapping siblings in a BackdropGroup.
+  final bool backdropGrouped;
+
+  /// Optional paint-time optics for a retained, ancestor-driven animation.
+  /// Its ancestor must repaint when the values change.
+  final ValueGetter<LiquidSettings>? paintSettings;
+
   @override
   State<LiquidSurface> createState() => _LiquidSurfaceState();
 }
 
-class _LiquidSurfaceState extends State<LiquidSurface>
-    with SingleTickerProviderStateMixin {
+class _LiquidSurfaceState extends State<LiquidSurface> {
   final _paintKey = GlobalKey();
   ui.FragmentShader? _shader;
   ui.FragmentShader? _highlightShader;
@@ -269,15 +316,13 @@ class _LiquidSurfaceState extends State<LiquidSurface>
   Object? _error;
   ScrollPosition? _scrollPosition;
   Listenable? _ancestorMotion;
-  late final Ticker _transitionTicker;
-  final _budget = LiquidMotionBudget();
+  bool _trackingTransform = false;
+  bool _trackingForceFrames = false;
 
   @override
   void initState() {
     super.initState();
     LiquidRefreshBudget.acquire();
-    _transitionTicker = createTicker((_) => _repaint());
-    _updateTransitionTicker();
     if (LiquidProgram.readyProgram != null &&
         LiquidProgram.readyHighlightProgram != null) {
       _shader = LiquidProgram.readyProgram!.fragmentShader();
@@ -301,12 +346,21 @@ class _LiquidSurfaceState extends State<LiquidSurface>
     );
   }
 
-  void _updateTransitionTicker() {
-    _budget.setActive(widget.trackTransform);
-    if (widget.trackTransform && !_transitionTicker.isActive) {
-      _transitionTicker.start();
-    } else if (!widget.trackTransform && _transitionTicker.isActive) {
-      _transitionTicker.stop();
+  void _updateTransformTracking() {
+    final values = TickerMode.valuesOf(context);
+    final tracking = widget.trackTransform && values.enabled;
+    if (tracking == _trackingTransform &&
+        (!tracking || values.forceFrames == _trackingForceFrames))
+      return;
+    _trackingTransform = tracking;
+    _trackingForceFrames = values.forceFrames;
+    if (tracking) {
+      LiquidTransformClock.addListener(
+        _repaint,
+        forceFrames: values.forceFrames,
+      );
+    } else {
+      LiquidTransformClock.removeListener(_repaint);
     }
   }
 
@@ -318,6 +372,7 @@ class _LiquidSurfaceState extends State<LiquidSurface>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _updateTransformTracking();
     final ancestor = LiquidMotionScope.maybeOf(context);
     if (ancestor != _ancestorMotion) {
       _ancestorMotion?.removeListener(_repaint);
@@ -335,16 +390,15 @@ class _LiquidSurfaceState extends State<LiquidSurface>
   @override
   void didUpdateWidget(LiquidSurface oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _updateTransitionTicker();
+    _updateTransformTracking();
   }
 
   @override
   void dispose() {
     _ancestorMotion?.removeListener(_repaint);
     LiquidRefreshBudget.release();
-    _budget.dispose();
+    if (_trackingTransform) LiquidTransformClock.removeListener(_repaint);
     _scrollPosition?.removeListener(_repaint);
-    _transitionTicker.dispose();
     _shader?.dispose();
     _highlightShader?.dispose();
     _interactiveShader?.dispose();
@@ -367,7 +421,12 @@ class _LiquidSurfaceState extends State<LiquidSurface>
       settings: widget.settings,
       borderRadius: widget.borderRadius,
       dpr: MediaQuery.maybeDevicePixelRatioOf(context) ?? 1,
-      backdropKey: widget.backdropKey,
+      backdropKey:
+          widget.backdropKey ??
+          (widget.backdropGrouped
+              ? BackdropGroup.of(context)?.backdropKey
+              : null),
+      paintSettings: widget.paintSettings,
       child: widget.child,
     );
   }
@@ -383,6 +442,7 @@ class _LiquidRenderWidget extends SingleChildRenderObjectWidget {
     required this.borderRadius,
     required this.dpr,
     required this.backdropKey,
+    required this.paintSettings,
     required super.child,
   });
   final ui.FragmentShader shader;
@@ -392,6 +452,7 @@ class _LiquidRenderWidget extends SingleChildRenderObjectWidget {
   final BorderRadius borderRadius;
   final double dpr;
   final BackdropKey? backdropKey;
+  final ValueGetter<LiquidSettings>? paintSettings;
 
   @override
   RenderLiquidSurface createRenderObject(BuildContext context) =>
@@ -403,6 +464,7 @@ class _LiquidRenderWidget extends SingleChildRenderObjectWidget {
         borderRadius,
         dpr,
         backdropKey,
+        paintSettings,
       );
 
   @override
@@ -418,6 +480,7 @@ class _LiquidRenderWidget extends SingleChildRenderObjectWidget {
       borderRadius,
       dpr,
       backdropKey,
+      paintSettings,
     );
   }
 }
@@ -430,8 +493,9 @@ class RenderLiquidSurface extends RenderProxyBox {
     this._settings,
     this._radii,
     this._dpr,
-    this._backdropKey,
-  );
+    this._backdropKey, [
+    this._paintSettings,
+  ]);
   ui.FragmentShader _shader;
   ui.FragmentShader _highlightShader;
   ui.FragmentShader _interactiveShader;
@@ -439,12 +503,14 @@ class RenderLiquidSurface extends RenderProxyBox {
   BorderRadius _radii;
   double _dpr;
   BackdropKey? _backdropKey;
+  ValueGetter<LiquidSettings>? _paintSettings;
   final _clipLayer = LayerHandle<ClipRRectLayer>();
   final _filterLayer = LayerHandle<BackdropFilterLayer>();
   // Cache filter objects, never the backdrop pixels. The engine still samples
   // the current scene every frame. Pointer lighting does not change the lens.
   ui.ImageFilter? _inputFilter;
   ui.ImageFilter? _lensFilter;
+  bool _lensActive = false;
   double? _inputBlur, _inputSaturation, _inputDpr;
   Rect? _filterRect;
   BorderRadius? _filterRadii;
@@ -455,6 +521,30 @@ class RenderLiquidSurface extends RenderProxyBox {
   Size? _innerShadowSize;
   BorderRadius? _innerShadowRadii;
   double? _innerShadowPress;
+  int _widgetUpdateCount = 0;
+  int _layoutCount = 0;
+  int _paintCount = 0;
+
+  @visibleForTesting
+  int get debugWidgetUpdateCount => _widgetUpdateCount;
+  @visibleForTesting
+  int get debugLayoutCount => _layoutCount;
+  @visibleForTesting
+  int get debugPaintCount => _paintCount;
+  @visibleForTesting
+  LiquidSettings get debugSettings => _settings;
+  @visibleForTesting
+  BackdropKey? get debugBackdropKey => _backdropKey;
+  @visibleForTesting
+  bool get debugLensShaderActive => _lensActive;
+  @visibleForTesting
+  bool get debugHasBackdropFilter => _filterLayer.layer != null;
+
+  @override
+  void performLayout() {
+    _layoutCount++;
+    super.performLayout();
+  }
 
   @visibleForTesting
   ui.ImageFilter? get debugInputFilter => _inputFilter;
@@ -473,15 +563,18 @@ class RenderLiquidSurface extends RenderProxyBox {
     LiquidSettings settings,
     BorderRadius radii,
     double dpr,
-    BackdropKey? backdropKey,
-  ) {
+    BackdropKey? backdropKey, [
+    ValueGetter<LiquidSettings>? paintSettings,
+  ]) {
+    _widgetUpdateCount++;
     if (identical(_shader, shader) &&
         identical(_highlightShader, highlightShader) &&
         identical(_interactiveShader, interactiveShader) &&
         _settings == settings &&
         _radii == radii &&
         _dpr == dpr &&
-        identical(_backdropKey, backdropKey))
+        identical(_backdropKey, backdropKey) &&
+        identical(_paintSettings, paintSettings))
       return;
     if (!identical(_shader, shader)) _lensFilter = null;
     _shader = shader;
@@ -491,77 +584,101 @@ class RenderLiquidSurface extends RenderProxyBox {
     _radii = radii;
     _dpr = dpr;
     _backdropKey = backdropKey;
+    _paintSettings = paintSettings;
     markNeedsPaint();
   }
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    _paintCount++;
     if (child == null || size.isEmpty) return;
-    // Recomputed during paint, including native transforms and scroll offsets.
-    final matrix = getTransformTo(null);
-    final globalOrigin = MatrixUtils.transformPoint(matrix, Offset.zero);
-    final rect = Rect.fromLTWH(
-      globalOrigin.dx * _dpr,
-      globalOrigin.dy * _dpr,
-      size.width * _dpr,
-      size.height * _dpr,
-    );
-    final basis = [
-      matrix.entry(0, 0),
-      matrix.entry(1, 0),
-      matrix.entry(0, 1),
-      matrix.entry(1, 1),
-    ];
-    if ((basis[0] * basis[3] - basis[1] * basis[2]).abs() < 0.00001) return;
+    _settings = _paintSettings?.call() ?? _settings;
     final inputChanged =
         _inputBlur != _settings.blurRadius ||
         _inputSaturation != _settings.saturation ||
         _inputDpr != _dpr;
     if (inputChanged) _cacheInputFilter();
-    if (_lensFilter == null ||
-        inputChanged ||
-        _filterRect != rect ||
-        _filterRadii != _radii ||
-        !listEquals(_filterBasis, basis) ||
-        _filterLensHeight != _settings.lensHeight ||
-        _filterLensAmount != _settings.lensAmount ||
-        _filterDispersion != _settings.dispersion) {
-      LiquidProgram.setUniforms(
-        _shader,
-        rect: rect,
-        radii: _radii,
-        pixelScale: _dpr,
-        settings: _settings,
-        basis: basis,
+    final hasLens = _settings.lensHeight > 0 && _settings.lensAmount > 0;
+    if (!hasLens) {
+      // The reference Lens effect is identity when either optical dimension
+      // is zero. Keep live blur/vibrancy, skip its runtime-shader snapshot.
+      _lensFilter = _inputFilter;
+      _lensActive = false;
+    } else {
+      // Recomputed during paint, including native transforms and scroll offsets.
+      final matrix = getTransformTo(null);
+      final globalOrigin = MatrixUtils.transformPoint(matrix, Offset.zero);
+      final rect = Rect.fromLTWH(
+        globalOrigin.dx * _dpr,
+        globalOrigin.dy * _dpr,
+        size.width * _dpr,
+        size.height * _dpr,
       );
-      ui.ImageFilter filter = ui.ImageFilter.shader(_shader);
-      // Uniform snapshots are refreshed only when optical geometry changes.
-      // The retained filter still reads the live GPU backdrop, not an image.
-      if (_inputFilter != null) {
-        filter = ui.ImageFilter.compose(outer: filter, inner: _inputFilter!);
+      final basis = [
+        matrix.entry(0, 0),
+        matrix.entry(1, 0),
+        matrix.entry(0, 1),
+        matrix.entry(1, 1),
+      ];
+      if ((basis[0] * basis[3] - basis[1] * basis[2]).abs() < 0.00001) return;
+      if (!_lensActive ||
+          _lensFilter == null ||
+          inputChanged ||
+          _filterRect != rect ||
+          _filterRadii != _radii ||
+          !listEquals(_filterBasis, basis) ||
+          _filterLensHeight != _settings.lensHeight ||
+          _filterLensAmount != _settings.lensAmount ||
+          _filterDispersion != _settings.dispersion) {
+        LiquidProgram.setUniforms(
+          _shader,
+          rect: rect,
+          radii: _radii,
+          pixelScale: _dpr,
+          settings: _settings,
+          basis: basis,
+        );
+        ui.ImageFilter filter = ui.ImageFilter.shader(_shader);
+        // Uniform snapshots are refreshed only when optical geometry changes.
+        // The retained filter still reads the live GPU backdrop, not an image.
+        if (_inputFilter != null) {
+          filter = ui.ImageFilter.compose(outer: filter, inner: _inputFilter!);
+        }
+        _lensFilter = filter;
+        _filterRect = rect;
+        _filterRadii = _radii;
+        _filterBasis = basis;
+        _filterLensHeight = _settings.lensHeight;
+        _filterLensAmount = _settings.lensAmount;
+        _filterDispersion = _settings.dispersion;
       }
-      _lensFilter = filter;
-      _filterRect = rect;
-      _filterRadii = _radii;
-      _filterBasis = basis;
-      _filterLensHeight = _settings.lensHeight;
-      _filterLensAmount = _settings.lensAmount;
-      _filterDispersion = _settings.dispersion;
+      _lensActive = true;
     }
-    final filterLayer = _filterLayer.layer ??= BackdropFilterLayer();
-    filterLayer.filter = _lensFilter!;
-    filterLayer.blendMode = ui.BlendMode.src;
-    filterLayer.backdropKey = _backdropKey;
+    BackdropFilterLayer? filterLayer;
+    if (_lensFilter == null) {
+      _filterLayer.layer = null;
+    } else {
+      filterLayer = _filterLayer.layer ??= BackdropFilterLayer();
+      filterLayer.filter = _lensFilter!;
+      filterLayer.blendMode = ui.BlendMode.src;
+      filterLayer.backdropKey = _backdropKey;
+    }
     _clipLayer.layer = context.pushClipRRect(
       true,
       offset,
       Offset.zero & size,
       _radii.toRRect(Offset.zero & size),
       (context, offset) {
-        context.pushLayer(filterLayer, (context, offset) {
+        void paintContent(PaintingContext context, Offset offset) {
           _paintSurfaceAndInteractive(context.canvas, offset);
           super.paint(context, offset);
-        }, offset);
+        }
+
+        if (filterLayer == null) {
+          paintContent(context, offset);
+        } else {
+          context.pushLayer(filterLayer, paintContent, offset);
+        }
         _paintHighlight(context.canvas, offset);
         _paintInnerShadow(context.canvas, offset);
       },

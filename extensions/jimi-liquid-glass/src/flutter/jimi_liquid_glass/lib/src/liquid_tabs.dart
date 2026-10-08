@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:flet/flet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 
 import 'liquid_surface.dart';
@@ -68,21 +69,34 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   late final AnimationController _scaleY;
   late final AnimationController _velocity;
   late final AnimationController _panel;
+  late final List<AnimationController> _controllers;
   late final Listenable _motion;
   late int _selected;
   double _target = 0;
   double _valueSpringTarget = 0;
+  double _pressSpringTarget = 0;
   double _tabWidth = 1;
   bool _dragging = false;
   bool _pendingRelease = false;
   int? _dragFrameCallback;
   double _pendingPanelDelta = 0;
   int _dragRetargetCount = 0;
+  int _motionBuildCount = 0;
+  final _trackKey = GlobalKey();
   final _sourceBackdrop = BackdropKey();
   final _budget = LiquidMotionBudget();
 
   @visibleForTesting
   int get debugDragRetargetCount => _dragRetargetCount;
+
+  @visibleForTesting
+  int get debugMotionBuildCount => _motionBuildCount;
+
+  @visibleForTesting
+  int get debugTrackLayoutCount =>
+      (_trackKey.currentContext?.findRenderObject() as _RenderLiquidTabs?)
+          ?.debugLayoutCount ??
+      0;
 
   @visibleForTesting
   bool get debugHasPendingDragFrame => _dragFrameCallback != null;
@@ -133,15 +147,6 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     _release();
   }
 
-  List<AnimationController> get _controllers => [
-    _value,
-    _press,
-    _scaleX,
-    _scaleY,
-    _velocity,
-    _panel,
-  ];
-
   void _syncBudget([AnimationStatus? _]) => _budget.setActive(
     !widget.transitionCopy &&
         _controllers.any((controller) => controller.isAnimating),
@@ -162,15 +167,19 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     _scaleY = AnimationController.unbounded(vsync: this, value: 1);
     _velocity = AnimationController.unbounded(vsync: this);
     _panel = AnimationController.unbounded(vsync: this);
-    _motion = Listenable.merge([
-      _value,
-      _press,
-      _scaleX,
-      _scaleY,
-      _velocity,
-      _panel,
-    ]);
+    _controllers = [_value, _press, _scaleX, _scaleY, _velocity, _panel];
+    _motion = Listenable.merge(_controllers);
     _value.addListener(_trackVelocityAndRelease);
+    _press.addStatusListener((status) {
+      if (status == AnimationStatus.completed &&
+          !_press.isAnimating &&
+          _pressSpringTarget == 0 &&
+          _press.value != 0) {
+        // The tolerance stops a spring just short of its target. Finish its
+        // neutral endpoint so the identity lens has no residual GPU work.
+        _press.value = 0;
+      }
+    });
     for (final controller in _controllers) {
       controller.addStatusListener(_syncBudget);
     }
@@ -182,6 +191,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     double stiffness = 1000,
     double dampingRatio = 1,
   }) {
+    if (identical(controller, _press)) _pressSpringTarget = target;
     if (identical(controller, _value)) {
       if (_valueSpringTarget == target &&
           (controller.isAnimating ||
@@ -337,14 +347,14 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     List<Widget> glyphs,
     double progress, {
     bool interactive = true,
+    ValueGetter<double>? paintScale,
   }) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 4),
     child: Row(
       children: List.generate(widget.labels.length, (index) {
-        final visual = Transform.scale(
-          scale: 1 + 0.2 * progress,
-          child: glyphs[index],
-        );
+        final visual = paintScale == null
+            ? Transform.scale(scale: 1 + 0.2 * progress, child: glyphs[index])
+            : _LiquidGlyphScale(scale: paintScale, child: glyphs[index]);
         return Expanded(
           child: !interactive
               ? visual
@@ -361,11 +371,70 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     ),
   );
 
+  _LiquidTabsGeometry _geometry(double width, bool ltr) {
+    final progress = _press.value.clamp(0.0, 1.0);
+    final fraction = (_panel.value / width).clamp(-1.0, 1.0);
+    return _LiquidTabsGeometry(
+      width: width,
+      tabWidth: _tabWidth,
+      press: progress,
+      panelOffset: 4 * fraction.sign * Curves.easeOut.transform(fraction.abs()),
+      selectedLeft: ltr
+          ? _value.value * _tabWidth + 4
+          : width - (_value.value + 1) * _tabWidth - 4,
+      sx: _scaleX.value / (1 - (_velocity.value / 10 * 0.75).clamp(-0.2, 0.2)),
+      sy: _scaleY.value * (1 - (_velocity.value / 10 * 0.25).clamp(-0.2, 0.2)),
+    );
+  }
+
+  LiquidSettings _settings(int layer, double width, bool ltr) {
+    final geometry = _geometry(width, ltr);
+    final progress = geometry.press;
+    if (layer == 2) {
+      return LiquidSettings(
+        blurRadius: 0,
+        saturation: 1,
+        lensHeight: 10 * progress,
+        lensAmount: 14 * progress,
+        dispersion: true,
+        dark: widget.dark,
+        highlight: 0.5 * progress,
+        press: progress,
+        pointer: Offset(_tabWidth / 2, 28),
+        innerShadow: true,
+        surfaceColor:
+            (widget.dark ? const Color(0xffffffff) : const Color(0xff000000))
+                .withValues(alpha: 0.1 * (1 - progress)),
+        surfaceOverlayColor: const Color(
+          0xff000000,
+        ).withValues(alpha: 0.03 * progress),
+      );
+    }
+    return LiquidSettings(
+      blurRadius: 8,
+      saturation: 1.5,
+      lensHeight: layer == 0 ? 24 : 24 * progress,
+      lensAmount: layer == 0 ? 24 : 24 * progress,
+      dark: widget.dark,
+      highlight: layer == 0 ? 0.5 : 0.5 * progress,
+      press: progress,
+      pointer: Offset(
+        geometry.selectedLeft + _tabWidth / 2,
+        layer == 0 ? 32 : 28,
+      ),
+      surfaceColor:
+          (widget.dark ? const Color(0xff121212) : const Color(0xfffafafa))
+              .withValues(alpha: 0.4),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (widget.labels.isEmpty) return const SizedBox.shrink();
     return LayoutBuilder(
       builder: (context, constraints) {
+        _motionBuildCount++;
+        final ltr = Directionality.of(context) == TextDirection.ltr;
         final width = constraints.hasBoundedWidth
             ? constraints.maxWidth
             : 300.0;
@@ -414,170 +483,49 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
             },
             onHorizontalDragEnd: (_) => _endDrag(),
             onHorizontalDragCancel: _endDrag,
-            child: AnimatedBuilder(
-              animation: _motion,
-              builder: (context, _) {
-                final progress = _press.value.clamp(0.0, 1.0);
-                final fraction = (_panel.value / width).clamp(-1.0, 1.0);
-                final panelOffset =
-                    4 *
-                    fraction.sign *
-                    Curves.easeOut.transform(fraction.abs());
-                final ltr = Directionality.of(context) == TextDirection.ltr;
-                final selectedLeft = ltr
-                    ? _value.value * _tabWidth + 4
-                    : width - (_value.value + 1) * _tabWidth - 4;
-                final sx =
-                    _scaleX.value /
-                    (1 - (_velocity.value / 10 * 0.75).clamp(-0.2, 0.2));
-                final sy =
-                    _scaleY.value *
-                    (1 - (_velocity.value / 10 * 0.25).clamp(-0.2, 0.2));
-                final selectorRect = Rect.fromLTWH(
-                  selectedLeft,
-                  4,
-                  _tabWidth,
-                  56,
-                );
-                final mappedRect = Rect.fromCenter(
-                  center: selectorRect.center,
-                  width: _tabWidth * sx,
-                  height: 56 * sy,
-                );
-                final tint =
-                    (widget.dark
-                            ? const Color(0xff121212)
-                            : const Color(0xfffafafa))
-                        .withValues(alpha: 0.4);
-                return SizedBox(
-                  width: width,
-                  height: 64,
-                  child: Transform.translate(
-                    offset: Offset(panelOffset.toDouble(), 0),
-                    child: Stack(
-                      clipBehavior: Clip.none,
-                      children: [
-                        // Layer 1: live backdrop, vibrancy, blur, lens, neutral icons.
-                        Positioned.fill(
-                          child: Transform.scale(
-                            scale: 1 + 16 / width * progress,
-                            child: LiquidSurface(
-                              key: const ValueKey('liquid-tabs-base'),
-                              backdropKey: _sourceBackdrop,
-                              transitionCopy: widget.transitionCopy,
-                              trackTransform: widget.trackTransform,
-                              borderRadius: BorderRadius.circular(32),
-                              settings: LiquidSettings(
-                                blurRadius: 8,
-                                saturation: 1.5,
-                                lensHeight: 24,
-                                lensAmount: 24,
-                                dark: widget.dark,
-                                press: progress,
-                                pointer: Offset(selectorRect.center.dx, 32),
-                                surfaceColor: tint,
-                              ),
-                              child: neutralIcons,
-                            ),
-                          ),
-                        ),
-                        // Layer 2: matching blue icon/label map painted into the current
-                        // GPU backdrop only inside the moving capsule. It is never a
-                        // screenshot; the next layer samples this live combined result.
-                        Positioned(
-                          left: 0,
-                          right: 0,
-                          top: 4,
-                          height: 56,
-                          child: ExcludeSemantics(
-                            child: ClipPath(
-                              key: const ValueKey('liquid-tabs-blue-map'),
-                              clipper: _CapsuleMapClipper(mappedRect),
-                              child: LiquidSurface(
-                                backdropKey: _sourceBackdrop,
-                                transitionCopy: widget.transitionCopy,
-                                trackTransform: widget.trackTransform,
-                                borderRadius: BorderRadius.circular(28),
-                                settings: LiquidSettings(
-                                  blurRadius: 8,
-                                  saturation: 1.5,
-                                  lensHeight: 24 * progress,
-                                  lensAmount: 24 * progress,
-                                  dark: widget.dark,
-                                  highlight: 0.5 * progress,
-                                  press: progress,
-                                  pointer: Offset(selectorRect.center.dx, 28),
-                                  surfaceColor: tint,
-                                ),
-                                child: _icons(
-                                  activeGlyphs,
-                                  progress,
-                                  interactive: false,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        // Layer 3: the selected capsule samples the combined live base
-                        // and blue map, with seven-tap dispersion while pressed.
-                        Positioned(
-                          left: selectedLeft,
-                          top: 4,
-                          width: _tabWidth,
-                          height: 56,
-                          child: Transform(
-                            transform: Matrix4.diagonal3Values(sx, sy, 1),
-                            alignment: Alignment.center,
-                            child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(28),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: const Color(
-                                      0xff000000,
-                                    ).withValues(alpha: 0.1 * progress),
-                                    blurRadius: 24,
-                                    offset: const Offset(0, 4),
-                                  ),
-                                ],
-                              ),
-                              child: LiquidSurface(
-                                key: const ValueKey('liquid-tabs-lens'),
-                                transitionCopy: widget.transitionCopy,
-                                trackTransform: widget.trackTransform,
-                                borderRadius: BorderRadius.circular(28),
-                                settings: LiquidSettings(
-                                  blurRadius: 0,
-                                  saturation: 1,
-                                  lensHeight: 10 * progress,
-                                  lensAmount: 14 * progress,
-                                  dispersion: true,
-                                  dark: widget.dark,
-                                  highlight: 0.5 * progress,
-                                  press: progress,
-                                  pointer: Offset(_tabWidth / 2, 28),
-                                  innerShadow: true,
-                                  surfaceColor:
-                                      (widget.dark
-                                              ? const Color(0xffffffff)
-                                              : const Color(0xff000000))
-                                          .withValues(
-                                            alpha: 0.1 * (1 - progress),
-                                          ),
-                                  surfaceOverlayColor: const Color(
-                                    0xff000000,
-                                  ).withValues(alpha: 0.03 * progress),
-                                ),
-                                child: const SizedBox.expand(),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
+            child: _LiquidTabsRenderWidget(
+              key: _trackKey,
+              motion: _motion,
+              geometry: () => _geometry(width, ltr),
+              width: width,
+              count: widget.labels.length,
+              children: [
+                // All three layers remain live GPU backdrop samples. Motion
+                // changes their render geometry and optical uniforms in paint.
+                LiquidSurface(
+                  key: const ValueKey('liquid-tabs-base'),
+                  backdropKey: _sourceBackdrop,
+                  transitionCopy: widget.transitionCopy,
+                  trackTransform: widget.trackTransform,
+                  borderRadius: BorderRadius.circular(32),
+                  paintSettings: () => _settings(0, width, ltr),
+                  child: neutralIcons,
+                ),
+                ExcludeSemantics(
+                  child: LiquidSurface(
+                    key: const ValueKey('liquid-tabs-blue-map'),
+                    backdropKey: _sourceBackdrop,
+                    transitionCopy: widget.transitionCopy,
+                    trackTransform: widget.trackTransform,
+                    borderRadius: BorderRadius.circular(28),
+                    paintSettings: () => _settings(1, width, ltr),
+                    child: _icons(
+                      activeGlyphs,
+                      0,
+                      interactive: false,
+                      paintScale: () => 1 + 0.2 * _press.value.clamp(0.0, 1.0),
                     ),
                   ),
-                );
-              },
+                ),
+                LiquidSurface(
+                  key: const ValueKey('liquid-tabs-lens'),
+                  transitionCopy: widget.transitionCopy,
+                  trackTransform: widget.trackTransform,
+                  borderRadius: BorderRadius.circular(28),
+                  paintSettings: () => _settings(2, width, ltr),
+                  child: const SizedBox.expand(),
+                ),
+              ],
             ),
           ),
         );
@@ -586,12 +534,300 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   }
 }
 
-class _CapsuleMapClipper extends CustomClipper<Path> {
-  const _CapsuleMapClipper(this.rect);
-  final Rect rect;
+class _LiquidTabsGeometry {
+  const _LiquidTabsGeometry({
+    required this.width,
+    required this.tabWidth,
+    required this.press,
+    required this.panelOffset,
+    required this.selectedLeft,
+    required this.sx,
+    required this.sy,
+  });
+  final double width, tabWidth, press, panelOffset, selectedLeft, sx, sy;
+
+  RRect get blueClip {
+    final rect = Rect.fromCenter(
+      center: Offset(selectedLeft + tabWidth / 2, 32),
+      width: tabWidth * sx,
+      height: 56 * sy,
+    );
+    return RRect.fromRectAndRadius(rect, Radius.circular(rect.height / 2));
+  }
+
+  Matrix4 transform(int index) {
+    final matrix = Matrix4.translationValues(
+      panelOffset,
+      index == 0 ? 0 : 4,
+      0,
+    );
+    if (index == 1) return matrix;
+    final center = index == 0
+        ? Offset(width / 2, 32)
+        : Offset(tabWidth / 2, 28);
+    if (index == 2) matrix.translateByDouble(selectedLeft, 0, 0, 1);
+    matrix.translateByDouble(center.dx, center.dy, 0, 1);
+    final baseScale = 1 + 16 / width * press;
+    matrix.scaleByDouble(
+      index == 0 ? baseScale : sx,
+      index == 0 ? baseScale : sy,
+      1,
+      1,
+    );
+    matrix.translateByDouble(-center.dx, -center.dy, 0, 1);
+    return matrix;
+  }
+}
+
+class _LiquidTabsRenderWidget extends MultiChildRenderObjectWidget {
+  const _LiquidTabsRenderWidget({
+    super.key,
+    required this.motion,
+    required this.geometry,
+    required this.width,
+    required this.count,
+    required super.children,
+  });
+  final Listenable motion;
+  final ValueGetter<_LiquidTabsGeometry> geometry;
+  final double width;
+  final int count;
+
   @override
-  Path getClip(Size size) => Path()
-    ..addRRect(RRect.fromRectAndRadius(rect, Radius.circular(rect.height / 2)));
+  _RenderLiquidTabs createRenderObject(BuildContext context) =>
+      _RenderLiquidTabs(motion, geometry, width, count);
+
   @override
-  bool shouldReclip(_CapsuleMapClipper oldClipper) => oldClipper.rect != rect;
+  void updateRenderObject(
+    BuildContext context,
+    _RenderLiquidTabs renderObject,
+  ) => renderObject.update(motion, geometry, width, count);
+}
+
+class _LiquidTabsParentData extends ContainerBoxParentData<RenderBox> {
+  int index = 0;
+}
+
+/// The springs repaint retained layers; tab placement never dirties layout.
+class _RenderLiquidTabs extends RenderBox
+    with ContainerRenderObjectMixin<RenderBox, _LiquidTabsParentData> {
+  _RenderLiquidTabs(this._motion, this._geometry, this._width, this._count);
+  Listenable _motion;
+  ValueGetter<_LiquidTabsGeometry> _geometry;
+  double _width;
+  int _count;
+  _LiquidTabsGeometry? _paintingGeometry;
+  final _transforms = List.generate(3, (_) => LayerHandle<TransformLayer>());
+  final _blueClip = LayerHandle<ClipRRectLayer>();
+  int debugLayoutCount = 0;
+
+  @override
+  bool get alwaysNeedsCompositing => true;
+
+  void _onMotion() {
+    markNeedsPaint();
+    markNeedsSemanticsUpdate();
+  }
+
+  void update(
+    Listenable motion,
+    ValueGetter<_LiquidTabsGeometry> geometry,
+    double width,
+    int count,
+  ) {
+    if (_motion != motion) {
+      if (attached) _motion.removeListener(_onMotion);
+      _motion = motion;
+      if (attached) _motion.addListener(_onMotion);
+    }
+    _geometry = geometry;
+    if (_width != width || _count != count) {
+      _width = width;
+      _count = count;
+      markNeedsLayout();
+    }
+    markNeedsPaint();
+    markNeedsSemanticsUpdate();
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _motion.addListener(_onMotion);
+  }
+
+  @override
+  void detach() {
+    _motion.removeListener(_onMotion);
+    super.detach();
+  }
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _LiquidTabsParentData) {
+      child.parentData = _LiquidTabsParentData();
+    }
+  }
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) =>
+      constraints.constrain(Size(_width, 64));
+
+  @override
+  void performLayout() {
+    debugLayoutCount++;
+    size = computeDryLayout(constraints);
+    var child = firstChild;
+    var index = 0;
+    while (child != null) {
+      final data = child.parentData! as _LiquidTabsParentData;
+      data.index = index;
+      child.layout(
+        BoxConstraints.tight(
+          Size(
+            index == 2 ? (_width - 8) / _count : _width,
+            index == 0 ? 64 : 56,
+          ),
+        ),
+      );
+      child = data.nextSibling;
+      index++;
+    }
+  }
+
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    final index = (child.parentData! as _LiquidTabsParentData).index;
+    transform.multiply((_paintingGeometry ?? _geometry()).transform(index));
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    final geometry = _geometry();
+    var child = lastChild;
+    while (child != null) {
+      final current = child;
+      final data = child.parentData! as _LiquidTabsParentData;
+      if (result.addWithPaintTransform(
+        transform: geometry.transform(data.index),
+        position: position,
+        hitTest: (result, position) =>
+            current.hitTest(result, position: position),
+      ))
+        return true;
+      child = data.previousSibling;
+    }
+    return false;
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final geometry = _paintingGeometry = _geometry();
+    var child = firstChild;
+    try {
+      while (child != null) {
+        final current = child;
+        final data = child.parentData! as _LiquidTabsParentData;
+        final index = data.index;
+        _transforms[index].layer = context.pushTransform(
+          true,
+          offset,
+          geometry.transform(index),
+          (context, offset) {
+            if (index == 1) {
+              final clip = geometry.blueClip;
+              _blueClip.layer = context.pushClipRRect(
+                true,
+                offset,
+                clip.outerRect,
+                clip,
+                (context, offset) => context.paintChild(current, offset),
+                oldLayer: _blueClip.layer,
+              );
+            } else {
+              if (index == 2 && geometry.press > 0) {
+                final shadow = BoxShadow(
+                  color: const Color(
+                    0xff000000,
+                  ).withValues(alpha: 0.1 * geometry.press),
+                  blurRadius: 24,
+                  offset: const Offset(0, 4),
+                );
+                context.canvas.drawRRect(
+                  RRect.fromRectAndRadius(
+                    (offset + shadow.offset) & current.size,
+                    const Radius.circular(28),
+                  ),
+                  shadow.toPaint(),
+                );
+              }
+              context.paintChild(current, offset);
+            }
+          },
+          oldLayer: _transforms[index].layer,
+        );
+        child = data.nextSibling;
+      }
+    } finally {
+      _paintingGeometry = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final transform in _transforms) {
+      transform.layer = null;
+    }
+    _blueClip.layer = null;
+    super.dispose();
+  }
+}
+
+class _LiquidGlyphScale extends SingleChildRenderObjectWidget {
+  const _LiquidGlyphScale({required this.scale, required super.child});
+  final ValueGetter<double> scale;
+
+  @override
+  _RenderLiquidGlyphScale createRenderObject(BuildContext context) =>
+      _RenderLiquidGlyphScale(scale);
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderLiquidGlyphScale renderObject,
+  ) {
+    renderObject.scale = scale;
+    renderObject.markNeedsPaint();
+  }
+}
+
+class _RenderLiquidGlyphScale extends RenderProxyBox {
+  _RenderLiquidGlyphScale(this.scale);
+  ValueGetter<double> scale;
+  final _layer = LayerHandle<TransformLayer>();
+  Matrix4 get _transform =>
+      Matrix4.translationValues(size.width / 2, size.height / 2, 0)
+        ..scaleByDouble(scale(), scale(), 1, 1)
+        ..translateByDouble(-size.width / 2, -size.height / 2, 0, 1);
+
+  @override
+  bool get alwaysNeedsCompositing => true;
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) =>
+      transform.multiply(_transform);
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    _layer.layer = context.pushTransform(
+      true,
+      offset,
+      _transform,
+      (context, offset) => super.paint(context, offset),
+      oldLayer: _layer.layer,
+    );
+  }
+
+  @override
+  void dispose() {
+    _layer.layer = null;
+    super.dispose();
+  }
 }

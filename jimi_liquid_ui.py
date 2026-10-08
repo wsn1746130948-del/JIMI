@@ -253,6 +253,9 @@ def contact_card(ui: Any, item: dict[str, Any], is_group: bool) -> ft.Container:
             ft.Text(preview, size=12, color=p.subtext, max_lines=1,
                     overflow=ft.TextOverflow.ELLIPSIS)])), *trailing])
     return card(ui, content, padding=ft.Padding(14, 12, 14, 12), height=78,
+                # Native contacts scopes each page separately. Spaced leaf
+                # cards can share the source GPU texture, never their lenses.
+                backdrop_grouped=True,
                 on_click=lambda _, target=dict(item), group=is_group: ui.open_chat(target, is_group=group))
 
 

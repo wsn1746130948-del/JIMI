@@ -23,6 +23,9 @@ class LiquidGlass(ft.Container):
     track_transform: bool = False
     glass_enabled: bool = True
     interactive: bool = False
+    # Only opt in for non-overlapping leaf cards inside a native BackdropGroup.
+    # Nested dialogs/messages/buttons must sample their own painted backdrop.
+    backdrop_grouped: bool = False
 
 
 @dataclass
@@ -86,3 +89,51 @@ class LiquidCapability(ft.Service):
                 "reason": "液态玻璃原生客户端未返回有效能力信息",
             }
         return result
+
+    async def start_frame_metrics(self, target_hz: float = 120,
+                                  max_samples: int = 240,
+                                  timeout: float = 3.5) -> dict[str, Any]:
+        """Explicitly record native Flutter UI/raster costs, not phone FPS.
+
+        Starting resets the previous bounded recording. Only the most recent
+        max_samples timings are retained; the absolute limit is 600.
+        """
+        from math import isfinite
+
+        if (isinstance(target_hz, bool)
+                or not isinstance(target_hz, (int, float))
+                or not isfinite(target_hz) or not 0 < target_hz <= 240):
+            raise ValueError("target_hz must be finite and in (0, 240]")
+        if type(max_samples) is not int or not 1 <= max_samples <= 600:
+            raise ValueError("max_samples must be an integer in 1..600")
+        self._validate_metrics_timeout(timeout)
+        result = await self._invoke_method("start_frame_metrics", {
+            "target_hz": target_hz, "max_samples": max_samples,
+        }, timeout=timeout)
+        if not isinstance(result, dict):
+            raise RuntimeError("native client returned invalid frame metrics")
+        return result
+
+    async def frame_metrics(self, stop: bool = True,
+                            timeout: float = 3.5) -> dict[str, Any]:
+        """Return bounded timing percentiles; stop sampling by default.
+
+        An empty sample is unmeasured. Display refresh rate is reported when
+        available and does not establish achieved animation frame rate.
+        """
+        if type(stop) is not bool:
+            raise ValueError("stop must be a boolean")
+        self._validate_metrics_timeout(timeout)
+        result = await self._invoke_method("frame_metrics", {"stop": stop},
+                                           timeout=timeout)
+        if not isinstance(result, dict):
+            raise RuntimeError("native client returned invalid frame metrics")
+        return result
+
+    @staticmethod
+    def _validate_metrics_timeout(timeout: float) -> None:
+        from math import isfinite
+
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not isfinite(timeout) or timeout <= 0):
+            raise ValueError("timeout must be finite and positive")

@@ -51,6 +51,22 @@ class LiquidMaterialMotionTests(unittest.TestCase):
         self.assertIsNone(passive.gradient)
         self.assertIsNone(passive.shadow)
 
+    def test_only_spaced_contact_leaf_cards_opt_into_scoped_gpu_source_sharing(self):
+        ui = self.make_ui()
+        glass_type, _, _ = app.liquid_design.native_controls()
+        for host in (ui.friends_list_host, ui.groups_list_host):
+            surfaces = [c for c in walk(host) if isinstance(c, glass_type)]
+            self.assertEqual(len(surfaces), 1)
+            self.assertTrue(surfaces[0].backdrop_grouped)
+            self.assertEqual(host.content.spacing, 9)
+        # A shared source is unsafe for overlapping/nested optical surfaces.
+        self.assertFalse(app.liquid_design.card(ui, ft.Text("容器")).backdrop_grouped)
+        self.assertFalse(app.liquid_design.icon_button(ui, ft.Icons.ADD, lambda _: None)
+                         .content.content.backdrop_grouped)
+        menu = app.liquid_design.mine_menu(ui, "账号", "", ft.Icons.PERSON, lambda _: None)
+        self.assertTrue(all(not c.backdrop_grouped for c in walk(menu)
+                            if isinstance(c, glass_type)))
+
     def test_primary_transition_never_fades_the_live_glass_backdrop(self):
         ui = self.make_ui()
         ui.show_primary("mine", animate=True)

@@ -90,4 +90,54 @@ These renderer changes require a rebuilt APK containing the Flutter extension;
 Python-only hot updates cannot replace native Dart code. Widget/Impeller tests
 verify movement, live pixels, retained input state and cleanup, not phone FPS.
 
+## Frame-budget optimization and device validation
+
+The selector motion retains its three surface widgets and delegates geometry,
+clipping, glyph scale and optical uniforms to render-only updates. A pointer or
+spring frame must not rebuild the glass subtree or relayout the navigation Stack.
+External route transforms share one native frame clock across mounted surfaces;
+it stops when the last tracked surface settles or unmounts. These changes retain
+the analytic chasing springs and the actual live backdrop, not a frozen image.
+Nonpositive lens height or lens amount is an identity lens: use the existing live
+blur/vibrancy filter directly rather than an extra identity runtime shader.
+Positive lenses still use the original refractive shader and dispersion samples.
+
+`LiquidGlass.backdrop_grouped=True` is deliberately opt-in. It is used only on
+spaced contact-list leaf cards, with a distinct native BackdropGroup for each
+friend/group page. It shares the original GPU backdrop texture, **not** another
+card's refracted result or its geometry uniforms. Overlapping, nested, dialog,
+message and photo surfaces must not opt in. Different lenses can still require
+separate filter passes; grouping does not mean one blur computes an entire page.
+
+120 Hz allows 8.33 ms per frame, and a refresh-rate preference is not proof that
+the renderer meets that deadline. Profile the rebuilt native client on the actual
+device, with the same photos, lists and theme as the reported slow screen. Use
+profile/release mode, warm the shaders, and test tap selection, repeated distant
+tab changes, held dragging, list scrolling and entry/return separately. Repeat
+after the phone warms up; OEM battery/thermal policies can lower the refresh rate.
+
+For an explicit developer diagnostic callback inside the running JIMI UI:
+
+```python
+# Use the service already mounted by the successful native capability handshake.
+service = ui._liquid_capability_service
+await service.start_frame_metrics(target_hz=120, max_samples=600)
+# Perform the interaction on the device, then explicitly read/stop the recorder.
+report = await service.frame_metrics()  # stop=True by default
+```
+
+The opt-in recorder has no startup sampling, per-frame Python event, file write
+or network upload. It keeps at most 600 recent Flutter FrameTiming records
+(240 by default). Starting resets the recording; stopping, backgrounding or
+disposing unregisters the native timing callback. `frame_metrics(stop=False)`
+reads an ongoing recording without stopping it. `sample_count=0` is unmeasured.
+
+The report includes `display_refresh_hz`, `target_hz`, `frame_budget_ms`, sample
+counts, and separate `ui`/`raster` p50/p90/p95/p99/max costs and over-budget
+counts/percentages. UI and raster run as pipeline stages: do not sum their
+percentiles or relabel them as measured FPS. Android frame presentation/Perfetto
+traces are still needed to verify missed deadlines and stable delivered cadence.
+Synthetic widget tests validate correctness and avoided work, not physical
+120-fps performance. An older APK cannot validate these native optimizations.
+
 License and upstream attribution: [ATTRIBUTION.md](ATTRIBUTION.md), [LICENSE](LICENSE).
