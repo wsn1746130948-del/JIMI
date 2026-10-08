@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 import sys
 import unittest
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import flet as ft
 import jimi_liquid_ui as design
+import test_liquid_contacts as contact_fixtures
 
 
 def walk(root):
@@ -227,6 +230,9 @@ class LiquidPresentationTests(unittest.TestCase):
         controls = list(walk(root))
         self.assertTrue(any(control.data == "existing-wallpaper-settings" for control in controls))
         self.assertTrue(any(control.data == "existing-style-selector" for control in controls))
+        labels = [control.value for control in controls if isinstance(control, ft.Text)]
+        for navigation_label in ("底部导航栏样式", "悬浮方块", "独立圆球"):
+            self.assertNotIn(navigation_label, labels)
         switch = next(control for control in controls if isinstance(control, ft.Switch))
         switch.value = True
         switch.on_change(SimpleNamespace(control=switch))
@@ -234,12 +240,10 @@ class LiquidPresentationTests(unittest.TestCase):
         for control in controls:
             if isinstance(control, ft.Container) and control.tooltip == "紫色":
                 control.on_click(SimpleNamespace(control=control))
-            if isinstance(control, ft.Container) and isinstance(control.content, ft.Row):
-                if any(isinstance(child, ft.Text) and child.value == "悬浮方块"
-                       for child in control.content.controls):
-                    control.on_click(SimpleNamespace(control=control))
         self.assertIn(("accent", "#7C3AED"), ui.events)
-        self.assertIn(("navigation", "dock"), ui.events)
+        self.assertFalse(any(isinstance(event, tuple) and event[0] == "navigation"
+                             for event in ui.events))
+        self.assertEqual(ui.navigation_style, "orb")
 
     def test_contact_snapshot_and_native_surface_keep_original_payload(self):
         ui = PresentationUI()
@@ -266,6 +270,118 @@ class LiquidPresentationTests(unittest.TestCase):
                 self.assertFalse(any(isinstance(control, self.glass) for control in walk(artwork)))
                 self.assertTrue(any(isinstance(control, ft.Container) and control.gradient is not None
                                     for control in walk(artwork)))
+
+
+class LiquidAppearanceNavigationTests(unittest.TestCase):
+    """Real controller regressions with temporary D: storage and blocked IO."""
+
+    setUp = contact_fixtures.LiquidContactsTests.setUp
+    make_ui = contact_fixtures.LiquidContactsTests.make_ui
+
+    def test_liquid_appearance_omits_navigation_options_without_rewriting_preferences(self):
+        for dark in (False, True):
+            for saved_style in ("dock", "orb"):
+                with self.subTest(dark=dark, navigation_style=saved_style):
+                    ui = self.make_ui(dark=dark)
+                    ui.navigation_style = saved_style
+                    ui.store.settings["navigation_style"] = saved_style
+                    ui.store.save_settings()
+                    session = ui.session
+                    before = copy.deepcopy((ui.session, ui.store.settings))
+                    persisted = ui.store.settings_path.read_bytes()
+                    with patch.object(ui.store, "save_settings", wraps=ui.store.save_settings) as save:
+                        for replace in (False, True):
+                            ui.open_appearance_page(replace=replace)
+                            root = ui._secondary_stack[-1]["body"]
+                            labels = [control.value for control in walk(root)
+                                      if isinstance(control, ft.Text)]
+                            for title in ("底部导航栏样式", "悬浮方块", "独立圆球"):
+                                self.assertNotIn(title, labels)
+                            self.assertIn("深色模式", labels)
+                            self.assertIn("界面风格", labels)
+                        save.assert_not_called()
+                    self.assertIs(ui.session, session)
+                    self.assertEqual((ui.session, ui.store.settings), before)
+                    self.assertEqual(ui.store.settings_path.read_bytes(), persisted)
+                    self.assertEqual(ui.navigation_style, saved_style)
+                    self.assertEqual(ui.ui_version, "liquid")
+                    self.urlopen.assert_not_called()
+                    self.connect.assert_not_called()
+
+    def test_legacy_appearance_retains_saved_navigation_selection_and_callback(self):
+        for saved_style, selected_title, next_style, next_title in (
+            ("dock", "悬浮方块", "orb", "独立圆球"),
+            ("orb", "独立圆球", "dock", "悬浮方块"),
+        ):
+            with self.subTest(navigation_style=saved_style):
+                ui = self.make_ui("legacy")
+                ui.navigation_style = saved_style
+                ui.store.settings["navigation_style"] = saved_style
+                ui.store.save_settings()
+                before = copy.deepcopy((ui.session, ui.store.settings))
+                persisted = ui.store.settings_path.read_bytes()
+                ui.open_appearance_page()
+                root = ui._secondary_stack[-1]["body"]
+                controls = list(walk(root))
+                labels = [control.value for control in controls if isinstance(control, ft.Text)]
+                self.assertIn("底部导航栏样式", labels)
+                choices = {}
+                for control in controls:
+                    if isinstance(control, ft.Container) and callable(control.on_click):
+                        titles = [child.value for child in walk(control) if isinstance(child, ft.Text)]
+                        for title in (selected_title, next_title):
+                            if titles == [title]:
+                                choices[title] = control
+                self.assertEqual(set(choices), {selected_title, next_title})
+                selected_icons = [control.icon for control in walk(choices[selected_title])
+                                  if isinstance(control, ft.Icon)]
+                self.assertIn(ft.Icons.CHECK_CIRCLE_ROUNDED, selected_icons)
+                self.assertEqual((ui.session, ui.store.settings), before)
+                self.assertEqual(ui.store.settings_path.read_bytes(), persisted)
+                choices[next_title].on_click(SimpleNamespace(control=choices[next_title]))
+                expected = copy.deepcopy(before[1])
+                expected["navigation_style"] = next_style
+                self.assertEqual(ui.session, before[0])
+                self.assertEqual(ui.store.settings, expected)
+                self.assertEqual(contact_fixtures.app.LocalStore().settings, expected)
+                self.assertEqual(ui.navigation_style, next_style)
+                self.assertEqual(ui.ui_version, "legacy")
+                self.urlopen.assert_not_called()
+                self.connect.assert_not_called()
+
+    def test_new_and_millennium_keep_their_existing_appearance_and_preferences(self):
+        for version in ("new", "millennium"):
+            for saved_style in ("dock", "orb"):
+                with self.subTest(version=version, navigation_style=saved_style):
+                    ui = self.make_ui(version)
+                    ui.navigation_style = saved_style
+                    ui.store.settings["navigation_style"] = saved_style
+                    ui.store.save_settings()
+                    session = ui.session
+                    before = copy.deepcopy((ui.session, ui.store.settings))
+                    persisted = ui.store.settings_path.read_bytes()
+                    with patch.object(ui.store, "save_settings", wraps=ui.store.save_settings) as save:
+                        ui.open_appearance_page()
+                        ui.open_appearance_page(replace=True)
+                        save.assert_not_called()
+                    root = ui._secondary_stack[-1]["body"]
+                    labels = [control.value for control in walk(root) if isinstance(control, ft.Text)]
+                    self.assertIn("界面风格", labels)
+                    # These existing templates never offered the navigation choices.
+                    for title in ("底部导航栏样式", "悬浮方块", "独立圆球"):
+                        self.assertNotIn(title, labels)
+                    for title in ("深色模式", "应用照片背景"):
+                        if version == "new":
+                            self.assertIn(title, labels)
+                        else:
+                            self.assertNotIn(title, labels)
+                    self.assertIs(ui.session, session)
+                    self.assertEqual((ui.session, ui.store.settings), before)
+                    self.assertEqual(ui.store.settings_path.read_bytes(), persisted)
+                    self.assertEqual(ui.navigation_style, saved_style)
+                    self.assertEqual(ui.ui_version, version)
+                    self.urlopen.assert_not_called()
+                    self.connect.assert_not_called()
 
 
 if __name__ == "__main__":

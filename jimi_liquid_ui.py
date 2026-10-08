@@ -445,26 +445,13 @@ def appearance_page(ui: Any, *, replace: bool = False,
     colors = card(ui, ft.Column(tight=True, spacing=13, controls=[
         ft.Text("主题颜色", size=16, weight=ft.FontWeight.W_600, color=p.text),
         ft.Row(wrap=True, spacing=10, run_spacing=10, controls=swatches)]), padding=16)
-    choices: list[ft.Control] = []
-    for value, label, icon in (("dock", "悬浮方块", ft.Icons.VIEW_WEEK_ROUNDED),
-                                ("orb", "独立圆球", ft.Icons.CIRCLE_OUTLINED)):
-        selected = value == ui.navigation_style
-        choices.append(ft.Container(padding=12, border_radius=16,
-            bgcolor=p.active if selected else _CLEAR,
-            on_click=lambda _, style=value: ui.change_navigation_style(style),
-            content=ft.Row(spacing=12, controls=[ft.Icon(icon, color=p.accent),
-                ft.Text(label, color=p.text, size=14, expand=True),
-                ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED if selected else
-                        ft.Icons.RADIO_BUTTON_UNCHECKED, size=22,
-                        color=p.accent if selected else p.subtext)])))
-    navigation = card(ui, ft.Column(tight=True, spacing=8, controls=[
-        ft.Text("底部导航栏样式", size=16, weight=ft.FontWeight.W_600, color=p.text),
-        *choices]), padding=16)
+    # Liquid navigation has one native design. Keep the saved dock/orb
+    # preference for the other themes, without offering ineffective choices here.
     view = ft.Container(expand=True, bgcolor=_CLEAR, content=ft.Column(expand=True,
         spacing=0, controls=[header(ui, "外观", back=ui.go_back),
             ft.Container(expand=True, padding=ft.Padding(18, 4, 18, 20),
                 content=ft.ListView(expand=True, spacing=12, controls=[
-                    ui._ui_version_selector(), dark_row, colors, navigation,
+                    ui._ui_version_selector(), dark_row, colors,
                     ui.wallpaper_settings_card()]))]))
     ui.show_secondary(view, origin=ft.Alignment(-0.68, 0.04), kind="appearance",
                        replace=replace, animate=not replace)
