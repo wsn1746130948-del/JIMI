@@ -232,7 +232,7 @@ class LiquidNativeLayerContracts(unittest.TestCase):
                         r"lensHeight:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress",
                         r"lensAmount:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress",
                         r"withValues\(alpha:\s*0\.4\)",
-                        r"highlight:\s*layer\s*==\s*0\s*\?\s*0\.5\s*:\s*0\.5\s*\*\s*progress"):
+                        r"highlight:\s*layer\s*==\s*0\s*\?\s*_navigationEdgeHighlight\s*:\s*_navigationEdgeHighlight\s*\*\s*progress"):
             self.assertRegex(settings, pattern)
         self.assertIn("const Color(0xff121212)", settings)
         self.assertIn("const Color(0xfffafafa)", settings)
@@ -246,6 +246,22 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         self.assertIn("Icon(icon", glyphs)
         self.assertIn("Text(", glyphs)
         self.assertNotRegex(self.tabs, r"Icon\([^;]*size:\s*23\s*\*")
+
+    def test_navigation_rim_is_soft_without_changing_other_glass_or_refraction(self):
+        self.assertRegex(self.tabs, r"const\s+double\s+_navigationEdgeHighlight\s*=\s*0\.12\s*;")
+        settings = function_body(self.tabs, "_settings")
+        self.assertNotRegex(settings, r"highlight:\s*0\.5")
+        self.assertRegex(settings, r"highlight:\s*_navigationEdgeHighlight\s*\*\s*progress")
+        self.assertRegex(self.surface, r"this\.highlight\s*=\s*0\.5")
+        self.assertRegex(self.surface, r"this\.highlightBlendMode\s*=\s*ui\.BlendMode\.plus")
+        self.assertIn("_settings.highlightBlendMode", function_body(self.surface, "_paintHighlight"))
+        self.assertEqual(settings.count("highlightBlendMode: BlendMode.srcOver"), 2)
+
+    def test_navigation_map_clip_matches_lens_local_origin_and_deformation(self):
+        clip = self.tabs.split("RRect get blueClip {", 1)[1].split("Matrix4 transform(", 1)[0]
+        self.assertRegex(clip, r"center:\s*Offset\(selectedLeft\s*\+\s*tabWidth\s*/\s*2,\s*28\)")
+        self.assertRegex(clip, r"Radius\.elliptical\(28\s*\*\s*sx,\s*28\s*\*\s*sy\)")
+        self.assertIn("index == 0 ? 0 : 4", function_body(self.tabs, "transform"))
 
     def test_selected_capsule_has_constant_outer_shadow_and_separate_black_overlay(self):
         self.assertRegex(self.tabs, r"blurRadius:\s*24\b")

@@ -60,6 +60,11 @@ Optical formulas and spring parameters follow the pinned source; independent
 Compose layerBackdrop selection is represented by explicit Flutter paint order.
 Flutter and Compose rasterizers are not claimed to produce bit-identical pixels.
 
+The navigation alone uses a gentler, alpha-composited edge reflection, avoiding
+additive highlights saturating into a hard white stripe over bright photos.
+Other glass surfaces retain their original additive highlight. The blue-map
+clip is aligned with the lens in their shared translated local coordinates.
+
 Root `pyproject.toml` must list `jimi-liquid-glass` as a dependency and map it in
 `[tool.flet.dev_packages]` to `extensions/jimi-liquid-glass`. Future ordinary
 `flet build` packaging then bundles the Python module, Dart extension and shaders

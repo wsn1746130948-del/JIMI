@@ -11,6 +11,10 @@ import 'package:flutter/scheduler.dart';
 import 'liquid_surface.dart';
 import 'liquid_motion_budget.dart';
 
+// Layered navigation rims need a gentler reflection than a single glass card:
+// Alpha-composited highlights avoid an additive white band over bright photos.
+const double _navigationEdgeHighlight = 0.12;
+
 class LiquidTabsControl extends StatelessWidget {
   const LiquidTabsControl({super.key, required this.control});
   final Control control;
@@ -97,6 +101,16 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
       (_trackKey.currentContext?.findRenderObject() as _RenderLiquidTabs?)
           ?.debugLayoutCount ??
       0;
+
+  @visibleForTesting
+  Rect? get debugBlueMapClipBounds =>
+      (_trackKey.currentContext?.findRenderObject() as _RenderLiquidTabs?)
+          ?.debugBlueMapClipBounds;
+
+  @visibleForTesting
+  Rect? get debugLensBounds =>
+      (_trackKey.currentContext?.findRenderObject() as _RenderLiquidTabs?)
+          ?.debugLensBounds;
 
   @visibleForTesting
   bool get debugHasPendingDragFrame => _dragFrameCallback != null;
@@ -398,7 +412,8 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
         lensAmount: 14 * progress,
         dispersion: true,
         dark: widget.dark,
-        highlight: 0.5 * progress,
+        highlight: _navigationEdgeHighlight * progress,
+        highlightBlendMode: BlendMode.srcOver,
         press: progress,
         pointer: Offset(_tabWidth / 2, 28),
         innerShadow: true,
@@ -416,7 +431,10 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
       lensHeight: layer == 0 ? 24 : 24 * progress,
       lensAmount: layer == 0 ? 24 : 24 * progress,
       dark: widget.dark,
-      highlight: layer == 0 ? 0.5 : 0.5 * progress,
+      highlight: layer == 0
+          ? _navigationEdgeHighlight
+          : _navigationEdgeHighlight * progress,
+      highlightBlendMode: BlendMode.srcOver,
       press: progress,
       pointer: Offset(
         geometry.selectedLeft + _tabWidth / 2,
@@ -548,11 +566,15 @@ class _LiquidTabsGeometry {
 
   RRect get blueClip {
     final rect = Rect.fromCenter(
-      center: Offset(selectedLeft + tabWidth / 2, 32),
+      // The map's parent already translates it down by four pixels. Use the
+      // same local center as the 56-high lens, not the 64-high outer base.
+      center: Offset(selectedLeft + tabWidth / 2, 28),
       width: tabWidth * sx,
       height: 56 * sy,
     );
-    return RRect.fromRectAndRadius(rect, Radius.circular(rect.height / 2));
+    // Preserve the lens's anisotropic corner deformation, not a second
+    // circular capsule whose arc would separate from the lens while dragging.
+    return RRect.fromRectAndRadius(rect, Radius.elliptical(28 * sx, 28 * sy));
   }
 
   Matrix4 transform(int index) {
@@ -620,6 +642,21 @@ class _RenderLiquidTabs extends RenderBox
   final _transforms = List.generate(3, (_) => LayerHandle<TransformLayer>());
   final _blueClip = LayerHandle<ClipRRectLayer>();
   int debugLayoutCount = 0;
+
+  @visibleForTesting
+  Rect get debugBlueMapClipBounds {
+    final geometry = _geometry();
+    return MatrixUtils.transformRect(
+      geometry.transform(1),
+      geometry.blueClip.outerRect,
+    );
+  }
+
+  @visibleForTesting
+  Rect get debugLensBounds => MatrixUtils.transformRect(
+    _geometry().transform(2),
+    Rect.fromLTWH(0, 0, (_width - 8) / _count, 56),
+  );
 
   @override
   bool get alwaysNeedsCompositing => true;

@@ -19,6 +19,7 @@ class LiquidSettings {
     this.dispersion = false,
     this.dark = false,
     this.highlight = 0.5,
+    this.highlightBlendMode = ui.BlendMode.plus,
     this.press = 0,
     this.pointer = Offset.zero,
     this.innerShadow = false,
@@ -29,6 +30,7 @@ class LiquidSettings {
   final double blurRadius, saturation, lensHeight, lensAmount;
   final bool dispersion, dark;
   final double highlight, press;
+  final ui.BlendMode highlightBlendMode;
   final Offset pointer;
   final bool innerShadow;
   final Color? surfaceColor, surfaceOverlayColor;
@@ -43,6 +45,7 @@ class LiquidSettings {
       dispersion == other.dispersion &&
       dark == other.dark &&
       highlight == other.highlight &&
+      highlightBlendMode == other.highlightBlendMode &&
       press == other.press &&
       pointer == other.pointer &&
       innerShadow == other.innerShadow &&
@@ -58,6 +61,7 @@ class LiquidSettings {
     dispersion,
     dark,
     highlight,
+    highlightBlendMode,
     press,
     pointer,
     innerShadow,
@@ -807,7 +811,7 @@ class RenderLiquidSurface extends RenderProxyBox {
           ui.BlurStyle.normal,
           0.25 * 0.57735 + 0.5 / _dpr,
         )
-        ..blendMode = ui.BlendMode.plus,
+        ..blendMode = _settings.highlightBlendMode,
     );
     canvas.restore();
   }
