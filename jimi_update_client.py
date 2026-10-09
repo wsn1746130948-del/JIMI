@@ -248,14 +248,43 @@ class HybridUpdateClient:
     def set_runtime(self, apk_path):
         """Called with Android's sourceDir, not a downloaded or user-selected APK."""
         path = Path(apk_path)
-        inventory = apk_inventory(path)
+        stamp = runtime_stamp(path)
+        inventory_error = None
+        try:
+            inventory = apk_inventory(path)
+        except ValueError as exc:
+            # The installed, Android-verified package may contain legacy build
+            # caches or an unsupported archive layout. It is not a hot-update
+            # snapshot: keep all parser/download limits, but allow a signed APK
+            # upgrade instead of blocking even the manifest request.
+            size = path.stat().st_size
+            if not 0 < size <= MAX_APK:
+                raise UpdateError("当前安装包超过更新检查支持的大小") from exc
+            digest, count = hashlib.sha256(), 0
+            with path.open("rb") as stream:
+                while chunk := stream.read(128 * 1024):
+                    self._check_cancel()
+                    count += len(chunk)
+                    if count > MAX_APK:
+                        raise UpdateError("当前安装包超过更新检查支持的大小") from exc
+                    digest.update(chunk)
+            if count != size:
+                raise UpdateError("安装包在检查期间发生变化，请重新检查") from exc
+            inventory = {"sha256": digest.hexdigest(), "size": count,
+                         "native_id": "", "bundle_fingerprint": "", "files": {}}
+            inventory_error = str(exc)[:240]
+        if runtime_stamp(path) != stamp:
+            raise UpdateError("安装包在检查期间发生变化，请重新检查")
         runtime = {key: inventory[key] for key in ("sha256", "size", "native_id", "bundle_fingerprint")}
         runtime["source_path"] = str(path.resolve())
-        runtime["stamp"] = runtime_stamp(path)
+        runtime["stamp"] = stamp
+        if inventory_error is not None:
+            runtime["inventory_mode"] = "apk_only"
+            runtime["inventory_error"] = inventory_error
         self._inventory = inventory
         with self.lock:
             state = self.state()
-            if state.get("runtime", {}).get("sha256") != runtime["sha256"]:
+            if inventory_error is not None or state.get("runtime", {}).get("sha256") != runtime["sha256"]:
                 for key in ("active", "pending", "previous", "launched"):
                     state.pop(key, None)
             if state.get("requested_apk_sha") == runtime["sha256"]:

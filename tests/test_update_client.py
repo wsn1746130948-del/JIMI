@@ -130,6 +130,59 @@ class UpdateClientTests(unittest.TestCase):
         fresh.set_runtime(new)
         self.assertTrue(fresh.is_current(envelope["payload"]))
 
+    def test_oversized_legacy_app_member_can_upgrade_without_hot_execution(self):
+        old = self.f.make_apk("legacy-cache.apk", assets={
+            "extensions/glass/build/test-cache.dill": b"cache" * 1024})
+        new = self.f.make_apk("clean.apk", code=b"MARKER='clean'\n")
+        self.f.publisher.publish(self.f.make_apk("clean-base.apk"), "baseline")
+        envelope = self.f.publisher.publish(new, "clean")
+        # Small fixture limit exercises the actual nested-archive rejection.
+        # The production 32-MiB limit is intentionally unchanged.
+        with patch("jimi_update_protocol.MAX_FILE_SIZE", 2048):
+            runtime = self.f.engine.set_runtime(old)
+        self.assertEqual(runtime["inventory_mode"], "apk_only")
+        self.assertIn("Archive member exceeds size limit", runtime["inventory_error"])
+        self.assertEqual(runtime["sha256"], sha256_file(old))
+        self.assertFalse(self.f.engine.can_hot_update(envelope["payload"]))
+        self.assertFalse(self.f.engine.is_current(envelope["payload"]))
+        with self.assertRaises(UpdateError):
+            self.f.engine.stage_hot(envelope)
+        checked = self.f.engine.fetch_manifest()
+        downloaded = self.f.engine.prepare_apk(checked)
+        self.assertEqual(downloaded.read_bytes(), new.read_bytes())
+        self.f.engine.set_runtime(new)
+        self.assertTrue(self.f.engine.can_hot_update(envelope["payload"]))
+        self.assertTrue(self.f.engine.is_current(envelope["payload"]))
+        self.assertNotIn("inventory_mode", self.f.engine.state()["runtime"])
+
+    def test_unknown_inventory_still_recognizes_identical_apk_and_retires_slots(self):
+        _, new, envelope = self.f.setup()
+        self.f.engine.set_runtime(new)
+        state = self.f.engine.state()
+        state.update(active={"slot": "old"}, pending={"slot": "pending"},
+                     previous={"slot": "previous"}, launched={"slot": "launched"})
+        self.f.engine._save(state)
+        with patch("jimi_update_client.apk_inventory", side_effect=ValueError("Unsupported APK layout")):
+            self.f.engine.set_runtime(new)
+        self.assertTrue(self.f.engine.is_current(envelope["payload"]))
+        self.assertFalse(self.f.engine.can_hot_update(envelope["payload"]))
+        self.assertTrue(all(name not in self.f.engine.state()
+                            for name in ("active", "pending", "previous", "launched")))
+        invalid = copy.deepcopy(envelope)
+        invalid["payload"]["apk"]["sha256"] = "f" * 64
+        with self.assertRaises(ValueError):
+            self.f.engine.prepare_apk(invalid)
+
+    def test_runtime_fallback_keeps_file_size_and_io_errors_enforced(self):
+        old = self.f.make_apk("installed.apk")
+        with patch("jimi_update_client.apk_inventory", side_effect=ValueError("Unsupported layout")), \
+                patch("jimi_update_client.MAX_APK", 1024):
+            with self.assertRaises(UpdateError):
+                self.f.engine.set_runtime(old)
+        with self.assertRaises(OSError):
+            self.f.engine.set_runtime(self.f.directory / "missing.apk")
+        self.assertNotIn("runtime", self.f.engine.state())
+
     def test_changed_core_requires_apk_and_delta_is_exact(self):
         old, new, envelope = self.f.setup(core=b"# core v2\n")
         self.assertFalse(self.f.engine.can_hot_update(envelope["payload"]))
