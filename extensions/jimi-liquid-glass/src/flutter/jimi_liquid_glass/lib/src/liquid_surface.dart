@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import 'liquid_motion_budget.dart';
+import 'scene_snapshot.dart';
 import 'liquid_refresh_budget.dart';
 
 @immutable
@@ -322,6 +323,7 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
   Listenable? _ancestorMotion;
   bool _trackingTransform = false;
   bool _trackingForceFrames = false;
+  bool _paintEnabled = true;
 
   @override
   void initState() {
@@ -369,6 +371,7 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
   }
 
   void _repaint() {
+    if (!_paintEnabled) return;
     final render = _paintKey.currentContext?.findRenderObject();
     if (render is RenderLiquidSurface) render.markNeedsPaint();
   }
@@ -376,8 +379,11 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _paintEnabled = TickerMode.valuesOf(context).enabled;
     _updateTransformTracking();
-    final ancestor = LiquidMotionScope.maybeOf(context);
+    final ancestor = TickerMode.valuesOf(context).enabled
+        ? LiquidMotionScope.maybeOf(context)
+        : null;
     if (ancestor != _ancestorMotion) {
       _ancestorMotion?.removeListener(_repaint);
       _ancestorMotion = ancestor;
@@ -431,6 +437,7 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
               ? BackdropGroup.of(context)?.backdropKey
               : null),
       paintSettings: widget.paintSettings,
+      snapshotOrigin: SnapshotSpace.of(context),
       child: widget.child,
     );
   }
@@ -447,6 +454,7 @@ class _LiquidRenderWidget extends SingleChildRenderObjectWidget {
     required this.dpr,
     required this.backdropKey,
     required this.paintSettings,
+    required this.snapshotOrigin,
     required super.child,
   });
   final ui.FragmentShader shader;
@@ -457,6 +465,7 @@ class _LiquidRenderWidget extends SingleChildRenderObjectWidget {
   final double dpr;
   final BackdropKey? backdropKey;
   final ValueGetter<LiquidSettings>? paintSettings;
+  final GlobalKey? snapshotOrigin;
 
   @override
   RenderLiquidSurface createRenderObject(BuildContext context) =>
@@ -469,6 +478,7 @@ class _LiquidRenderWidget extends SingleChildRenderObjectWidget {
         dpr,
         backdropKey,
         paintSettings,
+        snapshotOrigin,
       );
 
   @override
@@ -485,6 +495,7 @@ class _LiquidRenderWidget extends SingleChildRenderObjectWidget {
       dpr,
       backdropKey,
       paintSettings,
+      snapshotOrigin,
     );
   }
 }
@@ -499,6 +510,7 @@ class RenderLiquidSurface extends RenderProxyBox {
     this._dpr,
     this._backdropKey, [
     this._paintSettings,
+    this._snapshotOrigin,
   ]);
   ui.FragmentShader _shader;
   ui.FragmentShader _highlightShader;
@@ -508,6 +520,7 @@ class RenderLiquidSurface extends RenderProxyBox {
   double _dpr;
   BackdropKey? _backdropKey;
   ValueGetter<LiquidSettings>? _paintSettings;
+  GlobalKey? _snapshotOrigin;
   final _clipLayer = LayerHandle<ClipRRectLayer>();
   final _filterLayer = LayerHandle<BackdropFilterLayer>();
   // Cache filter objects, never the backdrop pixels. The engine still samples
@@ -569,6 +582,7 @@ class RenderLiquidSurface extends RenderProxyBox {
     double dpr,
     BackdropKey? backdropKey, [
     ValueGetter<LiquidSettings>? paintSettings,
+    GlobalKey? snapshotOrigin,
   ]) {
     _widgetUpdateCount++;
     if (identical(_shader, shader) &&
@@ -578,7 +592,8 @@ class RenderLiquidSurface extends RenderProxyBox {
         _radii == radii &&
         _dpr == dpr &&
         identical(_backdropKey, backdropKey) &&
-        identical(_paintSettings, paintSettings))
+        identical(_paintSettings, paintSettings) &&
+        identical(_snapshotOrigin, snapshotOrigin))
       return;
     if (!identical(_shader, shader)) _lensFilter = null;
     _shader = shader;
@@ -589,6 +604,7 @@ class RenderLiquidSurface extends RenderProxyBox {
     _dpr = dpr;
     _backdropKey = backdropKey;
     _paintSettings = paintSettings;
+    _snapshotOrigin = snapshotOrigin;
     markNeedsPaint();
   }
 
@@ -610,7 +626,9 @@ class RenderLiquidSurface extends RenderProxyBox {
       _lensActive = false;
     } else {
       // Recomputed during paint, including native transforms and scroll offsets.
-      final matrix = getTransformTo(null);
+      final matrix = getTransformTo(
+        _snapshotOrigin?.currentContext?.findRenderObject(),
+      );
       final globalOrigin = MatrixUtils.transformPoint(matrix, Offset.zero);
       final rect = Rect.fromLTWH(
         globalOrigin.dx * _dpr,

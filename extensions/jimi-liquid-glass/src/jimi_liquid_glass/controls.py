@@ -55,6 +55,11 @@ class LiquidPageFrame(ft.LayoutControl):
     on_settled: Optional[ft.EventHandler[LiquidPageSettledEvent]] = None
 
 
+@ft.control("JimiSceneStack")
+class SceneStack(ft.Stack):
+    """Retain hidden pages, freezing only the immediate return destination."""
+
+
 @ft.control("JimiLiquidTabs")
 class LiquidTabs(ft.LayoutControl):
     """Three-layer glass tabs; pointer tracking and springs run inside Flutter."""
@@ -101,6 +106,10 @@ class LiquidContacts(ft.LayoutControl):
 @ft.control("JimiLiquidCapability")
 class LiquidCapability(ft.Service):
     """Probe the actual client renderer and warm its packaged glass shader."""
+
+    async def motion_capabilities(self, timeout: float = 1.0) -> dict[str, Any]:
+        result = await self._invoke_method("motion_capabilities", timeout=timeout)
+        return result if isinstance(result, dict) else {}
 
     async def capabilities(self, timeout: float = 3.5) -> dict[str, Any]:
         result = await self._invoke_method("capabilities", timeout=timeout)

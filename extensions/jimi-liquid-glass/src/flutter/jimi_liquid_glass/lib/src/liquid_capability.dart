@@ -15,9 +15,16 @@ class LiquidCapabilityService extends FletService {
   }
 
   Future<dynamic> _invoke(String method, dynamic arguments) async {
+    if (method == 'motion_capabilities') {
+      return {'native_page_motion': true, 'scene_snapshot_motion': true};
+    }
     if (method == 'capabilities') {
       final result = await LiquidProgram.capabilities();
-      return {...result, 'native_page_motion': true};
+      return {
+        ...result,
+        'native_page_motion': true,
+        'scene_snapshot_motion': true,
+      };
     }
     if (arguments != null && arguments is! Map) {
       throw ArgumentError('Frame metrics arguments must be a map');

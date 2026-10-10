@@ -999,6 +999,7 @@ class MobileUI:
         self._requested_ui_version = self.ui_version
         self._liquid_ready = False
         self._liquid_native_page_motion = False
+        self._native_scene_motion = False
         self._liquid_capability_service = None
         self._liquid_unavailable_reason = ""
         # Never send an unknown visual control to the stock Flet preview. A
@@ -1118,27 +1119,42 @@ class MobileUI:
     def liquid_ui(self) -> bool:
         return self.ui_version == "liquid"
 
+    def _motion_service(self) -> Any:
+        if self._liquid_capability_service is None:
+            _, _, capability_type = liquid_design.native_controls()
+            service = capability_type()
+            self._liquid_capability_service = service
+            registry = self.page._services
+            if not any(item is service for item in registry._services):
+                registry.register_service(service)
+            self.page.update()
+        return self._liquid_capability_service
+
+    async def prepare_page_motion(self) -> None:
+        """Probe packaged scene motion without loading glass shaders in plain UIs."""
+        if self._native_scene_motion:
+            return
+        try:
+            result = await self._motion_service().motion_capabilities(timeout=1.0)
+            self._native_scene_motion = result.get("scene_snapshot_motion") is True
+        except Exception:
+            # Stock previews and older APKs keep their compatible controls.
+            self._native_scene_motion = False
+
     async def _ensure_liquid_renderer(self) -> bool:
         """Warm the native shader before committing a style or any glass node."""
         if self._liquid_ready:
             return True
         try:
-            _, _, capability_type = liquid_design.native_controls()
-            if self._liquid_capability_service is None:
-                service = capability_type()
-                self._liquid_capability_service = service
-                # Service.init normally registers through the current Page
-                # context. Explicit binding also supports isolated UI tests.
-                registry = self.page._services
-                if not any(item is service for item in registry._services):
-                    registry.register_service(service)
-                self.page.update()
+            self._motion_service()
             result = await asyncio.wait_for(
                 self._liquid_capability_service.capabilities(), timeout=4.0)
             self._liquid_ready = (isinstance(result, dict)
                 and result.get("available") is True and result.get("shader_ready") is True)
             self._liquid_native_page_motion = bool(self._liquid_ready
                 and result.get("native_page_motion") is True)
+            self._native_scene_motion = bool(isinstance(result, dict)
+                and result.get("scene_snapshot_motion") is True)
         except (Exception, asyncio.TimeoutError):
             self._liquid_ready = False
             self._liquid_native_page_motion = False
@@ -1758,7 +1774,8 @@ class MobileUI:
                 ft.SafeArea(content=self.root_stack, expand=True),
             ]),
         )
-        self._scene_host = ft.Stack(
+        stack_type = liquid_design.scene_stack if self._native_scene_motion else ft.Stack
+        self._scene_host = stack_type(
             expand=True, clip_behavior=ft.ClipBehavior.HARD_EDGE,
             controls=[self._root_scene],
         )
@@ -4548,7 +4565,7 @@ class MobileUI:
             return
         if self._secondary_closing:
             return
-        if self.liquid_ui and self._liquid_native_page_motion and kind != "image":
+        if (self._native_scene_motion or (self.liquid_ui and self._liquid_native_page_motion)) and kind != "image":
             self._show_native_liquid_secondary(wrapped, origin=origin, kind=kind,
                                                fullscreen=fullscreen, animate=animate)
             return
@@ -10076,6 +10093,8 @@ async def main(page: ft.Page) -> None:
         page.add(ft.Container(expand=True, alignment=ft.Alignment.CENTER,
             content=ft.ProgressRing(width=32, height=32, stroke_width=3)))
         await ui.prepare_saved_ui()
+    else:
+        await ui.prepare_page_motion()
     ui.mount()
     if ui._requested_ui_version == "liquid" and not ui._liquid_ready:
         ui.show_snack(ui._liquid_unavailable_reason, True)

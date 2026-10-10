@@ -581,6 +581,11 @@ def page_frame(**kwargs: Any) -> ft.Control:
     return importlib.import_module("jimi_liquid_glass").LiquidPageFrame(**kwargs)
 
 
+def scene_stack(**kwargs: Any) -> ft.Stack:
+    native_controls()
+    return importlib.import_module("jimi_liquid_glass").SceneStack(**kwargs)
+
+
 def enable_glass(root: Any, enabled: bool) -> None:
     """Restyle retained AI results without unmounting their referenced controls."""
     visited: set[int] = set()

@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 import 'liquid_motion_budget.dart';
 import 'liquid_refresh_budget.dart';
 import 'liquid_surface.dart';
+import 'scene_snapshot.dart';
 
 class LiquidPageFrameControl extends StatelessWidget {
   const LiquidPageFrameControl({super.key, required this.control});
@@ -69,9 +70,11 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   final _budget = LiquidMotionBudget();
   int _generation = 0;
   bool _reduceMotion = false;
+  late bool _snapshotting = widget.animateEntry || !widget.opened;
 
   double get debugProgress => _motion.value;
   bool get debugAnimating => _motion.isAnimating;
+  bool get debugSnapshotting => _snapshotting;
 
   @override
   void initState() {
@@ -99,6 +102,8 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     final opened = widget.opened;
     final target = opened ? 1.0 : 0.0;
     final velocity = _motion.velocity;
+    if (!_snapshotting) setState(() => _snapshotting = true);
+    const SceneMotionNotification(covered: false).dispatch(context);
     _budget.setActive(true);
     try {
       if (_reduceMotion || (_motion.value - target).abs() < 0.00001) {
@@ -109,13 +114,13 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
               SpringSimulation(
                 SpringDescription.withDampingRatio(
                   mass: 1,
-                  stiffness: 650,
+                  stiffness: 900,
                   ratio: 1,
                 ),
                 _motion.value,
                 target,
                 velocity,
-                tolerance: const Tolerance(distance: 0.0001, velocity: 0.001),
+                tolerance: const Tolerance(distance: 0.0005, velocity: 0.01),
               ),
             )
             .orCancel;
@@ -123,7 +128,14 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
       if (!mounted || generation != _generation) return;
       _motion.value = target;
       _budget.setActive(false);
-      widget.onSettled(opened);
+      if (opened) setState(() => _snapshotting = false);
+      SceneMotionNotification(covered: opened).dispatch(context);
+      // Hand over only after the live page has painted at its final size.
+      // Background results may now update without competing with the spring.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && generation == _generation) widget.onSettled(opened);
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
     } on TickerCanceled {
       // The new target owns the same clock and its performance lease.
     }
@@ -145,9 +157,12 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     radius: widget.radius,
     color: widget.color,
     dark: widget.dark,
-    child: LiquidMotionScope(
-      motion: _motion,
-      child: RepaintBoundary(child: widget.child),
+    child: SceneSnapshot(
+      frozen: _snapshotting,
+      child: LiquidMotionScope(
+        motion: const AlwaysStoppedAnimation<double>(1),
+        child: ColoredBox(color: widget.color, child: widget.child),
+      ),
     ),
   );
 }

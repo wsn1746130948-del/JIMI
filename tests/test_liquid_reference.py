@@ -284,7 +284,9 @@ class LiquidNativeLayerContracts(unittest.TestCase):
 
     def test_live_backdrop_upload_uses_exact_physical_origin_and_column_major_basis(self):
         paint = function_body(self.surface, "paint")
-        self.assertIn("getTransformTo(null)", paint)
+        # Normal paint uses screen coordinates (null ancestor); a cached route
+        # paints its optics in the snapshot texture's local coordinate space.
+        self.assertRegex(paint, r"getTransformTo\(\s*_snapshotOrigin\?\.currentContext\?\.findRenderObject\(\),?\s*\)")
         self.assertRegex(paint, r"globalOrigin\s*=\s*MatrixUtils\.transformPoint\(matrix,\s*Offset\.zero\)")
         self.assertRegex(paint, r"globalOrigin\.dx\s*\*\s*_dpr")
         self.assertRegex(paint, r"globalOrigin\.dy\s*\*\s*_dpr")

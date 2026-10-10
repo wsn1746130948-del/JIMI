@@ -1,0 +1,107 @@
+import 'package:flet/flet.dart';
+import 'package:flutter/widgets.dart';
+
+import 'scene_snapshot.dart';
+
+class SceneStackControl extends StatelessWidget {
+  const SceneStackControl({super.key, required this.control});
+  final Control control;
+
+  @override
+  Widget build(BuildContext context) {
+    final scenes = control.children('controls');
+    return LayoutControl(
+      control: control,
+      child: NativeSceneStack(
+        ids: scenes.map((scene) => scene.id).toList(),
+        children: [
+          for (final scene in scenes)
+            Stack(
+              fit: StackFit.expand,
+              children: [ControlWidget(control: scene)],
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Like Navigator's retained routes: only the foreground and its immediate
+/// return destination paint during motion. Hidden pages retain scroll/drafts.
+class NativeSceneStack extends StatefulWidget {
+  const NativeSceneStack({
+    super.key,
+    required this.ids,
+    required this.children,
+  });
+  final List<int> ids;
+  final List<Widget> children;
+
+  @override
+  State<NativeSceneStack> createState() => _NativeSceneStackState();
+}
+
+class _NativeSceneStackState extends State<NativeSceneStack> {
+  bool _covered = false;
+  int _notification = 0;
+  final Map<int, bool> _coverage = {};
+
+  @override
+  void didUpdateWidget(NativeSceneStack oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _coverage.removeWhere((id, _) => !widget.ids.contains(id));
+    if (oldWidget.ids.lastOrNull != widget.ids.lastOrNull) {
+      ++_notification;
+      _covered = _coverage[widget.ids.lastOrNull] ?? false;
+    }
+  }
+
+  bool _motion(int id, SceneMotionNotification event) {
+    _coverage[id] = event.covered;
+    if (widget.ids.lastOrNull != id) return true;
+    final serial = ++_notification;
+    // A target change can arrive in didUpdateWidget. Commit after this build,
+    // before the next movement frame, never setState on an ancestor mid-build.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          serial != _notification ||
+          widget.ids.lastOrNull != id ||
+          _covered == event.covered)
+        return;
+      setState(() => _covered = event.covered);
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+    return true;
+  }
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    clipBehavior: Clip.hardEdge,
+    children: [
+      for (var i = 0; i < widget.children.length; i++)
+        Positioned.fill(
+          key: ValueKey(widget.ids[i]),
+          child: NotificationListener<SceneMotionNotification>(
+            onNotification: (event) => _motion(widget.ids[i], event),
+            child: TickerMode(
+              enabled: i == widget.children.length - 1,
+              child: IgnorePointer(
+                ignoring: i != widget.children.length - 1,
+                child: Offstage(
+                  offstage:
+                      i < widget.children.length - 2 ||
+                      (_covered && i < widget.children.length - 1),
+                  child: SceneSnapshot(
+                    // At most one return-page texture, plus the moving page.
+                    frozen: i == widget.children.length - 2,
+                    child: widget.children[i],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+    ],
+  );
+}
