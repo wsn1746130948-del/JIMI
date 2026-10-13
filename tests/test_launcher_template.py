@@ -1,0 +1,142 @@
+"""Render the actual pinned app shell without building or installing an APK."""
+from pathlib import Path
+import tempfile
+import tomllib
+import unittest
+from xml.etree import ElementTree as ET
+
+from cookiecutter.main import cookiecutter
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ANDROID = "{http://schemas.android.com/apk/res/android}"
+TOOLS = "{http://schemas.android.com/tools}"
+
+
+class LauncherTemplateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.config = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))
+        cls.template = cls.config["tool"]["flet"]["template"]
+        cls.source = ROOT / cls.template["url"]
+        scratch = Path(ROOT.anchor) / "JIMI测试输出" / "launcher-template"
+        scratch.mkdir(parents=True, exist_ok=True)
+        cls.output = tempfile.TemporaryDirectory(prefix="render-", dir=scratch)
+        cls.addClassCleanup(cls.output.cleanup)
+
+    def render(self, name, *, options=None):
+        settings = {
+            "android_permissions": {"android.permission.INTERNET": True},
+            "android_features": {},
+            "android_meta_data": {},
+            "android_providers": {},
+            "android_gradle_properties": {"android.useAndroidX": "true"},
+            "android_proguard_rules": [],
+            "android_legacy_packaging": False,
+            "android_excluded_abis": [],
+            "android_signing": False,
+            "target_arch": ["arm64-v8a"],
+            "deep_linking": {"scheme": None, "host": None},
+            "info_plist": {},
+            "macos_entitlements": {},
+            "config_platform": "android",
+        }
+        settings.update(options or {})
+        return Path(cookiecutter(
+            str(self.source),
+            checkout=self.template["ref"],
+            no_input=True,
+            output_dir=self.output.name,
+            extra_context={
+                "out_dir": name,
+                "project_name": "jimi",
+                "project_name_slug": "jimi",
+                "product_name": "JIMI",
+                "bundle_id": "com.flet.jimi",
+                "org_name": "com.flet",
+                "python_module_name": "jimitalk_phone",
+                "project_description": "JIMI launcher template regression",
+                "flutter": {"dependencies": []},
+                "boot_screen": {"name": "", "options_b64": "e30="},
+                "options": settings,
+                "pyproject": self.config,
+            },
+        ))
+
+    def test_complete_shell_renders_from_local_path_with_cache_revision(self):
+        shell = self.render("complete")
+        for path in (
+            "android/app/build.gradle.kts", "ios/Runner/Info.plist",
+            "windows/runner/main.cpp", "macos/Runner/Info.plist",
+            "linux/my_application.cc", "web/index.html", "lib/main.dart",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue((shell / path).is_file())
+        pubspec = (shell / "pubspec.yaml").read_text("utf-8")
+        self.assertIn("flet: 0.86.5", pubspec)
+        generated = (shell / "lib/flet_generated.dart").read_text("utf-8")
+        self.assertIn('pythonModuleName = "jimitalk_phone"', generated)
+
+    def test_launcher_aliases_follow_target_and_have_one_default(self):
+        shell = self.render("aliases")
+        application = ET.parse(
+            shell / "android/app/src/main/AndroidManifest.xml"
+        ).getroot().find("application")
+        activity = application.find("activity")
+        self.assertEqual(activity.get(ANDROID + "name"), ".MainActivity")
+        self.assertFalse(activity.findall("intent-filter/action[@" + ANDROID +
+                                        "name='android.intent.action.MAIN']"))
+        aliases = application.findall("activity-alias")
+        self.assertEqual(len(aliases), 2)
+        for alias, expected_name, enabled, icon in zip(aliases,
+                ("JimiClassicIcon", "JimiCatIcon"), ("true", "false"),
+                ("@mipmap/ic_launcher", "@mipmap/jimi_cat_launcher")):
+            with self.subTest(alias=expected_name):
+                self.assertLess(list(application).index(activity),
+                                list(application).index(alias))
+                self.assertEqual(alias.get(ANDROID + "name"),
+                                 "${applicationId}." + expected_name)
+                self.assertEqual(alias.get(ANDROID + "targetActivity"), ".MainActivity")
+                self.assertEqual(alias.get(ANDROID + "enabled"), enabled)
+                self.assertEqual(alias.get(ANDROID + "exported"), "true")
+                self.assertEqual(alias.get(ANDROID + "label"), "JIMI")
+                self.assertEqual(alias.get(ANDROID + "icon"), icon)
+                filters = alias.findall("intent-filter")
+                self.assertEqual(len(filters), 1)
+                self.assertEqual(filters[0].find("action").get(ANDROID + "name"),
+                                 "android.intent.action.MAIN")
+                self.assertEqual({c.get(ANDROID + "name")
+                                  for c in filters[0].findall("category")}, {
+                    "android.intent.category.LAUNCHER",
+                    "android.intent.category.LEANBACK_LAUNCHER",
+                })
+
+    def test_deep_links_and_custom_manifest_configuration_survive(self):
+        shell = self.render("configured", options={
+            "deep_linking": {"scheme": "jimi", "host": "learn"},
+            "android_permissions": {
+                "android.permission.INTERNET": True,
+                "android.permission.CAMERA": False,
+            },
+            "android_features": {"android.hardware.camera": False},
+            "android_meta_data": {"jimi.test.flag": "value"},
+        })
+        root = ET.parse(shell / "android/app/src/main/AndroidManifest.xml").getroot()
+        application = root.find("application")
+        deep_link = application.find("activity/intent-filter/data")
+        self.assertEqual(deep_link.get(ANDROID + "scheme"), "jimi")
+        self.assertEqual(deep_link.get(ANDROID + "host"), "learn")
+        permissions = {p.get(ANDROID + "name"): p for p in root.findall("uses-permission")}
+        self.assertEqual(permissions["android.permission.CAMERA"].get(TOOLS + "node"),
+                         "remove")
+        self.assertEqual(root.find("uses-feature").get(ANDROID + "required"), "false")
+        self.assertEqual(application.find("provider").get(ANDROID + "authorities"),
+                         "${applicationId}.provider")
+        metadata = {m.get(ANDROID + "name"): m.get(ANDROID + "value")
+                    for m in application.findall("meta-data")}
+        self.assertEqual(metadata["jimi.test.flag"], "value")
+        self.assertEqual(metadata["flutterEmbedding"], "2")
+
+
+if __name__ == "__main__":
+    unittest.main()

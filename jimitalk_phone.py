@@ -1088,6 +1088,14 @@ class MobileUI:
         self._checking_mobile_update = False
         self._hybrid_updater = None
         self._native_updater = None
+        self.app_icon = str(self.store.settings.get("app_icon") or "classic")
+        if self.app_icon not in {"classic", "cat"}:
+            self.app_icon = "classic"
+        self._app_icon_checked = False
+        self._app_icon_loading = False
+        self._app_icon_pending: str | None = None
+        self._app_icon_serial = 0
+        self._app_icon_choices: dict[str, tuple[Any, ...]] = {}
         self._hybrid_runtime_ready = False
         self._installing_mobile_update = False
         self._update_start_confirmed = False
@@ -9484,6 +9492,139 @@ class MobileUI:
         self.palette = self._make_palette()
         self.refresh_appearance_in_place()
 
+    def app_icon_settings_card(self) -> ft.Control:
+        """Both launcher images remain selectable in every presentation style."""
+        p = self.palette
+        self._app_icon_choices = {}
+        options: list[ft.Control] = []
+        for value, title, path in (
+            ("classic", "旧图标", "app_icons/classic.png"),
+            ("cat", "新图标", "app_icons/cat.png"),
+        ):
+            selected = value == self.app_icon
+            # Theme normalization replaces static Icon controls; a text mark
+            # stays mounted so changing it does not rebuild the settings page.
+            check = ft.Text("✓" if selected else "○", size=19, width=19,
+                            text_align=ft.TextAlign.CENTER,
+                            color=p.accent if selected else p.subtext)
+            progress = ft.ProgressRing(width=19, height=19, stroke_width=2,
+                                       color=p.accent, visible=value == self._app_icon_pending)
+            check.visible = not progress.visible
+            option = ft.Container(expand=True, padding=14, border_radius=16,
+                bgcolor=p.active if selected else p.input, ink=False,
+                disabled=self._app_icon_pending is not None,
+                on_click=lambda _, icon=value: self.page.run_task(self.change_app_icon, icon),
+                content=ft.Column(tight=True, spacing=10,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                        ft.Container(width=72, height=72, border_radius=16,
+                            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                            content=ft.Image(src=path, width=72, height=72,
+                                             fit=ft.BoxFit.CONTAIN)),
+                        ft.Row(tight=True, spacing=7, alignment=ft.MainAxisAlignment.CENTER,
+                            controls=[ft.Text(title, size=14, color=p.text), check, progress]),
+                    ]))
+            option._millennium_role = "icon-selection"
+            self._app_icon_choices[value] = (option, check, progress)
+            options.append(option)
+        result = self.card(ft.Column(tight=True, spacing=13, controls=[
+            ft.Text("应用图标", size=16, weight=ft.FontWeight.W_600, color=p.text),
+            ft.Row(spacing=12, controls=options),
+        ]), padding=16)
+        # These two fills are live selection states. A theme's static gradient
+        # must not cover the active color after a later in-place switch.
+        for option, _, _ in self._app_icon_choices.values():
+            option.gradient = None
+        if not self._app_icon_checked and not self._app_icon_loading:
+            self._app_icon_loading = True
+            self.page.run_task(self._load_app_icon)
+        return result
+
+    def _app_icon_service(self) -> Any:
+        if self._native_updater is None:
+            try:
+                from jimi_update_native import UpdateNative
+            except ImportError:
+                import jimi_update_boot
+                package = jimi_update_boot._BUNDLE_ROOT / "extensions" / "jimi-update-native" / "src"
+                if str(package) not in sys.path:
+                    sys.path.append(str(package))
+                from jimi_update_native import UpdateNative
+            self._native_updater = UpdateNative()
+        return self._native_updater
+
+    def _update_app_icon_choices(self) -> None:
+        for value, (option, check, progress) in self._app_icon_choices.items():
+            selected = value == self.app_icon
+            option.bgcolor = self.palette.active if selected else self.palette.input
+            option.disabled = self._app_icon_pending is not None
+            check.value = "✓" if selected else "○"
+            check.color = self.palette.accent if selected else self.palette.subtext
+            progress.visible = value == self._app_icon_pending
+            check.visible = not progress.visible
+        if not self._stopped:
+            self.page.update()
+
+    async def _load_app_icon(self) -> None:
+        serial = self._app_icon_serial
+        completed = False
+        try:
+            result = await asyncio.wait_for(self._app_icon_service().launcher_icon_state(), timeout=3)
+            completed = isinstance(result, dict) and isinstance(result.get("available"), bool)
+            if (self._stopped or serial != self._app_icon_serial
+                    or not isinstance(result, dict) or result.get("available") is not True):
+                return
+            icon = result.get("icon")
+            if icon in {"classic", "cat"}:
+                # Android's persisted component state is authoritative even if
+                # the user cleared the Python settings or switched accounts.
+                self.app_icon = icon
+                self._cache_app_icon()
+                self._update_app_icon_choices()
+        except Exception:
+            pass  # Ordinary Flet previews have no Android launcher bridge.
+        finally:
+            self._app_icon_loading = False
+            self._app_icon_checked = self._app_icon_checked or completed
+
+    async def change_app_icon(self, icon: str) -> None:
+        if (icon not in {"classic", "cat"} or self._app_icon_pending is not None
+                or self._stopped):
+            return
+        self._app_icon_serial += 1
+        self._app_icon_pending = icon
+        self._update_app_icon_choices()
+        try:
+            result = await asyncio.wait_for(self._app_icon_service().set_launcher_icon(icon), timeout=8)
+            if (not isinstance(result, dict) or result.get("available") is not True
+                    or result.get("icon") != icon):
+                raise RuntimeError("launcher_unavailable")
+            self.app_icon = icon
+            self._app_icon_checked = True
+            self._cache_app_icon()
+            if not self._stopped and result.get("changed"):
+                self.show_snack("图标已切换，桌面可能需要稍等片刻刷新。")
+        except asyncio.TimeoutError:
+            # A timed-out transport cannot cancel an Android component change.
+            # Reconcile the real state rather than caching a false failure.
+            self._app_icon_checked = False
+            if not self._stopped:
+                self.show_snack("桌面图标正在刷新，稍后会确认当前图标。")
+                self._app_icon_loading = True
+                self.page.run_task(self._load_app_icon)
+        except Exception:
+            if not self._stopped:
+                self.show_snack("暂时无法切换桌面图标，请使用包含此功能的安卓安装包。", True)
+        finally:
+            self._app_icon_pending = None
+            self._update_app_icon_choices()
+
+    def _cache_app_icon(self) -> None:
+        self.store.settings["app_icon"] = self.app_icon
+        try:
+            self.store.save_settings()
+        except OSError:
+            pass  # The Android component choice survives independently.
+
     def open_appearance_page(self, *, replace: bool = False) -> None:
         if self.liquid_ui:
             liquid_design.appearance_page(self, replace=replace, accent_choices=ACCENT_CHOICES)
@@ -9577,6 +9718,7 @@ class MobileUI:
                             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                             controls=[
                                 self._ui_version_selector(),
+                                self.app_icon_settings_card(),
                                 self.card(
                                     ft.Row(
                                         controls=[

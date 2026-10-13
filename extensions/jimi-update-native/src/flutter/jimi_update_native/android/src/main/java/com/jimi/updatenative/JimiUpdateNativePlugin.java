@@ -44,11 +44,13 @@ public final class JimiUpdateNativePlugin
     private Context context;
     private Activity activity;
     private ExecutorService worker;
+    private ExecutorService launcherWorker;
     private volatile int generation;
 
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
         context = binding.getApplicationContext();
         worker = Executors.newSingleThreadExecutor(r -> new Thread(r, "jimi-update-native"));
+        launcherWorker = Executors.newSingleThreadExecutor(r -> new Thread(r, "jimi-launcher-native"));
         generation++;
         channel = new MethodChannel(binding.getBinaryMessenger(), "jimi/update_native");
         channel.setMethodCallHandler(this);
@@ -56,15 +58,21 @@ public final class JimiUpdateNativePlugin
 
     @Override public void onMethodCall(MethodCall call, MethodChannel.Result result) {
         boolean install = "install_apk".equals(call.method);
+        boolean launcherCall = "launcher_icon_state".equals(call.method)
+                || "set_launcher_icon".equals(call.method);
         final Context app = context;
         final int requestGeneration = generation;
-        final ExecutorService executor = worker;
+        // Icon selection must not wait behind an APK snapshot/session copy.
+        // Separate serial queues keep both workflows ordered without UI blocking.
+        final ExecutorService executor = launcherCall ? launcherWorker : worker;
         if (app == null || executor == null || executor.isShutdown()) {
             result.success(install ? unsupported("engine_detached") : unavailable("engine_detached"));
             return;
         }
         if (!install && !"installed_package".equals(call.method)
-                && !"install_status".equals(call.method)) {
+                && !"install_status".equals(call.method)
+                && !"launcher_icon_state".equals(call.method)
+                && !"set_launcher_icon".equals(call.method)) {
             result.notImplemented();
             return;
         }
@@ -75,6 +83,13 @@ public final class JimiUpdateNativePlugin
         // Reject malformed codec values without casting user input on the UI thread.
         Object pathValue = install ? call.argument("path") : null;
         Object hashValue = install ? call.argument("expected_sha256") : null;
+        boolean setIcon = "set_launcher_icon".equals(call.method);
+        Object iconValue = setIcon ? call.argument("icon") : null;
+        if (setIcon && (!(iconValue instanceof String)
+                || !LauncherIconChoice.valid((String) iconValue))) {
+            result.success(unavailable("invalid_icon"));
+            return;
+        }
         if (install && (!(pathValue instanceof String) || !(hashValue instanceof String))) {
             installing.set(false);
             result.success(unsupported("invalid_arguments"));
@@ -87,8 +102,15 @@ public final class JimiUpdateNativePlugin
                         install(app, (String) pathValue, (String) hashValue,
                                 result, requestGeneration);
                     } else {
-                        Map<String, Object> value = "installed_package".equals(call.method)
-                                ? installedPackage(app) : InstallState.read(app);
+                        Map<String, Object> value;
+                        if ("launcher_icon_state".equals(call.method)) {
+                            value = LauncherIcons.state(app);
+                        } else if (setIcon) {
+                            value = LauncherIcons.select(app, (String) iconValue);
+                        } else {
+                            value = "installed_package".equals(call.method)
+                                    ? installedPackage(app) : InstallState.read(app);
+                        }
                         reply(result, value, requestGeneration);
                     }
                 } catch (Exception error) {
@@ -334,6 +356,8 @@ public final class JimiUpdateNativePlugin
         context = null;
         if (worker != null) worker.shutdownNow();
         worker = null;
+        if (launcherWorker != null) launcherWorker.shutdownNow();
+        launcherWorker = null;
         installing.set(false);
     }
 }

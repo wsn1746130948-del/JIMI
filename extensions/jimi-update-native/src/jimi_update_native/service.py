@@ -1,4 +1,4 @@
-"""The client Android package, and ordinary system-confirmed self-installation."""
+"""Android package metadata, system installation and selectable launcher icons."""
 
 from typing import Any
 
@@ -7,7 +7,7 @@ import flet as ft
 
 @ft.control("JimiUpdateNative")
 class UpdateNative(ft.Service):
-    """Use only Android's own package metadata and PackageInstaller.
+    """Use Android package metadata, PackageInstaller and launcher alias settings.
 
     ``submitted`` means the verified APK reached a system installation session.
     It does not mean installation finished. Reconcile ``install_status`` with
@@ -38,5 +38,26 @@ class UpdateNative(ft.Service):
     async def install_status(self) -> dict[str, Any]:
         result = await self._invoke_method("install_status", timeout=15)
         if not isinstance(result, dict):
+            return {"available": False, "reason": "invalid_native_result"}
+        return result
+
+    async def launcher_icon_state(self) -> dict[str, Any]:
+        """Read Android's persisted launcher alias selection, without changing it."""
+        result = await self._invoke_method("launcher_icon_state", timeout=15)
+        return self._launcher_result(result)
+
+    async def set_launcher_icon(self, icon: str) -> dict[str, Any]:
+        """Select ``classic`` or ``cat`` without restarting the application."""
+        if not isinstance(icon, str) or icon not in {"classic", "cat"}:
+            raise ValueError("icon must be classic or cat")
+        result = await self._invoke_method("set_launcher_icon", {"icon": icon}, timeout=15)
+        return self._launcher_result(result)
+
+    @staticmethod
+    def _launcher_result(result: Any) -> dict[str, Any]:
+        if (not isinstance(result, dict)
+                or not isinstance(result.get("available"), bool)
+                or (result.get("available") and (not isinstance(result.get("icon"), str)
+                    or result.get("icon") not in {"classic", "cat"}))):
             return {"available": False, "reason": "invalid_native_result"}
         return result

@@ -31,6 +31,33 @@ class UpdateNativeContractTests(unittest.TestCase):
                     asyncio.run(UpdateNative().install_apk("/private.apk", value))
             invoke.assert_not_called()
 
+    def test_launcher_selection_reads_actual_native_state_and_preserves_failures(self):
+        service = UpdateNative()
+        with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:
+            invoke.return_value = {"available": True, "icon": "cat", "consistent": True}
+            self.assertEqual(asyncio.run(service.launcher_icon_state())["icon"], "cat")
+            self.assertEqual(invoke.call_args.args, ("launcher_icon_state",))
+            invoke.return_value = {"available": True, "icon": "classic", "changed": True}
+            self.assertTrue(asyncio.run(service.set_launcher_icon("classic"))["changed"])
+            self.assertEqual(invoke.call_args.args, ("set_launcher_icon", {"icon": "classic"}))
+            invoke.return_value = {"available": False, "reason": "launcher_aliases_missing"}
+            self.assertEqual(asyncio.run(service.set_launcher_icon("cat")), invoke.return_value)
+
+    def test_invalid_launcher_selection_never_reaches_native(self):
+        with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:
+            for value in ["", "new", None, 1, []]:
+                with self.assertRaises(ValueError):
+                    asyncio.run(UpdateNative().set_launcher_icon(value))
+            invoke.assert_not_called()
+
+    def test_malformed_native_launcher_result_cannot_claim_success(self):
+        with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:
+            for value in [None, "cat", {}, {"available": True, "icon": "unknown"},
+                          {"available": True, "icon": []}]:
+                invoke.return_value = value
+                self.assertEqual(asyncio.run(UpdateNative().launcher_icon_state()),
+                                 {"available": False, "reason": "invalid_native_result"})
+
 
 if __name__ == "__main__":
     unittest.main()

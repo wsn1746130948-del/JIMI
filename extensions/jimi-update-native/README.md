@@ -4,6 +4,36 @@ Local Flet 0.86.5 / Flutter 3.44.8 extension. Python uses `UpdateNative(ft.Servi
 with `installed_package()`, `install_apk(path, expected_sha256)` and
 `install_status()`. The client service is registered as `JimiUpdateNative`.
 
+## Selectable Android launcher icons
+
+The same bridge exposes `launcher_icon_state()` and
+`set_launcher_icon("classic" | "cat")`. Android's persisted component state is
+the source of truth; the UI does not assume a requested change succeeded. A
+successful result contains `available: true`, `icon`, and `consistent` (exactly
+one alias enabled). The setter also returns `changed` and
+`launcher_refresh_pending`; launchers may refresh their icon cache asynchronously.
+Other platforms and older APKs without aliases return a structured unavailable
+result. No launcher broadcasts, activity restart or process termination are used.
+Launcher requests use their own serial background worker, so large update APK
+copies cannot delay icon reads or selection. Both workers stop on engine detach.
+
+The HOST manifest must declare `.MainActivity` first, without its MAIN/LAUNCHER
+filter, then two exported launcher aliases targeting that still-enabled activity:
+`${applicationId}.JimiClassicIcon` (default enabled, `@mipmap/ic_launcher`) and
+`${applicationId}.JimiCatIcon` (default disabled, `@mipmap/jimi_cat_launcher`).
+Keep these component names and resources stable in future APKs so Android can
+retain the selection. The aliases cannot be safely declared by a lower-priority
+library manifest before the host activity. Both aliases use MAIN/LAUNCHER intent
+filters and the app label. The template performs this host integration.
+
+Android 13+ changes both aliases atomically with `DONT_KILL_APP`; Android 7–12
+enables the selected alias first, then disables the other, restoring the previous
+visible entries if the second operation fails. The real activity is never
+disabled. The original provided PNG is included unchanged in drawable-nodpi,
+with an adaptive-icon foreground inset to preserve the ears/tail under masks and
+a bitmap fallback for Android 7. This requires a new APK once; Python-only updates
+cannot add launcher aliases or Android drawable resources.
+
 `installed_package` returns the actual Android application's `sourceDir`, package
 name, version name/code and `SUPPORTED_ABIS`. Other clients return
 `{"available": false, "reason": "android_only"}`. No desktop package identity is invented.
@@ -40,8 +70,11 @@ There are no cryptography package dependencies.
 Tests: `test/test_service.py`, Flutter mock-channel/service tests in
 `src/flutter/jimi_update_native/test/update_native_test.dart`, and standalone Java
 file/hash policy tests in `src/flutter/jimi_update_native/test/java/UpdateFilesTest.java`.
+`LauncherIconChoiceTest.java` covers launcher ordering, persistence and recovery.
 Tests operate offline on synthetic bytes and build no installable APK.
 
 Android API references: [PackageInstaller sessions](https://developer.android.com/reference/android/content/pm/PackageInstaller.Session),
 [required user action](https://developer.android.com/reference/android/content/pm/PackageInstaller.SessionParams#setRequireUserAction(int)),
 and [signing history](https://developer.android.com/reference/android/content/pm/SigningInfo).
+Launcher references: [activity aliases](https://developer.android.com/guide/topics/manifest/activity-alias-element)
+and [atomic component settings](https://developer.android.com/reference/android/content/pm/PackageManager#setComponentEnabledSettings(java.util.List)).

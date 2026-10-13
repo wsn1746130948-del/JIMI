@@ -25,6 +25,12 @@ app = false
 jimi-liquid-glass = "extensions/jimi-liquid-glass"
 jimi-update-native = "extensions/jimi-update-native"
 
+# Pinned upstream app shell with two Android launcher aliases. Run builds from
+# the project root, as in the saved JIMI PowerShell command.
+[tool.flet.template]
+url = "build_templates/flet-0.86.5/template"
+ref = "jimi-icons-1"
+
 # Preserve the project's existing generated Flutter dependency resolutions.
 [tool.flet.flutter.pubspec.dependency_overrides]
 flet = "0.86.5"

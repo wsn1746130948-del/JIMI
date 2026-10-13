@@ -21,6 +21,7 @@ include = ["jimi_update_native", "flutter.jimi_update_native"]
     "android/build.gradle",
     "android/src/main/AndroidManifest.xml",
     "android/src/main/java/**/*.java",
+    "android/src/main/res/**/*",
     "test/**/*.dart",
     "test/java/*.java",
 ]

@@ -102,6 +102,69 @@ void main() {
   });
 
   test(
+    'launcher selection reads native state and forwards both stable IDs',
+    () async {
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (value) async {
+        calls.add(value);
+        return {
+          'available': true,
+          'icon': value.method == 'set_launcher_icon'
+              ? (value.arguments as Map)['icon']
+              : 'cat',
+          'consistent': true,
+          'changed': value.method == 'set_launcher_icon',
+        };
+      });
+      final bridge = UpdateNativeBridge(isAndroid: true);
+      expect((await bridge.launcherIconState())['icon'], 'cat');
+      expect(calls.single.method, 'launcher_icon_state');
+      expect((await bridge.setLauncherIcon('classic'))['icon'], 'classic');
+      expect(calls.last.arguments, {'icon': 'classic'});
+      expect((await bridge.setLauncherIcon('cat'))['icon'], 'cat');
+      expect(calls.last.arguments, {'icon': 'cat'});
+      expect(await bridge.setLauncherIcon('unknown'), {
+        'available': false,
+        'reason': 'invalid_icon',
+      });
+      expect(calls.length, 3);
+    },
+  );
+
+  test(
+    'launcher errors remain unavailable rather than fake selection',
+    () async {
+      final bridge = UpdateNativeBridge(isAndroid: true);
+      messenger.setMockMethodCallHandler(
+        channel,
+        (value) async => {
+          'available': false,
+          'reason': 'launcher_aliases_missing',
+        },
+      );
+      expect(await bridge.setLauncherIcon('cat'), {
+        'available': false,
+        'reason': 'launcher_aliases_missing',
+      });
+      messenger.setMockMethodCallHandler(
+        channel,
+        (value) async => {'available': true, 'icon': 'unknown'},
+      );
+      expect(await bridge.launcherIconState(), {
+        'available': false,
+        'reason': 'invalid_native_result',
+      });
+      messenger.setMockMethodCallHandler(channel, (value) async {
+        throw PlatformException(code: 'launcher_change_denied');
+      });
+      expect(await bridge.setLauncherIcon('cat'), {
+        'available': false,
+        'reason': 'launcher_change_denied',
+      });
+    },
+  );
+
+  test(
     'non-Android refuses all native calls including fake installations',
     () async {
       var calls = 0;
@@ -115,6 +178,14 @@ void main() {
         'reason': 'android_only',
       });
       expect(await bridge.installStatus(), {
+        'available': false,
+        'reason': 'android_only',
+      });
+      expect(await bridge.launcherIconState(), {
+        'available': false,
+        'reason': 'android_only',
+      });
+      expect(await bridge.setLauncherIcon('cat'), {
         'available': false,
         'reason': 'android_only',
       });
@@ -163,6 +234,32 @@ void main() {
           'path': 7,
         }, const Duration(seconds: 2)),
         {'status': 'unsupported', 'reason': 'invalid_arguments'},
+      );
+      expect(
+        await control.invokeMethod('set_launcher_icon', {
+          'icon': 7,
+        }, const Duration(seconds: 2)),
+        {'available': false, 'reason': 'invalid_icon'},
+      );
+      messenger.setMockMethodCallHandler(
+        channel,
+        (value) async => {'available': true, 'icon': 'cat', 'consistent': true},
+      );
+      expect(
+        (await control.invokeMethod(
+              'launcher_icon_state',
+              null,
+              const Duration(seconds: 2),
+            )
+            as Map)['icon'],
+        'cat',
+      );
+      expect(
+        (await control.invokeMethod('set_launcher_icon', {
+              'icon': 'cat',
+            }, const Duration(seconds: 2))
+            as Map)['icon'],
+        'cat',
       );
       service.dispose();
       backend.dispose();

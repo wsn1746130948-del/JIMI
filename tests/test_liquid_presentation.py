@@ -116,6 +116,9 @@ class PresentationUI:
     def wallpaper_settings_card(self):
         return ft.Container(data="existing-wallpaper-settings", content=ft.Text("应用照片背景"))
 
+    def app_icon_settings_card(self):
+        return ft.Container(data="existing-icon-settings", content=ft.Text("应用图标"))
+
     def change_dark_mode(self, value):
         self.events.append(("dark", value))
 

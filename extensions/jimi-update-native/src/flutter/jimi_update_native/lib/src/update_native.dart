@@ -21,6 +21,16 @@ class UpdateNativeBridge {
 
   Future<Map<String, dynamic>> installStatus() => _invoke('install_status');
 
+  Future<Map<String, dynamic>> launcherIconState() =>
+      _invoke('launcher_icon_state');
+
+  Future<Map<String, dynamic>> setLauncherIcon(String icon) {
+    if (!const {'classic', 'cat'}.contains(icon)) {
+      return Future.value({'available': false, 'reason': 'invalid_icon'});
+    }
+    return _invoke('set_launcher_icon', {'icon': icon});
+  }
+
   Future<Map<String, dynamic>> _invoke(
     String method, [
     Map<String, dynamic>? arguments,
@@ -41,6 +51,12 @@ class UpdateNativeBridge {
             'permission_required',
             'unsupported',
           }.contains(value['status'])) {
+        return unavailable('invalid_native_result');
+      }
+      if ((method == 'launcher_icon_state' || method == 'set_launcher_icon') &&
+          (value['available'] is! bool ||
+              (value['available'] == true &&
+                  !const {'classic', 'cat'}.contains(value['icon'])))) {
         return unavailable('invalid_native_result');
       }
       return value;
@@ -70,6 +86,13 @@ class UpdateNativeService extends FletService {
         return _bridge.installedPackage();
       case 'install_status':
         return _bridge.installStatus();
+      case 'launcher_icon_state':
+        return _bridge.launcherIconState();
+      case 'set_launcher_icon':
+        if (arguments is! Map || arguments['icon'] is! String) {
+          return {'available': false, 'reason': 'invalid_icon'};
+        }
+        return _bridge.setLauncherIcon(arguments['icon'] as String);
       case 'install_apk':
         if (arguments is! Map ||
             arguments['path'] is! String ||
