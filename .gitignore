@@ -5,6 +5,9 @@ venv/
 .flet/
 build/
 dist/
+# The buildless browser preview's dist directory is authored source, not output.
+!previews/jimi-ios-ui/dist/
+!previews/jimi-ios-ui/dist/**
 __pycache__/
 *.py[cod]
 *.log
