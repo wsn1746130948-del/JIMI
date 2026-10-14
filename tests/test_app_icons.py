@@ -30,12 +30,15 @@ class AppIconTests(TestCase):
                 text = ui_test_support.labels(tree)
                 self.assertIn("应用图标", text)
                 self.assertIn("旧图标", text)
-                self.assertIn("新图标", text)
-                for _, check, _ in self.ui._app_icon_choices.values():
-                    self.assertTrue(any(node is check for node in ui_test_support.walk(tree)))
-                for option, _, _ in self.ui._app_icon_choices.values():
-                    self.assertIsNone(option.gradient)
-                    self.assertTrue(any(node is option for node in ui_test_support.walk(tree)))
+                from jimi_ui_picker import StylePicker
+                picker = self.ui._app_icon_picker
+                self.assertIs(type(picker), StylePicker)
+                self.assertEqual(picker.choices, (("classic", "旧图标"), ("cat", "新图标")))
+                self.assertTrue(any(node is picker.control for node in ui_test_support.walk(tree)))
+                picker.open()
+                self.assertEqual([item.data for item in picker.items], ["classic", "cat"])
+                self.assertIn("新图标", ui_test_support.labels(picker.overlay))
+                picker.dispose()
 
     def test_success_persists_and_changes_checks_without_reentering_page(self):
         self.ui.open_appearance_page()
@@ -45,12 +48,21 @@ class AppIconTests(TestCase):
         self.assertIs(scene, self.ui._secondary_stack[-1])
         self.assertEqual(self.ui.app_icon, "cat")
         self.assertEqual(self.ui.store._read(self.ui.store.settings_path, {})["app_icon"], "cat")
-        self.assertEqual(self.ui._app_icon_choices["cat"][1].value, "✓")
-        self.assertEqual(self.ui._app_icon_choices["classic"][1].value, "○")
+        self.assertEqual(self.ui._app_icon_picker.value_text.value, "新图标")
+        self.assertFalse(self.ui._app_icon_picker.detector.disabled)
         after = dict(self.ui.store.settings)
         after.pop("app_icon")
         self.assertEqual(before, after)
         self.native.set_launcher_icon.assert_awaited_once_with("cat")
+
+    def test_shared_popup_selection_calls_icon_switch_not_theme_switch(self):
+        self.ui.open_appearance_page()
+        picker = self.ui._app_icon_picker
+        picker.open()
+        asyncio.run(picker.close_menu("cat"))
+        self.assertEqual(self.ui.ui_version, "legacy")
+        self.assertTrue(any(task[0].__name__ == "change_app_icon" and task[1] == ("cat",)
+                            for task in self.ui.page.scheduled))
 
     def test_original_icon_can_be_restored(self):
         self.ui.app_icon = "cat"

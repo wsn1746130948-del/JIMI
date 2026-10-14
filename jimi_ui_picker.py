@@ -31,8 +31,14 @@ CLOSE_MS = 320
 class StylePicker:
     """One row's transient menu, with no storage or application imports."""
 
-    def __init__(self, ui: Any) -> None:
+    def __init__(self, ui: Any, *, title: str = "界面风格",
+                 choices=UI_VERSION_CHOICES, get_value=None, on_select=None,
+                 is_busy=None) -> None:
         self.ui = ui
+        self.choices = tuple(choices)
+        self.get_value = get_value or (lambda: getattr(ui, "ui_version", "new"))
+        self.on_select = on_select or ui.change_ui_version
+        self.is_busy = is_busy or (lambda: bool(getattr(ui, "_ui_switch_pending", False)))
         self.page = ui.page
         self.width: float | None = None
         self.height = 56.0
@@ -63,7 +69,8 @@ class StylePicker:
         if getattr(ui, "liquid_ui", False):
             from jimi_liquid_ui import native_controls
             surface_type = native_controls()[0]
-        current = dict(UI_VERSION_CHOICES).get(getattr(ui, "ui_version", "new"), "简约")
+        current = dict(self.choices).get(self.get_value(), self.choices[0][1])
+        self.value_text = ft.Text(current, size=14, color=p.subtext)
         # An explicit box makes the morph origin independent of icon glyph
         # metrics and of where the user taps the (still fully clickable) row.
         self.arrow = ft.Container(
@@ -81,8 +88,8 @@ class StylePicker:
             offset=ft.Offset(0, 0),
             animate_offset=ft.Animation(100, ft.AnimationCurve.EASE_OUT_CUBIC),
             content=ft.Row(spacing=8, controls=[
-                ft.Text("界面风格", size=14.5, color=p.text, expand=True),
-                ft.Text(current, size=14, color=p.subtext),
+                ft.Text(title, size=14.5, color=p.text, expand=True),
+                self.value_text,
                 self.arrow,
             ]),
         )
@@ -90,7 +97,7 @@ class StylePicker:
             self.row.dark = bool(ui.dark)
         self.detector = ft.GestureDetector(
             content=self.row,
-            disabled=bool(getattr(ui, "_ui_switch_pending", False)),
+            disabled=self.is_busy(),
             mouse_cursor=ft.MouseCursor.CLICK,
             on_tap_down=self._pointer_down,
             on_tap_up=self._release_press,
@@ -99,6 +106,10 @@ class StylePicker:
             on_size_change=self._resized,
         )
         self.control = ft.Container(data="ui-version-selector", content=self.detector)
+
+    def refresh_value(self) -> None:
+        self.value_text.value = dict(self.choices).get(self.get_value(), self.choices[0][1])
+        self.detector.disabled = self.is_busy()
 
     def _update(self, control: ft.Control | None = None) -> None:
         if control is None:
@@ -178,7 +189,7 @@ class StylePicker:
         return settled_right - size, top
 
     def _pointer_down(self, event: Any) -> None:
-        if (getattr(self.ui, "_ui_switch_pending", False) or self.closing
+        if (self.is_busy() or self.closing
                 or getattr(self.ui, "_stopped", False)):
             return
         self._capture_anchor(event)
@@ -235,7 +246,7 @@ class StylePicker:
         return any(control is self.overlay for control in controls)
 
     def open(self, event: Any = None) -> None:
-        if (self.closing or getattr(self.ui, "_ui_switch_pending", False)
+        if (self.closing or self.is_busy()
                 or getattr(self.ui, "_stopped", False)):
             self._release_press(update=not getattr(self.ui, "_stopped", False))
             return
@@ -258,9 +269,9 @@ class StylePicker:
         left, top = self._layout_menu(anchor, width, height)
         menu_width, menu_height = self.menu_width, self.menu_height
         p = self.ui.palette
-        self.original_version = getattr(self.ui, "ui_version", "new")
+        self.original_version = self.get_value()
         self.items = []
-        for index, (value, label) in enumerate(UI_VERSION_CHOICES):
+        for index, (value, label) in enumerate(self.choices):
             selected = value == self.original_version
             self.items.append(ft.Container(
                 data=value,
@@ -383,7 +394,7 @@ class StylePicker:
             return
         if self._opened_generation == generation:
             return
-        if not self._same_context() or getattr(self.ui, "_ui_switch_pending", False):
+        if not self._same_context() or self.is_busy():
             self.close()
             return
         self._opened_generation = generation
@@ -403,7 +414,7 @@ class StylePicker:
         if (generation != self.generation or self.closing or not self._mounted()
                 or getattr(self.ui, "_stopped", False)):
             return
-        if not self._same_context() or getattr(self.ui, "_ui_switch_pending", False):
+        if not self._same_context() or self.is_busy():
             self.close()
             return
         for item in self.items:
@@ -490,11 +501,11 @@ class StylePicker:
         self._release_press(update=False)
         self.row.bgcolor = self.ui.palette.card
         self._update()
-        if (version in dict(UI_VERSION_CHOICES) and self._same_context()
-                and getattr(self.ui, "ui_version", "new") == self.original_version
-                and not getattr(self.ui, "_ui_switch_pending", False)
+        if (version in dict(self.choices) and self._same_context()
+                and self.get_value() == self.original_version
+                and not self.is_busy()
                 and not getattr(self.ui, "_stopped", False)):
-            self.ui.change_ui_version(version)
+            self.on_select(version)
 
     def dispose(self, *, update: bool = True) -> None:
         """Remove immediately; disconnected scene teardown can skip transport."""

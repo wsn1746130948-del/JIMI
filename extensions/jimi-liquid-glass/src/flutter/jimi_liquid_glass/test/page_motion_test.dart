@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flet/flet.dart';
 import 'package:provider/provider.dart';
 import 'flet_projection_test.dart' show OfflineBackend;
@@ -7,6 +8,50 @@ import 'package:jimi_liquid_glass/src/liquid_page_frame.dart';
 import 'package:jimi_liquid_glass/src/liquid_surface.dart';
 
 void main() {
+  testWidgets(
+    'closed miniature retires locally while host removal is delayed',
+    (tester) async {
+      final events = <bool>[];
+      final key = GlobalKey<NativeLiquidPageFrameState>();
+      Widget scene(bool opened) => MaterialApp(
+        home: NativeLiquidPageFrame(
+          key: key,
+          opened: opened,
+          source: const EdgeInsets.fromLTRB(.1, .2, .1, .7),
+          color: Colors.white,
+          onSettled: events.add,
+          child: const Text('Secondary'),
+        ),
+      );
+      await tester.pumpWidget(scene(true));
+      await tester.pumpAndSettle();
+      final render = tester.allRenderObjects
+          .whereType<RenderLiquidPageFrame>()
+          .toSet()
+          .single;
+      await tester.pumpWidget(scene(false));
+      await tester.pumpAndSettle();
+      expect(events, [true, false]);
+      expect(render.retired, true);
+      expect(
+        render.hitTest(BoxHitTestResult(), position: const Offset(40, 40)),
+        false,
+      );
+      final children = <RenderObject>[];
+      render.visitChildrenForSemantics(children.add);
+      expect(children, isEmpty);
+      expect(key.currentState!.debugSnapshotting, false);
+      // A late host patch must not resurrect the thumbnail.
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpWidget(scene(false));
+      expect(render.retired, true);
+      await tester.pumpWidget(scene(true));
+      expect(render.retired, false);
+      await tester.pumpAndSettle();
+      expect(events, [true, false, true]);
+      expect(tester.takeException(), isNull);
+    },
+  );
   testWidgets(
     'Flet page control reports settled endpoints and retains content on close',
     (tester) async {

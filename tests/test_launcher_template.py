@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import tomllib
 import unittest
+import re
 from xml.etree import ElementTree as ET
 
 from cookiecutter.main import cookiecutter
@@ -136,6 +137,17 @@ class LauncherTemplateTests(unittest.TestCase):
                     for m in application.findall("meta-data")}
         self.assertEqual(metadata["jimi.test.flag"], "value")
         self.assertEqual(metadata["flutterEmbedding"], "2")
+
+    def test_icon_generator_cannot_overwrite_alternate_alias(self):
+        shell = self.render("icon-rewrite")
+        manifest = (shell / "android/app/src/main/AndroidManifest.xml").read_text("utf-8")
+        # flutter_launcher_icons 0.14.4 rewrites all literal android:icon values,
+        # including aliases, not just application. Exercise that build step.
+        rewritten = re.sub(r'android:icon="[^"]*"',
+                           'android:icon="@mipmap/ic_launcher"', manifest)
+        aliases = ET.fromstring(rewritten).find("application").findall("activity-alias")
+        self.assertEqual([alias.get(ANDROID + "icon") for alias in aliases],
+                         ["@mipmap/ic_launcher", "@mipmap/jimi_cat_launcher"])
 
 
 if __name__ == "__main__":

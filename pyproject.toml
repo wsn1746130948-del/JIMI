@@ -29,7 +29,7 @@ jimi-update-native = "extensions/jimi-update-native"
 # the project root, as in the saved JIMI PowerShell command.
 [tool.flet.template]
 url = "build_templates/flet-0.86.5/template"
-ref = "jimi-icons-1"
+ref = "jimi-icons-2"
 
 # Preserve the project's existing generated Flutter dependency resolutions.
 [tool.flet.flutter.pubspec.dependency_overrides]

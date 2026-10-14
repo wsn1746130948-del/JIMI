@@ -1095,7 +1095,7 @@ class MobileUI:
         self._app_icon_loading = False
         self._app_icon_pending: str | None = None
         self._app_icon_serial = 0
-        self._app_icon_choices: dict[str, tuple[Any, ...]] = {}
+        self._app_icon_picker: Any = None
         self._hybrid_runtime_ready = False
         self._installing_mobile_update = False
         self._update_start_confirmed = False
@@ -9493,51 +9493,18 @@ class MobileUI:
         self.refresh_appearance_in_place()
 
     def app_icon_settings_card(self) -> ft.Control:
-        """Both launcher images remain selectable in every presentation style."""
-        p = self.palette
-        self._app_icon_choices = {}
-        options: list[ft.Control] = []
-        for value, title, path in (
-            ("classic", "旧图标", "app_icons/classic.png"),
-            ("cat", "新图标", "app_icons/cat.png"),
-        ):
-            selected = value == self.app_icon
-            # Theme normalization replaces static Icon controls; a text mark
-            # stays mounted so changing it does not rebuild the settings page.
-            check = ft.Text("✓" if selected else "○", size=19, width=19,
-                            text_align=ft.TextAlign.CENTER,
-                            color=p.accent if selected else p.subtext)
-            progress = ft.ProgressRing(width=19, height=19, stroke_width=2,
-                                       color=p.accent, visible=value == self._app_icon_pending)
-            check.visible = not progress.visible
-            option = ft.Container(expand=True, padding=14, border_radius=16,
-                bgcolor=p.active if selected else p.input, ink=False,
-                disabled=self._app_icon_pending is not None,
-                on_click=lambda _, icon=value: self.page.run_task(self.change_app_icon, icon),
-                content=ft.Column(tight=True, spacing=10,
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER, controls=[
-                        ft.Container(width=72, height=72, border_radius=16,
-                            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                            content=ft.Image(src=path, width=72, height=72,
-                                             fit=ft.BoxFit.CONTAIN)),
-                        ft.Row(tight=True, spacing=7, alignment=ft.MainAxisAlignment.CENTER,
-                            controls=[ft.Text(title, size=14, color=p.text), check, progress]),
-                    ]))
-            option._millennium_role = "icon-selection"
-            self._app_icon_choices[value] = (option, check, progress)
-            options.append(option)
-        result = self.card(ft.Column(tight=True, spacing=13, controls=[
-            ft.Text("应用图标", size=16, weight=ft.FontWeight.W_600, color=p.text),
-            ft.Row(spacing=12, controls=options),
-        ]), padding=16)
-        # These two fills are live selection states. A theme's static gradient
-        # must not cover the active color after a later in-place switch.
-        for option, _, _ in self._app_icon_choices.values():
-            option.gradient = None
+        """Reuse the style row, arrow anchor and popup animation unchanged."""
+        from jimi_ui_picker import StylePicker
+        self._app_icon_picker = StylePicker(
+            self, title="应用图标", choices=(("classic", "旧图标"), ("cat", "新图标")),
+            get_value=lambda: self.app_icon,
+            on_select=lambda icon: self.page.run_task(self.change_app_icon, icon),
+            is_busy=lambda: self._app_icon_pending is not None or self._ui_switch_pending,
+        )
         if not self._app_icon_checked and not self._app_icon_loading:
             self._app_icon_loading = True
             self.page.run_task(self._load_app_icon)
-        return result
+        return self._app_icon_picker.control
 
     def _app_icon_service(self) -> Any:
         if self._native_updater is None:
@@ -9553,14 +9520,9 @@ class MobileUI:
         return self._native_updater
 
     def _update_app_icon_choices(self) -> None:
-        for value, (option, check, progress) in self._app_icon_choices.items():
-            selected = value == self.app_icon
-            option.bgcolor = self.palette.active if selected else self.palette.input
-            option.disabled = self._app_icon_pending is not None
-            check.value = "✓" if selected else "○"
-            check.color = self.palette.accent if selected else self.palette.subtext
-            progress.visible = value == self._app_icon_pending
-            check.visible = not progress.visible
+        picker = getattr(self, "_app_icon_picker", None)
+        if picker is not None:
+            picker.refresh_value()
         if not self._stopped:
             self.page.update()
 

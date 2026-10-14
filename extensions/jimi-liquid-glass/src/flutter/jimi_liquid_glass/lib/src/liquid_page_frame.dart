@@ -70,6 +70,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   final _budget = LiquidMotionBudget();
   int _generation = 0;
   bool _reduceMotion = false;
+  bool _retired = false;
   late bool _snapshotting = widget.animateEntry || !widget.opened;
 
   double get debugProgress => _motion.value;
@@ -102,12 +103,25 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     final opened = widget.opened;
     final target = opened ? 1.0 : 0.0;
     final velocity = _motion.velocity;
-    if (!_snapshotting) setState(() => _snapshotting = true);
+    setState(() {
+      _snapshotting = true;
+      _retired = false;
+    });
     const SceneMotionNotification(covered: false).dispatch(context);
     _budget.setActive(true);
     try {
       if (_reduceMotion || (_motion.value - target).abs() < 0.00001) {
         _motion.value = target;
+      } else if (!opened) {
+        // Match 0.5.5's bounded return: no long spring tail hanging in the card.
+        // The client still paints the full-size cached page through the morph.
+        await _motion
+            .animateTo(
+              target,
+              duration: const Duration(milliseconds: 380),
+              curve: Curves.easeInOutCubic,
+            )
+            .orCancel;
       } else {
         await _motion
             .animateWith(
@@ -128,7 +142,12 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
       if (!mounted || generation != _generation) return;
       _motion.value = target;
       _budget.setActive(false);
-      if (opened) setState(() => _snapshotting = false);
+      // The Python settled round-trip can be arbitrarily delayed. Never leave
+      // the miniature painted at the source card while waiting for removal.
+      setState(() {
+        _snapshotting = false;
+        _retired = !opened;
+      });
       SceneMotionNotification(covered: opened).dispatch(context);
       // Hand over only after the live page has painted at its final size.
       // Background results may now update without competing with the spring.
@@ -157,6 +176,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     radius: widget.radius,
     color: widget.color,
     dark: widget.dark,
+    retired: _retired,
     child: SceneSnapshot(
       frozen: _snapshotting,
       child: LiquidMotionScope(
@@ -174,6 +194,7 @@ class _PagePaint extends SingleChildRenderObjectWidget {
     required this.radius,
     required this.color,
     required this.dark,
+    required this.retired,
     required super.child,
   });
   final Animation<double> motion;
@@ -181,14 +202,15 @@ class _PagePaint extends SingleChildRenderObjectWidget {
   final double radius;
   final Color color;
   final bool dark;
+  final bool retired;
 
   @override
   RenderLiquidPageFrame createRenderObject(BuildContext context) =>
-      RenderLiquidPageFrame(motion, source, radius, color, dark);
+      RenderLiquidPageFrame(motion, source, radius, color, dark, retired);
 
   @override
   void updateRenderObject(BuildContext context, RenderLiquidPageFrame render) {
-    render.update(source, radius, color, dark);
+    render.update(source, radius, color, dark, retired);
   }
 }
 
@@ -199,12 +221,14 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     this.radius,
     this.color,
     this.dark,
+    this.retired,
   );
   final Animation<double> motion;
   EdgeInsets source;
   double radius;
   Color color;
   bool dark;
+  bool retired;
   int debugLayoutCount = 0;
   final _clip = LayerHandle<ClipRRectLayer>();
   final _transform = LayerHandle<TransformLayer>();
@@ -214,16 +238,19 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     double nextRadius,
     Color nextColor,
     bool nextDark,
+    bool nextRetired,
   ) {
     if (source == next &&
         radius == nextRadius &&
         color == nextColor &&
-        dark == nextDark)
+        dark == nextDark &&
+        retired == nextRetired)
       return;
     source = next;
     radius = nextRadius;
     color = nextColor;
     dark = nextDark;
+    retired = nextRetired;
     markNeedsPaint();
     markNeedsSemanticsUpdate();
   }
@@ -305,7 +332,7 @@ class RenderLiquidPageFrame extends RenderProxyBox {
 
   @override
   void paint(PaintingContext context, Offset offset) {
-    if (size.isEmpty) return;
+    if (size.isEmpty || retired) return;
     context.canvas.drawRect(
       offset & size,
       Paint()
@@ -337,7 +364,7 @@ class RenderLiquidPageFrame extends RenderProxyBox {
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
     // Block taps into the underlying page even while the new frame is tiny.
-    if (!size.contains(position)) return false;
+    if (retired || !size.contains(position)) return false;
     if (progress > 0.999 && child != null) {
       result.addWithPaintTransform(
         transform: pageTransform,
@@ -347,6 +374,11 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     }
     result.add(BoxHitTestEntry(this, position));
     return true;
+  }
+
+  @override
+  void visitChildrenForSemantics(RenderObjectVisitor visitor) {
+    if (!retired) super.visitChildrenForSemantics(visitor);
   }
 
   @override

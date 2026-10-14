@@ -64,13 +64,16 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity-alias>
+        <!-- A namespace alias preserves this icon through flutter_launcher_icons,
+             whose text replacement rewrites every literal android:icon attribute. -->
         <activity-alias
             android:name="${applicationId}.JimiCatIcon"
             android:targetActivity=".MainActivity"
             android:enabled="false"
             android:exported="true"
             android:label="{{ cookiecutter.product_name }}"
-            android:icon="@mipmap/jimi_cat_launcher">
+            xmlns:launcher="http://schemas.android.com/apk/res/android"
+            launcher:icon="@mipmap/jimi_cat_launcher">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
