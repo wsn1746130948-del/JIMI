@@ -6,8 +6,109 @@ import 'flet_projection_test.dart' show OfflineBackend;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jimi_liquid_glass/src/liquid_page_frame.dart';
 import 'package:jimi_liquid_glass/src/liquid_surface.dart';
+import 'performance_test.dart' show sample;
 
 void main() {
+  testWidgets(
+    'late return blurs and covers contents before revealing the source card',
+    (tester) async {
+      final capture = GlobalKey();
+      final page = GlobalKey<NativeLiquidPageFrameState>();
+      Widget scene(bool opened) => MaterialApp(
+        home: RepaintBoundary(
+          key: capture,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              const ColoredBox(color: Color(0xff2abf70)),
+              NativeLiquidPageFrame(
+                key: page,
+                opened: opened,
+                animateEntry: false,
+                source: const EdgeInsets.fromLTRB(.1, .2, .1, .7),
+                color: Colors.white,
+                onSettled: (_) {},
+                child: const ColoredBox(color: Colors.red),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpWidget(scene(true));
+      await tester.pumpAndSettle();
+      final render = tester.allRenderObjects
+          .whereType<RenderLiquidPageFrame>()
+          .toSet()
+          .single;
+      await tester.pumpWidget(scene(false));
+      await tester.pump(const Duration(milliseconds: 100));
+      final layouts = render.debugLayoutCount;
+      expect(render.returnBlur, 0);
+      expect(render.returnVeil, 0);
+      expect(render.returnHandover, 0);
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(render.returnBlur, greaterThan(0));
+      expect(render.returnVeil, greaterThan(0));
+      final layers = <Layer>[];
+      void collectLayers(Layer layer) {
+        layers.add(layer);
+        if (layer is ContainerLayer) {
+          for (
+            var child = layer.firstChild;
+            child != null;
+            child = child.nextSibling
+          ) {
+            collectLayers(child);
+          }
+        }
+      }
+
+      collectLayers(
+        (capture.currentContext!.findRenderObject() as RenderRepaintBoundary)
+            .debugLayer!,
+      );
+      expect(
+        layers.whereType<ImageFilterLayer>().any(
+          (layer) => layer.imageFilter != null,
+        ),
+        true,
+        reason: 'the blurred pixels must actually use a native image filter',
+      );
+      final firstVeil = render.returnVeil;
+      await tester.pump(const Duration(milliseconds: 85));
+      expect(render.returnVeil, greaterThan(firstVeil));
+      expect(render.returnHandover, greaterThan(0));
+      final center = render.sourceRect.center;
+      final arriving = await sample(
+        tester,
+        capture,
+        center.dx.round(),
+        center.dy.round(),
+      );
+      expect(
+        arriving[1],
+        greaterThan(arriving[0]),
+        reason: 'actual green card is already visible before removal',
+      );
+      expect(
+        render.debugLayoutCount,
+        layouts,
+        reason: 'blur must not relayout the page',
+      );
+      await tester.pumpAndSettle();
+      expect(render.retired, true);
+      expect(
+        await sample(tester, capture, center.dx.round(), center.dy.round()),
+        [42, 191, 112, 255],
+      );
+      await tester.pumpWidget(scene(true));
+      expect(render.returnBlur, 0);
+      expect(render.returnVeil, 0);
+      expect(render.returnHandover, 0);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
   testWidgets(
     'closed miniature retires locally while host removal is delayed',
     (tester) async {

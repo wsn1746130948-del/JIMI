@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'package:flet/flet.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
@@ -177,6 +178,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     color: widget.color,
     dark: widget.dark,
     retired: _retired,
+    closing: !widget.opened,
     child: SceneSnapshot(
       frozen: _snapshotting,
       child: LiquidMotionScope(
@@ -195,6 +197,7 @@ class _PagePaint extends SingleChildRenderObjectWidget {
     required this.color,
     required this.dark,
     required this.retired,
+    required this.closing,
     required super.child,
   });
   final Animation<double> motion;
@@ -203,14 +206,23 @@ class _PagePaint extends SingleChildRenderObjectWidget {
   final Color color;
   final bool dark;
   final bool retired;
+  final bool closing;
 
   @override
   RenderLiquidPageFrame createRenderObject(BuildContext context) =>
-      RenderLiquidPageFrame(motion, source, radius, color, dark, retired);
+      RenderLiquidPageFrame(
+        motion,
+        source,
+        radius,
+        color,
+        dark,
+        retired,
+        closing,
+      );
 
   @override
   void updateRenderObject(BuildContext context, RenderLiquidPageFrame render) {
-    render.update(source, radius, color, dark, retired);
+    render.update(source, radius, color, dark, retired, closing);
   }
 }
 
@@ -222,6 +234,7 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     this.color,
     this.dark,
     this.retired,
+    this.closing,
   );
   final Animation<double> motion;
   EdgeInsets source;
@@ -229,9 +242,12 @@ class RenderLiquidPageFrame extends RenderProxyBox {
   Color color;
   bool dark;
   bool retired;
+  bool closing;
   int debugLayoutCount = 0;
   final _clip = LayerHandle<ClipRRectLayer>();
   final _transform = LayerHandle<TransformLayer>();
+  final _returnOpacity = LayerHandle<OpacityLayer>();
+  final _returnBlur = LayerHandle<ImageFilterLayer>();
 
   void update(
     EdgeInsets next,
@@ -239,18 +255,21 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     Color nextColor,
     bool nextDark,
     bool nextRetired,
+    bool nextClosing,
   ) {
     if (source == next &&
         radius == nextRadius &&
         color == nextColor &&
         dark == nextDark &&
-        retired == nextRetired)
+        retired == nextRetired &&
+        closing == nextClosing)
       return;
     source = next;
     radius = nextRadius;
     color = nextColor;
     dark = nextDark;
     retired = nextRetired;
+    closing = nextClosing;
     markNeedsPaint();
     markNeedsSemanticsUpdate();
   }
@@ -276,6 +295,8 @@ class RenderLiquidPageFrame extends RenderProxyBox {
   void dispose() {
     _clip.layer = null;
     _transform.layer = null;
+    _returnOpacity.layer = null;
+    _returnBlur.layer = null;
     super.dispose();
   }
 
@@ -287,6 +308,18 @@ class RenderLiquidPageFrame extends RenderProxyBox {
   }
 
   double get progress => motion.value.clamp(0.0, 1.0);
+
+  static double _smooth(double value) {
+    final t = value.clamp(0.0, 1.0);
+    return t * t * (3 - 2 * t);
+  }
+
+  // Only the return's final approach changes the contents. Geometry, blur,
+  // veil and handover use the same client clock; no delayed Python patches.
+  double get returnVeil => closing ? _smooth((.42 - progress) / .26) : 0;
+  double get returnBlur => returnVeil * 7;
+  double get returnHandover => closing ? _smooth((.20 - progress) / .20) : 0;
+
   Rect get sourceRect {
     final left = (size.width * source.left).clamp(
       0.0,
@@ -348,15 +381,69 @@ class RenderLiquidPageFrame extends RenderProxyBox {
       ctx,
       origin,
     ) {
-      ctx.canvas.drawRect(frame.shift(origin), Paint()..color = color);
-      if (child != null) {
-        _transform.layer = ctx.pushTransform(
-          true,
-          origin,
-          pageTransform,
-          (inner, childOffset) => inner.paintChild(child!, childOffset),
-          oldLayer: _transform.layer,
+      final alpha = ((1 - returnHandover) * 255).round();
+      if (alpha == 0) return;
+      void paintFrame(PaintingContext frameContext, Offset frameOffset) {
+        frameContext.canvas.drawRect(
+          frame.shift(frameOffset),
+          Paint()..color = color,
         );
+        void paintContents(
+          PaintingContext contentsContext,
+          Offset contentsOffset,
+        ) {
+          if (child == null) return;
+          _transform.layer = contentsContext.pushTransform(
+            true,
+            contentsOffset,
+            pageTransform,
+            (inner, childOffset) => inner.paintChild(child!, childOffset),
+            oldLayer: _transform.layer,
+          );
+        }
+
+        final blur = returnBlur;
+        if (returnVeil >= 1) {
+          // Fully covered contents cannot contribute pixels. Avoid paying for
+          // the strongest blur during the final source-card handover.
+          _returnBlur.layer = null;
+        } else if (blur > .01) {
+          final layer = _returnBlur.layer ??= ImageFilterLayer();
+          layer.imageFilter = ui.ImageFilter.blur(
+            sigmaX: blur,
+            sigmaY: blur,
+            tileMode: ui.TileMode.decal,
+          );
+          frameContext.pushLayer(
+            layer,
+            paintContents,
+            frameOffset,
+            childPaintBounds: frame.shift(frameOffset),
+          );
+        } else {
+          _returnBlur.layer = null;
+          paintContents(frameContext, frameOffset);
+        }
+        // A gradually denser theme-colored veil covers outgoing text before
+        // the actual retained source card becomes visible through the frame.
+        if (returnVeil > 0) {
+          frameContext.canvas.drawRect(
+            frame.shift(frameOffset),
+            Paint()..color = color.withValues(alpha: returnVeil),
+          );
+        }
+      }
+
+      if (alpha < 255) {
+        _returnOpacity.layer = ctx.pushOpacity(
+          origin,
+          alpha,
+          paintFrame,
+          oldLayer: _returnOpacity.layer,
+        );
+      } else {
+        _returnOpacity.layer = null;
+        paintFrame(ctx, origin);
       }
     }, oldLayer: _clip.layer);
   }
