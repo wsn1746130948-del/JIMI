@@ -672,6 +672,8 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
         elif role in {"card", "button", "navigation"}:
             foreground = p.text
         if isinstance(control, ft.Container) and not role:
+            message_radius = (control.border_radius
+                              if control.data == "chat-message-bubble" else None)
             bg = _rgb(control.bgcolor)
             opaque = _alpha(control.bgcolor) >= 128
             if bg in {_rgb(p.bg), *old_backgrounds}:
@@ -710,6 +712,8 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
                 control.gradient = _ice_gradient()
                 if control.border_radius is not None:
                     control.border_radius = 8
+            if message_radius is not None:
+                control.border_radius = message_radius
         if isinstance(control, ft.Icon):
             # Controller-held/referenced icons keep their identity as well.
             if any(getattr(control, name, None) for name in

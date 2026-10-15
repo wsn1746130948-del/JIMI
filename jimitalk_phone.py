@@ -6473,13 +6473,14 @@ class MobileUI:
                 no_wrap=False,
             )
         bubble = ft.Container(
+            data="chat-message-bubble",
             width=bubble_width,
             padding=10 if message_type != "image" else 6,
             border_radius=ft.BorderRadius(
-                17,
-                7 if own else 17,
-                17,
-                17 if own else 7,
+                top_left=17 if own else 7,
+                top_right=7 if own else 17,
+                bottom_left=17,
+                bottom_right=17,
             ),
             bgcolor=bubble_color,
             border=None

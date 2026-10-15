@@ -17,6 +17,18 @@ result. No launcher broadcasts, activity restart or process termination are used
 Launcher requests use their own serial background worker, so large update APK
 copies cannot delay icon reads or selection. Both workers stop on engine detach.
 
+The native bridge also synchronizes Android 12+'s persisted splash theme on the
+main thread, after a confirmed alias read/change and on activity attachment.
+`SplashScreen.setSplashScreenTheme` stores the resource name in Android, so the
+next cold-start icon is selected before `Activity.onCreate`, rather than trying
+to change an already visible splash. Stable host resource names are
+`JimiClassicSplashTheme` and `JimiCatSplashTheme`. The launcher result additionally
+reports `splash_icon_synced`; missing host resources, a detached activity, older
+Android or a theme persistence failure cannot undo a successful launcher change.
+Android 7-11 use a neutral startup background, with no fixed classic bitmap.
+This requires a newly built APK; a Python-only patch cannot add these resources.
+All existing startup/transition animation timings and listeners are unchanged.
+
 The HOST manifest must declare `.MainActivity` first, without its MAIN/LAUNCHER
 filter, then two exported launcher aliases targeting that still-enabled activity:
 `${applicationId}.JimiClassicIcon` (default enabled, `@mipmap/ic_launcher`) and
@@ -71,6 +83,10 @@ Tests: `test/test_service.py`, Flutter mock-channel/service tests in
 `src/flutter/jimi_update_native/test/update_native_test.dart`, and standalone Java
 file/hash policy tests in `src/flutter/jimi_update_native/test/java/UpdateFilesTest.java`.
 `LauncherIconChoiceTest.java` covers launcher ordering, persistence and recovery.
+`LauncherSplashTest.java` uses only the separate `test/launcher-stubs` framework
+spies to check API gates, both persisted theme names, missing resources and
+recoverable system errors; production sources are also compiled against the
+real Android SDK. The stubs are never part of the library's Android sources.
 Tests operate offline on synthetic bytes and build no installable APK.
 
 Android API references: [PackageInstaller sessions](https://developer.android.com/reference/android/content/pm/PackageInstaller.Session),
@@ -78,3 +94,4 @@ Android API references: [PackageInstaller sessions](https://developer.android.co
 and [signing history](https://developer.android.com/reference/android/content/pm/SigningInfo).
 Launcher references: [activity aliases](https://developer.android.com/guide/topics/manifest/activity-alias-element)
 and [atomic component settings](https://developer.android.com/reference/android/content/pm/PackageManager#setComponentEnabledSettings(java.util.List)).
+Splash theme persistence: [SplashScreen.setSplashScreenTheme](https://developer.android.com/reference/android/window/SplashScreen#setSplashScreenTheme(int)).

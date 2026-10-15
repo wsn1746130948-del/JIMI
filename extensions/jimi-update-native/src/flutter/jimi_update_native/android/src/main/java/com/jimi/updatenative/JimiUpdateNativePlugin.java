@@ -111,7 +111,11 @@ public final class JimiUpdateNativePlugin
                             value = "installed_package".equals(call.method)
                                     ? installedPackage(app) : InstallState.read(app);
                         }
-                        reply(result, value, requestGeneration);
+                        if (launcherCall) {
+                            replyLauncher(result, value, requestGeneration);
+                        } else {
+                            reply(result, value, requestGeneration);
+                        }
                     }
                 } catch (Exception error) {
                     Map<String, Object> value = install ? unsupported(reason(error))
@@ -319,6 +323,16 @@ public final class JimiUpdateNativePlugin
         });
     }
 
+    private void replyLauncher(MethodChannel.Result result, Map<String, Object> value,
+            int requestGeneration) {
+        main.post(() -> {
+            if (requestGeneration != generation || context == null) return;
+            value.put("splash_icon_synced", LauncherSplash.sync(activity,
+                    (String) value.get("icon")));
+            result.success(value);
+        });
+    }
+
     private static String reason(Exception error) {
         if (error instanceof SecurityException || error instanceof IllegalStateException) {
             String message = error.getMessage();
@@ -341,6 +355,29 @@ public final class JimiUpdateNativePlugin
 
     @Override public void onAttachedToActivity(ActivityPluginBinding binding) {
         activity = binding.getActivity();
+        final Activity attachedActivity = activity;
+        final Context app = context;
+        final int requestGeneration = generation;
+        final ExecutorService executor = launcherWorker;
+        if (app == null || executor == null || executor.isShutdown()) return;
+        try {
+            executor.execute(() -> {
+                try {
+                    String icon = (String) LauncherIcons.state(app).get("icon");
+                    main.post(() -> {
+                        if (requestGeneration == generation
+                                && activity == attachedActivity) {
+                            LauncherSplash.sync(attachedActivity, icon);
+                        }
+                    });
+                } catch (Exception ignored) {
+                    // A host without aliases remains usable; a later successful
+                    // launcher state/read will retry, without restarting it.
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // Engine detach raced the activity attachment.
+        }
     }
     @Override public void onDetachedFromActivityForConfigChanges() { activity = null; }
     @Override public void onReattachedToActivityForConfigChanges(ActivityPluginBinding binding) {

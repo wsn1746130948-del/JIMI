@@ -26,6 +26,8 @@ COMPACT_DRAWN_SIZE = 24.0
 COMPACT_SCALE = 0.96
 OPEN_MS = 360
 CLOSE_MS = 320
+MENU_ROW_HEIGHT = 60.0
+MENU_PADDING = 8.0
 
 
 class StylePicker:
@@ -50,7 +52,8 @@ class StylePicker:
         self.y_carrier: ft.Container | None = None
         self.content_plane: ft.Container | None = None
         self.blur_layer: ft.Container | None = None
-        self.menu_width = self.menu_height = 196.0
+        self.menu_width = 196.0
+        self.menu_height = 2 * MENU_PADDING + MENU_ROW_HEIGHT * len(self.choices)
         self.collapsed_scale = COMPACT_SCALE
         self.collapsed_size = COMPACT_DRAWN_SIZE / COMPACT_SCALE
         self.arrow_center = (0.0, 0.0)
@@ -153,12 +156,14 @@ class StylePicker:
     def _layout_menu(self, anchor: dict[str, float], width: float, height: float) -> tuple[float, float]:
         """Lay out both endpoints around the chevron, including spring bounds."""
         gutter = min(16.0, width / 4.0, height / 4.0)
-        # Scalar .96 -> 1 with Flutter easeOutBack peaks below 1.004. Keep a
-        # square at every reveal frame: the old .45W x .10H made a white strip.
+        # Scalar .96 -> 1 with Flutter easeOutBack peaks below 1.004.
+        # Fit the actual rows instead of forcing every choice list into a square.
         peak_scale = 1.004
-        size = max(1.0, min(196.0, (width - 2 * gutter) / peak_scale,
-                            (height - 2 * gutter) / peak_scale))
-        self.collapsed_size = min(COMPACT_DRAWN_SIZE / COMPACT_SCALE, size)
+        menu_width = max(1.0, min(196.0, (width - 2 * gutter) / peak_scale))
+        menu_height = max(1.0, min(2 * MENU_PADDING + MENU_ROW_HEIGHT * len(self.choices),
+                                  (height - 2 * gutter) / peak_scale))
+        self.collapsed_size = min(COMPACT_DRAWN_SIZE / COMPACT_SCALE,
+                                  menu_width, menu_height)
         half = self.collapsed_size * self.collapsed_scale / 2
         arrow_x = anchor["left"] + anchor["width"] - ROW_PADDING - ARROW_SIZE / 2
         arrow_y = anchor["top"] + anchor["height"] / 2
@@ -169,24 +174,24 @@ class StylePicker:
         start_top = arrow_y - half
         min_top = (gutter + 0.10 * start_top) / 1.10
         # A short/landscape viewport needs room for the actual upward recoil,
-        # not merely the final rectangle. Reduce the square, never the origin.
-        size = max(1.0, min(size, (height - gutter - min_top) / peak_scale))
-        self.menu_width = self.menu_height = size
-        self.collapsed_size = min(self.collapsed_size, size)
+        # not merely the final rectangle. Limit its height, never the origin.
+        menu_height = max(1.0, min(menu_height, (height - gutter - min_top) / peak_scale))
+        self.menu_width, self.menu_height = menu_width, menu_height
+        self.collapsed_size = min(self.collapsed_size, menu_height)
         half = self.collapsed_size * self.collapsed_scale / 2
         self.arrow_center = (arrow_x, arrow_y)
         start_right, start_top = arrow_x + half, arrow_y - half
-        settled_right = max(gutter + size * peak_scale,
+        settled_right = max(gutter + menu_width * peak_scale,
                             min(start_right - 10.0, width - gutter))
         # Press down, then lift into place with a tiny upward recoil, matching
         # the recording. This is +Y -> 0, not the old downward-moving -Y -> 0.
         # Reserve 10% of the ACTUAL travel for edge-clamped long movements.
         min_top = (gutter + 0.10 * start_top) / 1.10
-        max_top = max(gutter, height - size * peak_scale - gutter)
+        max_top = max(gutter, height - menu_height * peak_scale - gutter)
         top = max(gutter, min(max(start_top - 14.0, min_top), max_top))
         self.path_dx = start_right - settled_right
         self.path_dy = start_top - top
-        return settled_right - size, top
+        return settled_right - menu_width, top
 
     def _pointer_down(self, event: Any) -> None:
         if (self.is_busy() or self.closing
@@ -275,7 +280,7 @@ class StylePicker:
             selected = value == self.original_version
             self.items.append(ft.Container(
                 data=value,
-                height=60,
+                height=MENU_ROW_HEIGHT,
                 padding=ft.Padding(20, 0, 20, 0),
                 alignment=ft.Alignment.CENTER,
                 opacity=0.0,
@@ -302,7 +307,7 @@ class StylePicker:
         self.content_plane = ft.Container(
             left=0, top=0, width=menu_width, height=menu_height,
             content=ft.Stack(clip_behavior=ft.ClipBehavior.HARD_EDGE, controls=[
-                ft.Column(left=0, top=8, right=0, bottom=8, spacing=0,
+                ft.Column(left=0, top=MENU_PADDING, right=0, bottom=MENU_PADDING, spacing=0,
                           scroll=ft.ScrollMode.AUTO, controls=self.items),
                 # BackdropFilter samples text painted immediately before it.
                 self.blur_layer,
@@ -407,7 +412,7 @@ class StylePicker:
                                     filter_quality=ft.FilterQuality.MEDIUM)
         self.panel.opacity = 1.0
         self._update(self.overlay)
-        # At 160ms the square can reveal the fixed text rows (fourth scrolls).
+        # At 160ms the panel can reveal the fixed text rows.
         # Reveal only then, avoiding half-cropped Chinese glyphs while opening.
         # This is one content endpoint, not a Python-driven animation loop.
         await asyncio.sleep(0.16)

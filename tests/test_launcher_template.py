@@ -85,6 +85,8 @@ class LauncherTemplateTests(unittest.TestCase):
         ).getroot().find("application")
         activity = application.find("activity")
         self.assertEqual(activity.get(ANDROID + "name"), ".MainActivity")
+        self.assertEqual(len(application.findall("activity")), 1)
+        self.assertEqual(activity.get(ANDROID + "theme"), "@style/JimiLauncherTheme")
         self.assertFalse(activity.findall("intent-filter/action[@" + ANDROID +
                                         "name='android.intent.action.MAIN']"))
         aliases = application.findall("activity-alias")
@@ -148,6 +150,62 @@ class LauncherTemplateTests(unittest.TestCase):
         aliases = ET.fromstring(rewritten).find("application").findall("activity-alias")
         self.assertEqual([alias.get(ANDROID + "icon") for alias in aliases],
                          ["@mipmap/ic_launcher", "@mipmap/jimi_cat_launcher"])
+
+    def test_launch_theme_uses_alias_icon_until_android_persists_selection(self):
+        shell = self.render("splash-themes")
+        resources = shell / "android/app/src/main/res"
+        base = ET.parse(resources / "values/jimi_launch_themes.xml").getroot()
+        theme = base.find("style[@name='JimiLauncherTheme']")
+        self.assertEqual(theme.get("parent"), "@style/LaunchTheme")
+        self.assertEqual({item.get("name"): item.text for item in theme}, {
+            "android:windowBackground": "@color/jimi_launcher_background",
+        })
+        api31 = ET.parse(resources / "values-v31/jimi_launch_themes.xml").getroot()
+        base31 = api31.find("style[@name='JimiLauncherTheme']")
+        attrs = {item.get("name"): item.text for item in base31}
+        self.assertEqual(attrs["android:windowSplashScreenAnimatedIcon"], "@null")
+        for name, icon in (("JimiClassicSplashTheme", "@mipmap/ic_launcher"),
+                           ("JimiCatSplashTheme", "@mipmap/jimi_cat_launcher")):
+            with self.subTest(theme=name):
+                selected = api31.find(f"style[@name='{name}']")
+                self.assertEqual(selected.get("parent"), "@style/JimiLauncherTheme")
+                self.assertEqual({item.get("name"): item.text for item in selected}, {
+                    "android:windowSplashScreenAnimatedIcon": icon,
+                })
+
+    def test_launch_background_follows_system_brightness_without_classic_bitmap(self):
+        shell = self.render("splash-colors")
+        resources = shell / "android/app/src/main/res"
+        for folder, expected in (("values", "#ffffff"), ("values-night", "#222222")):
+            with self.subTest(folder=folder):
+                root = ET.parse(resources / folder / "jimi_launch_themes.xml").getroot()
+                self.assertEqual(root.find("color[@name='jimi_launcher_background']").text,
+                                 expected)
+                if folder == "values-night":
+                    # A night-only style would outrank values-v31 and leak the
+                    # generator's classic icon. Override the color, not style.
+                    self.assertEqual(root.findall("style"), [])
+
+    def test_generated_splash_rewrite_does_not_replace_jimi_launch_themes(self):
+        shell = self.render("splash-generator")
+        resources = shell / "android/app/src/main/res"
+        # flutter_native_splash rewrites files named styles.xml. Our separate
+        # files override the fixed generated icon without touching its timing.
+        for folder in ("values", "values-night", "values-v31"):
+            path = resources / folder / "jimi_launch_themes.xml"
+            self.assertTrue(path.is_file())
+            self.assertNotEqual(path.name, "styles.xml")
+            self.assertNotIn("AnimationDuration", path.read_text("utf-8"))
+        self.assertNotEqual(self.template["ref"], "jimi-icons-2")
+
+    def test_flutter_boot_overlay_is_not_a_second_static_logo(self):
+        # The pinned Flet default boot widget shows spinner/status only. Keep
+        # its lifecycle and animation untouched rather than adding a new logo.
+        shell = self.render("boot-overlay")
+        source = (shell / "lib/main.dart").read_text("utf-8")
+        self.assertIn("builder: (context, _) => resolveBootScreen(", source)
+        self.assertNotIn("Image.asset(", source)
+        self.assertNotIn("JimiCatIcon", source)
 
 
 if __name__ == "__main__":

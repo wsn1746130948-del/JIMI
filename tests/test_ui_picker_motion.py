@@ -85,7 +85,7 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(selector.data, "ui-version-selector")
         self.assertEqual(labels(selector), ["界面风格", "简约"])
         self.assertEqual((active.panel.width, active.panel.height), (25, 25))
-        self.assertEqual((active.content_plane.width, active.content_plane.height), (196, 196))
+        self.assertEqual((active.content_plane.width, active.content_plane.height), (196, 256))
         self.assertEqual((active.panel.right, active.panel.top), (0, 0))
         self.assertEqual((active.x_carrier.right, active.x_carrier.top), (44.5, 432))
         self.assertEqual(active.arrow_center, (343.5, 458))
@@ -125,6 +125,38 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(active.row.bgcolor, ui.palette.card)
         self.assertEqual(changes, [])
 
+    async def test_popup_height_fits_the_number_of_choices(self):
+        for count in (1, 2, 4, 6):
+            with self.subTest(choices=count):
+                ui, _, _ = self.make_ui()
+                choices = tuple((str(index), f"选项{index}") for index in range(count))
+                picker = picker_module.StylePicker(ui, choices=choices)
+                ui._scene_host.controls = [picker.control]
+                ui.page.update()
+                self.tap(picker.control, top=80)
+                await picker._animate_open(picker.generation)
+                expected = 16 + 60 * count
+                self.assertEqual((picker.panel.width, picker.panel.height), (196, expected))
+                self.assertEqual((picker.content_plane.width, picker.content_plane.height), (196, expected))
+                self.assertEqual(len(picker.items), count)
+                self.assertEqual(sum(item.height for item in picker.items) + 16, picker.menu_height)
+                # The same endpoints/timings still drive every rectangular menu.
+                self.assertEqual(picker.panel.animate.duration, 360)
+                self.assertEqual(picker.panel.animate_scale.curve, ft.AnimationCurve.EASE_OUT_BACK)
+                self.assertEqual((picker.path_dx, picker.path_dy), (10, 14))
+                picker.dispose(update=False)
+
+    async def test_short_viewport_clamps_height_but_keeps_all_rows_scrollable(self):
+        ui, selector, _ = self.make_ui(width=390, height=200)
+        self.tap(selector, top=80)
+        picker = await self.finish_open(ui)
+        column = picker.content_plane.content.controls[0]
+        self.assertLess(picker.menu_height, 256)
+        self.assertEqual(picker.menu_width, 196)
+        self.assertEqual(column.scroll, ft.ScrollMode.AUTO)
+        self.assertEqual(len(column.controls), 4)
+        self.assertTrue(all(item.height == 60 for item in column.controls))
+
     async def test_cancel_or_dispose_releases_press_without_disconnected_transport(self):
         ui, selector, _ = self.make_ui()
         event = SimpleNamespace(local_position=ft.Offset(170, 20), global_position=ft.Offset(190, 450))
@@ -146,7 +178,7 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(active.x_carrier.content, active.y_carrier)
         self.assertIs(active.y_carrier.content.controls[0], active.panel)
         for carrier in (active.x_carrier, active.y_carrier):
-            self.assertEqual((carrier.width, carrier.height), (196, 196))
+            self.assertEqual((carrier.width, carrier.height), (196, 256))
         self.assertEqual(active.x_carrier.offset.y, 0)
         self.assertEqual(active.y_carrier.offset.x, 0)
         x_animation, y_animation = active.x_carrier.animate_offset, active.y_carrier.animate_offset
@@ -183,10 +215,11 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
                         dx = active.path_dx * (1 - flutter_curve(ax.curve, elapsed / ax.duration))
                         dy = active.path_dy * (1 - flutter_curve(ay.curve, elapsed / ay.duration))
                         right = settled_right + dx
-                        side = active.collapsed_size + (active.menu_width - active.collapsed_size) * reveal
-                        drawn_left = right - side * scale
+                        panel_width = active.collapsed_size + (active.menu_width - active.collapsed_size) * reveal
+                        panel_height = active.collapsed_size + (active.menu_height - active.collapsed_size) * reveal
+                        drawn_left = right - panel_width * scale
                         drawn_top = active.x_carrier.top + dy
-                        bottom = drawn_top + side * scale
+                        bottom = drawn_top + panel_height * scale
                         self.assertGreaterEqual(drawn_left, 16 - 1e-6)
                         self.assertGreaterEqual(drawn_top, 16 - 1e-6)
                         self.assertLessEqual(right, width - 16 + 1e-6)
@@ -200,7 +233,7 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
         await active._animate_open(active.generation)
         self.assertEqual(ui.page.update_count, before + 2)
         self.assertEqual(active.panel.scale.scale, 1)
-        self.assertEqual((active.panel.width, active.panel.height), (196, 196))
+        self.assertEqual((active.panel.width, active.panel.height), (196, 256))
         self.assertEqual(active.panel.animate.duration, 360)
         self.assertEqual(active.panel.opacity, 1)
         self.assertFalse(active.panel.ignore_interactions)
@@ -255,14 +288,15 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
                         for elapsed in range(0, 341, 5):
                             ax, ay = active.x_carrier.animate_offset, active.y_carrier.animate_offset
                             morph = flutter_curve(active.panel.animate.curve, elapsed / active.panel.animate.duration)
-                            side = active.menu_width + (active.collapsed_size - active.menu_width) * morph
+                            panel_width = active.menu_width + (active.collapsed_size - active.menu_width) * morph
+                            panel_height = active.menu_height + (active.collapsed_size - active.menu_height) * morph
                             scale = 1 + (active.collapsed_scale - 1) * morph
                             right = settled_right + active.path_dx * flutter_curve(ax.curve, elapsed / ax.duration)
                             drawn_top = active.x_carrier.top + active.path_dy * flutter_curve(ay.curve, elapsed / ay.duration)
-                            self.assertGreaterEqual(right - side * scale, 16 - 1e-6)
+                            self.assertGreaterEqual(right - panel_width * scale, 16 - 1e-6)
                             self.assertGreaterEqual(drawn_top, 16 - 1e-6)
                             self.assertLessEqual(right, width - 16 + 1e-6)
-                            self.assertLessEqual(drawn_top + side * scale, height - 16 + 1e-6)
+                            self.assertLessEqual(drawn_top + panel_height * scale, height - 16 + 1e-6)
                         gate.set()
                         await task
 
@@ -287,8 +321,8 @@ class PickerMotionTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(active.x_carrier.offset.x * active.x_carrier.width, active.path_dx)
             self.assertAlmostEqual(active.y_carrier.offset.y * active.y_carrier.height, active.path_dy)
             self.assertNotEqual(active.x_carrier.animate_offset.curve, active.y_carrier.animate_offset.curve)
-            self.assertEqual((active.x_carrier.width, active.y_carrier.height), (196, 196))
-            self.assertEqual((active.content_plane.width, active.content_plane.height), (196, 196))
+            self.assertEqual((active.x_carrier.width, active.y_carrier.height), (196, 256))
+            self.assertEqual((active.content_plane.width, active.content_plane.height), (196, 256))
             self.assertEqual(active.panel.opacity, 0)
             self.assertEqual(active.blur_layer.opacity, 1)
             self.assertEqual(active.panel.animate_scale.duration, 320)

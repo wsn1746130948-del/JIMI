@@ -1,4 +1,4 @@
-"""Offline regressions for arrow-origin square morph and continuous return."""
+"""Offline regressions for the compact arrow origin and continuous return."""
 
 from __future__ import annotations
 
@@ -90,10 +90,9 @@ class PickerArrowReturnTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(picker.panel.width * picker.panel.scale.scale, 24)
         self.assertEqual(picker.panel.opacity, 0)
         self.assertFalse(picker.panel.ignore_interactions)
-        self.assertEqual((picker.content_plane.width, picker.content_plane.height), (196, 196))
+        self.assertEqual((picker.content_plane.width, picker.content_plane.height), (196, 256))
         await picker._animate_open(picker.generation)
-        self.assertEqual(picker.panel.width, picker.panel.height)
-        self.assertEqual((picker.panel.width, picker.panel.height), (196, 196))
+        self.assertEqual((picker.panel.width, picker.panel.height), (196, 256))
         self.assertEqual(picker.panel.opacity, 1)
         self.assertFalse(picker.panel.ignore_interactions,
                          "Changing IgnorePointer wrappers resets the native size tween")

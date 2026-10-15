@@ -24,4 +24,5 @@ include = ["jimi_update_native", "flutter.jimi_update_native"]
     "android/src/main/res/**/*",
     "test/**/*.dart",
     "test/java/*.java",
+    "test/launcher-stubs/**/*.java",
 ]

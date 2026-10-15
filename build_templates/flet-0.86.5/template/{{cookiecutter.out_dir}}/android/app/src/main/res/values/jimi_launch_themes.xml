@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="jimi_launcher_background">#ffffff</color>
+    <!-- Keep the generator's other launch-window settings, but never embed its
+         fixed classic bitmap. Android 7-11 show this neutral starting window. -->
+    <style name="JimiLauncherTheme" parent="@style/LaunchTheme">
+        <item name="android:windowBackground">@color/jimi_launcher_background</item>
+    </style>
+</resources>

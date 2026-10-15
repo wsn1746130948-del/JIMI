@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Independent names survive flutter_native_splash rewriting LaunchTheme.
+         On an initial launch Android may resolve the launching alias's icon;
+         subsequent launches use the explicit theme persisted by LauncherSplash. -->
+    <style name="JimiLauncherTheme" parent="@style/LaunchTheme">
+        <item name="android:windowBackground">@color/jimi_launcher_background</item>
+        <item name="android:windowSplashScreenBackground">@color/jimi_launcher_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@null</item>
+    </style>
+    <!-- These names are persisted by Android: keep stable across APK updates. -->
+    <style name="JimiClassicSplashTheme" parent="@style/JimiLauncherTheme">
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+    </style>
+    <style name="JimiCatSplashTheme" parent="@style/JimiLauncherTheme">
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/jimi_cat_launcher</item>
+    </style>
+</resources>
