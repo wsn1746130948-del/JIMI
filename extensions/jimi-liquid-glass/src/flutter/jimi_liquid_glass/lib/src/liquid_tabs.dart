@@ -1,5 +1,6 @@
 // Copyright 2025 Kyant. Modified for JIMI's Flutter renderer in 2026.
 // Port of LiquidBottomTabs and DampedDragAnimation, Apache-2.0.
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flet/flet.dart';
@@ -14,6 +15,8 @@ import 'liquid_motion_budget.dart';
 // Layered navigation rims need a gentler reflection than a single glass card:
 // Alpha-composited highlights avoid an additive white band over bright photos.
 const double _navigationEdgeHighlight = 0.12;
+const _holdDelay = Duration(milliseconds: 280);
+const double _tapScale = 1.025;
 
 class LiquidTabsControl extends StatelessWidget {
   const LiquidTabsControl({super.key, required this.control});
@@ -75,6 +78,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   late final AnimationController _panel;
   late final List<AnimationController> _controllers;
   late final Listenable _motion;
+  late final Listenable _semanticsMotion;
   late int _selected;
   double _target = 0;
   double _valueSpringTarget = 0;
@@ -82,6 +86,8 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   double _tabWidth = 1;
   bool _dragging = false;
   bool _pendingRelease = false;
+  bool _strongPress = false;
+  Timer? _holdTimer;
   int? _dragFrameCallback;
   double _pendingPanelDelta = 0;
   int _dragRetargetCount = 0;
@@ -103,6 +109,12 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
       0;
 
   @visibleForTesting
+  int get debugSemanticMotionCount =>
+      (_trackKey.currentContext?.findRenderObject() as _RenderLiquidTabs?)
+          ?.debugSemanticMotionCount ??
+      0;
+
+  @visibleForTesting
   Rect? get debugBlueMapClipBounds =>
       (_trackKey.currentContext?.findRenderObject() as _RenderLiquidTabs?)
           ?.debugBlueMapClipBounds;
@@ -117,6 +129,12 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
 
   @visibleForTesting
   double get debugPanelDisplacement => _panel.value;
+
+  @visibleForTesting
+  bool get debugHasPendingHold => _holdTimer != null;
+
+  @visibleForTesting
+  bool get debugStrongPress => _strongPress;
 
   void _applyPanelDelta() {
     if (_pendingPanelDelta == 0) return;
@@ -183,6 +201,9 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     _panel = AnimationController.unbounded(vsync: this);
     _controllers = [_value, _press, _scaleX, _scaleY, _velocity, _panel];
     _motion = Listenable.merge(_controllers);
+    // Only the neutral icon layer exposes semantics. Its bounds move on a
+    // held press/panel drag, not when the excluded selection lens slides.
+    _semanticsMotion = Listenable.merge([_press, _panel]);
     _value.addListener(_trackVelocityAndRelease);
     _press.addStatusListener((status) {
       if (status == AnimationStatus.completed &&
@@ -214,6 +235,12 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
       }
       _valueSpringTarget = target;
     }
+    // A short tap does not need idle press/velocity/panel tickers. In
+    // particular, do not start a zero-to-zero spring on every pointer release.
+    if (!controller.isAnimating && (controller.value - target).abs() < 0.001) {
+      if (controller.value != target) controller.value = target;
+      return false;
+    }
     controller.animateWith(
       SpringSimulation(
         SpringDescription.withDampingRatio(
@@ -231,15 +258,40 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   }
 
   void _pressDown() {
+    _cancelHold();
     _pendingRelease = false;
+    _strongPress = false;
+    // Tap feedback changes only the selected capsule's retained transform.
+    // Keep the base live glass, but do not activate two extra refractive lenses,
+    // interactive shaders and shadow passes for a fleeting tap.
+    _spring(_press, 0);
+    _spring(_scaleX, _tapScale, stiffness: 900);
+    _spring(_scaleY, _tapScale, stiffness: 900);
+    _holdTimer = Timer(_holdDelay, () {
+      _holdTimer = null;
+      if (mounted && !widget.transitionCopy) _holdDown();
+    });
+  }
+
+  void _cancelHold() {
+    _holdTimer?.cancel();
+    _holdTimer = null;
+  }
+
+  void _holdDown() {
+    _cancelHold();
+    _pendingRelease = false;
+    _strongPress = true;
+    // A deliberate hold/drag retains the existing full-size liquid response.
     _spring(_press, 1);
     _spring(_scaleX, 78 / 56, stiffness: 250, dampingRatio: 0.6);
     _spring(_scaleY, 78 / 56, stiffness: 250, dampingRatio: 0.7);
   }
 
   void _release() {
+    _cancelHold();
     final threshold = math.max(widget.labels.length - 1, 1) * 0.025;
-    if ((_value.value - _target).abs() >= threshold) {
+    if (_strongPress && (_value.value - _target).abs() >= threshold) {
       _pendingRelease = true;
       return;
     }
@@ -259,9 +311,21 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
 
   void _finishRelease() {
     _pendingRelease = false;
+    final strong = _strongPress;
+    _strongPress = false;
     _spring(_press, 0);
-    _spring(_scaleX, 1, stiffness: 250, dampingRatio: 0.6);
-    _spring(_scaleY, 1, stiffness: 250, dampingRatio: 0.7);
+    _spring(
+      _scaleX,
+      1,
+      stiffness: strong ? 250 : 900,
+      dampingRatio: strong ? 0.6 : 1,
+    );
+    _spring(
+      _scaleY,
+      1,
+      stiffness: strong ? 250 : 900,
+      dampingRatio: strong ? 0.7 : 1,
+    );
     _spring(_velocity, 0, stiffness: 300, dampingRatio: 0.5);
     _spring(_panel, 0, stiffness: 300);
   }
@@ -281,8 +345,11 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   @override
   void didUpdateWidget(NativeLiquidTabs oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.transitionCopy) {
+    if (widget.transitionCopy || widget.labels.isEmpty) {
       _dragging = false;
+      _cancelHold();
+      _strongPress = false;
+      _pendingRelease = false;
       _cancelDragFrame();
       for (final controller in [
         _value,
@@ -312,6 +379,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
 
   @override
   void dispose() {
+    _cancelHold();
     _cancelDragFrame();
     _budget.dispose();
     for (final controller in [
@@ -486,7 +554,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
             },
             onHorizontalDragStart: (_) {
               _dragging = true;
-              _pressDown();
+              _holdDown();
             },
             onHorizontalDragUpdate: (details) {
               final sign = Directionality.of(context) == TextDirection.ltr
@@ -504,6 +572,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
             child: _LiquidTabsRenderWidget(
               key: _trackKey,
               motion: _motion,
+              semanticsMotion: _semanticsMotion,
               geometry: () => _geometry(width, ltr),
               width: width,
               count: widget.labels.length,
@@ -605,25 +674,27 @@ class _LiquidTabsRenderWidget extends MultiChildRenderObjectWidget {
   const _LiquidTabsRenderWidget({
     super.key,
     required this.motion,
+    required this.semanticsMotion,
     required this.geometry,
     required this.width,
     required this.count,
     required super.children,
   });
   final Listenable motion;
+  final Listenable semanticsMotion;
   final ValueGetter<_LiquidTabsGeometry> geometry;
   final double width;
   final int count;
 
   @override
   _RenderLiquidTabs createRenderObject(BuildContext context) =>
-      _RenderLiquidTabs(motion, geometry, width, count);
+      _RenderLiquidTabs(motion, semanticsMotion, geometry, width, count);
 
   @override
   void updateRenderObject(
     BuildContext context,
     _RenderLiquidTabs renderObject,
-  ) => renderObject.update(motion, geometry, width, count);
+  ) => renderObject.update(motion, semanticsMotion, geometry, width, count);
 }
 
 class _LiquidTabsParentData extends ContainerBoxParentData<RenderBox> {
@@ -633,8 +704,15 @@ class _LiquidTabsParentData extends ContainerBoxParentData<RenderBox> {
 /// The springs repaint retained layers; tab placement never dirties layout.
 class _RenderLiquidTabs extends RenderBox
     with ContainerRenderObjectMixin<RenderBox, _LiquidTabsParentData> {
-  _RenderLiquidTabs(this._motion, this._geometry, this._width, this._count);
+  _RenderLiquidTabs(
+    this._motion,
+    this._semanticsMotion,
+    this._geometry,
+    this._width,
+    this._count,
+  );
   Listenable _motion;
+  Listenable _semanticsMotion;
   ValueGetter<_LiquidTabsGeometry> _geometry;
   double _width;
   int _count;
@@ -642,6 +720,7 @@ class _RenderLiquidTabs extends RenderBox
   final _transforms = List.generate(3, (_) => LayerHandle<TransformLayer>());
   final _blueClip = LayerHandle<ClipRRectLayer>();
   int debugLayoutCount = 0;
+  int debugSemanticMotionCount = 0;
 
   @visibleForTesting
   Rect get debugBlueMapClipBounds {
@@ -670,11 +749,16 @@ class _RenderLiquidTabs extends RenderBox
 
   void _onMotion() {
     markNeedsPaint();
+  }
+
+  void _onSemanticMotion() {
+    debugSemanticMotionCount++;
     markNeedsSemanticsUpdate();
   }
 
   void update(
     Listenable motion,
+    Listenable semanticsMotion,
     ValueGetter<_LiquidTabsGeometry> geometry,
     double width,
     int count,
@@ -683,6 +767,11 @@ class _RenderLiquidTabs extends RenderBox
       if (attached) _motion.removeListener(_onMotion);
       _motion = motion;
       if (attached) _motion.addListener(_onMotion);
+    }
+    if (_semanticsMotion != semanticsMotion) {
+      if (attached) _semanticsMotion.removeListener(_onSemanticMotion);
+      _semanticsMotion = semanticsMotion;
+      if (attached) _semanticsMotion.addListener(_onSemanticMotion);
     }
     _geometry = geometry;
     if (_width != width || _count != count) {
@@ -698,11 +787,13 @@ class _RenderLiquidTabs extends RenderBox
   void attach(PipelineOwner owner) {
     super.attach(owner);
     _motion.addListener(_onMotion);
+    _semanticsMotion.addListener(_onSemanticMotion);
   }
 
   @override
   void detach() {
     _motion.removeListener(_onMotion);
+    _semanticsMotion.removeListener(_onSemanticMotion);
     super.detach();
   }
 

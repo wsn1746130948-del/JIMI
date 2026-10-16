@@ -200,7 +200,11 @@ void main() {
           tapping.expectUnchanged(motion, surfaces);
           sawPressedLens |= surfaces.last.debugSettings.press > 0;
         }
-        expect(sawPressedLens, isTrue);
+        expect(
+          sawPressedLens,
+          isFalse,
+          reason: 'A quick tap keeps the full hold-only optics inactive',
+        );
         await tester.pumpAndSettle();
         expect(changes, [2]);
         expect(surfaces.last.debugSettings.press, 0);

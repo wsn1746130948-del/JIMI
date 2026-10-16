@@ -378,8 +378,8 @@ void main() {
         expect(surfaces.first.debugSettings.saturation, 1.5);
         expect(surfaces.first.debugSettings.lensHeight, 24);
         expect(surfaces.last.debugSettings.dispersion, true);
-        expect(surfaces.last.debugSettings.press, greaterThan(0));
-        expect(surfaces.last.debugLensShaderActive, true);
+        expect(surfaces.last.debugSettings.press, 0);
+        expect(surfaces.last.debugLensShaderActive, false);
         final red = await sample(tester, boundary, 150, 169);
         background.value = const Color(0xff35becf);
         await tester.pump(const Duration(microseconds: 8333));
