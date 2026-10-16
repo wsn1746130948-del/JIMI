@@ -661,6 +661,13 @@ class _RenderLiquidTabs extends RenderBox
   @override
   bool get alwaysNeedsCompositing => true;
 
+  // The local press/selection springs must not bubble a paint invalidation
+  // through the whole Flet page. Retain this navigation display list separately;
+  // its BackdropFilterLayers still sample live scene pixels during composition.
+  // This is not a page screenshot and does not raster-cache the backdrop.
+  @override
+  bool get isRepaintBoundary => true;
+
   void _onMotion() {
     markNeedsPaint();
     markNeedsSemanticsUpdate();

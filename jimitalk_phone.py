@@ -42,6 +42,7 @@ import urllib.parse
 import urllib.request
 import weakref
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -171,6 +172,8 @@ def _zhipu_access_token(api_key: str, valid_seconds: int = 3600) -> str:
 
 def _direct_zhipu_request(payload: dict[str, Any]) -> dict[str, Any]:
     """直接访问智谱 HTTPS 接口；这里不会访问基米Talk聊天服务器。"""
+    import http.client
+
     api_key = _desktop_api_key()
     try:
         token = _zhipu_access_token(api_key)
@@ -196,15 +199,26 @@ def _direct_zhipu_request(payload: dict[str, Any]) -> dict[str, Any]:
                 if isinstance(error, dict)
                 else ""
             ) or (detail.get("message") if isinstance(detail, dict) else "")
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError, OSError, http.client.HTTPException):
             message = ""
+        finally:
+            exc.close()
         raise ApiError(
-            f"AI 接口请求失败（{exc.code}）{f'：{message}' if message else ''}"
+            f"AI 接口请求失败（{exc.code}）{f'：{message}' if message else ''}",
+            code="AI_HTTP_ERROR",
         ) from exc
     except urllib.error.URLError as exc:
-        raise ApiError(f"无法直接连接 AI 接口：{getattr(exc, 'reason', exc)}") from exc
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, TimeoutError):
+            raise ApiError("AI 接口连接超时，请稍后重试", code="AI_TIMEOUT") from exc
+        raise ApiError(f"无法直接连接 AI 接口：{reason}", code="AI_CONNECTION_ERROR") from exc
     except TimeoutError as exc:
-        raise ApiError("AI 接口连接超时") from exc
+        raise ApiError("AI 接口连接超时，请稍后重试", code="AI_TIMEOUT") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        # A reset or truncated HTTPS body is not a completed AI response. Keep it
+        # on the normal error/finally path so the thinking UI can finish. Never
+        # retry this paid POST automatically or mark the chat server offline.
+        raise ApiError("AI 接口连接中断，请稍后重试", code="AI_CONNECTION_ERROR") from exc
     finally:
         del api_key
         if "token" in locals():
@@ -212,9 +226,9 @@ def _direct_zhipu_request(payload: dict[str, Any]) -> dict[str, Any]:
     try:
         result = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ApiError("AI 接口返回了无法识别的数据") from exc
+        raise ApiError("AI 接口返回了无法识别的数据", code="AI_INVALID_RESPONSE") from exc
     if not isinstance(result, dict):
-        raise ApiError("AI 接口响应格式不正确")
+        raise ApiError("AI 接口响应格式不正确", code="AI_INVALID_RESPONSE")
     return result
 
 
@@ -530,14 +544,39 @@ class ApiClient:
     def _decode_response(self, response: Any) -> dict[str, Any]:
         raw = response.read()
         if not raw:
-            return {}
+            raise ApiError("服务器返回了空响应，请稍后重试", code="INVALID_RESPONSE")
         try:
             value = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ApiError("服务器返回了无法识别的数据") from exc
+            raise ApiError("服务器返回了无法识别的数据", code="INVALID_RESPONSE") from exc
         if not isinstance(value, dict):
-            raise ApiError("服务器响应格式不正确")
+            raise ApiError("服务器响应格式不正确", code="INVALID_RESPONSE")
         return value
+
+    def _http_failure(self, error: urllib.error.HTTPError, *, upload: bool = False) -> ApiError:
+        """HTTP/业务拒绝表示服务器可达，不能误报成断网。"""
+        import http.client
+
+        try:
+            try:
+                detail = self._decode_response(error)
+            except (ApiError, OSError, http.client.HTTPException):
+                detail = {}
+        finally:
+            error.close()
+        fallback = f"上传失败（{error.code}）" if upload else f"服务器错误（{error.code}）"
+        return ApiError(
+            str(detail.get("msg") or detail.get("message") or fallback),
+            code=str(detail.get("code") or f"HTTP_{error.code}"),
+        )
+
+    @staticmethod
+    def _transport_failure(error: BaseException, *, upload: bool = False) -> ApiError:
+        reason = getattr(error, "reason", error)
+        if isinstance(reason, TimeoutError):
+            return ApiError("上传超时，请稍后重试" if upload else "连接服务器超时", code="TIMEOUT")
+        prefix = "上传时无法连接服务器" if upload else "无法连接服务器"
+        return ApiError(f"{prefix}：{reason}", code="CONNECTION_ERROR")
 
     def request(
         self,
@@ -547,6 +586,9 @@ class ApiClient:
         query: dict[str, Any] | None = None,
         timeout: int | None = None,
     ) -> dict[str, Any]:
+        import http.client
+
+        method = method.upper()
         url = f"{self.base_url}/{path.lstrip('/')}"
         if query:
             url += "?" + urllib.parse.urlencode(query)
@@ -561,24 +603,36 @@ class ApiClient:
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json; charset=utf-8"
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(request, timeout=timeout or self.timeout) as response:
-                result = self._decode_response(response)
-        except urllib.error.HTTPError as exc:
+        # 只为幂等 GET 恢复一次短暂的穿透网关/连接中断；总等待预算不变。
+        # POST 即使看起来是查询也不自动重发，避免重复发送消息、建群或注册。
+        deadline = time.monotonic() + max(0.1, float(timeout or self.timeout))
+        attempts = 2 if method == "GET" else 1
+        failure: ApiError | None = None
+        for attempt in range(attempts):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise failure or ApiError("连接服务器超时", code="TIMEOUT")
+            retryable = False
             try:
-                detail = self._decode_response(exc)
-            except ApiError:
-                detail = {}
-            message = detail.get("msg") or detail.get("message") or f"服务器错误（{exc.code}）"
-            raise ApiError(str(message), code=str(detail.get("code") or "")) from exc
-        except urllib.error.URLError as exc:
-            reason = getattr(exc, "reason", exc)
-            raise ApiError(f"无法连接服务器：{reason}") from exc
-        except TimeoutError as exc:
-            raise ApiError("连接服务器超时") from exc
-        if result.get("status") == "error":
-            raise ApiError(str(result.get("msg") or "操作失败"), code=str(result.get("code") or ""))
-        return result
+                with urllib.request.urlopen(request, timeout=remaining) as response:
+                    result = self._decode_response(response)
+                if result.get("status") == "error":
+                    raise ApiError(str(result.get("msg") or "操作失败"), code=str(result.get("code") or ""))
+                return result
+            except urllib.error.HTTPError as exc:
+                failure = self._http_failure(exc)
+                failure.__cause__ = exc
+                retryable = exc.code in {502, 503, 504} and failure.code == f"HTTP_{exc.code}"
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+                # socket 超时、连接重置、响应读到一半断开统一交给 UI 分类处理。
+                failure = self._transport_failure(exc)
+                failure.__cause__ = exc
+                retryable = True
+            if not retryable or attempt + 1 >= attempts or deadline - time.monotonic() <= 0.15:
+                assert failure is not None
+                raise failure
+            time.sleep(0.15)
+        raise ApiError("无法连接服务器", code="CONNECTION_ERROR")  # defensive: loop always returns/raises
 
     def get(self, path: str, query: dict[str, Any] | None = None) -> dict[str, Any]:
         return self.request("GET", path, query=query)
@@ -630,6 +684,8 @@ class ApiClient:
         content: bytes,
         field_name: str = "image",
     ) -> dict[str, Any]:
+        import http.client
+
         boundary = f"----JimiTalk{secrets.token_hex(18)}"
         chunks: list[bytes] = []
         for key, value in fields.items():
@@ -673,13 +729,9 @@ class ApiClient:
             with urllib.request.urlopen(request, timeout=35) as response:
                 result = self._decode_response(response)
         except urllib.error.HTTPError as exc:
-            try:
-                detail = self._decode_response(exc)
-            except ApiError:
-                detail = {}
-            raise ApiError(str(detail.get("msg") or f"上传失败（{exc.code}）"), code=str(detail.get("code") or "")) from exc
-        except urllib.error.URLError as exc:
-            raise ApiError(f"上传时无法连接服务器：{getattr(exc, 'reason', exc)}") from exc
+            raise self._http_failure(exc, upload=True) from exc
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            raise self._transport_failure(exc, upload=True) from exc
         if result.get("status") == "error":
             raise ApiError(str(result.get("msg") or "上传失败"), code=str(result.get("code") or ""))
         return result
@@ -1027,6 +1079,7 @@ class MobileUI:
         self._contacts_local_revision: dict[str, int] = {}
         self._chat_fetching: set[int] = set()
         self._sync_connection: dict[str, bool | None] = {}
+        self._api_workers: dict[str, ThreadPoolExecutor] = {}
         self._contacts_spinner_scopes: set[str] = set()
         self._contacts_status: ft.Row | None = None
         self._chat_status: ft.Row | None = None
@@ -1046,6 +1099,11 @@ class MobileUI:
         self.ai_context: list[dict[str, str]] = []
         self.current_ai_record: dict[str, Any] | None = None
         self.search_draft = ""
+        self._normal_search_generation = 0
+        self._normal_search_pending: tuple[int, str, ft.Container] | None = None
+        self._search_catalogs: dict[str, dict[str, Any]] = {}
+        self._search_catalog_updated: dict[str, float] = {}
+        self._search_catalog_requests: dict[str, asyncio.Task] = {}
         self.ai_request_generation = 0
         self.aurora_active = False
         self.aurora_generation = 0
@@ -1442,6 +1500,7 @@ class MobileUI:
 
     def _set_sync_status(self, status: ft.Row | None, busy: bool, text: str = "") -> None:
         if status is not None:
+            status._network_error_scope = None
             if status.controls[0].visible == busy and status.controls[1].value == text:
                 return
             status.controls[0].visible = busy
@@ -1450,6 +1509,28 @@ class MobileUI:
                 status.update()
             except Exception:
                 pass
+
+    @staticmethod
+    def _is_connection_error(error: ApiError) -> bool:
+        return error.code in {"CONNECTION_ERROR", "TIMEOUT"}
+
+    def _server_reachable(self, scope: str) -> None:
+        # A heartbeat proves reachability, not that contacts/messages are fresh.
+        # Clear only old transport warnings; keep active sync spinners/business errors.
+        if self._stopped or scope != self._cache_scope():
+            return
+        for status in (self._contacts_status, self._chat_status):
+            if status is not None and getattr(status, "_network_error_scope", None) == scope:
+                self._set_sync_status(status, False)
+
+    def _show_sync_error(self, status: ft.Row | None, scope: str,
+                         error: ApiError, message: str) -> None:
+        transport_error = self._is_connection_error(error)
+        if transport_error:
+            self._sync_connection[scope] = False
+        self._set_sync_status(status, False, message if transport_error else str(error))
+        if status is not None and transport_error:
+            status._network_error_scope = scope
 
     def _begin_sync_notice(self, scope: str, status: ft.Row | None, text: str) -> dict[str, Any]:
         # 一次程序会话只提示首次同步，不因打开另一个聊天/返回首页重复提示。
@@ -1614,6 +1695,14 @@ class MobileUI:
         self._poll_generation += 1
         self.chat_epoch += 1
         self.aurora_generation += 1
+        self._normal_search_generation += 1
+        for task in self._search_catalog_requests.values():
+            task.cancel()  # Read-only downloads may be restarted safely on resume.
+        self._search_catalog_requests.clear()
+        for executor in self._api_workers.values():
+            # Do not silently discard a queued message/upload/account mutation.
+            executor.shutdown(wait=False)
+        self._api_workers.clear()
 
     def _start_heartbeat(self) -> None:
         if self._stopped or not self.phone or self._heartbeat_started:
@@ -1638,6 +1727,14 @@ class MobileUI:
             self._heartbeat_wakeup.set()
         if was_stopped and self.active_chat is not None:
             self.page.run_task(self.chat_poll_loop, self.chat_epoch)
+        if was_stopped:
+            pending = self._normal_search_pending
+            self._normal_search_pending = None
+            if (pending is not None and pending[1] == self._cache_scope()
+                    and pending[2] is self.search_result_host and self.active_tab == "search"
+                    and not self._secondary_stack and not self._full_account_ban
+                    and not self._policy_pending() and self.search_query()):
+                self.page.run_task(self.perform_normal_search)
 
     async def _handle_online_lifecycle(self, event: Any) -> None:
         if event.state in (ft.AppLifecycleState.RESUME, ft.AppLifecycleState.SHOW):
@@ -2095,7 +2192,17 @@ class MobileUI:
         self.show_dialog("注册须知" if registration else "协议更新提示", body,
                          [accept, ft.TextButton("不同意", on_click=refuse)])
 
+    def _request_executor(self, lane: str) -> ThreadPoolExecutor:
+        executor = self._api_workers.get(lane)
+        if executor is None:
+            executor = ThreadPoolExecutor(max_workers=4 if lane == "requests" else 1,
+                                          thread_name_prefix=f"jimi-{lane}")
+            self._api_workers[lane] = executor
+        return executor
+
     async def call_api(self, function: Callable[..., Any], *args: Any) -> Any:
+        if self._stopped:
+            raise ApiError("程序已暂停请求", code="CLIENT_STOPPED")
         name = getattr(function, "__name__", "")
         allowed = name in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies"}
         if self._policy_pending() and not allowed:
@@ -2103,10 +2210,21 @@ class MobileUI:
         if self._full_account_ban and not allowed:
             raise ApiError(self._full_account_ban["message"], code="ACCOUNT_FULL_BANNED")
         phone = self.phone
+        scope = self._cache_scope()
+        server_request = getattr(function, "__self__", None) is self.api
         self.api.account_phone = phone
         try:
-            result = await asyncio.to_thread(function, *args)
+            if server_request:
+                # Do not queue heartbeat/API behind 90s AI, image downloads or
+                # update extraction in asyncio's shared default executor.
+                lane = "heartbeat" if name == "heartbeat" else "requests"
+                executor = self._request_executor(lane)
+                result = await asyncio.get_running_loop().run_in_executor(executor, function, *args)
+            else:
+                result = await asyncio.to_thread(function, *args)
         except ApiError as exc:
+            if server_request and not self._is_connection_error(exc):
+                self._server_reachable(scope)
             if exc.code == "POLICY_REQUIRED":
                 self._registration_policy_version = ""
                 if self._auth_policy_changed:
@@ -2127,6 +2245,8 @@ class MobileUI:
                     self.show_dialog("违规处理", ft.Text(str(exc), color=self.palette.text),
                                      [ft.TextButton("我知道了", on_click=lambda _: self.close_dialog())])
             raise
+        if server_request:
+            self._server_reachable(scope)
         if name == "heartbeat" and phone and phone == self.phone and isinstance(result, dict) and "account_ban" in result:
             self._apply_account_ban(result["account_ban"])
         if name == "heartbeat" and phone and phone == self.phone and isinstance(result, dict):
@@ -5125,14 +5245,13 @@ class MobileUI:
                 self.page.update()
             if changed:
                 self._queue_cache("contacts", {"friends": friends, "groups": groups})
-            if self.active_tab == "chat" and self.active_chat is None:
+            if changed and self.active_tab == "chat" and self.active_chat is None:
                 self.render_contact_list(update=True)
         except ApiError as exc:
             failed = True
-            self._sync_connection[scope] = False
             if scope == self._cache_scope():
-                self._set_sync_status(self._contacts_status, False,
-                                      "暂时无法连接到服务器")
+                self._show_sync_error(self._contacts_status, scope, exc,
+                                      "列表暂未同步，正在重试…")
         finally:
             await self._finish_sync_notice(notice, failed=failed)
             self._contacts_spinner_scopes.discard(scope)
@@ -6089,9 +6208,8 @@ class MobileUI:
                 )
         except ApiError as exc:
             failed = True
-            self._sync_connection[scope] = False
             if epoch == self.chat_epoch and scope == self._cache_scope():
-                self._set_sync_status(status, False, "暂时无法联网 · 显示本地消息")
+                self._show_sync_error(status, scope, exc, "消息暂未同步，正在重试…")
             if not self.chat_messages and await self._wait_chat_transition(epoch):
                 self.chat_list.controls = [
                     self.empty_state(
@@ -8351,6 +8469,95 @@ class MobileUI:
     def search_query(self) -> str:
         return str(self.aurora_input.value if self.aurora_input else "").strip()
 
+    @staticmethod
+    def _match_search_catalog(query: str, video_db: dict[str, Any]) -> list[dict[str, str]]:
+        results: list[dict[str, str]] = []
+        query_lower = query.lower()
+        for raw_keywords, raw_urls in video_db.items():
+            keywords = [part.strip() for part in re.split(r"[,，]", str(raw_keywords)) if part.strip()]
+            if not any(keyword.lower() in query_lower or query_lower in keyword.lower()
+                       for keyword in keywords):
+                continue
+            for url in raw_urls if isinstance(raw_urls, list) else [raw_urls]:
+                if str(url).strip():
+                    results.append({"title": " / ".join(keywords) or query, "url": str(url).strip()})
+        return results
+
+    def _normal_search_current(self, generation: int, scope: str, host: ft.Container) -> bool:
+        return (not self._stopped and generation == self._normal_search_generation
+                and scope == self._cache_scope() and host is self.search_result_host
+                and not self._full_account_ban and not self._policy_pending()
+                and self.active_tab == "search" and not self._secondary_stack)
+
+    async def _get_search_catalog(self, scope: str) -> dict[str, Any]:
+        task = self._search_catalog_requests.get(scope)
+        if task is None:
+            async def fetch() -> dict[str, Any]:
+                if scope != self._cache_scope():
+                    raise ApiError("会话已切换", code="STALE_SESSION")
+                data = await self.call_api(self.api.get, "/api/video_db")
+                catalog = data.get("video_db")
+                if not isinstance(catalog, dict):
+                    raise ApiError("搜索数据格式不正确", code="INVALID_RESPONSE")
+                if scope == self._cache_scope() and not self._stopped:
+                    changed = self._search_catalogs.get(scope) != catalog
+                    self._search_catalogs[scope] = catalog
+                    self._search_catalog_updated[scope] = time.monotonic()
+                    if changed:
+                        self._queue_cache("search_catalog", {"video_db": catalog})
+                return catalog
+
+            task = asyncio.create_task(fetch())
+            self._search_catalog_requests[scope] = task
+
+            def completed(done: asyncio.Task) -> None:
+                if self._search_catalog_requests.get(scope) is done:
+                    self._search_catalog_requests.pop(scope, None)
+                if not done.cancelled():
+                    done.exception()  # Observe failures even if the requesting page was closed.
+
+            task.add_done_callback(completed)
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if task.done() and self._search_catalog_requests.get(scope) is task:
+                self._search_catalog_requests.pop(scope, None)
+
+    async def _refresh_normal_search(self, query: str, generation: int, scope: str,
+                                     host: ft.Container, history_id: str | None = None) -> None:
+        pending = (generation, scope, host)
+        if history_id is None and self._normal_search_current(generation, scope, host):
+            self._normal_search_pending = pending
+        try:
+            catalog = await self._get_search_catalog(scope)
+            if not self._normal_search_current(generation, scope, host):
+                return
+            results = self._match_search_catalog(query, catalog)
+            if history_id is None:
+                self.store.add_history({"type": "search", "query": query, "results": results})
+            else:
+                record = next((item for item in self.store.history if item.get("id") == history_id), None)
+                if record is not None and record.get("results") == results:
+                    return  # Unchanged data must not flash or duplicate history.
+                if record is not None:
+                    record["results"] = results
+                    self.store.save_history()
+            self.render_normal_search_results(query, results)
+        except ApiError as exc:
+            if not self._normal_search_current(generation, scope, host):
+                return
+            if history_id is not None and (self._is_connection_error(exc)
+                    or exc.code in {"INVALID_RESPONSE", "HTTP_500", "HTTP_502", "HTTP_503", "HTTP_504"}):
+                return  # Keep usable local search results during a tunnel outage.
+            host.content = self.empty_state(ft.Icons.CLOUD_OFF_ROUNDED, "搜索失败", str(exc))
+            host.update()
+        except asyncio.CancelledError:
+            if self._normal_search_current(generation, scope, host):
+                raise
+        finally:
+            if not self._stopped and self._normal_search_pending is pending:
+                self._normal_search_pending = None
+
     async def perform_normal_search(self, _: Any = None) -> None:
         query = self.search_query()
         if not query:
@@ -8358,8 +8565,30 @@ class MobileUI:
             return
         if self.search_result_host is None:
             return
+        self._normal_search_generation += 1
+        generation, scope, host = self._normal_search_generation, self._cache_scope(), self.search_result_host
+        if self._policy_pending() or self._full_account_ban:
+            self.show_snack("请先处理当前账号或协议提示", True)
+            return
         self.search_draft = query
-        self.search_result_host.content = ft.Container(
+        catalog = self._search_catalogs.get(scope)
+        if catalog is None:
+            cached = await asyncio.get_running_loop().run_in_executor(
+                self._request_executor("local"), self.store.read_cache, scope, "search_catalog")
+            if not self._normal_search_current(generation, scope, host):
+                return
+            if isinstance(cached.get("video_db"), dict):
+                catalog = cached["video_db"]
+                self._search_catalogs[scope] = catalog
+        if catalog is not None:
+            results = self._match_search_catalog(query, catalog)
+            history_id = secrets.token_hex(8)
+            self.store.add_history({"id": history_id, "type": "search", "query": query, "results": results})
+            self.render_normal_search_results(query, results)
+            if time.monotonic() - self._search_catalog_updated.get(scope, float("-inf")) >= 30:
+                self.page.run_task(self._refresh_normal_search, query, generation, scope, host, history_id)
+            return
+        host.content = ft.Container(
             expand=True,
             alignment=ft.Alignment.CENTER,
             content=ft.Column(
@@ -8376,44 +8605,8 @@ class MobileUI:
                 ],
             ),
         )
-        self.search_result_host.update()
-        try:
-            data = await self.call_api(self.api.get, "/api/video_db")
-            video_db = data.get("video_db", {})
-            results: list[dict[str, str]] = []
-            query_lower = query.lower()
-            if isinstance(video_db, dict):
-                for raw_keywords, raw_urls in video_db.items():
-                    keywords = [
-                        part.strip()
-                        for part in re.split(r"[,，]", str(raw_keywords))
-                        if part.strip()
-                    ]
-                    if not any(
-                        keyword.lower() in query_lower or query_lower in keyword.lower()
-                        for keyword in keywords
-                    ):
-                        continue
-                    urls = raw_urls if isinstance(raw_urls, list) else [raw_urls]
-                    for url in urls:
-                        if str(url).strip():
-                            results.append(
-                                {
-                                    "title": " / ".join(keywords) or query,
-                                    "url": str(url).strip(),
-                                }
-                            )
-            self.store.add_history(
-                {"type": "search", "query": query, "results": results}
-            )
-            self.render_normal_search_results(query, results)
-        except ApiError as exc:
-            self.search_result_host.content = self.empty_state(
-                ft.Icons.CLOUD_OFF_ROUNDED,
-                "搜索失败",
-                str(exc),
-            )
-            self.search_result_host.update()
+        host.update()
+        await self._refresh_normal_search(query, generation, scope, host)
 
     def render_normal_search_results(
         self, query: str, results: list[dict[str, str]]
@@ -8524,6 +8717,7 @@ class MobileUI:
             return
         if self.search_result_host is None:
             return
+        self._normal_search_generation += 1
         self.search_draft = query
         self.ai_request_generation += 1
         generation = self.ai_request_generation

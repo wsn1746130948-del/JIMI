@@ -64,6 +64,10 @@ The navigation alone uses a gentler, alpha-composited edge reflection, avoiding
 additive highlights saturating into a hard white stripe over bright photos.
 Other glass surfaces retain their original additive highlight. The blue-map
 clip is aligned with the lens in their shared translated local coordinates.
+Navigation spring repaints are isolated at the native track's repaint boundary,
+so a local tap or finger-chasing drag does not repaint the entire Flet page.
+The three GPU backdrop layers remain live; this boundary retains display lists,
+not a screenshot, and changed background pixels still pass through the lenses.
 
 Root `pyproject.toml` must list `jimi-liquid-glass` as a dependency and map it in
 `[tool.flet.dev_packages]` to `extensions/jimi-liquid-glass`. Future ordinary
