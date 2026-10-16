@@ -523,6 +523,9 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
             replacement = liquid_surface(ui, content, role="message", **options)
             visited[id(control)] = replacement
             return replacement
+        components = getattr(ui, "_ui_components", None)
+        if components is not None:
+            components.skins.reapply(control)
         return control
 
     return walk(root)

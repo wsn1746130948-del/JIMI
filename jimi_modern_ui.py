@@ -614,6 +614,9 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
                 for index, child in enumerate(value):
                     if isinstance(child, ft.BaseControl):
                         value[index] = walk(child, background)
+        components = getattr(ui, "_ui_components", None)
+        if components is not None:
+            components.skins.reapply(control)
         return control
 
     return walk(root)

@@ -43,7 +43,7 @@ import urllib.request
 import weakref
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, fields
+from dataclasses import fields
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -58,6 +58,8 @@ import jimi_modern_ui as modern_design
 import jimi_millennium_ui as millennium_design
 import jimi_ui_picker as ui_picker
 import jimi_liquid_ui as liquid_design
+from jimi_ui_components import UIComponents
+from jimi_ui_tokens import ACCENT_CHOICES, ThemePalette, _mix_hex, _with_opacity
 
 
 APP_NAME = "基米Talk"
@@ -926,85 +928,6 @@ class ApiClient:
         )
 
 
-def _mix_hex(a: str, b: str, amount: float) -> str:
-    amount = max(0.0, min(1.0, amount))
-    left = a.lstrip("#")
-    right = b.lstrip("#")
-    values = [
-        round(int(left[i : i + 2], 16) * (1 - amount) + int(right[i : i + 2], 16) * amount)
-        for i in (0, 2, 4)
-    ]
-    return "#" + "".join(f"{value:02X}" for value in values)
-
-
-def _with_opacity(opacity: float, color: str) -> str:
-    return ft.Colors.with_opacity(max(0.0, min(1.0, opacity)), color)
-
-
-@dataclass
-class ThemePalette:
-    dark: bool
-    accent: str
-    modern: bool = False
-    millennium: bool = False
-    liquid: bool = False
-    bg: str = field(init=False)
-    card: str = field(init=False)
-    input: str = field(init=False)
-    text: str = field(init=False)
-    subtext: str = field(init=False)
-    border: str = field(init=False)
-    pressed: str = field(init=False)
-    active: str = field(init=False)
-    danger: str = "#EF4444"
-    success: str = "#22C55E"
-    on_accent: str = "#FFFFFF"
-
-    def __post_init__(self) -> None:
-        if self.liquid:
-            liquid_design.apply_palette(self)
-            return
-        if self.millennium:
-            millennium_design.apply_palette(self)
-            return
-        if self.modern:
-            modern_design.apply_palette(self)
-            return
-        if self.dark:
-            self.bg = "#0E1116"
-            self.card = "#181C23"
-            self.input = "#20252E"
-            self.text = "#F5F7FA"
-            self.subtext = "#AAB2C0"
-            self.border = "#2A303A"
-            self.pressed = "#242A34"
-            self.active = _mix_hex("#101B2A", self.accent, 0.22)
-        else:
-            self.bg = "#F1F4F8"
-            self.card = "#FCFDFE"
-            self.input = "#F7F9FC"
-            self.text = "#111827"
-            self.subtext = "#667085"
-            self.border = "#C5D0DF"
-            self.pressed = "#EDF1F7"
-            self.active = _mix_hex("#FFFFFF", self.accent, 0.11)
-
-
-ACCENT_CHOICES = {
-    "海蓝": "#2563EB",
-    "天空蓝": "#0EA5E9",
-    "靛青": "#4F46E5",
-    "青绿": "#0F9D88",
-    "薄荷": "#14B8A6",
-    "翡翠": "#10B981",
-    "紫罗兰": "#7C3AED",
-    "薰衣草": "#A855F7",
-    "樱粉": "#DB4B88",
-    "玫瑰红": "#E11D48",
-    "中国红": "#D7000F",
-    "暖橙": "#EA7B24",
-    "琥珀金": "#D97706",
-}
 
 
 class MobileUI:
@@ -1067,6 +990,7 @@ class MobileUI:
             accent = ACCENT_CHOICES["海蓝"]
         self.palette = ThemePalette(self.dark, accent, modern=self.modern_ui,
                                     millennium=self.millennium_ui, liquid=self.liquid_ui)
+        self._ui_components = UIComponents(self)
         self._ui_switch_pending = False
         self._ui_switch_serial = 0
         self._ui_switch_stage = None
@@ -2848,301 +2772,56 @@ class MobileUI:
         return ft.GestureDetector(content=surface, on_tap_down=down, on_tap=activate)
 
     def card(
-        self,
-        content: ft.Control,
-        *,
-        padding: int | ft.Padding = 16,
-        radius: int = 18,
-        height: int | None = None,
+        self, content: ft.Control, *, padding: int | ft.Padding = 16,
+        radius: int = 18, height: int | None = None,
         on_click: Callable[..., Any] | None = None,
         border_color: str | None = None,
     ) -> ft.Container:
-        if self.liquid_ui:
-            return liquid_design.card(self, content, padding=padding, radius=radius,
-                height=height, on_click=on_click, border_color=border_color)
-        if self.millennium_ui:
-            return millennium_design.aero_card(self, content, padding=padding, radius=radius,
-                height=height, on_click=on_click, border_color=border_color)
-        if self.modern_ui:
-            return modern_design.modern_card(
-                self, content, padding=padding, radius=radius, height=height,
-                on_click=on_click, border_color=border_color,
-            )
-        surface = ft.Container(
-            content=content,
-            bgcolor=self.palette.card,
-            padding=padding,
-            height=height,
-            border_radius=radius,
-            border=ft.Border.all(0.7, border_color or _with_opacity(0.65, self.palette.border)),
-            shadow=ft.BoxShadow(
-                color=_with_opacity(0.075 if not self.dark else 0.20, "#0F172A"),
-                blur_radius=24,
-                spread_radius=-7,
-                offset=ft.Offset(0, 6),
-            ),
-            ink=False,
-            ink_color=_with_opacity(0.09, self.palette.accent),
-            on_click=on_click,
-            animate_scale=ft.Animation(180, ft.AnimationCurve.EASE_OUT_CUBIC),
-        )
-        return self._press_feedback(surface, on_click) if on_click else surface
+        return self._ui_components.card(content, padding=padding, radius=radius,
+            height=height, on_click=on_click, border_color=border_color)
 
     def round_icon_button(
-        self,
-        icon: Any,
-        on_click: Callable[..., Any],
-        *,
-        color: str | None = None,
-        bgcolor: str | None = None,
-        size: int = 44,
-        tooltip: str | None = None,
+        self, icon: Any, on_click: Callable[..., Any], *,
+        color: str | None = None, bgcolor: str | None = None,
+        size: int = 44, tooltip: str | None = None,
     ) -> ft.Container:
-        if self.liquid_ui:
-            return liquid_design.icon_button(self, icon, on_click, color=color,
-                bgcolor=bgcolor, size=size, tooltip=tooltip)
-        if self.millennium_ui:
-            return millennium_design.ui_icon_button(self, icon, on_click, color=color,
-                bgcolor=bgcolor, size=size, tooltip=tooltip)
-        if self.modern_ui:
-            return modern_design.ui_icon_button(
-                self, icon, on_click, color=color, bgcolor=bgcolor,
-                size=size, tooltip=tooltip,
-            )
-        surface = ft.Container(
-            width=size,
-            height=size,
-            border_radius=14,
-            bgcolor=bgcolor or self.palette.input,
-            border=ft.Border.all(1, self.palette.border),
-            alignment=ft.Alignment.CENTER,
-            content=ft.Icon(icon, size=21, color=color or self.palette.text),
-            on_click=on_click,
-            ink=False,
-            ink_color=_with_opacity(0.12, self.palette.accent),
-            tooltip=tooltip,
-        )
-        return self._press_feedback(surface, on_click)
+        return self._ui_components.icon_button(icon, on_click, color=color,
+            bgcolor=bgcolor, size=size, tooltip=tooltip)
 
     def primary_button(
-        self,
-        label: str,
-        on_click: Callable[..., Any],
-        *,
-        icon: Any | None = None,
-        expand: bool = False,
-        height: int = 46,
-        danger: bool = False,
-        disabled: bool = False,
+        self, label: str, on_click: Callable[..., Any], *,
+        icon: Any | None = None, expand: bool = False, height: int = 46,
+        danger: bool = False, disabled: bool = False,
     ) -> ft.Container:
-        if self.liquid_ui:
-            return liquid_design.primary_button(self, label, on_click, icon=icon,
-                expand=expand, height=height, danger=danger, disabled=disabled)
-        if self.millennium_ui:
-            return millennium_design.ui_primary_button(self, label, on_click, icon=icon,
-                expand=expand, height=height, danger=danger, disabled=disabled)
-        if self.modern_ui:
-            return modern_design.ui_primary_button(
-                self, label, on_click, icon=icon, expand=expand, height=height,
-                danger=danger, disabled=disabled,
-            )
-        color = self.palette.danger if danger else self.palette.accent
-        controls: list[ft.Control] = []
-        if icon is not None:
-            controls.append(ft.Icon(icon, color="#FFFFFF", size=19))
-        controls.append(
-            ft.Text(label, color="#FFFFFF", size=14, weight=ft.FontWeight.W_600)
-        )
-        surface = ft.Container(
-            expand=expand,
-            height=height,
-            border_radius=14,
-            bgcolor=_with_opacity(0.42, self.palette.subtext) if disabled else color,
-            alignment=ft.Alignment.CENTER,
-            content=ft.Row(
-                controls=controls,
-                alignment=ft.MainAxisAlignment.CENTER,
-                spacing=7,
-            ),
-            ink=False,
-            ink_color=_with_opacity(0.18, "#FFFFFF"),
-            on_click=None if disabled else on_click,
-        )
-        return surface if disabled else self._press_feedback(surface, on_click)
+        return self._ui_components.primary_button(label, on_click, icon=icon,
+            expand=expand, height=height, danger=danger, disabled=disabled)
 
     def input_field(
-        self,
-        hint: str,
-        *,
-        value: str = "",
-        password: bool = False,
-        multiline: bool = False,
-        prefix_icon: Any | None = None,
+        self, hint: str, *, value: str = "", password: bool = False,
+        multiline: bool = False, prefix_icon: Any | None = None,
         on_submit: Callable[..., Any] | None = None,
     ) -> ft.TextField:
-        return ft.TextField(
-            value=value,
-            hint_text=hint,
-            password=password,
-            can_reveal_password=password,
-            multiline=multiline,
-            min_lines=1 if multiline else None,
-            max_lines=5 if multiline else None,
-            shift_enter=multiline,
-            border=ft.InputBorder.OUTLINE,
-            border_radius=16,
-            border_width=1,
-            border_color=self.palette.border,
-            focused_border_width=2,
-            focused_border_color=self.palette.accent,
-            bgcolor=self.palette.input,
-            color=self.palette.text,
-            cursor_color=self.palette.accent,
-            hint_style=ft.TextStyle(color=self.palette.subtext, size=14),
-            prefix_icon=prefix_icon,
-            content_padding=ft.Padding(16, 13, 16, 13),
-            on_submit=on_submit,
-        )
+        return self._ui_components.input_field(hint, value=value, password=password,
+            multiline=multiline, prefix_icon=prefix_icon, on_submit=on_submit)
 
     def avatar(
-        self,
-        name: str,
-        avatar_url: str = "",
-        *,
-        radius: int = 24,
+        self, name: str, avatar_url: str = "", *, radius: int = 24,
         is_group: bool = False,
     ) -> ft.Control:
-        absolute = self.api.absolute_media_url(avatar_url)
-        initial = (str(name).strip() or "?")[:1]
-        visual = ft.CircleAvatar(
-            radius=radius,
-            bgcolor=_with_opacity(0.14, self.palette.accent),
-            foreground_image_src=self._media_source(absolute) or None,
-            content=ft.Icon(
-                ft.Icons.GROUPS_ROUNDED if is_group else ft.Icons.PERSON_ROUNDED,
-                color=self.palette.accent,
-                size=radius,
-            )
-            if not initial.strip()
-            else ft.Text(
-                initial,
-                size=max(13, radius * 0.72),
-                weight=ft.FontWeight.W_700,
-                color=self.palette.accent,
-            ),
-        )
-        return millennium_design.portrait_avatar(self, visual) if self.millennium_ui else visual
+        return self._ui_components.avatar(name, avatar_url, radius=radius, is_group=is_group)
 
     def page_header(
-        self,
-        title: str,
-        *,
-        back: Callable[..., Any] | None = None,
-        actions: list[ft.Control] | None = None,
-        subtitle: str | None = None,
+        self, title: str, *, back: Callable[..., Any] | None = None,
+        actions: list[ft.Control] | None = None, subtitle: str | None = None,
         title_control: ft.Text | None = None,
     ) -> ft.Container:
-        if self.liquid_ui:
-            return liquid_design.header(self, title, back=back, actions=actions,
-                subtitle=subtitle, title_control=title_control)
-        if self.millennium_ui:
-            return millennium_design.ui_header(self, title, back=back, actions=actions,
-                subtitle=subtitle, title_control=title_control)
-        if self.modern_ui:
-            return modern_design.ui_header(
-                self, title, back=back, actions=actions, subtitle=subtitle,
-                title_control=title_control,
-            )
-        right_controls = actions or [ft.Container(width=44)]
-        title_column = ft.Column(
-            controls=[
-                title_control or ft.Text(
-                    title,
-                    size=27 if not back else 20,
-                    weight=ft.FontWeight.W_800,
-                    color=self.palette.text,
-                    max_lines=1,
-                    overflow=ft.TextOverflow.ELLIPSIS,
-                ),
-                *(
-                    [
-                        ft.Text(
-                            subtitle,
-                            size=12,
-                            color=self.palette.subtext,
-                            max_lines=1,
-                            overflow=ft.TextOverflow.ELLIPSIS,
-                        )
-                    ]
-                    if subtitle
-                    else []
-                ),
-            ],
-            spacing=1,
-            horizontal_alignment=ft.CrossAxisAlignment.CENTER if back else ft.CrossAxisAlignment.START,
-        )
-        if back:
-            row_controls: list[ft.Control] = [
-                self.round_icon_button(
-                    ft.Icons.ARROW_BACK_IOS_NEW_ROUNDED,
-                    back,
-                    size=44,
-                    tooltip="返回",
-                ),
-                ft.Container(
-                    content=title_column,
-                    expand=True,
-                    alignment=ft.Alignment.CENTER,
-                ),
-                ft.Row(controls=right_controls, spacing=8),
-            ]
-        else:
-            row_controls = [
-                ft.Container(
-                    content=title_column,
-                    expand=True,
-                    alignment=ft.Alignment.CENTER_LEFT,
-                ),
-                ft.Row(controls=right_controls, spacing=8),
-            ]
-        return ft.Container(
-            padding=ft.Padding(16, 10, 16, 8),
-            content=ft.Row(
-                controls=row_controls,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-        )
+        return self._ui_components.header(title, back=back, actions=actions,
+            subtitle=subtitle, title_control=title_control)
 
     def empty_state(
-        self,
-        icon: Any,
-        title: str,
-        subtitle: str,
-        *,
-        expand: bool = True,
+        self, icon: Any, title: str, subtitle: str, *, expand: bool = True,
     ) -> ft.Container:
-        return ft.Container(
-            expand=expand,
-            height=None if expand else 230,
-            alignment=ft.Alignment.CENTER,
-            padding=32,
-            content=ft.Column(
-                tight=True,
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                controls=[
-                    ft.Container(
-                        width=70,
-                        height=70,
-                        border_radius=24,
-                        bgcolor=_with_opacity(0.11, self.palette.accent),
-                        alignment=ft.Alignment.CENTER,
-                        content=ft.Icon(icon, size=34, color=self.palette.accent),
-                    ),
-                    ft.Text(title, size=18, weight=ft.FontWeight.W_700, color=self.palette.text),
-                    ft.Text(subtitle, size=13, color=self.palette.subtext, text_align=ft.TextAlign.CENTER),
-                ],
-            ),
-        )
+        return self._ui_components.empty_state(icon, title, subtitle, expand=expand)
 
     # ---------------------------- 登录 / 注册 ----------------------------
     def build_auth_screen(self) -> ft.Control:
@@ -10032,6 +9711,31 @@ class MobileUI:
         # 二级页覆盖在根页面上方，根页面可以在用户无感知时同步换肤。
         self.show_primary(self.active_tab, animate=False)
         self.open_appearance_page(replace=True)
+
+    def refresh_ui_skin(self) -> bool:
+        """Apply a data-only skin revision without rebuilding any page or route.
+
+        This reads the active packaged/verified asset slot, never downloads or
+        activates pending Python code. Cross-renderer theme switches retain
+        their existing rebuild path. Call explicitly while idle; a caller must
+        retry later if motion is active. No lifecycle/per-frame disk polling.
+        """
+        if (self._stopped or self._ui_switch_pending or self._navigation_transitioning
+                or self._secondary_closing
+                or getattr(self, "_nav_dragging", False) or getattr(self, "_nav_pressed", False)
+                or any(not entry["ready"].is_set() for entry in self._secondary_stack)):
+            return False
+        changed = self._ui_components.skins.reload(self.ui_version, self.dark)
+        mounted = []
+        for control in changed:
+            try:
+                if control.page is self.page:
+                    mounted.append(control)
+            except (AssertionError, RuntimeError):
+                pass
+        if mounted:
+            self.page.update(*mounted)
+        return bool(changed)
 
     def change_accent(self, color: str) -> None:
         if color not in ACCENT_CHOICES.values():

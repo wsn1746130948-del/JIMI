@@ -793,6 +793,9 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
             # The original chat-avatar click surface has a circular clip. Its
             # callbacks and gesture wrapper stay intact while the mount shows.
             control.border_radius = 5
+        components = getattr(ui, "_ui_components", None)
+        if components is not None:
+            components.skins.reapply(control)
         return control
 
     return walk(root)

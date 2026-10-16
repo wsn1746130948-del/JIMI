@@ -1,0 +1,95 @@
+"""Shared presentation tokens, independent of the application controller."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import flet as ft
+
+import jimi_liquid_ui as liquid_design
+import jimi_millennium_ui as millennium_design
+import jimi_modern_ui as modern_design
+
+
+def _mix_hex(a: str, b: str, amount: float) -> str:
+    amount = max(0.0, min(1.0, amount))
+    left = a.lstrip("#")
+    right = b.lstrip("#")
+    values = [
+        round(int(left[i : i + 2], 16) * (1 - amount) + int(right[i : i + 2], 16) * amount)
+        for i in (0, 2, 4)
+    ]
+    return "#" + "".join(f"{value:02X}" for value in values)
+
+
+def _with_opacity(opacity: float, color: str) -> str:
+    return ft.Colors.with_opacity(max(0.0, min(1.0, opacity)), color)
+
+
+@dataclass
+class ThemePalette:
+    dark: bool
+    accent: str
+    modern: bool = False
+    millennium: bool = False
+    liquid: bool = False
+    bg: str = field(init=False)
+    card: str = field(init=False)
+    input: str = field(init=False)
+    text: str = field(init=False)
+    subtext: str = field(init=False)
+    border: str = field(init=False)
+    pressed: str = field(init=False)
+    active: str = field(init=False)
+    danger: str = "#EF4444"
+    success: str = "#22C55E"
+    on_accent: str = "#FFFFFF"
+
+    def __post_init__(self) -> None:
+        if self.liquid:
+            liquid_design.apply_palette(self)
+            return
+        if self.millennium:
+            millennium_design.apply_palette(self)
+            return
+        if self.modern:
+            modern_design.apply_palette(self)
+            return
+        if self.dark:
+            self.bg = "#0E1116"
+            self.card = "#181C23"
+            self.input = "#20252E"
+            self.text = "#F5F7FA"
+            self.subtext = "#AAB2C0"
+            self.border = "#2A303A"
+            self.pressed = "#242A34"
+            self.active = _mix_hex("#101B2A", self.accent, 0.22)
+        else:
+            self.bg = "#F1F4F8"
+            self.card = "#FCFDFE"
+            self.input = "#F7F9FC"
+            self.text = "#111827"
+            self.subtext = "#667085"
+            self.border = "#C5D0DF"
+            self.pressed = "#EDF1F7"
+            self.active = _mix_hex("#FFFFFF", self.accent, 0.11)
+
+
+ACCENT_CHOICES = {
+    "海蓝": "#2563EB",
+    "天空蓝": "#0EA5E9",
+    "靛青": "#4F46E5",
+    "青绿": "#0F9D88",
+    "薄荷": "#14B8A6",
+    "翡翠": "#10B981",
+    "紫罗兰": "#7C3AED",
+    "薰衣草": "#A855F7",
+    "樱粉": "#DB4B88",
+    "玫瑰红": "#E11D48",
+    "中国红": "#D7000F",
+    "暖橙": "#EA7B24",
+    "琥珀金": "#D97706",
+}
+
+
+__all__ = ["ThemePalette", "ACCENT_CHOICES", "_mix_hex", "_with_opacity"]
