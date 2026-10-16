@@ -12,12 +12,38 @@ dependencies = [
 [tool.flet.app]
 path = "."
 module = "jimitalk_phone"
+# These are literal project-relative paths: Flet does not expand globs here.
+# Local dev packages are installed separately from their original source paths.
+# Use build_apk.py when packaging: it merges these defaults with filename filters
+# and checks the output with the same inventory reader as the update publisher.
+exclude = [
+    ".git", ".gitignore", ".idea", ".venv", "venv", ".flet", "__pycache__",
+    "build", "build_templates", "dist", "extensions", "previews", "tests",
+    "updates", "jimi_updates", "123.py", "serve plus.py", "requirements-server.txt",
+    "jimi_update_server.py", "jimi_update_setup.py", "build_apk.py", "apk-build.log",
+    "AGENTS.md", "HYBRID_UPDATES.md", "LIQUID_GLASS.md", "UI版本说明.md",
+    "代码回滚说明.md", "旧会话恢复记录.md", "jimitalk(refresh).py",
+    "jimitalk(refresh).before-frosted-optimization.py", "jimitalk(refresh).before-pyside.py",
+    "jimitalk(refresh).spec", "serve  plus.spec", "serve plus.spec", "server plus.spec",
+]
 
 # Flet's app compiler embeds a random temporary path in every code object.
 # Keep app sources stable for signed hot snapshots; dependencies can still be
 # compiled/cached normally. Existing build commands need no extra flag.
 [tool.flet.compile]
 app = false
+
+# A CLI --exclude list overrides app.exclude. This second pass runs only on
+# Flet's temporary app copy, before dev packages are installed from the original
+# paths, and therefore also protects builds made with the older saved command.
+[tool.flet.cleanup]
+app_files = [
+    "extensions", "previews", "tests", "build_templates", "dist", ".git", ".idea",
+    ".venv", "venv", ".flet", "updates", "jimi_updates", "build_apk.py",
+    "123.py", "serve plus.py", "jimi_update_server.py", "jimi_update_setup.py",
+    "requirements-server.txt", "jimitalk?refresh?*", "*.md", "*.spec", "*before*",
+    "*.log", "*.pem", "*.key", "*.jks", "*.keystore", ".env*", "*_db.json",
+]
 
 # Flet packages both the Python controls and their Flutter renderer from this
 # local directory. No global Flet edits or generated build files are required.

@@ -13,9 +13,24 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["jimi_liquid_glass", "flutter.jimi_liquid_glass"]
 
 [tool.setuptools.package-data]
-"flutter.jimi_liquid_glass" = ["**/*"]
+# Ship renderer sources and shader assets, never Flutter build/test caches.
+"flutter.jimi_liquid_glass" = [
+    "pubspec.yaml",
+    "lib/**/*.dart",
+    "shaders/*.frag",
+    "android/build.gradle",
+    "android/src/main/AndroidManifest.xml",
+    "android/src/main/java/**/*.java",
+    "test/**/*.dart",
+    "test/java/*.java",
+]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["build/*", "build/**/*", ".dart_tool/*", ".dart_tool/**/*"]
 
 [tool.setuptools]
+include-package-data = false
 license-files = ["LICENSE", "ATTRIBUTION.md"]
