@@ -326,7 +326,9 @@ class UpdateClientTests(unittest.TestCase):
         unrelated = folder / "notes.txt"
         unrelated.write_text("keep")
         self.f.engine.stage_hot(envelope)
-        self.assertEqual(len(list(folder.glob("*.apk"))), 2)
+        # Untracked old installers are disposable; the exact prepared/requested
+        # package is retained instead of two arbitrary APKs indefinitely.
+        self.assertEqual(len(list(folder.glob("*.apk"))), 0)
         self.assertEqual(user.read_text(), "mine")
         self.assertTrue(unrelated.exists())
 

@@ -32,6 +32,13 @@ _RELEASE = re.compile(r"[0-9a-f]{32}\Z")
 _ARTIFACT = re.compile(r"/api/mobile_update/artifact/[0-9a-f]{32}/[A-Za-z0-9][A-Za-z0-9._-]{0,159}\Z")
 _LOCKS: dict[str, threading.RLock] = {}
 _LOCK_GUARD = threading.Lock()
+_CACHE_USERS: dict[str, int] = {}
+_PINNED_SLOTS: dict[str, set[str]] = {}
+
+
+def _is_link(path: Path) -> bool:
+    """Windows junctions are links too; never follow them during cleanup."""
+    return path.is_symlink() or bool(getattr(path, "is_junction", lambda: False)())
 
 
 class UpdateError(ValueError):
@@ -161,7 +168,7 @@ def runtime_stamp(path: Path) -> list:
 class HybridUpdateClient:
     def __init__(self, storage_root, server_url, public_key, *, opener=None):
         self.root = Path(storage_root).resolve() / "jimi_updates"
-        if self.root.is_symlink():
+        if _is_link(self.root):
             raise UpdateError("更新存储目录无效")
         self.root.mkdir(parents=True, exist_ok=True)
         self.state_path = self.root / "state.json"
@@ -173,8 +180,28 @@ class HybridUpdateClient:
         self.opener = opener or urllib.request.build_opener(_SameOriginRedirect()).open
         self.cancel = threading.Event()
         self._inventory = None
+        self._cache_key = str(self.root.resolve())
         with _LOCK_GUARD:
-            self.lock = _LOCKS.setdefault(str(self.root.resolve()), threading.RLock())
+            self.lock = _LOCKS.setdefault(self._cache_key, threading.RLock())
+
+    @contextlib.contextmanager
+    def _cache_use(self):
+        # Downloads do not hold the state lock across network calls. A shared
+        # lease also protects their caller's subsequent decompression/install
+        # preparation, including calls from a second updater instance.
+        with self.lock:
+            _CACHE_USERS[self._cache_key] = _CACHE_USERS.get(self._cache_key, 0) + 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                _CACHE_USERS[self._cache_key] -= 1
+
+    def protect_runtime_slot(self, record):
+        """Keep code/assets already imported in this process even if state moves."""
+        if isinstance(record, dict) and _RELEASE.fullmatch(str(record.get("slot", ""))):
+            with self.lock:
+                _PINNED_SLOTS.setdefault(self._cache_key, set()).add(record["slot"])
 
     def state(self) -> dict:
         value = read_json(self.state_path, {})
@@ -193,7 +220,7 @@ class HybridUpdateClient:
             path.relative_to(self.root)
         except ValueError:
             raise UpdateError("更新缓存不在私有更新目录内") from None
-        if any(part.is_symlink() for part in [path, *path.parents] if part.is_relative_to(self.root)):
+        if any(_is_link(part) for part in [path, *path.parents] if part.is_relative_to(self.root)):
             raise UpdateError("更新缓存不允许符号链接")
         if not path.resolve().is_relative_to(self.root.resolve()):
             raise UpdateError("更新缓存路径无效")
@@ -243,6 +270,7 @@ class HybridUpdateClient:
             if not payload["enabled"]:
                 state.pop("pending", None)
             self._save(state)
+        self.prune_cache()
         return envelope
 
     def set_runtime(self, apk_path):
@@ -290,8 +318,11 @@ class HybridUpdateClient:
             if state.get("requested_apk_sha") == runtime["sha256"]:
                 state.pop("requested_apk_sha", None)
                 state["notice"] = "updated"
+            if state.get("prepared_apk_sha") == runtime["sha256"]:
+                state.pop("prepared_apk_sha", None)
             state["runtime"] = runtime
             self._save(state)
+        self.prune_cache()
         return runtime
 
     def is_current(self, payload):
@@ -346,6 +377,10 @@ class HybridUpdateClient:
             return None
 
     def _download(self, descriptor, destination: Path, progress=None):
+        with self._cache_use():
+            return self._download_owned(descriptor, destination, progress)
+
+    def _download_owned(self, descriptor, destination: Path, progress=None):
         """Resume only a SHA-keyed partial; a 200 response always replaces it."""
         _file_descriptor(descriptor, minimum=0)
         self._own_path(destination)
@@ -419,6 +454,13 @@ class HybridUpdateClient:
         return destination
 
     def stage_hot(self, envelope):
+        try:
+            with self._cache_use():
+                return self._stage_hot(envelope)
+        finally:
+            self.prune_cache()
+
+    def _stage_hot(self, envelope):
         payload = validate_payload(verify_envelope(envelope, self.public_key))
         if not self.can_hot_update(payload):
             raise UpdateError("此更新需要安装APK")
@@ -494,13 +536,26 @@ class HybridUpdateClient:
                 state["pending"] = record
                 state["highest_sequence"] = max(payload["sequence"], state.get("highest_sequence", 0))
                 self._save(state)
-            self.prune_cache()
             return record
         finally:
             if temporary.exists():
                 shutil.rmtree(temporary)
 
     def prepare_apk(self, envelope, progress=None):
+        try:
+            with self._cache_use():
+                result = self._prepare_apk(envelope, progress)
+                with self.lock:
+                    state = self.state()
+                    # Preserve the returned installer before control is yielded
+                    # to the UI/native bridge; cleanup cannot race this handoff.
+                    state["prepared_apk_sha"] = result.stem
+                    self._save(state)
+                return result
+        finally:
+            self.prune_cache()
+
+    def _prepare_apk(self, envelope, progress=None):
         payload = validate_payload(verify_envelope(envelope, self.public_key))
         if not payload["enabled"]:
             raise UpdateError("更新已经撤下")
@@ -550,36 +605,176 @@ class HybridUpdateClient:
         return "更新已完成" if notice == "updated" else ""
 
     def prune_cache(self):
-        """Delete only engine-owned complete caches; keep both rollback snapshots."""
+        """Best-effort maintenance, retaining recent resumable downloads."""
+        with contextlib.suppress(OSError, ValueError):
+            return self.cleanup_cache()
+        return None
+
+    def cleanup_cache(self, progress=None, *, manual=False, protected_paths=()):
+        """Remove only updater-owned expendable files; never installed code/data.
+
+        Progress is processed candidate bytes (failed deletes still count as
+        processed). ``freed_bytes`` counts only successful final-link deletions. The shared
+        lease makes simultaneous staging/download/installation preparation a
+        skipped phase, not a competing deletion pass.
+        """
+        result = {"total_bytes": 0, "processed_bytes": 0, "freed_bytes": 0,
+                  "deleted_files": 0, "failed_files": 0, "skipped_files": 0, "busy": False}
+
+        def report():
+            if progress:
+                # A disappearing UI must not interrupt storage maintenance.
+                with contextlib.suppress(Exception):
+                    progress(result["processed_bytes"], result["total_bytes"])
+
         with self.lock:
-            state = self.state()
+            if _CACHE_USERS.get(self._cache_key, 0):
+                result.update(busy=True, skipped_files=1)
+                report()
+                return result
+            self._own_path(self.root)
+            # state() deliberately supplies {} for normal first-run callers,
+            # but cleanup must not interpret lost/corrupt retention metadata as
+            # permission to remove an installer or a pending/rollback release.
+            unavailable = object()
+            try:
+                self._own_path(self.state_path)
+                state = read_json(self.state_path, unavailable)
+            except (OSError, ValueError):
+                state = unavailable
+
+            def valid_record(record):
+                return (record is None or
+                        (isinstance(record, dict) and
+                         _RELEASE.fullmatch(str(record.get("slot", "")))))
+
+            valid_state = isinstance(state, dict)
+            if valid_state:
+                valid_state = all(valid_record(state.get(key))
+                                  for key in ("active", "pending", "previous"))
+                launched = state.get("launched")
+                if launched is not None:
+                    valid_state = (valid_state and isinstance(launched, dict)
+                                   and all(valid_record(launched.get(key))
+                                           for key in ("record", "previous")))
+                valid_state = valid_state and all(
+                    state.get(key) is None or
+                    (isinstance(state[key], str) and _HASH.fullmatch(state[key]))
+                    for key in ("prepared_apk_sha", "requested_apk_sha"))
+            if not valid_state:
+                result.update(skipped_files=1, state_unavailable=True)
+                report()
+                return result
             keep = {item["slot"] for key in ("active", "pending", "previous")
                     if isinstance((item := state.get(key)), dict) and _RELEASE.fullmatch(str(item.get("slot", "")))}
+            launched = state.get("launched")
+            if isinstance(launched, dict):
+                keep.update(item["slot"] for key in ("record", "previous")
+                            if isinstance((item := launched.get(key)), dict)
+                            and _RELEASE.fullmatch(str(item.get("slot", ""))))
+            keep.update(_PINNED_SLOTS.get(self._cache_key, ()))
+            # Retain the exact installer being offered/used, not two arbitrary
+            # most-recent packages forever. set_runtime clears these after the
+            # actual installed package hash matches.
+            keep_apks = {state[key] for key in ("prepared_apk_sha", "requested_apk_sha")
+                         if isinstance(state.get(key), str) and _HASH.fullmatch(state[key])}
+            protected = []
+            for path in protected_paths:
+                with contextlib.suppress(OSError, ValueError, TypeError):
+                    protected.append(Path(path).resolve())
+            runtime = state.get("runtime")
+            if isinstance(runtime, dict) and runtime.get("source_path"):
+                with contextlib.suppress(OSError, ValueError, TypeError):
+                    protected.append(Path(runtime["source_path"]).resolve())
+            candidates, empty_dirs = [], []
+            cutoff = time.time() - 7 * 86400
+
+            def allowed(path, *, include_children=True):
+                try:
+                    self._own_path(path)
+                    resolved = path.resolve()
+                    return not any(resolved == item or resolved.is_relative_to(item)
+                                   or (include_children and item.is_relative_to(resolved))
+                                   for item in protected)
+                except (OSError, ValueError):
+                    return False
+
+            def add_file(path):
+                if not allowed(path):
+                    result["skipped_files"] += 1
+                    return
+                try:
+                    if path.is_file():
+                        info = path.stat()
+                        candidates.append((path, info.st_size, info.st_mtime_ns, info.st_ino))
+                except OSError:
+                    result["skipped_files"] += 1
+
+            def add_tree(folder):
+                if not allowed(folder):
+                    result["skipped_files"] += 1
+                    return
+                # Do not use recursive deletion: inspect/revalidate every entry
+                # and leave unknown links/reparse points completely untouched.
+                for current, dirs, files in os.walk(folder, followlinks=False):
+                    current = Path(current)
+                    dirs[:] = [name for name in dirs if allowed(current / name)]
+                    empty_dirs.append(current)
+                    for name in files:
+                        add_file(current / name)
+
             releases = self.root / "releases"
-            if releases.is_dir() and not releases.is_symlink():
+            if releases.is_dir() and allowed(releases, include_children=False):
                 for folder in releases.iterdir():
-                    if (folder.is_dir() and not folder.is_symlink() and
-                            _RELEASE.fullmatch(folder.name) and folder.name not in keep):
-                        with contextlib.suppress(OSError):
-                            shutil.rmtree(folder)
-            downloads = self.root / "downloads"
-            if downloads.is_dir() and not downloads.is_symlink():
-                for path in downloads.iterdir():
-                    if (not path.is_symlink() and path.is_file() and
-                            re.fullmatch(r"[0-9a-f]{64}\.(wire|delta)", path.name)):
-                        with contextlib.suppress(OSError):
-                            path.unlink()
-            apk_dir = self.root / "apk"
-            if apk_dir.is_dir() and not apk_dir.is_symlink():
-                apks = [path for path in apk_dir.iterdir() if not path.is_symlink() and path.is_file()
-                        and re.fullmatch(r"[0-9a-f]{64}\.apk", path.name)]
-                apks.sort(key=lambda path: path.stat().st_mtime_ns, reverse=True)
-                for path in apks[2:]:
+                    if folder.name in keep:
+                        continue
+                    if _RELEASE.fullmatch(folder.name):
+                        add_tree(folder)
+                    elif (re.fullmatch(r"\.stage-[A-Za-z0-9_-]{6,}", folder.name)
+                          and allowed(folder) and (manual or folder.stat().st_mtime < cutoff)):
+                        add_tree(folder)
+            for name in ("downloads", "apk"):
+                folder = self.root / name
+                if not folder.is_dir() or not allowed(folder, include_children=False):
+                    continue
+                for path in folder.iterdir():
+                    if not allowed(path) or not path.is_file():
+                        continue
+                    if name == "downloads" and re.fullmatch(r"[0-9a-f]{64}\.(wire|delta)", path.name):
+                        add_file(path)
+                    elif name == "apk" and re.fullmatch(r"[0-9a-f]{64}\.apk", path.name):
+                        if path.stem not in keep_apks:
+                            add_file(path)
+                    elif (re.fullmatch(r"[0-9a-f]{64}\.part", path.name)
+                          or re.fullmatch(r"\.jimi-update-[A-Za-z0-9_-]{6,}\.tmp", path.name)):
+                        if manual or path.stat().st_mtime < cutoff:
+                            add_file(path)
+            result["total_bytes"] = sum(size for _, size, _, _ in candidates)
+            report()
+            for path, size, modified, inode in candidates:
+                try:
+                    if not allowed(path):
+                        result["skipped_files"] += 1
+                        continue
+                    info = path.stat()
+                    if (info.st_size, info.st_mtime_ns, info.st_ino) != (size, modified, inode):
+                        result["skipped_files"] += 1
+                        continue
+                    path.unlink()
+                    # Unlinking a hard link has not reclaimed its data while
+                    # another link remains (possibly in a protected slot).
+                    if info.st_nlink <= 1:
+                        result["freed_bytes"] += size
+                    result["deleted_files"] += 1
+                except FileNotFoundError:
+                    result["skipped_files"] += 1
+                except OSError:
+                    result["failed_files"] += 1
+                finally:
+                    result["processed_bytes"] += size
+                    report()
+            for folder in reversed(empty_dirs):
+                if allowed(folder):
                     with contextlib.suppress(OSError):
-                        path.unlink()
-                for path in apk_dir.iterdir():
-                    if (path.is_file() and not path.is_symlink() and
-                            re.fullmatch(r"[0-9a-f]{64}\.part", path.name) and
-                            time.time() - path.stat().st_mtime > 7 * 86400):
-                        with contextlib.suppress(OSError):
-                            path.unlink()
+                        folder.rmdir()
+            return result

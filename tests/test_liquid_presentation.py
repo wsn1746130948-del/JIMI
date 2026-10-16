@@ -85,6 +85,9 @@ class PresentationUI:
     def open_favorites_page(self, _=None):
         self.events.append("favorites")
 
+    def open_storage_cleanup(self, _=None):
+        self.events.append("cleanup")
+
     def open_policies_page(self, _=None):
         self.events.append("policies")
 
@@ -158,6 +161,7 @@ class LiquidPresentationTests(unittest.TestCase):
         self.assertIn("appearance", ui.events)
         self.assertIn("history", ui.events)
         self.assertIn("favorites", ui.events)
+        self.assertIn("cleanup", ui.events)
         self.assertTrue(any(event[0] == "task" for event in ui.events if isinstance(event, tuple)))
 
     def test_search_decoration_keeps_all_input_and_focus_objects(self):

@@ -293,6 +293,7 @@ def mine_page(ui: Any, version: str = "") -> ft.Control:
         mine_menu(ui, "外观", "", ft.Icons.PALETTE_OUTLINED, lambda _: ui.open_appearance_page()),
         mine_menu(ui, "搜索记录", "", ft.Icons.HISTORY_ROUNDED, lambda _: ui.open_history_page()),
         mine_menu(ui, "收藏", "", ft.Icons.STAR_BORDER_ROUNDED, lambda _: ui.open_favorites_page()),
+        mine_menu(ui, "内存清理", "", ft.Icons.CLEANING_SERVICES_OUTLINED, ui.open_storage_cleanup),
         mine_menu(ui, "软件更新", "", ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
                   lambda _: ui.page.run_task(ui.check_mobile_update, False)),
     ]

@@ -109,6 +109,7 @@ def select_slot(engine, runtime):
                 state["active"] = record
                 state["notice"] = "rollback"
                 engine._save(state)
+            engine.protect_runtime_slot(record)
             return engine.root / "releases" / record["slot"] / payload["hot"]["entry"]
         return None
 
@@ -183,6 +184,7 @@ def confirm_started(storage=None):
             if state.pop("launched", None):
                 notice = "updated"
             engine._save(state)
+        engine.prune_cache()
         return "更新已完成" if notice == "updated" else ("更新启动异常，已恢复可用版本" if notice == "rollback" else "")
     except (OSError, ValueError):
         return ""

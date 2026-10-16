@@ -60,6 +60,7 @@ import jimi_ui_picker as ui_picker
 import jimi_liquid_ui as liquid_design
 from jimi_ui_components import UIComponents
 from jimi_ui_tokens import ACCENT_CHOICES, ThemePalette, _mix_hex, _with_opacity
+from jimi_storage_cleanup import CACHE_GUARD, protect_cache_path
 
 
 APP_NAME = "基米Talk"
@@ -322,7 +323,8 @@ def _atomic_json_write(path: Path, value: Any) -> None:
             json.dump(value, stream, ensure_ascii=False, indent=2)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        with CACHE_GUARD:
+            os.replace(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.remove(temporary)
@@ -342,6 +344,8 @@ class LocalStore:
                 if local
                 else Path.home() / ".jimitalk_mobile"
             )
+        # Canonicalize Android's /data/user/0 alias once, not during UI painting.
+        self.root = self.root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.settings_path = self.root / "settings.json"
         self.history_path = self.root / "search_history.json"
@@ -412,6 +416,9 @@ class LocalStore:
         directory = self.root / "wallpapers" / scope
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / (hashlib.sha256(content).hexdigest() + extension)
+        # A previously used photo can be selected again before settings commit.
+        # Lease it while the cleaner examines old, currently unused wallpapers.
+        protect_cache_path(path)
         if not path.exists():
             fd, temporary = tempfile.mkstemp(prefix=".photo-", suffix=".tmp", dir=str(directory))
             try:
@@ -481,15 +488,16 @@ class LocalStore:
     def write_cache(self, scope: str, name: str, payload: str, revision: int) -> None:
         db = self._cache_db()
         try:
-            with db:
-                # 较慢的旧请求不能覆盖新快照；事务提交避免意外关闭损坏缓存。
-                db.execute(
-                    "INSERT INTO cache VALUES (?, ?, ?, ?) "
-                    "ON CONFLICT(scope, name) DO UPDATE SET "
-                    "payload=excluded.payload, revision=excluded.revision "
-                    "WHERE excluded.revision >= cache.revision",
-                    (scope, name, payload, revision),
-                )
+            with CACHE_GUARD:
+                with db:
+                    # 较慢的旧请求不能覆盖新快照；事务提交避免意外关闭损坏缓存。
+                    db.execute(
+                        "INSERT INTO cache VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(scope, name) DO UPDATE SET "
+                        "payload=excluded.payload, revision=excluded.revision "
+                        "WHERE excluded.revision >= cache.revision",
+                        (scope, name, payload, revision),
+                    )
         finally:
             db.close()
 
@@ -500,6 +508,7 @@ class LocalStore:
 
     def save_media(self, scope: str, url: str) -> None:
         path = self.media_path(scope, url)
+        protect_cache_path(path)
         if path.is_file():
             return
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1404,6 +1413,7 @@ class MobileUI:
             return url
         scope = self._cache_scope()
         path = self.store.media_path(scope, url)
+        protect_cache_path(path)
         if path.is_file():
             return str(path)
         key = (scope, url)
@@ -1614,6 +1624,9 @@ class MobileUI:
             self.page.run_task(self.dismiss_search_input)
 
     def stop(self) -> None:
+        cleanup = getattr(self, "_storage_cleanup_ui", None)
+        if cleanup is not None:
+            cleanup.detach()
         ui_picker.dispose_active_picker(self, update=False)
         self._last_exit_back_at = None
         self._stopped = True
@@ -1657,6 +1670,9 @@ class MobileUI:
             return
         was_stopped = self._stopped
         self._stopped = False
+        cleanup = getattr(self, "_storage_cleanup_ui", None)
+        if cleanup is not None:
+            cleanup.resume()
         if not self._contacts_poll_started and not self._full_account_ban and not self._policy_pending():
             self._contacts_poll_started = True
             self._poll_generation += 1
@@ -1776,6 +1792,16 @@ class MobileUI:
         if not self._update_start_confirmed:
             self._update_start_confirmed = True
             self.page.run_task(self._confirm_update_start)
+        if not getattr(self, "_storage_maintenance_started", False):
+            self._storage_maintenance_started = True
+            self.page.run_task(self._maintain_storage)
+
+    async def _maintain_storage(self) -> None:
+        from jimi_storage_ui import StorageCleanupUI
+        cleanup = getattr(self, "_storage_cleanup_ui", None)
+        if cleanup is None:
+            cleanup = self._storage_cleanup_ui = StorageCleanupUI(self)
+        await cleanup.automatic_once()
 
     async def _confirm_update_start(self) -> None:
         from jimi_update_boot import confirm_started
@@ -8845,6 +8871,13 @@ class MobileUI:
         )
 
     # ---------------------------- 我的 ----------------------------
+    def open_storage_cleanup(self, _: Any = None) -> None:
+        from jimi_storage_ui import StorageCleanupUI
+        cleanup = getattr(self, "_storage_cleanup_ui", None)
+        if cleanup is None:
+            cleanup = self._storage_cleanup_ui = StorageCleanupUI(self)
+        cleanup.open()
+
     def build_mine_page(self) -> ft.Control:
         if self.liquid_ui:
             return liquid_design.mine_page(self, APP_VERSION)
@@ -8915,6 +8948,10 @@ class MobileUI:
             self.mine_menu_card(
                 "收藏", "聊天消息、搜索记录与搜索内容",
                 ft.Icons.STAR_ROUNDED, lambda _: self.open_favorites_page(),
+            ),
+            self.mine_menu_card(
+                "内存清理", "", ft.Icons.CLEANING_SERVICES_OUTLINED,
+                self.open_storage_cleanup,
             ),
             self.mine_menu_card(
                 "软件更新",

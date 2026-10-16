@@ -1,0 +1,262 @@
+"""Storage tests use disposable D-drive fixtures only, never real app data."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+from jimi_storage_cleanup import StorageCleaner, maintain_storage, protect_cache_path
+
+
+class StorageCleanupTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parent,
+                                                prefix="storage-cleanup-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "data"
+        self.root.mkdir()
+        self.cache = Path(self.temp.name) / "cache"
+        self.cache.mkdir()
+        self.base = "http://127.0.0.1:1"
+        self.scope = hashlib.sha256((self.base + "\n13800000000").encode()).hexdigest()
+        self.settings = {"server_url": self.base, "phone": "13800000000"}
+        self.write_json("settings.json", self.settings)
+
+    def write_json(self, name, value):
+        (self.root / name).write_text(json.dumps(value), encoding="utf-8")
+
+    def file(self, name, data=b"disposable", *, root=None, age=2 * 86400):
+        path = (root or self.root) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        timestamp = time.time() - age
+        os.utime(path, (timestamp, timestamp))
+        return path
+
+    def media(self, url, scope=None):
+        return self.file(f"chat_media/{scope or self.scope}/{hashlib.sha256(url.encode()).hexdigest()}.img")
+
+    def record(self, value, scope=None, name="chat:friend"):
+        db = sqlite3.connect(self.root / "chat_cache.sqlite3")
+        with db:
+            db.execute("CREATE TABLE IF NOT EXISTS cache (scope TEXT, name TEXT, payload TEXT)")
+            db.execute("INSERT INTO cache VALUES (?,?,?)", (scope or self.scope, name, json.dumps(value)))
+        db.close()
+
+    def cleaner(self, **kwargs):
+        return StorageCleaner(self.root, cache_roots=[self.cache], **kwargs)
+
+    def test_orphans_removed_but_data_and_referenced_images_preserved(self):
+        photo_url = self.base + "/api/media/chat.jpg"
+        photo = self.media(photo_url)
+        orphan = self.media(self.base + "/api/media/old.jpg")
+        outgoing = self.file(f"outgoing_images/{self.scope}/{'a' * 32}.img")
+        failed = self.file(f"outgoing_images/{self.scope}/{'b' * 32}.img")
+        self.record({"messages": [{"media_url": "/api/media/chat.jpg"},
+                                  {"_local_image": str(failed), "_send_state": "failed"}]})
+        self.write_json("search_history.json", [{"query": "keep"}])
+        self.write_json("favorites.json", {})
+        for name in ("policies/policy.json", "announcements/notice.json", "unknown.txt"):
+            self.file(name)
+        originals = {path: path.read_bytes() for path in self.root.rglob("*")
+                     if path.is_file() and path not in (orphan, outgoing)}
+        result = self.cleaner().clean()
+        self.assertEqual(result.deleted_files, 2)
+        self.assertEqual(result.reclaimed_bytes, len(b"disposable") * 2)
+        self.assertFalse(orphan.exists())
+        self.assertFalse(outgoing.exists())
+        self.assertTrue(photo.exists())
+        for path, data in originals.items():
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_favorites_other_accounts_and_unknown_relative_scope_are_kept(self):
+        scope = "d" * 64
+        favorite = self.media(self.base + "/api/media/favorite.png")
+        unknown = self.media("http://other.invalid/api/media/old.jpg", scope)
+        self.write_json("favorites.json", {self.scope: [{"payload": {
+            "message": {"media_url": "/api/media/favorite.png"}}}]})
+        self.record({"avatar": "/api/media/old.jpg"}, scope)
+        self.cleaner().clean()
+        self.assertTrue(favorite.exists())
+        self.assertTrue(unknown.exists())
+
+    def test_all_configured_wallpapers_including_disabled_are_kept(self):
+        active = self.file(f"wallpapers/{self.scope}/{'a' * 64}.jpg")
+        disabled = self.file(f"wallpapers/{'e' * 64}/{'b' * 64}.png")
+        unused = self.file(f"wallpapers/{self.scope}/{'c' * 64}.webp")
+        self.settings["wallpapers"] = {self.scope: {"app": {"path": str(active), "enabled": True}},
+            "e" * 64: {"friends": {"friend": {"path": str(disabled), "enabled": False}}}}
+        self.write_json("settings.json", self.settings)
+        self.cleaner().clean()
+        self.assertTrue(active.exists())
+        self.assertTrue(disabled.exists())
+        self.assertFalse(unused.exists())
+
+    def test_media_url_whitespace_matches_client_normalization(self):
+        relative = self.media(self.base + "/api/media/relative.png")
+        absolute = self.media(self.base + "/api/media/absolute.png")
+        self.record({"messages": [{"media_url": "  /api/media/relative.png  "},
+                                  {"media_url": "  " + self.base + "/api/media/absolute.png  "}]})
+        self.cleaner().clean()
+        self.assertTrue(relative.exists())
+        self.assertTrue(absolute.exists())
+
+    def test_old_picker_copies_and_crashed_install_snapshots_only(self):
+        doomed = [self.file("file_picker/1234567890000/photo.jpg", root=self.cache),
+                  self.file("IMAGE_20261016_160000_1234.jpeg", root=self.cache),
+                  self.file("jimi-update-1234.apk", root=self.cache)]
+        keep = [self.file("file_picker/unknown/photo.jpg", root=self.cache),
+                self.file("runtime/python.so", root=self.cache),
+                self.file("console.log", root=self.cache),
+                self.file("download.apk", root=self.cache),
+                self.file("IMAGE_20261016_160000_new.png", root=self.cache, age=5)]
+        result = self.cleaner().clean()
+        self.assertEqual(result.deleted_files, 3)
+        self.assertTrue(all(not path.exists() for path in doomed))
+        self.assertTrue(all(path.exists() for path in keep))
+
+    def test_active_install_and_pending_picker_path_preserved(self):
+        snapshot = self.file("jimi-update-old.apk", root=self.cache)
+        selected = self.file("file_picker/123/photo.jpg", root=self.cache)
+        self.record({"_local_image": str(selected)})
+        self.cleaner(native_installing=True).clean()
+        self.assertTrue(snapshot.exists())
+        self.assertTrue(selected.exists())
+
+    def test_new_current_and_leased_files_are_not_deleted(self):
+        fresh = self.file(f"outgoing_images/{self.scope}/{'a' * 32}.img", age=1)
+        current = self.media(self.base + "/current.jpg")
+        leased = self.media(self.base + "/leased.jpg")
+        protect_cache_path(leased)
+        self.cleaner(protected_paths=[current]).clean()
+        self.assertTrue(all(p.exists() for p in (fresh, current, leased)))
+
+    def test_malformed_json_or_database_fails_closed(self):
+        for name in ("favorites.json", "chat_cache.sqlite3"):
+            with self.subTest(name=name):
+                orphan = self.media(self.base + "/old.jpg")
+                (self.root / name).write_text("broken", encoding="utf-8")
+                result = self.cleaner().clean()
+                self.assertTrue(orphan.exists())
+                self.assertGreater(result.skipped_files, 0)
+                (self.root / name).unlink()
+
+    def test_reference_change_during_cleanup_stops_remaining_asset_deletes(self):
+        first = self.media(self.base + "/one.jpg")
+        second = self.media(self.base + "/two.jpg")
+        def progress(value):
+            if value.phase == "cleaning":
+                self.write_json("favorites.json", {"now": "changed"})
+        result = self.cleaner().clean(progress)
+        self.assertEqual(result.deleted_files, 1)
+        self.assertEqual(result.skipped_files, 1)
+        self.assertEqual(sum(path.exists() for path in (first, second)), 1)
+
+    def test_changed_file_between_plan_and_delete_is_skipped(self):
+        item = self.media(self.base + "/one.jpg")
+        cleaner = self.cleaner()
+        original = cleaner._plan
+        def plan():
+            result = original()
+            item.write_bytes(b"just replaced and now being used")
+            return result
+        with patch.object(cleaner, "_plan", side_effect=plan):
+            result = cleaner.clean()
+        self.assertTrue(item.exists())
+        self.assertEqual(result.skipped_files, 1)
+
+    def test_symlink_escape_is_never_followed(self):
+        outside = Path(self.temp.name) / "outside"
+        outside.mkdir()
+        victim = outside / ("a" * 64 + ".img")
+        victim.write_bytes(b"never delete")
+        linked = self.root / "chat_media" / self.scope
+        linked.parent.mkdir(parents=True)
+        try:
+            linked.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("Symlink creation unavailable on this host")
+        self.cleaner().clean()
+        self.assertEqual(victim.read_bytes(), b"never delete")
+
+    def test_android_alias_parent_canonicalizes_cache_and_protected_paths(self):
+        alias = Path(self.temp.name) / "android-user-alias"
+        real_parent = Path(self.temp.name) / "android-data"
+        real_parent.mkdir()
+        try:
+            alias.symlink_to(real_parent, target_is_directory=True)
+        except OSError:
+            self.skipTest("Symlink creation unavailable on this host")
+        cache = real_parent / "cache"
+        cache.mkdir()
+        keep = self.file("file_picker/1234/keep.jpg", root=cache)
+        remove = self.file("file_picker/1234/remove.jpg", root=cache)
+        cleaner = StorageCleaner(self.root, cache_roots=[alias / "cache"],
+                                 protected_paths=[alias / "cache/file_picker/1234/keep.jpg"])
+        cleaner.clean()
+        self.assertTrue(keep.exists())
+        self.assertFalse(remove.exists())
+
+    def test_delete_failures_reported_and_not_counted_as_freed(self):
+        item = self.media(self.base + "/locked.jpg")
+        original = Path.unlink
+        def unlink(path, *args, **kwargs):
+            if path == item:
+                raise PermissionError("locked")
+            return original(path, *args, **kwargs)
+        with patch.object(Path, "unlink", unlink):
+            result = self.cleaner().clean()
+        self.assertEqual(result.failed_files, 1)
+        self.assertEqual(result.reclaimed_bytes, 0)
+        self.assertTrue(item.exists())
+
+    def test_update_cleanup_delegates_with_monotonic_progress(self):
+        self.media(self.base + "/orphan.jpg")
+        engine = Mock()
+        def cleanup(progress, **kwargs):
+            self.assertTrue(kwargs["manual"])
+            progress(0, 100)
+            progress(100, 100)
+            return {"freed_bytes": 100, "deleted_files": 2, "failed_files": 0}
+        engine.cleanup_cache.side_effect = cleanup
+        events = []
+        result = self.cleaner(update_client=engine).clean(events.append)
+        self.assertEqual(result.reclaimed_bytes, 110)
+        self.assertEqual(result.deleted_files, 3)
+        self.assertEqual([e.fraction for e in events], sorted(e.fraction for e in events))
+        self.assertEqual(events[0].phase, "scanning")
+        self.assertEqual(events[-1].fraction, 1)
+
+    def test_busy_update_is_skipped_not_deleted(self):
+        engine = Mock()
+        engine.cleanup_cache.return_value = {"busy": True, "skipped_files": 1}
+        result = self.cleaner(update_client=engine).clean()
+        self.assertEqual(result.skipped_files, 1)
+        self.assertEqual(result.deleted_files, 0)
+
+    def test_automatic_cleanup_daily_throttle_and_longer_grace(self):
+        recent = self.file(f"outgoing_images/{self.scope}/{'b' * 32}.img", age=600)
+        old = self.file(f"outgoing_images/{self.scope}/{'c' * 32}.img")
+        result = maintain_storage(self.root, cache_roots=[self.cache])
+        self.assertEqual(result.deleted_files, 1)
+        self.assertTrue(recent.exists())
+        self.assertFalse(old.exists())
+        self.assertIsNone(maintain_storage(self.root, cache_roots=[self.cache]))
+
+    def test_missing_storage_metadata_does_not_delete_unknown_files(self):
+        self.file("some-user-document.txt")
+        self.file("jimi_updates/release-needed.py")
+        with patch("jimi_update_boot.public_key", side_effect=AssertionError("key lookup")):
+            self.cleaner().clean()
+        self.assertTrue((self.root / "some-user-document.txt").exists())
+        self.assertTrue((self.root / "jimi_updates/release-needed.py").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
