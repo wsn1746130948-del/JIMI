@@ -51,7 +51,8 @@ class NavigationMotionTests(unittest.TestCase):
 
     def assert_settling_preview(self, ui):
         self.assertEqual(ui._nav_selector.animate_offset.duration, 330)
-        self.assertEqual(ui._nav_recoil.animate_offset.duration, 330)
+        edge_recoil = not ui.modern_ui and ui._nav_position in (0.0, 2.0)
+        self.assertEqual(ui._nav_recoil.animate_offset.duration, 450 if edge_recoil else 330)
         self.assertEqual(ui._nav_selector.animate_scale.duration, 330)
         for surface, inactive, active in ui._nav_visuals.values():
             self.assertEqual(inactive.animate_opacity.duration, 220)
@@ -138,7 +139,7 @@ class NavigationMotionTests(unittest.TestCase):
         asyncio.run(ui._nav_gestures.on_horizontal_drag_end(SimpleNamespace(control=ui._nav_gestures)))
         self.assertEqual(ui.active_tab, "mine")
         self.assertAlmostEqual(ui._nav_recoil.offset.x * ui._nav_recoil.width, -4.0)
-        self.assertEqual(ui._nav_recoil.animate_offset.curve, ft.AnimationCurve.EASE_IN_CUBIC)
+        self.assertEqual(ui._nav_recoil.animate_offset.curve, ft.AnimationCurve.EASE_IN_OUT_CUBIC)
         self.assert_settling_preview(ui)
         self.assert_offline(ui.page)
 

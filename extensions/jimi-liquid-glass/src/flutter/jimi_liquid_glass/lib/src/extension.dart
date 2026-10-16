@@ -7,12 +7,15 @@ import 'liquid_tabs.dart';
 import 'liquid_contacts.dart';
 import 'liquid_dialog.dart';
 import 'liquid_page_frame.dart';
+import 'primary_motion_scope.dart';
 import 'scene_stack.dart';
 
 class Extension extends FletExtension {
   @override
   Widget? createWidget(Key? key, Control control) {
     switch (control.type) {
+      case 'JimiPrimaryMotionScope':
+        return PrimaryMotionScopeControl(key: key, control: control);
       case 'JimiSceneStack':
         return SceneStackControl(key: key, control: control);
       case 'JimiLiquidPageFrame':

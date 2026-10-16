@@ -60,6 +60,14 @@ class SceneStack(ft.Stack):
     """Retain hidden pages, freezing only the immediate return destination."""
 
 
+@ft.control("JimiPrimaryMotionScope")
+class PrimaryMotionScope(ft.LayoutControl):
+    """Notify native glass of a moving retained page without patching its leaves."""
+
+    content: ft.Control
+    moving: bool = False
+
+
 @ft.control("JimiLiquidTabs")
 class LiquidTabs(ft.LayoutControl):
     """Three-layer glass tabs; pointer tracking and springs run inside Flutter."""

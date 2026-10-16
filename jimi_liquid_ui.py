@@ -581,6 +581,16 @@ def page_frame(**kwargs: Any) -> ft.Control:
     return importlib.import_module("jimi_liquid_glass").LiquidPageFrame(**kwargs)
 
 
+def supports_primary_motion_scope() -> bool:
+    native_controls()
+    return hasattr(importlib.import_module("jimi_liquid_glass"), "PrimaryMotionScope")
+
+
+def primary_motion_scope(**kwargs: Any) -> ft.Control:
+    native_controls()
+    return importlib.import_module("jimi_liquid_glass").PrimaryMotionScope(**kwargs)
+
+
 def scene_stack(**kwargs: Any) -> ft.Stack:
     native_controls()
     return importlib.import_module("jimi_liquid_glass").SceneStack(**kwargs)

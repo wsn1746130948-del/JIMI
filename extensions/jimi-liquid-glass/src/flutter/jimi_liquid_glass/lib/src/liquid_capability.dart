@@ -16,7 +16,11 @@ class LiquidCapabilityService extends FletService {
 
   Future<dynamic> _invoke(String method, dynamic arguments) async {
     if (method == 'motion_capabilities') {
-      return {'native_page_motion': true, 'scene_snapshot_motion': true};
+      return {
+        'native_page_motion': true,
+        'scene_snapshot_motion': true,
+        'primary_motion_scope': true,
+      };
     }
     if (method == 'capabilities') {
       final result = await LiquidProgram.capabilities();
@@ -24,6 +28,7 @@ class LiquidCapabilityService extends FletService {
         ...result,
         'native_page_motion': true,
         'scene_snapshot_motion': true,
+        'primary_motion_scope': true,
       };
     }
     if (arguments != null && arguments is! Map) {

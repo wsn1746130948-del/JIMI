@@ -1052,6 +1052,7 @@ class MobileUI:
         self._liquid_ready = False
         self._liquid_native_page_motion = False
         self._native_scene_motion = False
+        self._native_primary_motion_scope = False
         self._liquid_capability_service = None
         self._liquid_unavailable_reason = ""
         # Never send an unknown visual control to the stock Flet preview. A
@@ -1131,6 +1132,7 @@ class MobileUI:
         self._primary_request = 0
         self._primary_scene_key = None
         self._primary_stack = None
+        self._primary_motion_scopes: dict[str, ft.Control] = {}
         self._search_transitioning = False
         self._navigation_transitioning = False
         self._navigation_target: str | None = None
@@ -1203,9 +1205,12 @@ class MobileUI:
         try:
             result = await self._motion_service().motion_capabilities(timeout=1.0)
             self._native_scene_motion = result.get("scene_snapshot_motion") is True
+            self._native_primary_motion_scope = (result.get("primary_motion_scope") is True
+                and liquid_design.supports_primary_motion_scope())
         except Exception:
             # Stock previews and older APKs keep their compatible controls.
             self._native_scene_motion = False
+            self._native_primary_motion_scope = False
 
     async def _ensure_liquid_renderer(self) -> bool:
         """Warm the native shader before committing a style or any glass node."""
@@ -1221,6 +1226,9 @@ class MobileUI:
                 and result.get("native_page_motion") is True)
             self._native_scene_motion = bool(isinstance(result, dict)
                 and result.get("scene_snapshot_motion") is True)
+            self._native_primary_motion_scope = bool(isinstance(result, dict)
+                and result.get("primary_motion_scope") is True
+                and liquid_design.supports_primary_motion_scope())
         except (Exception, asyncio.TimeoutError):
             self._liquid_ready = False
             self._liquid_native_page_motion = False
@@ -1685,6 +1693,13 @@ class MobileUI:
         ui_picker.dispose_active_picker(self, update=False)
         self._last_exit_back_at = None
         self._stopped = True
+        for scope in self._primary_motion_scopes.values():
+            if scope.moving:
+                scope.moving = False
+                try:
+                    scope.update()
+                except Exception:
+                    pass  # The client may already be disconnected/unmounted.
         if self._hybrid_updater is not None:
             self._hybrid_updater.cancel.set()
         self._contacts_poll_started = False
@@ -3444,7 +3459,7 @@ class MobileUI:
         self._nav_recoil = ft.Container(
             width=slot - 8, height=54,
             offset=ft.Offset(recoil / (slot - 8), 0),
-            animate_offset=ft.Animation(330, ft.AnimationCurve.EASE_IN_CUBIC),
+            animate_offset=ft.Animation(450, ft.AnimationCurve.EASE_IN_OUT_CUBIC),
             border_radius=22, ignore_interactions=True,
             bgcolor=_with_opacity(0.12 if self.dark else 0.085, p.accent),
             gradient=ft.LinearGradient(
@@ -3559,6 +3574,7 @@ class MobileUI:
             # no completion event / Python round-trip starts a second tween.
             recoil = (4.0 if self._nav_position == 0.0 else -4.0) if edge_bounce and not self.modern_ui else 0.0
             duration = 0 if snap else 90 if follow else 330
+            soft_recoil = edge_bounce and not self.modern_ui
             # Held modern gestures use native transforms directly. Even a
             # zero-duration implicit animation keeps animation widgets in the
             # drag path; only taps and release should start a settling tween.
@@ -3566,7 +3582,11 @@ class MobileUI:
                 duration, ft.AnimationCurve.EASE_OUT_CUBIC,
             )
             self._nav_recoil.animate_offset = None if direct_follow else ft.Animation(
-                duration, ft.AnimationCurve.EASE_IN_CUBIC if edge_bounce else ft.AnimationCurve.EASE_OUT_CUBIC,
+                # easeInCubic ends at nonzero velocity: an 8px correction
+                # used to stop abruptly. A slightly longer zero-speed tail
+                # retains the small bounded bounce without that final jerk.
+                450 if soft_recoil else duration,
+                ft.AnimationCurve.EASE_IN_OUT_CUBIC if soft_recoil else ft.AnimationCurve.EASE_OUT_CUBIC,
             )
             self._nav_selector.offset = ft.Offset((target - recoil) / width, 0)
             self._nav_recoil.offset = ft.Offset(recoil / width, 0)
@@ -3952,7 +3972,9 @@ class MobileUI:
         if tab == self.active_tab:
             return
         if self.active_tab == "search" and self.aurora_active:
-            await self.dismiss_search_input()
+            # Hide cursor/glow immediately; a native keyboard acknowledgement
+            # must not hold the navigation or selected-tab animation hostage.
+            await self.dismiss_search_input(wait_for_focus=False)
         if request != self._primary_request or self._stopped or self._secondary_stack:
             return
         self._last_press_source = None
@@ -3976,7 +3998,9 @@ class MobileUI:
         return view
 
     def _ensure_primary_scenes(self) -> bool:
-        key = (self._cache_scope(), self.dark, self.palette.accent, self.effective_navigation_style, self.ui_version)
+        scoped_motion = self.liquid_ui and self._native_primary_motion_scope
+        key = (self._cache_scope(), self.dark, self.palette.accent,
+               self.effective_navigation_style, scoped_motion, self.ui_version)
         if self._primary_scene_key == key and self.screen_host.content is self._primary_stack:
             return False
         self._navigation_generation += 1
@@ -3990,6 +4014,10 @@ class MobileUI:
             ) for tab in ("chat", "search", "mine")
         }
         self._primary_parked = set(self._primary_panes)
+        self._primary_motion_scopes = {
+            tab: liquid_design.primary_motion_scope(expand=True, content=pane, moving=False)
+            for tab, pane in self._primary_panes.items()
+        } if scoped_motion else {}
         self._primary_blocker = ft.Container(
             left=0, top=0, right=0, bottom=0, visible=False,
             bgcolor="#00000000", on_click=lambda _: None,
@@ -3998,12 +4026,29 @@ class MobileUI:
         # state mounted. Never toggle IgnorePointer around a retained page.
         self._primary_stack = ft.Stack(
             expand=True, fit=ft.StackFit.EXPAND, clip_behavior=ft.ClipBehavior.HARD_EDGE,
-            controls=[*self._primary_panes.values(), self._primary_blocker],
+            controls=[*(self._primary_motion_scopes or self._primary_panes).values(),
+                      self._primary_blocker],
         )
         self.screen_host.content = self._primary_stack
         self._primary_current = None
         self._primary_mine_key = None
         return True
+
+    def _set_primary_motion(
+        self, old: ft.Container | None, wrapper: ft.Container | None, moving: bool,
+    ) -> None:
+        if not self.liquid_ui:
+            return
+        for tab, pane in self._primary_panes.items():
+            active = bool(moving and (pane is old or pane is wrapper))
+            scope = self._primary_motion_scopes.get(tab)
+            if scope is not None:
+                # Three fixed flags instead of discovering/patching every
+                # glass leaf on each tap. Flutter keeps lenses screen-anchored.
+                scope.moving = active
+            else:
+                # Older installed clients must not receive an unknown control.
+                liquid_design.track_motion(pane, active)
 
     def show_primary(self, tab: str, animate: bool = True) -> None:
         self._last_exit_back_at = None
@@ -4040,11 +4085,7 @@ class MobileUI:
             # A matched full-width slide keeps the two canvases non-overlapping.
             wrapper.offset = ft.Offset((1.0 if self.liquid_ui else 0.045) * direction, 0)
             wrapper.opacity = 1.0 if self.liquid_ui else 0.0
-        if self.liquid_ui:
-            # The backdrop stays in screen coordinates during compositor-only
-            # route transforms. Stop all these frame clocks after settling.
-            for pane in self._primary_panes.values():
-                liquid_design.track_motion(pane, animate and pane in (old, wrapper))
+        self._set_primary_motion(old, wrapper, animate)
         self._primary_parked.discard(tab)
         self._primary_current = wrapper
         self._primary_blocker.visible = animate
@@ -4098,9 +4139,7 @@ class MobileUI:
                 self._primary_parked.add(name)
         self._primary_blocker.visible = False
         self._navigation_transitioning = False
-        if self.liquid_ui:
-            for pane in self._primary_panes.values():
-                liquid_design.track_motion(pane, False)
+        self._set_primary_motion(None, None, False)
         self.screen_host.update()
 
         queued = getattr(self, "_liquid_primary_target", None)
@@ -8204,7 +8243,7 @@ class MobileUI:
                 pass
         self.set_aurora_focus(True)
 
-    async def dismiss_search_input(self, _: Any = None) -> None:
+    async def dismiss_search_input(self, _: Any = None, *, wait_for_focus: bool = True) -> None:
         """退出搜索输入状态，同时真正转移焦点以收起键盘和光标。"""
         if self.aurora_input is not None:
             self.search_draft = str(self.aurora_input.value or "")
@@ -8216,6 +8255,18 @@ class MobileUI:
         self.set_aurora_focus(False)
         focus_sink = self.search_focus_sink
         if focus_sink is None:
+            return
+        generation = self.aurora_generation
+        if not wait_for_focus:
+            self.page.run_task(self._dismiss_search_focus, focus_sink, generation)
+            return
+        await self._dismiss_search_focus(focus_sink, generation)
+
+    async def _dismiss_search_focus(self, focus_sink: ft.Control, generation: int) -> None:
+        # A queued dismissal must not steal focus after returning to search or
+        # after its retained input was replaced by a newly built search page.
+        if (self._stopped or focus_sink is not self.search_focus_sink
+                or self.aurora_active or generation != self.aurora_generation):
             return
         try:
             await focus_sink.focus()

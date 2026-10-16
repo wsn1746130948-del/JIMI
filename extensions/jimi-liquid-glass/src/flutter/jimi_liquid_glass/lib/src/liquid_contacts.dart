@@ -116,6 +116,8 @@ class NativeLiquidContacts extends StatefulWidget {
 class NativeLiquidContactsState extends State<NativeLiquidContacts> {
   late final PageController _pages;
   late final ValueNotifier<double> _progress;
+  late Listenable _surfaceMotion;
+  Listenable? _ancestorMotion;
   final _budget = LiquidMotionBudget();
   late int _selected;
   bool _segmentDragging = false;
@@ -138,6 +140,21 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
       onDetach: (position) =>
           position.isScrollingNotifier.removeListener(_scrollStateChanged),
     )..addListener(_updatePage);
+    _surfaceMotion = _pages;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final ancestor = LiquidMotionScope.maybeOf(context);
+    if (!identical(ancestor, _ancestorMotion)) {
+      _ancestorMotion = ancestor;
+      // A stationary contact pager may itself be sliding between main tabs.
+      // Keep both motions visible to its retained friend/group glass cards.
+      _surfaceMotion = ancestor == null
+          ? _pages
+          : Listenable.merge([_pages, ancestor]);
+    }
   }
 
   void _scrollStateChanged() {
@@ -294,7 +311,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
             children: [widget.friend, widget.group]
                 .map(
                   (page) => LiquidMotionScope(
-                    motion: _pages,
+                    motion: _surfaceMotion,
                     child: _ContactPage(child: page),
                   ),
                 )
