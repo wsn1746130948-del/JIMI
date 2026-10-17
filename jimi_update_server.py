@@ -343,14 +343,15 @@ class HybridPublisher:
                 apk_item = {name: inventory[name] for name in ("sha256", "size", "bundle_fingerprint")}
                 apk_item["url"] = self._url(release_id, filename)
                 hot = None
-                previous = None
-                if state["bases"]:
-                    previous = self._read_release(state["bases"][0])["payload"]
                 files = inventory.get("files", {})
                 entry = next((name for name in ("jimitalk_phone.py", "jimitalk_phone.pyc")
                               if name in files), None)
-                if (allow_hot and previous and previous["native_id"] == inventory["native_id"]
-                        and files and entry):
+                # A complete snapshot belongs to the target runtime, not the
+                # last server publication. First publications and returning
+                # native lineages can serve compatible phones too. The phone
+                # must still match its physically installed native_id before
+                # staging any of these authenticated files.
+                if allow_hot and files and entry:
                     hot_files = []
                     for index, name in enumerate(sorted(files)):
                         item = files[name]

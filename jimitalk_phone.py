@@ -2559,10 +2559,19 @@ class MobileUI:
         if not self._hybrid_runtime_ready:
             try:
                 installed = await self._native_updater.installed_package()
-            except Exception:
-                return False  # Missing service in source previews/older clients.
-            if not installed.get("available") or not installed.get("source_path"):
-                return False
+            except Exception as exc:
+                # A slow native channel is not evidence of an old client. Do
+                # not turn a transient probe failure into a legacy full APK.
+                raise UpdateError("更新组件暂未就绪，请稍后重新检查") from exc
+            if not isinstance(installed, dict):
+                raise UpdateError("暂时无法读取安装包信息，请稍后重试")
+            if installed.get("available") is not True:
+                if (installed.get("available") is False and
+                        installed.get("reason") in ("android_only", "native_plugin_missing")):
+                    return False  # Explicitly unsupported preview/older client.
+                raise UpdateError("暂时无法读取安装包信息，请稍后重试")
+            if not isinstance(installed.get("source_path"), str) or not installed["source_path"]:
+                raise UpdateError("暂时无法读取安装包信息，请稍后重试")
             self._hybrid_updater = HybridUpdateClient(self.store.root, self.api.base_url, public_key())
             await asyncio.to_thread(self._hybrid_updater.set_runtime, installed["source_path"])
             self._hybrid_runtime_ready = True
@@ -2611,11 +2620,21 @@ class MobileUI:
         return True
 
     def show_hybrid_update_dialog(self, envelope: dict[str, Any]) -> None:
+        import jimi_update_client as update_client
         payload = envelope["payload"]
         title = str(payload.get("display_version") or "新版本")
-        notes = str(payload.get("notes") or "本次包含原生组件更新，下载后由系统确认安装。")
+        notes = str(payload.get("notes") or "本次更新需要由系统确认安装。")
+        planner = getattr(self._hybrid_updater, "apk_download_plan", None)
+        plan = (planner(payload) if callable(planner) else
+                {"kind": "full", "download_size": payload["apk"]["size"]})
+        estimated_mb = plan["download_size"] / 1_000_000
+        download_hint = (
+            f"预计下载 {estimated_mb:.2f} MB 差分，随后由系统确认安装。差分失败不会自动下载整包。"
+            if plan["kind"] == "delta" else
+            f"当前安装包没有可用差分，本次需下载 {estimated_mb:.2f} MB 完整包并由系统确认安装。"
+        )
 
-        async def install(_: Any = None) -> None:
+        async def install(_: Any = None, *, allow_full: bool = False) -> None:
             if self._installing_mobile_update:
                 return
             self._installing_mobile_update = True
@@ -2636,6 +2655,7 @@ class MobileUI:
             loop = asyncio.get_running_loop()
             last = [0.0, None, None]
             receiving_progress = True
+            needs_full_confirmation = False
 
             def size_text(done: int, total: int) -> str:
                 return f"{done / 1_000_000:.2f} MB / {total / 1_000_000:.2f} MB"
@@ -2668,7 +2688,8 @@ class MobileUI:
                 newest = await asyncio.to_thread(self._hybrid_updater.fetch_manifest)
                 if not newest or newest["payload"].get("release_id") != payload["release_id"] or not newest["payload"]["enabled"]:
                     raise ValueError("更新发布已改变，请重新检查")
-                path = await asyncio.to_thread(self._hybrid_updater.prepare_apk, newest, paint_progress)
+                options = {"allow_full_fallback": True} if allow_full else {}
+                path = await asyncio.to_thread(self._hybrid_updater.prepare_apk, newest, paint_progress, **options)
                 receiving_progress = False
                 download_bar.value = 1.0
                 if last[1] is not None:
@@ -2697,18 +2718,32 @@ class MobileUI:
                 else:
                     self.show_snack(f"无法安装更新：{result.get('reason') or '系统未支持'}", True)
             except Exception as exc:
-                if not self._stopped:
+                if isinstance(exc, getattr(update_client, "FullApkFallbackRequired", ())):
+                    needs_full_confirmation = True
+                elif not self._stopped:
                     self.show_snack(f"更新未完成：{exc}", True)
             finally:
                 receiving_progress = False
                 self._installing_mobile_update = False
                 self._close_removal_progress(progress_dialog)
+            if needs_full_confirmation and not self._stopped:
+                async def allow_full_download(event: Any) -> None:
+                    await install(event, allow_full=True)
+
+                self.show_dialog(
+                    "差分更新未完成",
+                    ft.Text(f"尚未开始下载完整包。可以重试差分，或允许在重试仍失败时下载 "
+                            f"{payload['apk']['size'] / 1_000_000:.2f} MB 完整包。", size=14),
+                    [ft.TextButton("稍后", on_click=lambda _: self.close_dialog()),
+                     ft.TextButton("重试差分", on_click=install),
+                     ft.FilledButton("允许整包更新", on_click=allow_full_download)],
+                )
 
         self.show_dialog(
             "发现更新",
             ft.Column([ft.Text(title, size=19, weight=ft.FontWeight.BOLD),
                        ft.Text(notes, size=14),
-                       ft.Text("优先下载差分；无法还原时自动下载完整包。", size=12, color=self.palette.subtext)],
+                       ft.Text(download_hint, size=12, color=self.palette.subtext)],
                       tight=True, spacing=10),
             [ft.TextButton("稍后", on_click=lambda _: self.close_dialog()),
              ft.FilledButton("下载并安装", on_click=install)],

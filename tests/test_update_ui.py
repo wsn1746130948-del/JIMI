@@ -59,7 +59,8 @@ class UpdateUITests(unittest.TestCase):
             can_hot_update=MagicMock(return_value=False), state=MagicMock(return_value={}),
             stage_hot=MagicMock(), prepare_apk=MagicMock(return_value=Path(self.scratch.name) / "prepared.apk"),
             record_install_request=MagicMock(), set_runtime=MagicMock(), consume_notice=MagicMock(return_value=""))
-        self.native = SimpleNamespace(installed_package=AsyncMock(return_value={"available": False}),
+        self.native = SimpleNamespace(installed_package=AsyncMock(return_value={
+                                          "available": False, "reason": "native_plugin_missing"}),
                                       install_apk=AsyncMock(return_value={"status": "submitted"}))
         self.ui._native_updater = self.native
         self.ui._hybrid_updater = self.updater
@@ -87,9 +88,30 @@ class UpdateUITests(unittest.TestCase):
         self.ui.call_api.assert_awaited_once()
         self.updater.fetch_manifest.assert_not_called()
 
-    def test_native_probe_failure_still_uses_legacy(self):
+    def test_transient_native_probe_failure_does_not_switch_to_full_legacy_update(self):
         self.ui._hybrid_runtime_ready = False
         self.native.installed_package.side_effect = RuntimeError("native extension unavailable")
+        self.run_check()
+        self.ui.call_api.assert_not_awaited()
+        self.updater.fetch_manifest.assert_not_called()
+        self.assertIn("稍后重新检查", self.ui.show_snack.call_args.args[0])
+
+    def test_invalid_native_metadata_does_not_switch_to_legacy(self):
+        for installed in ({"available": False, "reason": "invalid_native_result"},
+                          {"available": True, "source_path": ""}, None, {},
+                          {"available": 0}, {"available": False, "reason": ""},
+                          {"available": 1, "source_path": "/data/app/fixture/base.apk"}):
+            with self.subTest(installed=installed):
+                self.ui._hybrid_runtime_ready = False
+                self.native.installed_package.return_value = installed
+                self.run_check()
+                self.ui.call_api.assert_not_awaited()
+                self.assertIn("安装包信息", self.ui.show_snack.call_args.args[0])
+
+    def test_explicit_missing_native_plugin_still_supports_legacy_clients(self):
+        self.ui._hybrid_runtime_ready = False
+        self.native.installed_package.return_value = {
+            "available": False, "reason": "native_plugin_missing"}
         self.run_check()
         self.ui.call_api.assert_awaited_once()
 
@@ -261,6 +283,65 @@ class UpdateUITests(unittest.TestCase):
         self.native.install_apk.assert_not_awaited()
         self.assertFalse(self.ui._installing_mobile_update)
         self.assertIn("连接中断", self.ui.show_snack.call_args.args[0])
+
+    def test_delta_size_is_shown_before_download_and_failure_requires_separate_consent(self):
+        value = envelope()
+        value["payload"]["apk"]["size"] = 20_000_000
+        self.updater.fetch_manifest.return_value = value
+        self.updater.apk_download_plan = MagicMock(return_value={
+            "kind": "delta", "download_size": 3_000_000, "apk_size": 20_000_000})
+        action = self.install_action(value)
+        dialog = self.page._dialogs.controls[-1]
+        self.assertIn("3.00 MB 差分", dialog.content.controls[-1].value)
+        self.updater.prepare_apk.assert_not_called()
+        self.updater.prepare_apk.side_effect = [
+            update_client.FullApkFallbackRequired(20_000_000),
+            Path(self.scratch.name) / "prepared.apk"]
+        asyncio.run(action(None))
+        self.native.install_apk.assert_not_awaited()
+        self.assertFalse(self.ui._installing_mobile_update)
+        self.assertEqual(self.updater.prepare_apk.call_count, 1)
+        self.assertEqual(self.updater.prepare_apk.call_args.kwargs, {})
+        fallback = self.page._dialogs.controls[-1]
+        self.assertEqual(fallback.title.value, "差分更新未完成")
+        self.assertIn("尚未开始", fallback.content.value)
+        self.assertIn("20.00 MB", fallback.content.value)
+        self.assertEqual([button.content for button in fallback.actions],
+                         ["稍后", "重试差分", "允许整包更新"])
+        asyncio.run(fallback.actions[-1].on_click(None))
+        self.assertEqual(self.updater.prepare_apk.call_count, 2)
+        self.assertEqual(self.updater.prepare_apk.call_args.kwargs,
+                         {"allow_full_fallback": True})
+        self.native.install_apk.assert_awaited_once()
+
+    def test_full_plan_discloses_full_size_before_download(self):
+        self.updater.apk_download_plan = MagicMock(return_value={
+            "kind": "full", "download_size": 120_000_000, "apk_size": 120_000_000})
+        self.install_action()
+        dialog = self.page._dialogs.controls[-1]
+        self.assertIn("120.00 MB 完整包", dialog.content.controls[-1].value)
+        self.updater.prepare_apk.assert_not_called()
+
+    def test_first_publication_with_compatible_runtime_uses_real_hot_path_not_installer(self):
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from test_update_client import Fixture
+        directory = Path(self.scratch.name) / "first-publication"
+        directory.mkdir()
+        fixture = Fixture(directory, rsa.generate_private_key(public_exponent=65537, key_size=2048))
+        installed = fixture.make_apk("installed.apk")
+        fixture.engine.set_runtime(installed)
+        target = fixture.make_apk("new.apk", code=b"MARKER='new UI only'\n")
+        published = fixture.publisher.publish(target, "first-publication")
+        self.ui.api.base_url = fixture.engine.server_url
+        self.ui._hybrid_updater = fixture.engine
+        self.run_check(silent=True)
+        self.native.install_apk.assert_not_awaited()
+        self.ui.call_api.assert_not_awaited()
+        self.assertEqual(fixture.engine.state()["pending"]["hot_id"],
+                         published["payload"]["hot"]["id"])
+        downloads = [url for url, _ in fixture.calls if "/artifact/" in url]
+        self.assertEqual(len(downloads), 1)
+        self.assertFalse(any(url.endswith((".apk", ".jdp")) for url in downloads))
 
     def test_disconnect_during_manifest_fetch_never_shows_dialog_or_snackbar(self):
         def disconnect():

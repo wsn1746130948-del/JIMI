@@ -19,7 +19,8 @@ sys.path.insert(0, str(REPOSITORY))
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives import hashes
-from jimi_update_client import HybridUpdateClient, UpdateError, atomic_json, validate_payload
+from jimi_update_client import (FullApkFallbackRequired, HybridUpdateClient,
+                                UpdateError, atomic_json, validate_payload)
 from jimi_update_protocol import canonical_json, key_id, sha256_file
 from jimi_update_server import HybridPublisher
 from jimi_update_boot import select_slot
@@ -194,12 +195,110 @@ class UpdateClientTests(unittest.TestCase):
         self.assertFalse(any(url.endswith(".apk") for url in urls))
         self.assertEqual(old.read_bytes(), (self.f.directory / "old.apk").read_bytes())
 
-    def test_bad_delta_download_falls_back_to_full(self):
+    def test_bad_delta_download_falls_back_to_full_only_with_explicit_consent(self):
         _, new, envelope = self.f.setup(native=b"native changed")
         self.f.bad_urls.add(envelope["payload"]["deltas"][0]["url"])
-        result = self.f.engine.prepare_apk(envelope)
+        result = self.f.engine.prepare_apk(envelope, allow_full_fallback=True)
         self.assertEqual(sha256_file(result), sha256_file(new))
         self.assertEqual(len(self.f.calls), 2)
+
+    def test_corrupt_patch_does_not_silently_download_a_full_apk(self):
+        _, _, envelope = self.f.setup(native=b"native changed")
+        payload = envelope["payload"]
+        self.f.bad_urls.add(payload["deltas"][0]["url"])
+        with self.assertRaises(FullApkFallbackRequired) as caught:
+            self.f.engine.prepare_apk(envelope)
+        self.assertEqual(caught.exception.apk_size, payload["apk"]["size"])
+        self.assertIn("确认", str(caught.exception))
+        self.assertFalse(any(url.endswith(".apk") for url, _ in self.f.calls))
+        self.assertFalse((self.f.engine.root / "apk" / (payload["apk"]["sha256"] + ".apk")).exists())
+        self.assertNotIn("prepared_apk_sha", self.f.engine.state())
+
+    def test_temporary_patch_network_error_requires_confirmation_instead_of_full_download(self):
+        _, _, envelope = self.f.setup(native=b"native changed")
+        original = self.f.engine.opener
+        patch_url = "https://fixture.invalid" + envelope["payload"]["deltas"][0]["url"]
+        attempted = []
+        def intermittent(request, timeout=None):
+            attempted.append(request.full_url)
+            if request.full_url == patch_url:
+                raise urllib.error.URLError("temporary connection loss")
+            return original(request, timeout=timeout)
+        self.f.engine.opener = intermittent
+        with self.assertRaises(FullApkFallbackRequired):
+            self.f.engine.prepare_apk(envelope)
+        self.assertEqual(attempted, [patch_url])
+        self.assertFalse(any(url.endswith(".apk") for url, _ in self.f.calls))
+
+    def test_confirmation_can_resume_with_the_same_authenticated_release(self):
+        _, new, envelope = self.f.setup(native=b"native changed")
+        self.f.bad_urls.add(envelope["payload"]["deltas"][0]["url"])
+        with self.assertRaises(FullApkFallbackRequired):
+            self.f.engine.prepare_apk(envelope)
+        self.assertFalse(any(url.endswith(".apk") for url, _ in self.f.calls))
+        output = self.f.engine.prepare_apk(envelope, allow_full_fallback=True)
+        self.assertEqual(output.read_bytes(), new.read_bytes())
+        self.assertEqual(self.f.engine.state()["prepared_apk_sha"], envelope["payload"]["apk"]["sha256"])
+        self.assertEqual(sum(url.endswith(".apk") for url, _ in self.f.calls), 1)
+
+    def test_missing_matching_baseline_file_requires_confirmation(self):
+        _, _, envelope = self.f.setup(native=b"native changed")
+        state = self.f.engine.state()
+        state["runtime"].pop("source_path")
+        self.f.engine._save(state)
+        self.assertEqual(self.f.engine.apk_download_plan(envelope["payload"])["kind"], "delta")
+        with self.assertRaises(FullApkFallbackRequired):
+            self.f.engine.prepare_apk(envelope)
+        self.assertEqual(self.f.calls, [])
+
+    def test_no_compatible_delta_is_an_explicit_full_download_plan(self):
+        _, new, envelope = self.f.setup(native=b"native changed")
+        payload = copy.deepcopy(envelope["payload"])
+        for item in payload.get("deltas", []) + payload.get("deltas_v2", []):
+            item["from_sha256"] = "f" * 64
+        envelope = self.f.sign(payload)
+        self.assertEqual(self.f.engine.apk_download_plan(payload), {
+            "kind": "full", "download_size": payload["apk"]["size"], "apk_size": payload["apk"]["size"]})
+        output = self.f.engine.prepare_apk(envelope)
+        self.assertEqual(output.read_bytes(), new.read_bytes())
+        self.assertEqual([url for url, _ in self.f.calls], ["https://fixture.invalid" + payload["apk"]["url"]])
+
+    def test_missing_runtime_has_a_full_plan_not_an_unusable_patch_plan(self):
+        _, new, envelope = self.f.setup(native=b"native changed")
+        state = self.f.engine.state()
+        state.pop("runtime")
+        self.f.engine._save(state)
+        plan = self.f.engine.apk_download_plan(envelope["payload"])
+        self.assertEqual(plan["kind"], "full")
+        self.assertEqual(plan["download_size"], new.stat().st_size)
+        output = self.f.engine.prepare_apk(envelope)
+        self.assertEqual(output.read_bytes(), new.read_bytes())
+
+    def test_cancellation_during_a_bad_patch_never_prompts_or_downloads_full(self):
+        _, _, envelope = self.f.setup(native=b"native changed")
+        def cancelled(*args, **kwargs):
+            self.f.engine.cancel.set()
+            raise urllib.error.URLError("cancelled")
+        with patch.object(self.f.engine, "_download", side_effect=cancelled) as download:
+            with self.assertRaises(UpdateError) as caught:
+                self.f.engine.prepare_apk(envelope, allow_full_fallback=True)
+        self.assertNotIsInstance(caught.exception, FullApkFallbackRequired)
+        self.assertIn("暂停", str(caught.exception))
+        self.assertEqual(download.call_count, 1)
+
+    def test_superseded_patch_never_prompts_or_downloads_full(self):
+        _, _, envelope = self.f.setup(native=b"native changed")
+        def superseded(*args, **kwargs):
+            state = self.f.engine.state()
+            state["highest_sequence"] = envelope["payload"]["sequence"] + 1
+            self.f.engine._save(state)
+            raise urllib.error.URLError("connection loss")
+        with patch.object(self.f.engine, "_download", side_effect=superseded) as download:
+            with self.assertRaises(UpdateError) as caught:
+                self.f.engine.prepare_apk(envelope, allow_full_fallback=True)
+        self.assertNotIsInstance(caught.exception, FullApkFallbackRequired)
+        self.assertIn("改变", str(caught.exception))
+        self.assertEqual(download.call_count, 1)
 
     def residual_release(self):
         native = random.Random(171).randbytes(1024 * 1024)
@@ -221,6 +320,9 @@ class UpdateClientTests(unittest.TestCase):
         residual = envelope["payload"]["deltas_v2"][0]
         legacy = envelope["payload"]["deltas"][0]
         self.assertLess(residual["size"], legacy["size"] * 0.15)
+        self.assertEqual(self.f.engine.apk_download_plan(envelope["payload"]), {
+            "kind": "delta", "download_size": residual["size"],
+            "apk_size": envelope["payload"]["apk"]["size"]})
         restored = self.f.engine.prepare_apk(envelope)
         self.assertEqual(restored.read_bytes(), new.read_bytes())
         self.assertEqual([url for url, _ in self.f.calls], ["https://fixture.invalid" + residual["url"]])

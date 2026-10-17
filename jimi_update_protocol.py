@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import csv
 import hashlib
 import hmac
 import io
@@ -54,6 +55,7 @@ _ANDROID_NAMESPACE = "http://schemas.android.com/apk/res/android"
 _ANDROID_VERSIONS = {"versionCode": 0x0101021B, "versionName": 0x0101021C,
                      "versionCodeMajor": 0x01010576}
 _RUNTIME_ZIPS = frozenset(("assets/stdlib.zip", "assets/sitepackages.zip", "assets/extract.zip"))
+_ART_PROFILES = frozenset(("assets/dexopt/baseline.prof", "assets/dexopt/baseline.profm"))
 _EXECUTABLE_SUFFIXES = frozenset((
     ".py", ".pyc", ".pyo", ".so", ".dll", ".exe", ".dex", ".apk",
     ".zip", ".whl", ".sh", ".bat", ".cmd", ".ps1", ".js", ".jar",
@@ -269,6 +271,41 @@ def _app_fingerprint_member(path):
     return path not in (".gitignore", "AGENTS.md")
 
 
+def _runtime_record_fingerprint(path, data, member_names):
+    """Ignore only absent pip-generated Windows console launcher digests.
+
+    Cross-building Android wheels on Windows rewrites ../../bin/*.exe on
+    every pip installation. RECORD retains those host launcher hashes even
+    though the launchers are outside the packaged site-packages ZIP. All
+    actual runtime members, other RECORD fields and unknown formats remain
+    compatibility inputs. No executable bytes or Python marshal are parsed.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.dist-info/RECORD", path):
+        return data
+    try:
+        if b"\0" in data:
+            return data
+        rows, normalized = [], False
+        reader = csv.reader(io.StringIO(data.decode("utf-8"), newline=""), strict=True)
+        for row in reader:
+            if len(rows) >= MAX_ZIP_MEMBERS or len(row) != 3:
+                return data
+            name, digest, size = row
+            if (re.fullmatch(r"\.\./\.\./bin/[A-Za-z0-9_][A-Za-z0-9_.-]*\.exe", name)
+                    and name not in member_names and name[6:] not in member_names
+                    and re.fullmatch(r"sha256=[A-Za-z0-9_-]{43}", digest)
+                    and re.fullmatch(r"[0-9]{1,20}", size)):
+                row = [name, "JIMI-EXTERNAL-WINDOWS-CONSOLE", ""]
+                normalized = True
+            rows.append(row)
+        if normalized:
+            return b"JIMI-RUNTIME-RECORD-SEMANTICS-1\0" + canonical_json(rows)
+    except (UnicodeError, csv.Error, ValueError):
+        pass
+    # A malformed or unrecognized record remains byte-for-byte significant.
+    return data
+
+
 def _runtime_zip_fingerprint(data):
     """Fingerprint known runtime archives by paths and actual module contents.
 
@@ -283,6 +320,7 @@ def _runtime_zip_fingerprint(data):
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             infos = _zip_infos(archive)
+            member_names = {info.filename for info in infos}
             for info in infos:
                 total += info.file_size
                 if info.file_size > MAX_FILE_SIZE or total > MAX_BUNDLE_SIZE:
@@ -292,6 +330,10 @@ def _runtime_zip_fingerprint(data):
                     continue
                 if info.filename.endswith(".pyc"):
                     normalized = _normalized_code(info.filename, _read_member(archive, info))
+                    digest, actual = hashlib.sha256(normalized).hexdigest(), len(normalized)
+                elif info.filename.endswith(".dist-info/RECORD"):
+                    normalized = _runtime_record_fingerprint(
+                        info.filename, _read_member(archive, info), member_names)
                     digest, actual = hashlib.sha256(normalized).hexdigest(), len(normalized)
                 else:
                     with archive.open(info) as stream:
@@ -525,6 +567,13 @@ def apk_inventory(path) -> dict:
                     digest, actual = _hash_stream(stream, MAX_BUNDLE_SIZE)
                 if actual != info.file_size:
                     raise ValueError("Incorrect APK member size")
+                # These exact AndroidX baseline-profile assets only guide ART
+                # optimization. Read/validate them above, but do not confuse
+                # regenerated hotness hints with changed executable runtime.
+                # Actual DEX, native libraries, permissions and unknown assets
+                # still contribute their full compatibility hashes.
+                if name in _ART_PROFILES:
+                    continue
                 native["apk/" + name] = {"sha256": digest, "size": actual}
             if len(candidates) == 1:
                 info = candidates[0]

@@ -12,6 +12,8 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 import zipfile
@@ -119,16 +121,81 @@ class HybridServerTests(unittest.TestCase):
     def publish(self, filename="one.apk", **kwargs):
         return self.publisher.publish(self.make_apk(filename, **kwargs), "秋季版", "fixture notes")
 
+    def phone_engine(self, installed, storage="phone"):
+        """Real client over the in-process Flask transport, with no sockets."""
+        from jimi_update_client import HybridUpdateClient
+        calls = []
+
+        def open_local(request, timeout=None):
+            address = urllib.parse.urlsplit(request.full_url)
+            self.assertEqual(address.netloc, "fixture.invalid")
+            calls.append(address.path)
+            response = self.client.get(address.path, headers=dict(request.header_items()))
+            if response.status_code >= 400:
+                raise urllib.error.HTTPError(request.full_url, response.status_code,
+                                             "fixture", response.headers, None)
+            stream = io.BytesIO(response.data)
+            stream.status = response.status_code
+            stream.headers = response.headers
+            stream.url = request.full_url
+            return stream
+
+        engine = HybridUpdateClient(self.directory / storage, "https://fixture.invalid",
+                                    self.public_key, opener=open_local)
+        engine.set_runtime(installed)
+        return engine, calls
+
     def test_signed_publication_and_fixed_trust_file(self):
         (self.directory / "jimi_update_trust.json").write_bytes(canonical_json(self.public_key))
         publisher = server.HybridPublisher(self.update_dir, self.private)
         envelope = publisher.publish(self.make_apk("one.apk"), "秋季版")
         payload = verify_envelope(envelope, self.public_key)
         self.assertEqual(payload["sequence"], 1)
-        self.assertIsNone(payload["hot"])
+        self.assertEqual(payload["hot"]["entry"], "jimitalk_phone.py")
+        self.assertEqual(payload["hot"]["id"], payload["apk"]["bundle_fingerprint"])
         self.assertEqual(self.client.get("/api/mobile_update/manifest").json, envelope)
         self.assertEqual(self.client.get(payload["apk"]["url"]).data, (self.directory / "one.apk").read_bytes())
         self.assertEqual(list(self.update_dir.iterdir()), [self.update_dir / "hybrid"])
+
+    def test_first_publication_can_hot_update_an_already_compatible_installed_phone(self):
+        installed = self.make_apk("already-installed.apk", code=b"print('installed')\n")
+        engine, calls = self.phone_engine(installed)
+        target = self.publish("first-release.apk", code=b"print('first published fix')\n")
+        checked = engine.fetch_manifest()
+        self.assertEqual(checked, target)
+        self.assertTrue(engine.can_hot_update(checked["payload"]))
+        calls.clear()
+        pending = engine.stage_hot(checked)
+        self.assertTrue(engine.verify_slot(pending))
+        entry = next(item for item in checked["payload"]["hot"]["files"]
+                     if item["path"] == "jimitalk_phone.py")
+        self.assertEqual(calls, [entry["url"]])
+        self.assertEqual(engine.state()["runtime"]["sha256"], sha256_file(installed))
+        self.assertEqual(engine.state()["pending"], pending)
+
+    def test_returning_native_lineage_can_hot_update_its_compatible_phones(self):
+        original = self.publish("native-one.apk")
+        engine, calls = self.phone_engine(self.directory / "native-one.apk")
+        intermediate = self.publish("native-two.apk", native=b"native-v2")
+        self.assertFalse(engine.can_hot_update(intermediate["payload"]))
+        returned = self.publish("native-one-fix.apk", code=b"print('fix on native one')\n")
+        checked = engine.fetch_manifest()
+        self.assertEqual(checked, returned)
+        self.assertEqual(returned["payload"]["native_id"], original["payload"]["native_id"])
+        self.assertNotEqual(returned["payload"]["native_id"], intermediate["payload"]["native_id"])
+        self.assertTrue(engine.can_hot_update(checked["payload"]))
+        calls.clear()
+        pending = engine.stage_hot(checked)
+        self.assertTrue(engine.verify_slot(pending))
+        entry = next(item for item in checked["payload"]["hot"]["files"]
+                     if item["path"] == "jimitalk_phone.py")
+        self.assertEqual(calls, [entry["url"]])
+
+        incompatible, _ = self.phone_engine(self.directory / "native-two.apk", "other-phone")
+        self.assertFalse(incompatible.can_hot_update(checked["payload"]))
+        from jimi_update_client import UpdateError
+        with self.assertRaisesRegex(UpdateError, "需要安装APK"):
+            incompatible.stage_hot(checked)
 
     def test_only_python_and_assets_change_produces_complete_hot_snapshot(self):
         old = self.publish()
@@ -155,10 +222,16 @@ class HybridServerTests(unittest.TestCase):
 
     def test_native_or_immutable_core_change_requires_apk_and_exact_delta(self):
         old = self.publish()
+        engine, calls = self.phone_engine(self.directory / "one.apk")
         newer = self.publish("two.apk", native=b"native-v2")
         payload = newer["payload"]
         self.assertNotEqual(payload["native_id"], old["payload"]["native_id"])
-        self.assertIsNone(payload["hot"])
+        self.assertIsNotNone(payload["hot"])
+        self.assertFalse(engine.can_hot_update(payload))
+        from jimi_update_client import UpdateError
+        with self.assertRaisesRegex(UpdateError, "需要安装APK"):
+            engine.stage_hot(newer)
+        self.assertEqual(calls, [])
         self.assertEqual(len(payload["deltas"]), 1)
         delta = payload["deltas"][0]
         patch_path = self.directory / "download.jdp"
@@ -167,7 +240,8 @@ class HybridServerTests(unittest.TestCase):
         apply_apk_delta(self.directory / "one.apk", patch_path, result, payload["apk"]["sha256"])
         self.assertEqual(result.read_bytes(), (self.directory / "two.apk").read_bytes())
         third = self.publish("three.apk", core=b"# changed fixed updater\n")
-        self.assertIsNone(third["payload"]["hot"])
+        self.assertIsNotNone(third["payload"]["hot"])
+        self.assertFalse(engine.can_hot_update(third["payload"]))
         self.assertNotEqual(third["payload"]["native_id"], old["payload"]["native_id"])
 
     def test_missing_bootstrap_core_and_explicit_full_apk_disable_hot(self):

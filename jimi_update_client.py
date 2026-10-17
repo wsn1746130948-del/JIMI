@@ -45,6 +45,14 @@ class UpdateError(ValueError):
     pass
 
 
+class FullApkFallbackRequired(UpdateError):
+    """A planned small patch failed; a full APK needs explicit user consent."""
+
+    def __init__(self, apk_size: int):
+        self.apk_size = apk_size
+        super().__init__("差分更新未能完成，需要下载完整安装包，请确认后继续")
+
+
 class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, message, headers, new_url):
         before, after = urllib.parse.urlsplit(request.full_url), urllib.parse.urlsplit(new_url)
@@ -542,10 +550,28 @@ class HybridUpdateClient:
             if temporary.exists():
                 shutil.rmtree(temporary)
 
-    def prepare_apk(self, envelope, progress=None):
+    def _matching_apk_deltas(self, payload, runtime=None):
+        runtime = self.state().get("runtime", {}) if runtime is None else runtime
+        # Match the physically installed APK, never the last hot snapshot.
+        return sorted((delta for delta in payload.get("deltas", []) + payload.get("deltas_v2", [])
+                       if delta["from_sha256"] == runtime.get("sha256")
+                       and delta["size"] < payload["apk"]["size"]),
+                      key=lambda descriptor: descriptor["size"])
+
+    def apk_download_plan(self, payload):
+        """Describe the authenticated caller's plan without downloading files."""
+        payload = validate_payload(payload)
+        if not payload["enabled"]:
+            raise UpdateError("更新已经撤下")
+        candidates = self._matching_apk_deltas(payload)
+        return {"kind": "delta" if candidates else "full",
+                "download_size": candidates[0]["size"] if candidates else payload["apk"]["size"],
+                "apk_size": payload["apk"]["size"]}
+
+    def prepare_apk(self, envelope, progress=None, *, allow_full_fallback=False):
         try:
             with self._cache_use():
-                result = self._prepare_apk(envelope, progress)
+                result = self._prepare_apk(envelope, progress, allow_full_fallback=allow_full_fallback)
                 with self.lock:
                     state = self.state()
                     # Preserve the returned installer before control is yielded
@@ -556,7 +582,7 @@ class HybridUpdateClient:
         finally:
             self.prune_cache()
 
-    def _prepare_apk(self, envelope, progress=None):
+    def _prepare_apk(self, envelope, progress=None, *, allow_full_fallback=False):
         payload = validate_payload(verify_envelope(envelope, self.public_key))
         if not payload["enabled"]:
             raise UpdateError("更新已经撤下")
@@ -567,15 +593,14 @@ class HybridUpdateClient:
         self._own_path(output)
         if output.is_file() and sha256_file(output) == payload["apk"]["sha256"]:
             return output
-        # Match the physically installed APK, not the last hot snapshot; prefer
-        # the smallest supported patch even if publications list it later.
-        candidates = sorted(payload.get("deltas", []) + payload.get("deltas_v2", []),
-                            key=lambda descriptor: descriptor["size"])
+        # Plan and execution share exactly the same compatible, size-sorted set.
+        candidates = self._matching_apk_deltas(payload, runtime)
         for delta in candidates:
-            if delta["from_sha256"] != runtime.get("sha256") or delta["size"] >= payload["apk"]["size"]:
-                continue
             try:
-                source = Path(runtime["source_path"])
+                source_path = runtime.get("source_path")
+                if not isinstance(source_path, str) or not source_path:
+                    raise UpdateError("当前安装包基准不可用")
+                source = Path(source_path)
                 if sha256_file(source) != delta["from_sha256"]:
                     break
                 patch = self._download(delta, self.root / "downloads" / (delta["sha256"] + ".delta"), progress)
@@ -588,9 +613,14 @@ class HybridUpdateClient:
                 return output
             except (OSError, ValueError, urllib.error.URLError):
                 self._check_cancel()
-                # Try the other authenticated format before falling back to a
-                # verified full APK. Atomic patch application preserves output.
+                if payload["sequence"] < self.state().get("highest_sequence", 0):
+                    raise UpdateError("下载期间更新发布已改变") from None
+                # Try the other authenticated format before asking whether to
+                # download a verified full APK. Never silently spend full size.
                 continue
+        self._check_cancel()
+        if candidates and allow_full_fallback is not True:
+            raise FullApkFallbackRequired(payload["apk"]["size"])
         result = self._download(payload["apk"], output, progress)
         if payload["sequence"] < self.state().get("highest_sequence", 0):
             raise UpdateError("下载期间更新发布已改变")

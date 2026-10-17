@@ -268,6 +268,97 @@ class ProtocolTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(protocol.apk_inventory(old)["native_id"], protocol.apk_inventory(new)["native_id"])
 
+    def test_absent_pip_windows_launcher_records_do_not_disable_python_hot_updates(self):
+        record_path = "flet-0.86.5.dist-info/RECORD"
+        def files(digest):
+            return {
+                "runtime/module.pyc": b"MAGC" + b"a" * 12 + b"fixed dependency code",
+                record_path: (f"../../bin/flet.exe,sha256={digest * 43},108361\n"
+                              "runtime/module.pyc,sha256=preserved-runtime-record,99\n"
+                              f"{record_path},,\n").encode(),
+                "flet-0.86.5.dist-info/METADATA": b"Name: flet\nVersion: 0.86.5\n",
+            }
+        old, new = self.root / "old-record.apk", self.root / "new-record.apk"
+        changed = app_files()
+        changed["jimitalk_phone.py"] = b"print('only changed app feature')\n"
+        changed["assets/icon.png"] = b"only changed artwork"
+        make_apk(old, native={"assets/sitepackages.zip": runtime_zip(files("A"))})
+        make_apk(new, changed, native={"assets/sitepackages.zip": runtime_zip(files("B"))})
+        first, second = protocol.apk_inventory(old), protocol.apk_inventory(new)
+        self.assertEqual(first["native_id"], second["native_id"])
+        self.assertNotEqual(first["bundle_fingerprint"], second["bundle_fingerprint"])
+        self.assertTrue(first["files"] and second["files"])
+        # The launcher's metadata is ignored, never actual packaged files.
+        for index, changes in enumerate((
+                {"runtime/module.pyc": b"MAGC" + b"a" * 12 + b"changed dependency code"},
+                {"bin/flet.exe": b"an actual packaged executable"},
+                {"flet-0.86.5.dist-info/METADATA": b"Name: flet\nVersion: 9.0\n"})):
+            candidate = self.root / f"runtime-change-{index}.apk"
+            make_apk(candidate, native={"assets/sitepackages.zip": runtime_zip(dict(files("A"), **changes))})
+            self.assertNotEqual(first["native_id"], protocol.apk_inventory(candidate)["native_id"])
+
+    def test_only_known_art_baseline_hints_are_excluded_from_native_compatibility(self):
+        old, new = self.root / "old-profile.apk", self.root / "new-profile.apk"
+        profiles = {"assets/dexopt/baseline.prof": b"old hot methods",
+                    "assets/dexopt/baseline.profm": b"old metadata"}
+        make_apk(old, native=profiles)
+        make_apk(new, native={name: data + b" regenerated ART hints" for name, data in profiles.items()})
+        first = protocol.apk_inventory(old)["native_id"]
+        self.assertEqual(first, protocol.apk_inventory(new)["native_id"])
+        for index, changes in enumerate((
+                {"classes.dex": b"genuinely changed runtime methods"},
+                {"lib/arm64-v8a/libapp.so": b"changed Dart AOT code"},
+                {"assets/dexopt/custom.prof": b"unknown profile asset"},
+                {"assets/custom/baseline.prof": b"unknown profile location"},
+                {"assets/dexopt/Baseline.prof": b"case-sensitive unknown asset"})):
+            candidate = self.root / f"native-profile-{index}.apk"
+            make_apk(candidate, native=dict(profiles, **changes))
+            self.assertNotEqual(first, protocol.apk_inventory(candidate)["native_id"])
+
+    def test_art_profile_exclusion_does_not_skip_archive_limits_or_crc_validation(self):
+        candidate = self.root / "profile-limit.apk"
+        # A profile larger than the outer member bound still fails, even when
+        # it is otherwise irrelevant to native compatibility.
+        make_apk(candidate, native={"assets/dexopt/baseline.prof": b"x" * (256 * 1024)})
+        with patch.object(protocol, "MAX_BUNDLE_SIZE", 192 * 1024), self.assertRaises(ValueError):
+            protocol.apk_inventory(candidate)
+        members = {"assets/dexopt/baseline.prof": b"profile checksum must be verified"}
+        raw = bytearray(zip_bytes(members))
+        position = raw.index(members["assets/dexopt/baseline.prof"])
+        raw[position] ^= 1
+        candidate.write_bytes(raw)
+        with self.assertRaises(ValueError):
+            protocol.apk_inventory(candidate)
+
+    def test_runtime_record_normalization_preserves_unknown_and_real_member_metadata(self):
+        path = "flet-0.86.5.dist-info/RECORD"
+        launcher = f"../../bin/flet.exe,sha256={'A' * 43},108361\n"
+        base = (launcher + "runtime/module.pyc,sha256=actual,99\n").encode()
+        first = protocol._runtime_record_fingerprint(path, base, {path, "runtime/module.pyc"})
+        self.assertTrue(first.startswith(b"JIMI-RUNTIME-RECORD-SEMANTICS-1\0"))
+        for other in ("runtime/module.pyc,sha256=changed,99\n", "runtime/module.pyc,sha256=actual,100\n",
+                      "../../bin/flet,sha256=other,108361\n", "../../../bin/flet.exe,sha256=other,108361\n",
+                      "../../bin/flet.dll,sha256=other,108361\n"):
+            changed = (launcher + other).encode()
+            self.assertNotEqual(first, protocol._runtime_record_fingerprint(path, changed, {path, "runtime/module.pyc"}))
+        # A launcher with a matching packaged member is no longer housekeeping.
+        self.assertEqual(base, protocol._runtime_record_fingerprint(path, base, {path, "bin/flet.exe"}))
+        for record_name in ("RECORD", "unknown/RECORD", "nested/flet-0.86.5.dist-info/RECORD"):
+            self.assertEqual(base, protocol._runtime_record_fingerprint(record_name, base, set()))
+
+    def test_malformed_runtime_records_fall_back_to_exact_raw_bytes(self):
+        path = "flet-0.86.5.dist-info/RECORD"
+        valid = f"../../bin/flet.exe,sha256={'A' * 43},108361\n".encode()
+        variants = [b"\xffinvalid-utf8", valid + b'"unclosed quote', valid + b"bad,column,count,extra\n",
+                    valid + b"embedded\0nul,hash,size\n", valid + b"\n"]
+        for raw in variants:
+            with self.subTest(raw=raw[:40]):
+                self.assertEqual(raw, protocol._runtime_record_fingerprint(path, raw, set()))
+        # Unknown hash formats and paths are not granted the launcher exception.
+        for raw in (b"../../bin/flet.exe,sha256=short,108361\n",
+                    f"../../bin/flet.exe,sha256={'A' * 43},unknown-size\n".encode()):
+            self.assertEqual(raw, protocol._runtime_record_fingerprint(path, raw, set()))
+
     def test_runtime_archive_fingerprints_bind_dependency_contents_paths_and_magic(self):
         files = {"runtime/module.pyc": b"MAGC" + b"a" * 12 + b"compiled runtime body",
                  "runtime/data.json": b'{"dependency":"one"}'}
