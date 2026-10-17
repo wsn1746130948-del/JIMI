@@ -109,6 +109,28 @@ class ComposePrimaryLifecycleTest {
     }
 
     @Test
+    fun realPrimaryLayoutMeasuresWithInsetsAndTheFlatContactSelector() {
+        val activity = controller.get()
+        val actual = ComposePrimaryFactory(messenger) { activity }.create(activity, 8,
+            mapOf("model" to """{"generation":"layout","safe_insets":{"top":24,"bottom":34},"friends":[],"groups":[]}"""))
+        val actualHost = requireNotNull(actual.view)
+        try {
+            root.addView(actualHost, FrameLayout.LayoutParams(480, 800))
+            actualHost.measure(
+                View.MeasureSpec.makeMeasureSpec(480, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY))
+            actualHost.layout(0, 0, 480, 800)
+            advanceFrames()
+            assertEquals(480, actualHost.measuredWidth)
+            assertEquals(800, actualHost.measuredHeight)
+            assertTrue(((actualHost as ViewGroup).getChildAt(0) as ComposeView).hasComposition)
+        } finally {
+            actual.dispose()
+            root.removeView(actualHost)
+        }
+    }
+
+    @Test
     fun firstAttachAndMeasureWorkWithoutAnOwnerOnTheWindowRoot() {
         attachAndMeasure()
 

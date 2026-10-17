@@ -18,6 +18,21 @@ import flet as ft
 TABS = ("chat", "search", "mine")
 
 
+def _safe_insets(ui: Any) -> dict[str, float]:
+    # Flet media padding is already in logical pixels and reflects the current
+    # safe region. Keyboard view_insets must not become navigation padding.
+    padding = (getattr(getattr(ui.page, "media", None), "padding", None)
+               if getattr(ui, "_compose_edge_to_edge_ready", False) else None)
+    result = {}
+    for side in ("top", "left", "right", "bottom"):
+        try:
+            value = float(getattr(padding, side, 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            value = 0.0
+        result[side] = value if math.isfinite(value) and value >= 0 else 0.0
+    return result
+
+
 def enabled(ui: Any) -> bool:
     return bool(getattr(ui, "liquid_ui", False) and getattr(ui, "_compose_primary_ready", False))
 
@@ -160,9 +175,10 @@ class Controller:
         status = getattr(ui, "_contacts_status", None)
         return {"generation": self.generation, "nav_ack": self.nav_ack,
             "tab": TABS.index(ui.active_tab) if ui.active_tab in TABS else 0,
+            "safe_insets": _safe_insets(ui),
             "dark": ui.dark, "accent": ui.palette.accent, "advanced": ui.advanced_material_active,
             "wallpaper": ui._wallpaper_path() or "", "version": self.version,
-            "nickname": ui.session.get("nickname") or "用户", "uid": ui.session.get("uid") or "待同步",
+            "nickname": ui.session.get("nickname") or "用户",
             "avatar": self.media(ui.session.get("avatar")),
             "friends": self.rows(False), "groups": self.rows(True),
             "contact_tab": int(ui.contact_mode == "groups"), "requests": len(ui.pending_friend_requests()),
@@ -248,6 +264,7 @@ class Controller:
             ui.aurora_active = False
         if name == "renderer_error":
             ui._compose_primary_ready = False
+            ui._compose_edge_to_edge_ready = False
             ui.show_primary(ui.active_tab, animate=False)
             ui.show_snack("原生界面通信异常，已恢复兼容界面", True)
             return

@@ -54,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
@@ -85,6 +86,14 @@ internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
     val dark = model.optBoolean("dark")
     val accent = color(model.optString("accent"), Color(0xff0088ff))
     val colors = if (dark) darkColorScheme(primary = accent) else lightColorScheme(primary = accent)
+    val safe = model.optJSONObject("safe_insets")
+    fun inset(edge: String) = (safe?.optDouble(edge, 0.0) ?: 0.0)
+        .takeIf { it.isFinite() && it >= 0.0 }?.toFloat()?.dp ?: 0.dp
+    val safeTop = inset("top")
+    val safeBottom = inset("bottom")
+    val safeLeft = inset("left")
+    val safeRight = inset("right")
+    val scrollTail = 84.dp + safeBottom
     val configuration = Configuration(LocalConfiguration.current).apply {
         uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
             (if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO)
@@ -119,7 +128,8 @@ internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
             Box(Modifier.fillMaxSize().background(colors.background)) {
                 Box(Modifier.fillMaxSize().layerBackdrop(source)) {
                     Box(Modifier.fillMaxSize().layerBackdrop(wallpaper)) { Wallpaper(contentModel, dark) }
-                    AnimatedContent(selected, modifier = Modifier.fillMaxSize(), label = "primary",
+                    AnimatedContent(selected, modifier = Modifier.fillMaxSize().padding(
+                        top = safeTop, start = safeLeft, end = safeRight), label = "primary",
                         transitionSpec = {
                             val sign = if (targetState > initialState) 1 else -1
                             slideInHorizontally(spring(dampingRatio = 1f, stiffness = 500f)) { it * sign } togetherWith
@@ -127,9 +137,9 @@ internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
                         }) { tab ->
                         pageState.SaveableStateProvider(tab) {
                             when (tab) {
-                                0 -> Contacts(contentModel, wallpaper, dispatch)
-                                1 -> Search(contentModel, wallpaper, dispatch)
-                                else -> Mine(contentModel, wallpaper, dispatch)
+                                0 -> Contacts(contentModel, wallpaper, scrollTail, dispatch)
+                                1 -> Search(contentModel, wallpaper, scrollTail, dispatch)
+                                else -> Mine(contentModel, wallpaper, scrollTail, dispatch)
                             }
                         }
                     }
@@ -137,7 +147,9 @@ internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
                 // Original upstream component, not a Flutter rewrite or a screenshot overlay.
                 LiquidBottomTabs(selectedTabIndex = { selected }, onTabSelected = choose,
                     backdrop = source, tabsCount = 3,
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(
+                        start = 14.dp + safeLeft, end = 14.dp + safeRight,
+                        top = 10.dp, bottom = 10.dp + safeBottom)) {
                     listOf("聊天", "搜索", "我的").forEachIndexed { index, title ->
                         LiquidBottomTab(onClick = { choose(index) }) {
                             Glyph(index, Modifier.size(24.dp), MaterialTheme.colorScheme.onBackground)
@@ -165,11 +177,16 @@ private fun Wallpaper(model: JSONObject, dark: Boolean) {
 }
 
 @Composable
-private fun Glass(backdrop: Backdrop, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+private fun Glass(backdrop: Backdrop, modifier: Modifier = Modifier,
+                  onClick: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
     val surface = MaterialTheme.colorScheme.surface.copy(alpha = .4f)
-    Column(modifier.drawBackdrop(backdrop = backdrop, shape = { RoundedCornerShape(22.dp) },
+    val shape = RoundedCornerShape(22.dp)
+    val interaction = if (onClick == null) Modifier else Modifier.clip(shape).clickable(onClick = onClick)
+    // Draw the optical shell/shadow first; only the content/ripple is clipped.
+    // An outer clickable would paint a rectangular pressed indication.
+    Column(modifier.drawBackdrop(backdrop = backdrop, shape = { shape },
         effects = { vibrancy(); blur(8.dp.toPx()); lens(24.dp.toPx(), 24.dp.toPx()) },
-        onDrawSurface = { drawRect(surface) }).padding(16.dp), content = content)
+        onDrawSurface = { drawRect(surface) }).then(interaction).padding(16.dp), content = content)
 }
 
 @Composable
@@ -182,32 +199,28 @@ private fun Header(title: String, actions: @Composable RowScope.() -> Unit = {})
 }
 
 @Composable
-private fun Contacts(model: JSONObject, backdrop: Backdrop, dispatch: (String, JSONObject?) -> Unit) {
+private fun Contacts(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispatch: (String, JSONObject?) -> Unit) {
     val pager = rememberPagerState(initialPage = model.optInt("contact_tab")) { 2 }
-    val scope = rememberCoroutineScope()
     LaunchedEffect(pager) {
         snapshotFlow { pager.settledPage }.collect { dispatch("contact_tab", JSONObject().put("index", it)) }
     }
-    Column(Modifier.fillMaxSize().padding(bottom = 94.dp)) {
+    Column(Modifier.fillMaxSize()) {
         Header("聊天") {
             BadgedBox(badge = { val count = model.optInt("requests"); if (count > 0) Badge { Text(if (count > 99) "99+" else "$count") } }) {
                 IconButton(onClick = { dispatch("add_friend", null) }) { Glyph(3, Modifier.size(25.dp)) }
             }
             IconButton(onClick = { dispatch("create_group", null) }) { Glyph(4, Modifier.size(25.dp)) }
         }
-        LiquidBottomTabs(selectedTabIndex = { pager.currentPage }, onTabSelected = { index ->
-            if (index != pager.currentPage) scope.launch { pager.animateScrollToPage(index) }
-        }, backdrop = backdrop, tabsCount = 2, modifier = Modifier.padding(horizontal = 18.dp)) {
-            listOf("好友", "群聊").forEachIndexed { index, title ->
-                LiquidBottomTab(onClick = { scope.launch { pager.animateScrollToPage(index) } }) { Text(title) }
-            }
-        }
+        FlatContactTabs(pager = pager, backdrop = backdrop,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
+            icon = { index, tint -> Glyph(if (index == 0) 2 else 4, Modifier.size(18.dp), tint) })
         if (model.optBoolean("contacts_loading")) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 22.dp))
         else if (model.optString("contacts_error").isNotBlank()) Text(model.optString("contacts_error"),
             fontSize = 12.sp, modifier = Modifier.padding(horizontal = 22.dp))
         HorizontalPager(state = pager, modifier = Modifier.weight(1f), beyondViewportPageCount = 1) { page ->
             val rows = model.rows(if (page == 0) "friends" else "groups")
-            LazyColumn(contentPadding = PaddingValues(18.dp, 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
+            LazyColumn(contentPadding = PaddingValues(18.dp, 12.dp, 18.dp, scrollTail + 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxSize()) {
                 if (rows.isEmpty()) item { Text(if (page == 0) "还没有好友" else "还没有群聊", modifier = Modifier.padding(24.dp)) }
                 itemsIndexed(rows, key = { index, row -> "${row.optString("id")}:$index" }) { _, row ->
@@ -252,7 +265,7 @@ private fun imageRequest(path: String): ImageRequest {
 }
 
 @Composable
-private fun Search(model: JSONObject, backdrop: Backdrop, dispatch: (String, JSONObject?) -> Unit) {
+private fun Search(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispatch: (String, JSONObject?) -> Unit) {
     var query by rememberSaveable { mutableStateOf(model.optString("query")) }
     var focused by remember { mutableStateOf(false) }
     val focusAmount = animateFloatAsState(if (focused) 1f else 0f, spring(dampingRatio = 1f, stiffness = 400f), label = "focus")
@@ -271,7 +284,7 @@ private fun Search(model: JSONObject, backdrop: Backdrop, dispatch: (String, JSO
         focus.clearFocus()
         dispatch(name, JSONObject().put("query", query))
     }
-    Column(Modifier.fillMaxSize().padding(bottom = 94.dp).pointerInput(Unit) {
+    Column(Modifier.fillMaxSize().pointerInput(Unit) {
         detectTapGestures { focus.clearFocus() }
     }) {
         Header("搜索")
@@ -298,7 +311,8 @@ private fun Search(model: JSONObject, backdrop: Backdrop, dispatch: (String, JSO
             }
         }
         if (model.optBoolean("search_loading")) LinearProgressIndicator(Modifier.fillMaxWidth().padding(18.dp))
-        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(18.dp, 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(18.dp, 16.dp, 18.dp, scrollTail + 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
             val searched = model.optBoolean("searched")
             val error = model.optString("search_error")
             val results = model.rows("results")
@@ -335,28 +349,27 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawSearchRing(phas
 }
 
 @Composable
-private fun Mine(model: JSONObject, backdrop: Backdrop, dispatch: (String, JSONObject?) -> Unit) {
+private fun Mine(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispatch: (String, JSONObject?) -> Unit) {
     Column(Modifier.fillMaxSize()) {
         Header("我的")
-        LazyColumn(contentPadding = PaddingValues(18.dp, 4.dp, 18.dp, 110.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        LazyColumn(contentPadding = PaddingValues(18.dp, 4.dp, 18.dp, scrollTail + 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 var bounds by remember { mutableStateOf(Rect.Zero) }
                 val density = LocalDensity.current.density
-                Glass(backdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }.clickable {
+                Glass(backdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }, onClick = {
                     dispatch("account", JSONObject().put("bounds", JSONArray(listOf(bounds.left / density,
                         bounds.top / density, bounds.width / density, bounds.height / density))))
                 }) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         Avatar(model.optString("nickname"), model.optString("avatar"))
-                        Column { Text(model.optString("nickname"), fontWeight = FontWeight.Bold, fontSize = 20.sp)
-                            Text("UID ${model.optString("uid")}", fontSize = 12.sp) }
+                        Text(model.optString("nickname"), fontWeight = FontWeight.Bold, fontSize = 20.sp)
                     }
                 }
             }
             itemsIndexed(listOf("账号" to "account", "外观" to "appearance", "搜索记录" to "history", "收藏" to "favorites", "存储清理" to "cleanup", "软件更新" to "update")) { index, (label, action) ->
                 var bounds by remember { mutableStateOf(Rect.Zero) }
                 val density = LocalDensity.current.density
-                Glass(backdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }.clickable {
+                Glass(backdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }, onClick = {
                     dispatch(action, JSONObject().put("bounds", JSONArray(listOf(bounds.left / density, bounds.top / density, bounds.width / density, bounds.height / density))))
                 }) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {

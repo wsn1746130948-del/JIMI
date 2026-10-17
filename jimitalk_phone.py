@@ -987,6 +987,7 @@ class MobileUI:
         self._requested_ui_version = self.ui_version
         self._liquid_ready = False
         self._compose_primary_ready = False
+        self._compose_edge_to_edge_ready = False
         self._compose_primary = None
         self._liquid_native_page_motion = False
         self._native_scene_motion = False
@@ -1183,6 +1184,8 @@ class MobileUI:
                 self._liquid_capability_service.capabilities(), timeout=4.0)
             self._compose_primary_ready = bool(isinstance(result, dict)
                 and result.get("compose_primary") is True and result.get("compose_protocol") == 1)
+            self._compose_edge_to_edge_ready = bool(self._compose_primary_ready
+                and result.get("compose_edge_to_edge") is True)
             self._liquid_ready = (isinstance(result, dict)
                 and result.get("available") is True and result.get("shader_ready") is True)
             self._liquid_native_page_motion = bool(self._liquid_ready
@@ -1198,6 +1201,7 @@ class MobileUI:
                 and liquid_design.supports_primary_motion_scope())
         except (Exception, asyncio.TimeoutError):
             self._compose_primary_ready = False
+            self._compose_edge_to_edge_ready = False
             self._liquid_ready = False
             self._liquid_native_page_motion = False
             self._advanced_material_ready = False
@@ -1310,7 +1314,15 @@ class MobileUI:
         ])
 
     def _sync_global_wallpaper(self) -> None:
-        compose_design.sync(self)
+        safe_area = getattr(self, "_root_safe_area", None)
+        if safe_area is not None:
+            # Only clients advertising explicit inset support paint through
+            # system bars. Older APKs retain this shared SafeArea.
+            safe = not (compose_design.enabled(self) and self._compose_edge_to_edge_ready)
+            safe_area.left = safe_area.top = safe_area.right = safe_area.bottom = safe
+        root = getattr(self, "_root_scene", None)
+        if root is not None:
+            root.bgcolor = self.palette.bg
         path = self._wallpaper_path()
         layer = getattr(self, "_global_wallpaper_layer", None)
         if layer is not None:
@@ -1323,6 +1335,7 @@ class MobileUI:
             view = pane.content.content
             if isinstance(view, ft.Container):
                 view.bgcolor = "#00000000" if path or self.liquid_ui else self.palette.bg
+        compose_design.sync(self)
 
     def _refresh_wallpaper_ui(self, friend_id: str | None) -> None:
         if friend_id is None:
@@ -1652,6 +1665,7 @@ class MobileUI:
     def _handle_page_media_change(self, media: Any) -> None:
         """覆盖 Android 返回手势先收起软键盘、未触发 View pop 的情况。"""
         self._sync_legacy_search_layout()
+        compose_design.sync(self)
         try:
             bottom = float(media.view_insets.bottom or 0.0)
         except (AttributeError, TypeError, ValueError):
@@ -1885,14 +1899,16 @@ class MobileUI:
             left=0, top=0, right=0, bottom=0, ignore_interactions=True,
             bgcolor=self.palette.bg,
         )
-        self._sync_global_wallpaper()
+        self._root_safe_area = ft.SafeArea(content=self.root_stack, expand=True)
         self._root_scene = ft.Container(
             left=0, top=0, right=0, bottom=0,
+            bgcolor=self.palette.bg,
             content=ft.Stack(fit=ft.StackFit.EXPAND, controls=[
                 self._global_wallpaper_layer,
-                ft.SafeArea(content=self.root_stack, expand=True),
+                self._root_safe_area,
             ]),
         )
+        self._sync_global_wallpaper()
         stack_type = liquid_design.scene_stack if self._native_scene_motion else ft.Stack
         self._scene_host = stack_type(
             expand=True, clip_behavior=ft.ClipBehavior.HARD_EDGE,
@@ -3900,6 +3916,10 @@ class MobileUI:
             return
         if tab not in {"chat", "search", "mine"}:
             tab = "chat"
+        if compose_design.enabled(self):
+            # The native path returns before the Flutter page sync below.
+            # Refresh its full-size shell before showing the platform view.
+            self._sync_global_wallpaper()
         if compose_design.show_primary(self, tab, APP_VERSION):
             return
         reset = self._ensure_primary_scenes()

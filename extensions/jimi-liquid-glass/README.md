@@ -70,6 +70,24 @@ dependencies do not ship in the release APK. This is not a device installation
 or a claim that all rendering has been verified on the phone. The fix is native
 and requires rebuilding the APK; a Python-only update cannot repair the old APK.
 
+### Flat contact selector and full-size theme edges
+
+The friend/group selector retains the previous `NativeLiquidContactSegment`
+geometry: 46dp track with 16dp corners, a 40dp selector with 13dp corners, and
+matching icons. Its frosted base stays flat. Pager motion or a held drag activates
+the original Backdrop lens, and the selector position follows pager progress.
+The bottom navigation still uses the unchanged upstream `LiquidBottomTabs`.
+
+New native builds advertise `compose_edge_to_edge`. Only that capability lets
+Python disable the shared primary SafeArea and send explicit logical insets;
+old protocol-1 APKs keep the existing SafeArea. The native wallpaper fills the
+whole viewport, while the header and floating navigation each apply their own
+safe inset once. List clearance is scrollable tail padding, not a permanently
+empty strip below the viewport. Theme changes refresh the root background before
+revealing it, including when switching through the appearance secondary page.
+Clickable native cards clip their pressed indication to the same 22dp shape as
+their optical shell. UID is displayed by the account page, not the mine profile.
+
 ## Flutter compatibility path
 
 Project-local Flet 0.86.5 extension for Flutter 3.44.8 or later. It ports Kyant

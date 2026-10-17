@@ -33,6 +33,7 @@ public final class JimiLiquidGlassPlugin
             java.util.Map<String, Object> caps = new java.util.HashMap<>();
             caps.put("compose_primary", android.os.Build.VERSION.SDK_INT >= 33 && activity != null);
             caps.put("compose_protocol", 1);
+            caps.put("compose_edge_to_edge", true);
             result.success(caps);
             return;
         }
