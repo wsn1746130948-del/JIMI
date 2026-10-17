@@ -9,47 +9,10 @@ buildscript {
     }
 }
 
-apply plugin: "com.android.library"
-apply plugin: "org.jetbrains.kotlin.multiplatform"
-apply plugin: "org.jetbrains.kotlin.plugin.compose"
-
-kotlin {
-    androidTarget()
-    jvmToolchain(17)
-    compilerOptions {
-        freeCompilerArgs.add("-Xcontext-parameters")
-        optIn.add("kotlin.time.ExperimentalTime")
-    }
-    sourceSets {
-        commonMain {
-            kotlin.srcDirs("upstream/backdrop/src/commonMain/kotlin",
-                "upstream/app/src/commonMain/kotlin")
-            dependencies {
-                implementation "org.jetbrains.compose.foundation:foundation:1.9.0"
-                implementation "org.jetbrains.compose.material:material-ripple:1.9.0"
-                implementation "io.github.kyant0:shapes:1.2.0"
-            }
-        }
-        androidMain {
-            kotlin.srcDir("upstream/backdrop/src/androidMain/kotlin")
-            dependencies {
-                implementation "androidx.compose.material3:material3:1.4.0"
-                implementation "androidx.lifecycle:lifecycle-runtime-compose:2.9.4"
-                implementation "androidx.lifecycle:lifecycle-viewmodel:2.9.4"
-                implementation "androidx.savedstate:savedstate:1.3.3"
-                implementation "io.coil-kt.coil3:coil-compose:3.3.0"
-            }
-        }
-    }
-}
-
-android {
-    namespace = "com.jimi.liquidglass"
-    compileSdk = flutter.compileSdkVersion
-    defaultConfig { minSdk = 24 }
-    buildFeatures { compose = true }
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
-}
+// Flutter 3.44 scans this entry script before evaluating plugin projects and
+// injects Kotlin Android into inline Android-library declarations. That conflicts
+// with Kotlin Multiplatform (duplicate generatePgpKeys and Kotlin extensions).
+// Keep the complete KMP/Android configuration in an applied script, so its single
+// Kotlin plugin owns both commonMain and androidMain. Do not add Kotlin Android
+// here, strip upstream expect/actual sources, or patch the installed Flutter SDK.
+apply from: "compose-android.gradle"

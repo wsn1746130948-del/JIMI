@@ -1,0 +1,32 @@
+// Run against the real generated Flutter host without producing/installing APKs:
+// gradlew -I <this-file> :jimi_liquid_glass:verifyJimiComposeConfiguration
+//         :jimi_liquid_glass:compileReleaseKotlinAndroid
+//         :jimi_liquid_glass:compileReleaseJavaWithJavac
+// Flet normally copies the plugin from its wheel. Only redirect this project for
+// verification: do not edit the generated app or the installed Flutter SDK.
+def repository = initscript.sourceFile.parentFile.parentFile.parentFile
+gradle.settingsEvaluated { settings ->
+    if (settings.gradle.parent != null) return // Flutter's included Gradle build.
+    def descriptor = settings.findProject(":jimi_liquid_glass")
+    if (descriptor == null) {
+        throw new GradleException("Run this check in the actual JIMI Flutter host")
+    }
+    descriptor.projectDir = new File(repository,
+        "extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass/android")
+}
+gradle.projectsEvaluated {
+    if (gradle.parent != null) return
+    def glass = gradle.rootProject.project(":jimi_liquid_glass")
+    glass.tasks.register("verifyJimiComposeConfiguration") {
+        doLast {
+            assert glass.plugins.hasPlugin("com.android.library")
+            assert glass.plugins.hasPlugin("org.jetbrains.kotlin.multiplatform")
+            assert glass.plugins.hasPlugin("org.jetbrains.kotlin.plugin.compose")
+            assert !glass.plugins.hasPlugin("org.jetbrains.kotlin.android")
+            assert !glass.plugins.hasPlugin("kotlin-android")
+            assert glass.android.compileSdkVersion == "android-36"
+            assert glass.tasks.findByName("compileReleaseKotlinAndroid") != null
+            println("JIMI Compose configuration verified in the real Flutter host")
+        }
+    }
+}

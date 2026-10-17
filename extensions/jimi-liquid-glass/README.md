@@ -27,6 +27,29 @@ navigation, keyboard, rotation, background/resume, return animations and rapid
 interruption on the target phone after the user builds it. OS refresh caps and
 platform-view composition still apply; 120 fps is not guaranteed.
 
+### Flutter 3.44 Kotlin build compatibility
+
+The entry `android/build.gradle` loads `compose-android.gradle`. Keep Android,
+Kotlin Multiplatform and Compose plugin application together in that applied
+script. Flutter 3.44's Kotlin migration scans only the entry build file: an inline
+Android-library declaration without Kotlin Android causes it to inject Kotlin
+Android before KMP, failing with duplicate `generatePgpKeys`. The subsequent
+missing `compileSdk`/null errors are consequences, not missing SDK configuration.
+Both scripts are explicitly included in the extension wheel. Upstream source
+files, dependency versions, the installed Flutter SDK and app template are unchanged.
+
+Regression tests: `python -m unittest discover -s tests -p test_compose_build_config.py`.
+Also verify in the **real generated Flutter host**, not only a standalone library:
+set `SERIOUS_PYTHON_SITE_PACKAGES` to the existing `build/site-packages` directory,
+`SERIOUS_PYTHON_APP` to `build/python-app`, then run its Gradle wrapper with
+`-I <repo>/tests/gradle/verify_compose.init.gradle` and the tasks
+`:jimi_liquid_glass:verifyJimiComposeConfiguration`,
+`:jimi_liquid_glass:compileReleaseKotlinAndroid` and
+`:jimi_liquid_glass:compileReleaseJavaWithJavac`. The init script points only this
+plugin at the checked-out sources; it does not edit generated files. These tasks
+do not package or install an APK. Normal Flet builds copy the fixed scripts from
+the local extension automatically; no Flutter-wide cleanup is required.
+
 ## Flutter compatibility path
 
 Project-local Flet 0.86.5 extension for Flutter 3.44.8 or later. It ports Kyant
