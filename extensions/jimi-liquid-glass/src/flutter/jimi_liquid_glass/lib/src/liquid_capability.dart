@@ -6,12 +6,14 @@ import 'performance_mode.dart';
 import 'compose_primary.dart';
 import 'embedded_browser.dart';
 import 'liquid_capability_probe.dart';
+import 'native_browser.dart';
 
 class LiquidCapabilityService extends FletService {
   LiquidCapabilityService({required super.control});
 
   final LiquidFrameMetrics _metrics = LiquidFrameMetrics();
   final NativePerformanceMode _performance = NativePerformanceMode();
+  final NativeBrowserBridge _browser = NativeBrowserBridge();
 
   @override
   void init() {
@@ -21,13 +23,17 @@ class LiquidCapabilityService extends FletService {
 
   Future<dynamic> _invoke(String method, dynamic arguments) async {
     if (method == 'motion_capabilities') {
-      return probeMotionCapabilities(browser: embeddedBrowserSupported);
+      return probeMotionCapabilities(
+        browser: embeddedBrowserSupported,
+        nativeBrowser: nativeBrowserSupported,
+      );
     }
     if (method == 'capabilities') {
       final result = await probeLiquidCapabilities(
         shader: LiquidProgram.capabilities,
         compose: originalComposeCapabilities,
         browser: embeddedBrowserSupported,
+        nativeBrowser: nativeBrowserSupported,
       );
       return {...result, ...nativeMotionCapabilities};
     }
@@ -35,6 +41,11 @@ class LiquidCapabilityService extends FletService {
       throw ArgumentError('Capability arguments must be a map');
     }
     final args = arguments as Map? ?? const {};
+    if (method == 'open_native_browser') return _browser.open(args);
+    if (method == 'native_browser_state') return _browser.state(args);
+    if (method == 'close_native_browser') return _browser.close(args);
+    if (method == 'cancel_native_browser_request')
+      return _browser.cancelRequest(args);
     if (method == 'set_performance_mode') {
       final enabled = args['enabled'];
       final warmGlass = args['warm_glass'] ?? false;
@@ -63,6 +74,7 @@ class LiquidCapabilityService extends FletService {
 
   @override
   void dispose() {
+    _browser.dispose();
     _performance.dispose();
     _metrics.dispose();
     control.removeInvokeMethodListener(_invoke);

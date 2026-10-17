@@ -227,5 +227,293 @@ class EmbeddedBrowserTests(unittest.TestCase):
             opened.assert_awaited_once_with("原始查询")
 
 
+class NativeBrowserTests(unittest.TestCase):
+    setUp = EmbeddedBrowserTests.setUp
+    make_ui = EmbeddedBrowserTests.make_ui
+
+    @staticmethod
+    def service(session="native-1"):
+        return SimpleNamespace(
+            motion_capabilities=AsyncMock(return_value={"native_browser": True,
+                                                       "embedded_browser": True}),
+            open_native_browser=AsyncMock(return_value={"opened": True, "session_id": session}),
+            native_browser_state=AsyncMock(return_value={"open": False}),
+            close_native_browser=AsyncMock(),
+            cancel_native_browser_request=AsyncMock())
+
+    def open_native(self, ui, service=None):
+        service = service or self.service()
+        ui.show_primary("search", animate=False)
+        with patch.object(ui, "_motion_service", return_value=service), \
+             patch.object(ui, "dismiss_search_input", new_callable=AsyncMock):
+            asyncio.run(browser.open_search(ui, "中文搜索"))
+        return ui._embedded_browser, service
+
+    def test_all_four_styles_launch_native_without_secondary_or_search_rebuild(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                ui.show_primary("search", animate=False)
+                ui.render_normal_search_results("已有内容", [{"title": "离线结果"}])
+                host, content, field = ui.search_result_host, ui.search_result_host.content, ui.aurora_input
+                service = self.service()
+                with patch.object(ui, "show_secondary") as secondary, \
+                     patch.object(ui, "_motion_service", return_value=service), \
+                     patch.object(ui, "dismiss_search_input", new_callable=AsyncMock):
+                    asyncio.run(browser.open_search(ui, "中文搜索"))
+                controller = ui._embedded_browser
+                self.assertIsInstance(controller, browser.NativeBrowserPage)
+                self.assertTrue(controller.current())
+                secondary.assert_not_called()
+                self.assertEqual(ui._secondary_stack, [])
+                self.assertIs(ui.search_result_host, host)
+                self.assertIs(ui.search_result_host.content, content)
+                self.assertIs(ui.aurora_input, field)
+                call = service.open_native_browser.await_args
+                self.assertEqual(call.args, (browser.search_url("中文搜索"),))
+                self.assertEqual(call.kwargs["query"], "中文搜索")
+                self.assertEqual(call.kwargs["dark"], ui.dark)
+                self.assertEqual(call.kwargs["client_request_id"], controller.client_request_id)
+                self.assertRegex(controller.client_request_id, r"^[0-9a-f]{32}$")
+                browser.detach(ui)
+                asyncio.run(controller.stop())
+        self.urlopen.assert_not_called()
+
+    def test_duplicate_presses_coalesce_and_do_not_reload_an_active_activity(self):
+        ui = self.make_ui()
+        controller, service = self.open_native(ui)
+        asyncio.run(browser.open_search(ui, "另外的问题"))
+        self.assertIs(ui._embedded_browser, controller)
+        service.open_native_browser.assert_awaited_once()
+        service.motion_capabilities.assert_awaited_once()
+
+    def test_distinct_logical_opens_use_distinct_request_tokens(self):
+        ui = self.make_ui()
+        first, service = self.open_native(ui)
+        first_request = first.client_request_id
+        browser.detach(ui)
+        replacement = browser.NativeBrowserPage(ui, service)
+        ui._embedded_browser = replacement
+        asyncio.run(replacement.open("新查询", browser.search_url("新查询")))
+        self.assertNotEqual(first_request, replacement.client_request_id)
+        self.assertEqual(service.open_native_browser.await_args.kwargs["client_request_id"],
+                         replacement.client_request_id)
+
+    def test_press_while_native_launch_is_pending_does_not_launch_a_second_activity(self):
+        ui = self.make_ui()
+        ui.show_primary("search", animate=False)
+        service = self.service()
+
+        async def run():
+            gate, started = asyncio.Event(), asyncio.Event()
+            async def launch(*_, **__):
+                started.set()
+                await gate.wait()
+                return {"opened": True, "session_id": "one-launch"}
+            service.open_native_browser.side_effect = launch
+            with patch.object(ui, "_motion_service", return_value=service), \
+                 patch.object(ui, "dismiss_search_input", new_callable=AsyncMock):
+                first = asyncio.create_task(browser.open_search(ui, "第一次"))
+                await started.wait()
+                await browser.open_search(ui, "第二次")
+                gate.set()
+                await first
+            service.open_native_browser.assert_awaited_once()
+            self.assertFalse(ui._browser_opening)
+        asyncio.run(run())
+
+    def test_detach_cancels_an_inflight_lifecycle_poll_and_closes_its_session(self):
+        ui = self.make_ui()
+        controller, service = self.open_native(ui)
+
+        async def run():
+            started = asyncio.Event()
+            async def state(*_, **__):
+                started.set()
+                await asyncio.Event().wait()
+            service.native_browser_state.side_effect = state
+            controller.POLL_INTERVAL = 0
+            controller._watch_task = asyncio.create_task(controller.watch())
+            waiting = controller._watch_task
+            await started.wait()
+            browser.detach(ui)
+            with self.assertRaises(asyncio.CancelledError):
+                await waiting
+            self.assertIsNone(controller._watch_task)
+            self.assertIsNone(ui._embedded_browser)
+            await controller.stop()
+            service.close_native_browser.assert_awaited_once_with("native-1", timeout=2)
+        asyncio.run(run())
+
+    def test_activity_close_releases_only_lifecycle_without_mutating_search_ui(self):
+        ui = self.make_ui()
+        controller, service = self.open_native(ui)
+        before = ui.page.update_count
+        controller.POLL_INTERVAL = 0
+        asyncio.run(controller.watch())
+        self.assertIsNone(ui._embedded_browser)
+        self.assertTrue(controller.detached)
+        self.assertEqual(ui.page.update_count, before)
+        self.assertEqual(ui.active_tab, "search")
+        service.native_browser_state.assert_awaited_once_with("native-1", timeout=2)
+        service.close_native_browser.assert_not_awaited()
+
+    def test_detach_cancels_poll_and_late_state_cannot_release_newer_session(self):
+        ui = self.make_ui()
+        old, service = self.open_native(ui)
+
+        async def run():
+            gate = asyncio.Event()
+            started = asyncio.Event()
+            async def state(*_, **__):
+                started.set()
+                await gate.wait()
+                return {"open": False}
+            service.native_browser_state.side_effect = state
+            old.POLL_INTERVAL = 0
+            waiter = asyncio.create_task(old.watch())
+            await started.wait()
+            browser.detach(ui)
+            replacement = browser.NativeBrowserPage(ui, self.service("native-2"))
+            replacement.session_id = "native-2"
+            ui._embedded_browser = replacement
+            gate.set()
+            await waiter
+            self.assertIs(ui._embedded_browser, replacement)
+            self.assertTrue(old.detached)
+            self.assertFalse(replacement.detached)
+            service.close_native_browser.assert_awaited_once_with("native-1", timeout=2)
+        asyncio.run(run())
+
+    def test_launch_finishing_after_logout_is_closed_without_restoring_old_ui(self):
+        ui = self.make_ui()
+        ui.show_primary("search", animate=False)
+        service = self.service()
+        async def launch(*_, **__):
+            browser.detach(ui)
+            return {"opened": True, "session_id": "late-session"}
+        service.open_native_browser.side_effect = launch
+        with patch.object(ui, "_motion_service", return_value=service), \
+             patch.object(ui, "dismiss_search_input", new_callable=AsyncMock), \
+             patch.object(ui, "show_secondary") as secondary:
+            asyncio.run(browser.open_search(ui, "问题"))
+        self.assertIsNone(ui._embedded_browser)
+        service.close_native_browser.assert_awaited_once_with("late-session", timeout=2)
+        secondary.assert_not_called()
+        self.assertFalse(ui._browser_opening)
+
+    def test_account_policy_stop_and_host_change_close_current_activity(self):
+        for change in ("_full_account_ban", "_stopped", "policy", "host"):
+            with self.subTest(change=change):
+                ui = self.make_ui()
+                controller, service = self.open_native(ui)
+                if change == "policy":
+                    ui._policy_pending = lambda: True
+                elif change == "host":
+                    ui.screen_host = ft.Container()
+                else:
+                    setattr(ui, change, True)
+                asyncio.run(controller.watch())
+                self.assertIsNone(ui._embedded_browser)
+                service.close_native_browser.assert_awaited_once_with("native-1", timeout=2)
+                service.native_browser_state.assert_not_awaited()
+
+    def test_failed_native_open_reports_failure_without_silently_switching_to_old_browser(self):
+        ui = self.make_ui()
+        service = self.service()
+        service.open_native_browser.side_effect = RuntimeError("WebView provider unavailable")
+        with patch.object(ui, "show_snack") as snack:
+            controller, _ = self.open_native(ui, service)
+        self.assertIsNone(controller)
+        self.assertIn("浏览器", snack.call_args.args[0])
+        self.assertEqual(ui._secondary_stack, [])
+        request = service.open_native_browser.await_args.kwargs["client_request_id"]
+        service.cancel_native_browser_request.assert_awaited_once_with(request, timeout=2)
+
+    def test_launch_timeout_tombstones_request_without_knowing_a_session_id(self):
+        ui = self.make_ui()
+        service = self.service()
+        service.open_native_browser.side_effect = TimeoutError("late native launch")
+        controller, _ = self.open_native(ui, service)
+        self.assertIsNone(controller)
+        request = service.open_native_browser.await_args.kwargs["client_request_id"]
+        service.cancel_native_browser_request.assert_awaited_once_with(request, timeout=2)
+        service.close_native_browser.assert_not_awaited()
+        self.assertFalse(ui._browser_opening)
+
+    def test_cancelling_launch_releases_owner_and_shields_cleanup_from_second_cancel(self):
+        ui = self.make_ui()
+        ui.show_primary("search", animate=False)
+        service = self.service()
+
+        async def run():
+            launch_started, cancel_started, cleanup_gate = (asyncio.Event() for _ in range(3))
+            cleanup_tasks = []
+            async def launch(*_, **__):
+                launch_started.set()
+                await asyncio.Event().wait()
+            async def cancel(*_, **__):
+                cleanup_tasks.append(asyncio.current_task())
+                cancel_started.set()
+                await cleanup_gate.wait()
+            service.open_native_browser.side_effect = launch
+            service.cancel_native_browser_request.side_effect = cancel
+            with patch.object(ui, "_motion_service", return_value=service), \
+                 patch.object(ui, "dismiss_search_input", new_callable=AsyncMock):
+                opening = asyncio.create_task(browser.open_search(ui, "第一次"))
+                await launch_started.wait()
+                request = ui._embedded_browser.client_request_id
+                opening.cancel()
+                await cancel_started.wait()
+                opening.cancel()  # Must not propagate into the cleanup invoke.
+                with self.assertRaises(asyncio.CancelledError):
+                    await opening
+                self.assertIsNone(ui._embedded_browser)
+                self.assertFalse(ui._browser_opening)
+                self.assertFalse(cleanup_tasks[0].cancelled())
+                cleanup_gate.set()
+                await cleanup_tasks[0]
+                service.cancel_native_browser_request.assert_awaited_once_with(request, timeout=2)
+                service.close_native_browser.assert_not_awaited()
+        asyncio.run(run())
+
+    def test_python_service_validates_and_forwards_native_lifecycle_methods(self):
+        service_type = app.liquid_design.native_controls()[2]
+        service = service_type()
+        with patch.object(service, "_invoke_method", new_callable=AsyncMock,
+                          return_value={"opened": True, "session_id": "one"}) as invoke:
+            asyncio.run(service.open_native_browser("https://example.invalid", query="中文"))
+            self.assertEqual(invoke.await_args.args[0], "open_native_browser")
+            self.assertEqual(invoke.await_args.args[1]["query"], "中文")
+            self.assertNotIn("client_request_id", invoke.await_args.args[1])
+            token = "a" * 32
+            asyncio.run(service.open_native_browser("https://example.invalid", client_request_id=token))
+            self.assertEqual(invoke.await_args.args[1]["client_request_id"], token)
+            for invalid in ({"dark": 1}, {"query": None}, {"accent": "blue"}):
+                with self.assertRaises(ValueError):
+                    asyncio.run(service.open_native_browser("https://example.invalid", **invalid))
+            for url in ("file:///x", "https://u:p@example.invalid", "https://example.invalid\n"):
+                with self.assertRaises(ValueError):
+                    asyncio.run(service.open_native_browser(url))
+            for invalid in ("", "A" * 32, "x" * 32, 12):
+                with self.assertRaises(ValueError):
+                    asyncio.run(service.open_native_browser("https://example.invalid", client_request_id=invalid))
+            for method in (service.native_browser_state, service.close_native_browser):
+                for invalid in (None, "", 12, "x" * 201):
+                    with self.assertRaises(ValueError):
+                        asyncio.run(method(invalid))
+            invoke.return_value = {"open": True}
+            self.assertEqual(asyncio.run(service.native_browser_state("one")), {"open": True})
+            self.assertEqual(invoke.await_args.args, ("native_browser_state", {"session_id": "one"}))
+            asyncio.run(service.close_native_browser("one"))
+            self.assertEqual(invoke.await_args.args, ("close_native_browser", {"session_id": "one"}))
+            asyncio.run(service.cancel_native_browser_request(token))
+            self.assertEqual(invoke.await_args.args,
+                             ("cancel_native_browser_request", {"client_request_id": token}))
+            for invalid in (None, "", "A" * 32, "x" * 32, 12):
+                with self.assertRaises(ValueError):
+                    asyncio.run(service.cancel_native_browser_request(invalid))
+
+
 if __name__ == "__main__":
     unittest.main()

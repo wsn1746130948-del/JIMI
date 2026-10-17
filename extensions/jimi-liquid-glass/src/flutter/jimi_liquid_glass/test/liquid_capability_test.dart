@@ -116,6 +116,7 @@ void main() {
       'compose_primary': true,
       'compose_protocol': 1,
       'embedded_browser': true,
+      'native_browser': false,
     });
   });
 
@@ -194,4 +195,39 @@ void main() {
       expect(result['reason'], contains('Impeller'));
     },
   );
+
+  test(
+    'native Activity support is independent of shader and Compose support',
+    () async {
+      final result = await probeLiquidCapabilities(
+        shader: () async => {'available': false, 'shader_ready': false},
+        compose: () async => {'compose_primary': false},
+        browser: () async => false,
+        nativeBrowser: () async => true,
+      );
+      expect(result['available'], false);
+      expect(result['compose_primary'], false);
+      expect(result['embedded_browser'], false);
+      expect(result['native_browser'], true);
+      final motion = await probeMotionCapabilities(
+        nativeBrowser: () async => true,
+      );
+      expect(motion['native_browser'], true);
+    },
+  );
+
+  testWidgets('both browser probes share one bounded motion budget', (
+    tester,
+  ) async {
+    Map<String, dynamic>? result;
+    final done = probeMotionCapabilities(
+      browser: () => Completer<bool>().future,
+      nativeBrowser: () => Completer<bool>().future,
+    ).then((value) => result = value);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await done;
+    expect(result?['embedded_browser'], false);
+    expect(result?['native_browser'], false);
+  });
 }

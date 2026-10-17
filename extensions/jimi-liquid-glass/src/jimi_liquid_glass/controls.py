@@ -199,6 +199,90 @@ class LiquidCapability(ft.Service):
         result = await self._invoke_method("motion_capabilities", timeout=timeout)
         return result if isinstance(result, dict) else {}
 
+    async def open_native_browser(self, url: str, *, query: str = "",
+                                  dark: bool = False, bgcolor: str = "#FFFFFF",
+                                  accent: str = "#0088FF", text_color: str = "#15171B",
+                                  client_request_id: Optional[str] = None,
+                                  timeout: float = 3.5) -> dict[str, Any]:
+        """Open one Android Activity without mounting/rebuilding a platform view.
+
+        Available on API 24+ independently of glass/shader support. The Activity
+        owns history and all web progress; only a bounded session id is returned.
+        """
+        from re import fullmatch
+        from urllib.parse import urlsplit
+
+        self._validate_metrics_timeout(timeout)
+        if (not isinstance(url, str) or not url or len(url) > 16384
+                or "\\" in url or any(ord(char) < 32 for char in url)):
+            raise ValueError("browser URL must be an HTTP(S) URL")
+        try:
+            parsed = urlsplit(url)
+            if (parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname
+                    or parsed.username is not None or parsed.password is not None):
+                raise ValueError("browser URL must be an HTTP(S) URL")
+            parsed.port
+        except ValueError as exc:
+            raise ValueError("browser URL must be an HTTP(S) URL") from exc
+        if not isinstance(query, str) or len(query) > 4096:
+            raise ValueError("query must be a string with at most 4096 characters")
+        if type(dark) is not bool:
+            raise ValueError("dark must be a boolean")
+        for color in (bgcolor, accent, text_color):
+            if not isinstance(color, str) or not fullmatch(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", color):
+                raise ValueError("browser colors must be #RRGGBB or #AARRGGBB")
+        args = {
+            "url": url, "query": query, "dark": dark, "bgcolor": bgcolor,
+            "accent": accent, "text_color": text_color,
+        }
+        if client_request_id is not None:
+            if (not isinstance(client_request_id, str)
+                    or not fullmatch(r"[0-9a-f]{32}", client_request_id)):
+                raise ValueError("client_request_id must contain 32 lowercase hexadecimal characters")
+            args["client_request_id"] = client_request_id
+        result = await self._invoke_method("open_native_browser", args, timeout=timeout)
+        if not isinstance(result, dict):
+            raise RuntimeError("native browser returned invalid launch information")
+        return result
+
+    async def native_browser_state(self, session_id: str,
+                                   timeout: float = 2.0) -> dict[str, Any]:
+        self._validate_browser_session(session_id)
+        self._validate_metrics_timeout(timeout)
+        result = await self._invoke_method("native_browser_state", {
+            "session_id": session_id,
+        }, timeout=timeout)
+        if not isinstance(result, dict) or type(result.get("open")) is not bool:
+            raise RuntimeError("native browser returned invalid lifecycle information")
+        return result
+
+    async def close_native_browser(self, session_id: str,
+                                   timeout: float = 2.0) -> None:
+        self._validate_browser_session(session_id)
+        self._validate_metrics_timeout(timeout)
+        await self._invoke_method("close_native_browser", {
+            "session_id": session_id,
+        }, timeout=timeout)
+
+    async def cancel_native_browser_request(self, client_request_id: str,
+                                            timeout: float = 2.0) -> None:
+        """Cancel a queued launch even before it has returned a session id."""
+        from re import fullmatch
+
+        if (not isinstance(client_request_id, str)
+                or not fullmatch(r"[0-9a-f]{32}", client_request_id)):
+            raise ValueError("client_request_id must contain 32 lowercase hexadecimal characters")
+        self._validate_metrics_timeout(timeout)
+        await self._invoke_method("cancel_native_browser_request", {
+            "client_request_id": client_request_id,
+        }, timeout=timeout)
+
+    @staticmethod
+    def _validate_browser_session(session_id: str) -> None:
+        if (not isinstance(session_id, str) or not session_id or len(session_id) > 200
+                or any(ord(char) < 32 for char in session_id)):
+            raise ValueError("session_id must be a nonempty bounded string")
+
     async def set_performance_mode(self, enabled: bool, *,
                                    warm_glass: bool = False,
                                    timeout: float = 3.5) -> dict[str, Any]:

@@ -1,0 +1,8 @@
+<resources>
+    <!-- Keep the underlying search visible until the browser's themed native
+         tree is ready; never flash a default white starting window in dark UI. -->
+    <style name="JimiNativeBrowserTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowActionModeOverlay">true</item>
+    </style>
+</resources>

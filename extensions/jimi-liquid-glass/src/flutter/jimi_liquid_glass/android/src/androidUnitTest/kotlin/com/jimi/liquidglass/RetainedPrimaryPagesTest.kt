@@ -16,7 +16,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.BroadcastFrameClock
+import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
@@ -28,6 +31,10 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.platform.PlatformView
 import java.nio.ByteBuffer
 import java.time.Duration
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -51,7 +58,13 @@ class RetainedPrimaryPagesTest {
     private lateinit var compose: ComposeView
     private lateinit var bitmap: Bitmap
     private lateinit var canvas: Canvas
+    private lateinit var frameClock: BroadcastFrameClock
+    private lateinit var testRecomposer: Recomposer
+    private lateinit var recomposition: Job
+    private var frameNanos = 0L
     private val selected = mutableIntStateOf(0)
+    private val requestSerial = mutableLongStateOf(0L)
+    private val motionSignals = mutableListOf<Boolean>()
     private val height = mutableStateOf(400.dp)
     private val starts = IntArray(3)
     private val disposals = IntArray(3)
@@ -70,12 +83,26 @@ class RetainedPrimaryPagesTest {
         platform = ComposePrimaryFactory(NoopMessenger()) { activity }.create(activity, 70, null)
         val host = requireNotNull(platform.view)
         compose = (host as ViewGroup).getChildAt(0) as ComposeView
+        // This suite tests real page springs/layout, not Android's display
+        // scheduler (covered in ComposePrimaryLifecycleTest). Robolectric can
+        // reset Choreographer while AndroidUiDispatcher's cached frame clock
+        // survives another case, leaving its Recomposer forever PendingWork.
+        // Drive an independent monotonic clock with exact 20ms frame times.
+        compose.disposeComposition()
+        frameClock = BroadcastFrameClock()
+        testRecomposer = Recomposer(Dispatchers.Unconfined + frameClock)
+        recomposition = CoroutineScope(Dispatchers.Unconfined + frameClock).launch {
+            testRecomposer.runRecomposeAndApplyChanges()
+        }
+        compose.setParentCompositionContext(testRecomposer)
         compose.setContent {
             // The outer box absorbs ComposeView's tight full-window minimums;
             // the inner box can actually shrink like Flutter's IME viewport.
             Box(Modifier.fillMaxSize()) {
                 Box(Modifier.fillMaxWidth().height(height.value)) {
-                    RetainedPrimaryPages(selected.intValue, Modifier.fillMaxSize()) { page ->
+                    RetainedPrimaryPages(selected.intValue, Modifier.fillMaxSize(),
+                        onMotionChanged = { motionSignals.add(it) },
+                        requestSerial = requestSerial.longValue) { page ->
                         DisposableEffect(page) {
                             starts[page]++
                             onDispose { disposals[page]++ }
@@ -102,6 +129,8 @@ class RetainedPrimaryPagesTest {
     @After
     fun tearDown() {
         platform.dispose()
+        testRecomposer.cancel()
+        recomposition.cancel()
         root.removeAllViews()
         controller.pause().stop().destroy()
         frames(2)
@@ -172,6 +201,57 @@ class RetainedPrimaryPagesTest {
         assertEquals(0, taps[1])
     }
 
+    @Test
+    fun motionSignalsFollowTheSpringRatherThanEveryDisplayFrame() {
+        motionSignals.clear()
+        selected.intValue = 2
+        requestSerial.longValue++
+        frames(3)
+        assertEquals(true, motionSignals.last())
+        frames(40)
+        assertEquals(false, motionSignals.last())
+        assertTrue(motionSignals.count { it } <= 2)
+        assertTrue(motionSignals.count { !it } <= 2)
+    }
+
+    @Test
+    fun fastReversalDoesNotReleaseTheModelGateUntilTheActualSpringSettles() {
+        motionSignals.clear()
+        for (tab in listOf(2, 1, 0, 2, 1)) {
+            selected.intValue = tab
+            requestSerial.longValue++
+            frames(2)
+            assertEquals(true, motionSignals.last())
+        }
+        assertTrue(motionSignals.none { !it })
+        frames(40)
+        assertEquals(false, motionSignals.last())
+    }
+
+    @Test
+    fun sameFrameOutAndBackStillReleasesAnEagerNavigationGate() {
+        motionSignals.clear()
+        // Native choose() gates immediately. Both selections may coalesce
+        // before Compose sees a different selected value; serial still moves.
+        selected.intValue = 2
+        requestSerial.longValue++
+        selected.intValue = 0
+        requestSerial.longValue++
+        frames(3)
+        assertEquals(false, motionSignals.last())
+    }
+
+    @Test
+    fun disposingAMovingPrimaryReleasesItsModelGate() {
+        selected.intValue = 2
+        requestSerial.longValue++
+        frames(2)
+        assertEquals(true, motionSignals.last())
+        compose.setContent { Box(Modifier.fillMaxSize()) }
+        frames(2)
+        assertEquals(false, motionSignals.last())
+    }
+
     private fun tap(x: Float, y: Float) {
         val now = SystemClock.uptimeMillis()
         for ((action, time) in listOf(MotionEvent.ACTION_DOWN to now, MotionEvent.ACTION_UP to now + 16)) {
@@ -185,6 +265,8 @@ class RetainedPrimaryPagesTest {
         repeat(count) {
             Snapshot.sendApplyNotifications()
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20))
+            frameNanos += 20_000_000L
+            frameClock.sendFrame(frameNanos)
             // Robolectric advances Compose's frame clock but does not run a
             // complete ViewRoot traversal. Drive the real layout/draw stages,
             // otherwise a zero draw count would vacuously pass the test.

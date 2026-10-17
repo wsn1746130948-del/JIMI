@@ -88,7 +88,9 @@ internal val PrimaryCardShadow = Shadow(radius = 8.dp,
 
 /** Navigation, real wallpaper and all three primary pages share THIS Compose backdrop. */
 @Composable
-internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
+internal fun JimiComposePrimary(model: JSONObject,
+                               onPrimaryMotionChanged: (Boolean) -> Unit = {},
+                               send: (JSONObject) -> Unit) {
     val generation = model.optString("generation")
     val dark = model.optBoolean("dark")
     val accent = color(model.optString("accent"), Color(0xff0088ff))
@@ -131,8 +133,10 @@ internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
             LaunchedEffect(model.optLong("dismiss_focus")) { focus.clearFocus() }
             val source = rememberLayerBackdrop()
             val wallpaper = rememberLayerBackdrop()
+            val cardMaterial = rememberLiveGlassBackdrop(wallpaper)
             val choose: (Int) -> Unit = { index ->
                 if (index != selected) {
+                    onPrimaryMotionChanged(true)
                     focus.clearFocus()
                     selected = index
                     serial++
@@ -142,12 +146,14 @@ internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
             Box(Modifier.fillMaxSize().background(colors.background)) {
                 Box(Modifier.fillMaxSize().layerBackdrop(source)) {
                     Box(Modifier.fillMaxSize().layerBackdrop(wallpaper)) { Wallpaper(contentModel, dark) }
+                    LiveGlassBackdropPreparation(cardMaterial, Modifier.fillMaxSize())
                     RetainedPrimaryPages(selected, modifier = Modifier.fillMaxSize().padding(
-                        top = safeTop, start = safeLeft, end = safeRight)) { tab ->
+                        top = safeTop, start = safeLeft, end = safeRight),
+                        onMotionChanged = onPrimaryMotionChanged, requestSerial = serial) { tab ->
                         when (tab) {
-                            0 -> Contacts(contentModel, wallpaper, scrollTail, dispatch)
-                            1 -> Search(contentModel, wallpaper, scrollTail, selected == 1, dispatch)
-                            else -> Mine(contentModel, wallpaper, scrollTail, dispatch)
+                            0 -> Contacts(contentModel, wallpaper, cardMaterial.prepared, scrollTail, dispatch)
+                            1 -> Search(contentModel, cardMaterial.prepared, scrollTail, selected == 1, dispatch)
+                            else -> Mine(contentModel, wallpaper, cardMaterial.prepared, scrollTail, dispatch)
                         }
                     }
                 }
@@ -195,7 +201,9 @@ private fun Glass(backdrop: Backdrop, modifier: Modifier = Modifier,
     // Draw the optical shell/shadow first; only the content/ripple is clipped.
     // An outer clickable would paint a rectangular pressed indication.
     Column(modifier.drawBackdrop(backdrop = backdrop, shape = { shape },
-        effects = { vibrancy(); blur(8.dp.toPx()); lens(24.dp.toPx(), 24.dp.toPx()) },
+        // Every card samples one live, shared vibrancy/blur pass. Only the
+        // position-dependent optical lens belongs to each moving card.
+        effects = { lens(24.dp.toPx(), 24.dp.toPx()) },
         shadow = { PrimaryCardShadow },
         onDrawSurface = { drawRect(surface) }).then(interaction).padding(16.dp), content = content)
 }
@@ -224,7 +232,8 @@ internal fun Header(title: String, busy: Boolean = false, status: String = "",
 }
 
 @Composable
-private fun Contacts(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispatch: (String, JSONObject?) -> Unit) {
+private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
+                     scrollTail: Dp, dispatch: (String, JSONObject?) -> Unit) {
     val pager = rememberPagerState(initialPage = model.optInt("contact_tab")) { 2 }
     LaunchedEffect(pager) {
         snapshotFlow { pager.settledPage }.collect { dispatch("contact_tab", JSONObject().put("index", it)) }
@@ -257,7 +266,7 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, disp
                     val density = LocalDensity.current.density
                     val payload = { JSONObject().put("id", row.optString("id")).put("group", page == 1)
                         .put("bounds", JSONArray(listOf(bounds.left / density, bounds.top / density, bounds.width / density, bounds.height / density))) }
-                    Glass(backdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }
+                    Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }
                         .pointerInput(row.optString("id")) { detectTapGestures(onTap = { dispatch("chat", payload()) }) }) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             Avatar(row.optString("name"), row.optString("avatar"))
@@ -456,7 +465,8 @@ private class SearchRingRenderer {
 }
 
 @Composable
-private fun Mine(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispatch: (String, JSONObject?) -> Unit) {
+private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
+                 scrollTail: Dp, dispatch: (String, JSONObject?) -> Unit) {
     MinePageLayout(backdrop, header = { Header("我的") }) { headerHeight ->
         LazyColumn(modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(18.dp, headerHeight + 4.dp, 18.dp, scrollTail + 16.dp),
@@ -464,7 +474,7 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispatch
             item {
                 var bounds by remember { mutableStateOf(Rect.Zero) }
                 val density = LocalDensity.current.density
-                Glass(backdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }, onClick = {
+                Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }, onClick = {
                     dispatch("account", JSONObject().put("bounds", JSONArray(listOf(bounds.left / density,
                         bounds.top / density, bounds.width / density, bounds.height / density))))
                 }) {
@@ -477,7 +487,7 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispatch
             itemsIndexed(listOf("账号" to "account", "外观" to "appearance", "搜索记录" to "history", "收藏" to "favorites", "存储清理" to "cleanup", "软件更新" to "update")) { index, (label, action) ->
                 var bounds by remember { mutableStateOf(Rect.Zero) }
                 val density = LocalDensity.current.density
-                Glass(backdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }, onClick = {
+                Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }, onClick = {
                     dispatch(action, JSONObject().put("bounds", JSONArray(listOf(bounds.left / density, bounds.top / density, bounds.width / density, bounds.height / density))))
                 }) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {

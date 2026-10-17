@@ -40,6 +40,7 @@ import io.flutter.plugin.platform.PlatformViewFactory
 import java.io.ByteArrayInputStream
 import kotlin.math.abs
 import org.json.JSONObject
+import java.util.UUID
 
 class EmbeddedBrowserFactory(
     private val messenger: BinaryMessenger,
@@ -51,14 +52,35 @@ class EmbeddedBrowserFactory(
 
 /** One lazy system WebView, not a downloaded browser or a JavaScript/native bridge. */
 private class EmbeddedBrowserView(
-    private val context: Context,
+    context: Context,
     messenger: BinaryMessenger,
     viewId: Int,
     args: Map<*, *>?,
-    private val owner: Activity?,
-) : PlatformView, MethodChannel.MethodCallHandler, Application.ActivityLifecycleCallbacks {
-    private val root = FrameLayout(context)
+    owner: Activity?,
+) : PlatformView, MethodChannel.MethodCallHandler {
     private val channel = MethodChannel(messenger, "jimi/embedded_browser/$viewId")
+    private val session = BrowserSession(context, owner,
+        initialBackground = args?.get("bgcolor") as? String) { state ->
+        channel.invokeMethod("state", state.toString())
+    }
+    init { channel.setMethodCallHandler(this) }
+    override fun getView(): View = session.view
+    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) = session.onMethodCall(call, result)
+    override fun dispose() { channel.setMethodCallHandler(null); session.dispose() }
+}
+
+/** Shared safe navigation core. The standalone Activity does not use a Flutter
+ * platform view, channel callbacks, or Python for rendering/scrolling/loading.
+ */
+internal class BrowserSession(
+    private val context: Context,
+    private val owner: Activity?,
+    private val keepVisibleOnFailure: Boolean = false,
+    initialBackground: String? = null,
+    private val listener: (JSONObject) -> Unit,
+) : Application.ActivityLifecycleCallbacks {
+    private val root = FrameLayout(context)
+    val view: FrameLayout get() = root
     private var web: WebView? = null
     private var disposed = false
     private var active = true
@@ -70,6 +92,11 @@ private class EmbeddedBrowserView(
     private var title = ""
     private var error = ""
     private var progress = 0
+    private var hasDocument = false
+    private var warning = ""
+    private var warningSequence = 0
+    private val instance = UUID.randomUUID().toString().take(8)
+    private val diagnostics = java.util.ArrayDeque<String>()
     private var lastState = ""
     private var lastProgressAt = 0L
     private val pendingProgress = Runnable { emit() }
@@ -103,13 +130,30 @@ private class EmbeddedBrowserView(
     }
 
     init {
-        applyColor(args?.get("bgcolor") as? String)
-        channel.setMethodCallHandler(this)
+        applyColor(initialBackground)
         owner?.application?.registerActivityLifecycleCallbacks(this)
         // Start only after Dart installs its state listener and sends configure.
     }
 
-    override fun getView(): View = root
+    fun diagnosticEvents(): List<String> = diagnostics.toList()
+
+    private fun trace(reason: String, url: String = currentUrl) {
+        val host = try { Uri.parse(url).host.orEmpty().take(128) } catch (_: RuntimeException) { "" }
+        if (diagnostics.size >= 32) diagnostics.removeFirst()
+        diagnostics.addLast("$instance:$reason:$host") // Never query strings, paths, cookies or page content.
+    }
+
+    private inline fun <T> operation(fallback: T, action: () -> T): T = try {
+        action()
+    } catch (_: RuntimeException) {
+        fail("网页暂时无法操作，请重试")
+        fallback
+    } catch (_: LinkageError) {
+        // A provider error is not permission to destroy an existing document
+        // or silently create another WebView. Explicit retry is the recovery.
+        fail("系统网页组件不可用，请更新系统 WebView 后重试")
+        fallback
+    }
 
     private fun applyColor(value: String?) {
         color = try { Color.parseColor(value ?: "#FFFFFF") } catch (_: IllegalArgumentException) {
@@ -126,6 +170,7 @@ private class EmbeddedBrowserView(
         return try {
             WebView(context).also { view ->
                 web = view
+                trace("create")
                 view.setBackgroundColor(color)
                 view.settings.apply {
                     javaScriptEnabled = true
@@ -136,7 +181,7 @@ private class EmbeddedBrowserView(
                     allowFileAccessFromFileURLs = false
                     allowUniversalAccessFromFileURLs = false
                     mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                    cacheMode = WebSettings.LOAD_NO_CACHE
+                    cacheMode = if (keepVisibleOnFailure) WebSettings.LOAD_DEFAULT else WebSettings.LOAD_NO_CACHE
                     javaScriptCanOpenWindowsAutomatically = false
                     setSupportMultipleWindows(false)
                     setGeolocationEnabled(false)
@@ -215,24 +260,36 @@ private class EmbeddedBrowserView(
         }
         root.removeCallbacks(pendingProgress)
         lastProgressAt = now
+        // Reporting a provider failure must not call that same broken API
+        // again through fail()->emit() and escape the public safety boundary.
+        val canGoBack = try { web?.canGoBack() == true }
+            catch (_: RuntimeException) { false }
+            catch (_: LinkageError) { false }
         val state = JSONObject()
             .put("url", currentUrl)
             .put("title", title.take(256))
             .put("progress", progress.coerceIn(0, 100) / 100.0)
-            .put("can_go_back", web?.canGoBack() == true)
+            .put("can_go_back", canGoBack)
             .put("error", error)
             .put("toolbar_hidden", toolbarHidden)
-            .toString()
-        if (state != lastState) {
-            lastState = state
-            channel.invokeMethod("state", state)
+            .put("has_document", hasDocument)
+            .put("warning", warning)
+            .put("warning_sequence", warningSequence)
+        if (state.toString() != lastState) {
+            lastState = state.toString()
+            listener(state)
         }
     }
 
     private fun fail(message: String) {
         callbacksBlocked = true
         finishNavigation()
-        error = message
+        trace("error")
+        if (keepVisibleOnFailure && hasDocument) {
+            warning = message
+            warningSequence++
+            error = ""
+        } else error = message
         progress = 100
         emit()
     }
@@ -244,6 +301,7 @@ private class EmbeddedBrowserView(
         navigationDeadline = SystemClock.uptimeMillis() + 20_000L
         navigationHandler.postAtTime(navigationWatchdog, navigationDeadline)
         error = ""
+        warning = ""
         title = ""
         progress = 0
         toolbarHidden = false
@@ -287,17 +345,86 @@ private class EmbeddedBrowserView(
         navigationDeadline = 0L
     }
 
-    private fun navigate(url: String) {
-        if (!BrowserUrlPolicy.allowed(url)) {
-            fail("仅支持不含账号密码的 HTTP 或 HTTPS 网页链接")
-            return
+    fun navigate(url: String) {
+        operation(Unit) {
+            if (!BrowserUrlPolicy.allowed(url)) {
+                fail("仅支持不含账号密码的 HTTP 或 HTTPS 网页链接")
+                return@operation
+            }
+            val view = createWeb() ?: return@operation
+            trace("navigate", url)
+            beginNavigation(url)
+            view.loadUrl(url)
         }
-        val view = createWeb() ?: return
-        beginNavigation(url)
-        view.loadUrl(url)
     }
 
-    override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+    fun configure(url: String, dark: Boolean, bgcolor: String, active: Boolean = true) {
+        operation(Unit) {
+            this.dark = dark
+            this.active = active
+            applyColor(bgcolor)
+            if (Build.VERSION.SDK_INT >= 33) web?.settings?.isAlgorithmicDarkeningAllowed = dark
+            applyLifecycle()
+            if (url != requestedUrl) { requestedUrl = url; navigate(url) } else emit()
+        }
+    }
+
+    fun goBackPage(): Boolean {
+        return operation(false) {
+            val available = web?.canGoBack() == true
+            if (available) { trace("back"); beginNavigation(currentUrl); web?.goBack() }
+            available
+        }
+    }
+
+    fun reloadPage() {
+        operation(Unit) {
+            val target = currentUrl.ifEmpty { requestedUrl }
+            trace("explicit_reload", target)
+            if (web == null || !BrowserUrlPolicy.allowed(web?.url.orEmpty())) navigate(target)
+            else { beginNavigation(target); web?.reload() }
+        }
+    }
+
+    fun showToolbar() { setToolbarHidden(false); resetScrollDirection() }
+    fun setPageActive(enabled: Boolean) { active = enabled; operation(Unit) { applyLifecycle() } }
+
+    fun saveState(output: Bundle) {
+        operation(Unit) {
+            val browser = Bundle()
+            web?.saveState(browser)
+            output.putBundle("browser_document", browser)
+            output.putString("browser_current_url", currentUrl)
+            output.putString("browser_requested_url", requestedUrl)
+            output.putBoolean("browser_has_document", hasDocument)
+        }
+    }
+
+    fun restoreState(saved: Bundle): Boolean {
+        return operation(false) {
+            val state = saved.getBundle("browser_document") ?: return@operation false
+            val savedUrl = saved.getString("browser_current_url").orEmpty()
+            if (!BrowserUrlPolicy.allowed(savedUrl)) return@operation false
+            // Preserve the current page even when the vendor cannot restore
+            // its history. configure(initialQuery) must not replay that old
+            // query; show a retry for this current document instead.
+            currentUrl = savedUrl
+            navigationUrl = savedUrl
+            requestedUrl = saved.getString("browser_requested_url").orEmpty()
+            val view = createWeb() ?: return@operation false
+            if (view.restoreState(state) == null) {
+                fail("网页记录暂时无法恢复，请点击刷新")
+                return@operation false
+            }
+            hasDocument = saved.getBoolean("browser_has_document")
+            progress = 100
+            trace("restore", savedUrl)
+            emit()
+            true
+        }
+    }
+
+    fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         if (disposed) {
             result.error("browser_disposed", "Browser is closed", null)
             return
@@ -306,33 +433,19 @@ private class EmbeddedBrowserView(
             when (call.method) {
                 "configure" -> {
                     val data = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
-                    dark = data["dark"] == true
-                    active = data["active"] != false
-                    applyColor(data["bgcolor"] as? String)
-                    if (Build.VERSION.SDK_INT >= 33) web?.settings?.isAlgorithmicDarkeningAllowed = dark
-                    applyLifecycle()
-                    val next = data["url"] as? String ?: ""
-                    if (next != requestedUrl) {
-                        requestedUrl = next
-                        navigate(next)
-                    } else emit()
+                    configure(data["url"] as? String ?: "", data["dark"] == true,
+                        data["bgcolor"] as? String ?: "#FFFFFF", data["active"] != false)
                     result.success(null)
                 }
                 "go_back" -> {
-                    val canGoBack = web?.canGoBack() == true
-                    if (canGoBack) { beginNavigation(currentUrl); web?.goBack() }
-                    result.success(canGoBack)
+                    result.success(goBackPage())
                 }
                 "navigate" -> {
                     navigate(call.argument<String>("url").orEmpty())
                     result.success(null)
                 }
                 "reload" -> {
-                    val target = currentUrl.ifEmpty { requestedUrl }
-                    if (web == null) navigate(target) else {
-                        beginNavigation(target)
-                        web?.reload()
-                    }
+                    reloadPage()
                     result.success(null)
                 }
                 "stop" -> {
@@ -344,8 +457,7 @@ private class EmbeddedBrowserView(
                     result.success(null)
                 }
                 "show_toolbar" -> {
-                    setToolbarHidden(false)
-                    resetScrollDirection()
+                    showToolbar()
                     result.success(null)
                 }
                 else -> result.notImplemented()
@@ -393,6 +505,7 @@ private class EmbeddedBrowserView(
             if (!isCurrent(view)) return
             if (callbacksBlocked) return
             if (!BrowserUrlPolicy.allowed(url)) { view.stopLoading(); return }
+            trace("page_started", url)
             if (!navigationInFlight) beginNavigation(url)
             navigationUrl = url
             currentUrl = url
@@ -407,6 +520,7 @@ private class EmbeddedBrowserView(
             // callback. Compare the actual main document, not its display URL.
             if (!acceptCallbacks(view) || !BrowserUrlPolicy.allowed(url) || url != navigationUrl) return
             finishNavigation()
+            hasDocument = true
             progress = 100
             emit()
         }
@@ -417,6 +531,7 @@ private class EmbeddedBrowserView(
             // trackers never finish or SPA history rewrites its display URL.
             if (url == navigationUrl || url == view.url || url == currentUrl) {
                 finishNavigation()
+                hasDocument = true
                 progress = 100
                 emit()
             }
@@ -499,6 +614,8 @@ private class EmbeddedBrowserView(
     }
 
     private fun destroyWeb() {
+        trace("destroy")
+        hasDocument = false
         callbacksBlocked = true
         finishNavigation()
         val view = web ?: return
@@ -516,17 +633,16 @@ private class EmbeddedBrowserView(
         // Do not clear global cookies, DOM storage or another component's cache.
     }
 
-    override fun dispose() {
+    fun dispose() {
         if (disposed) return
         disposed = true
         finishNavigation()
         root.removeCallbacks(pendingProgress)
-        channel.setMethodCallHandler(null)
         owner?.application?.unregisterActivityLifecycleCallbacks(this)
         destroyWeb()
     }
-    override fun onActivityPaused(activity: Activity) { if (activity === owner) { foreground = false; applyLifecycle() } }
-    override fun onActivityResumed(activity: Activity) { if (activity === owner) { foreground = true; applyLifecycle() } }
+    override fun onActivityPaused(activity: Activity) { if (activity === owner) { foreground = false; operation(Unit) { applyLifecycle() } } }
+    override fun onActivityResumed(activity: Activity) { if (activity === owner) { foreground = true; operation(Unit) { applyLifecycle() } } }
     override fun onActivityDestroyed(activity: Activity) { if (activity === owner) dispose() }
     override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
     override fun onActivityStarted(activity: Activity) = Unit

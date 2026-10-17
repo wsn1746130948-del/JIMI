@@ -991,6 +991,7 @@ class MobileUI:
         self._compose_edge_to_edge_ready = False
         self._compose_primary = None
         self._embedded_browser_ready = False
+        self._native_browser_ready = False
         self._embedded_browser = None
         self._browser_opening = False
         self._liquid_native_page_motion = False
@@ -1172,6 +1173,7 @@ class MobileUI:
             self._advanced_material_ready = result.get("advanced_materials") is True
             self._native_direct_primary_motion = result.get("direct_primary_motion") is True
             self._embedded_browser_ready = result.get("embedded_browser") is True
+            self._native_browser_ready = result.get("native_browser") is True
         except Exception:
             # Stock previews and older APKs keep their compatible controls.
             self._native_scene_motion = False
@@ -1208,6 +1210,7 @@ class MobileUI:
             self._compose_edge_to_edge_ready = bool(self._compose_primary_ready
                 and result.get("compose_edge_to_edge") is True)
             self._embedded_browser_ready = result.get("embedded_browser") is True
+            self._native_browser_ready = result.get("native_browser") is True
             self._liquid_ready = (isinstance(result, dict)
                 and result.get("available") is True and result.get("shader_ready") is True)
             self._liquid_native_page_motion = bool(self._liquid_ready

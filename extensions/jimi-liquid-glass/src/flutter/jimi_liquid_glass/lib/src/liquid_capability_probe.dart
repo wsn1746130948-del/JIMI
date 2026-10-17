@@ -13,16 +13,27 @@ const nativeMotionCapabilities = <String, dynamic>{
 /// inside it even when the Android channel is not ready yet.
 Future<Map<String, dynamic>> probeMotionCapabilities({
   Future<bool> Function()? browser,
+  Future<bool> Function()? nativeBrowser,
 }) async {
-  var browserReady = false;
-  try {
-    if (browser != null) {
-      browserReady = await browser().timeout(const Duration(milliseconds: 500));
+  Future<bool> optionalBrowser(Future<bool> Function()? probe) async {
+    try {
+      return probe == null
+          ? false
+          : await probe().timeout(const Duration(milliseconds: 500));
+    } catch (_) {
+      return false;
     }
-  } catch (_) {
-    // Browser support is unrelated to page motion.
   }
-  return {...nativeMotionCapabilities, 'embedded_browser': browserReady};
+
+  final readiness = await Future.wait([
+    optionalBrowser(browser),
+    optionalBrowser(nativeBrowser),
+  ]);
+  return {
+    ...nativeMotionCapabilities,
+    'embedded_browser': readiness[0],
+    'native_browser': readiness[1],
+  };
 }
 
 /// Share an in-flight GPU warm-up, retaining only a successful result. A
@@ -58,6 +69,7 @@ Future<Map<String, dynamic>> probeLiquidCapabilities({
   required Future<Map<String, dynamic>> Function() shader,
   required Future<Map<String, dynamic>> Function() compose,
   Future<bool> Function()? browser,
+  Future<bool> Function()? nativeBrowser,
   Duration shaderTimeout = const Duration(seconds: 8),
   Duration optionalTimeout = const Duration(seconds: 2),
 }) async {
@@ -89,22 +101,24 @@ Future<Map<String, dynamic>> probeLiquidCapabilities({
     }
   }
 
-  Future<Map<String, dynamic>> browserResult() async {
+  Future<Map<String, dynamic>> browserResult(
+    Future<bool> Function()? probe,
+    String key,
+  ) async {
     try {
       return {
-        'embedded_browser': browser == null
-            ? false
-            : await browser().timeout(optionalTimeout),
+        key: probe == null ? false : await probe().timeout(optionalTimeout),
       };
     } catch (error) {
-      return {'embedded_browser': false, 'embedded_browser_reason': '$error'};
+      return {key: false, '${key}_reason': '$error'};
     }
   }
 
   final results = await Future.wait([
     shaderResult(),
     composeResult(),
-    browserResult(),
+    browserResult(browser, 'embedded_browser'),
+    browserResult(nativeBrowser, 'native_browser'),
   ]);
-  return {...results[0], ...results[1], ...results[2]};
+  return {...results[0], ...results[1], ...results[2], ...results[3]};
 }

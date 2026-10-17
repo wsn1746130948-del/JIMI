@@ -226,6 +226,7 @@ class ComposePrimaryTests(unittest.TestCase):
         includes = config["tool"]["setuptools"]["package-data"]["flutter.jimi_liquid_glass"]
         self.assertIn("android/upstream/**/*.kt", includes)
         self.assertIn("android/src/androidMain/kotlin/**/*.kt", includes)
+        self.assertIn("android/src/main/res/**/*.xml", includes)
 
 
 if __name__ == "__main__":

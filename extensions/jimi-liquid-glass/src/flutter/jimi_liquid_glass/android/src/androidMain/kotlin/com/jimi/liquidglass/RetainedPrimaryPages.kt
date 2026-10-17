@@ -6,11 +6,13 @@ import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
@@ -31,9 +33,19 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 internal fun RetainedPrimaryPages(
     selected: Int,
     modifier: Modifier = Modifier,
+    onMotionChanged: (Boolean) -> Unit = {},
+    requestSerial: Long = 0,
     content: @Composable (Int) -> Unit,
 ) {
     val transition = updateTransition(selected, label = "primary pages")
+    val notify by rememberUpdatedState(onMotionChanged)
+    val moving = transition.isRunning || transition.currentState != selected ||
+        transition.targetState != selected
+    // These state reads change at route commits/start/settle, not for each
+    // graphicsLayer animation sample. Report idle even for a same-frame
+    // 0 -> 2 -> 0 retarget, whose net selected value has not changed.
+    LaunchedEffect(moving, requestSerial) { notify(moving) }
+    DisposableEffect(Unit) { onDispose { notify(false) } }
     var participants by remember { mutableStateOf(setOf(selected)) }
     // Measure each page once during the initial layout, before the user can
     // switch tabs. Unplaced pages subsequently have no draw/input/semantics.

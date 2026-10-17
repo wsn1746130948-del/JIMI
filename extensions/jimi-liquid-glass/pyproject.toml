@@ -24,6 +24,7 @@ include = ["jimi_liquid_glass", "flutter.jimi_liquid_glass"]
     "android/build.gradle",
     "android/compose-android.gradle",
     "android/src/main/AndroidManifest.xml",
+    "android/src/main/res/**/*.xml",
     "android/src/main/java/**/*.java",
     "android/src/androidMain/kotlin/**/*.kt",
     "android/upstream/**/*.kt",

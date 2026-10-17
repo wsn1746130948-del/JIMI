@@ -15,6 +15,7 @@ public final class JimiLiquidGlassPlugin
         implements FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler {
     private MethodChannel channel;
     private Activity activity;
+    private String nativeBrowserSessionId;
     private boolean active;
     private boolean saved;
     private float originalRate;
@@ -28,9 +29,52 @@ public final class JimiLiquidGlassPlugin
                 "jimi/embedded_browser", new EmbeddedBrowserFactory(binding.getBinaryMessenger(), () -> activity));
         channel = new MethodChannel(binding.getBinaryMessenger(), "jimi/liquid_glass/performance");
         channel.setMethodCallHandler(this);
+        NativeBrowserSessions.setClosedListener(id -> {
+            if (id.equals(nativeBrowserSessionId)) nativeBrowserSessionId = null;
+            if (channel != null) {
+                java.util.Map<String, Object> state = new java.util.HashMap<>();
+                state.put("session_id", id);
+                channel.invokeMethod("nativeBrowserClosed", state);
+            }
+        });
     }
 
     @Override public void onMethodCall(MethodCall call, MethodChannel.Result result) {
+        if ("nativeBrowserSupported".equals(call.method)) {
+            result.success(NativeBrowserSessions.supported(activity));
+            return;
+        }
+        if ("openNativeBrowser".equals(call.method)) {
+            try {
+                if (activity == null || !(call.arguments instanceof java.util.Map)) {
+                    result.error("native_browser_unavailable", "Native browser is unavailable", null);
+                } else {
+                    java.util.Map<String, Object> opened = NativeBrowserSessions.open(activity, (java.util.Map<?, ?>) call.arguments);
+                    nativeBrowserSessionId = (String) opened.get("session_id");
+                    result.success(opened);
+                }
+            } catch (RuntimeException failure) {
+                // Do not put a raw search URL/query into bridge diagnostics.
+                result.error("native_browser_open", "Unable to open native browser", null);
+            }
+            return;
+        }
+        if ("nativeBrowserState".equals(call.method)) {
+            result.success(NativeBrowserSessions.state(call.argument("session_id")));
+            return;
+        }
+        if ("closeNativeBrowser".equals(call.method)) {
+            result.success(NativeBrowserSessions.close(call.argument("session_id")));
+            return;
+        }
+        if ("cancelNativeBrowserRequest".equals(call.method)) {
+            try {
+                result.success(NativeBrowserSessions.cancelRequest(call.argument("client_request_id")));
+            } catch (RuntimeException failure) {
+                result.error("native_browser_cancel", "Unable to cancel native browser request", null);
+            }
+            return;
+        }
         if ("embeddedBrowserSupported".equals(call.method)) {
             result.success(android.os.Build.VERSION.SDK_INT >= 24 && activity != null);
             return;
@@ -133,6 +177,11 @@ public final class JimiLiquidGlassPlugin
     @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
         restoreSafely();
         active = false;
+        NativeBrowserSessions.setClosedListener(null);
+        if (nativeBrowserSessionId != null) {
+            NativeBrowserSessions.close(nativeBrowserSessionId);
+            nativeBrowserSessionId = null;
+        }
         channel.setMethodCallHandler(null);
         channel = null;
     }

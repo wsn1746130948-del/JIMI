@@ -12,6 +12,7 @@ import math
 import time
 from typing import Any
 from urllib.parse import urlencode, urlsplit
+from uuid import uuid4
 
 import flet as ft
 
@@ -56,6 +57,11 @@ def footer(ui: Any, query: str) -> ft.Control:
 async def open_search(ui: Any, query: str) -> None:
     if not allowed(ui) or ui._secondary_stack or getattr(ui, "_browser_opening", False):
         return
+    previous = getattr(ui, "_embedded_browser", None)
+    if previous is not None:
+        if previous.current():
+            return  # A rapid second press must not create/reload another browser.
+        detach(ui)
     try:
         url = search_url(query)
     except ValueError as exc:
@@ -69,16 +75,46 @@ async def open_search(ui: Any, query: str) -> None:
         if ui.page.platform != ft.PagePlatform.ANDROID:
             ui.show_snack("内嵌浏览器需要在 Android 安装版中使用", True)
             return
-        if not getattr(ui, "_embedded_browser_ready", False):
-            try:
-                caps = await ui._motion_service().motion_capabilities(timeout=1.5)
-                ui._embedded_browser_ready = caps.get("embedded_browser") is True
-            except Exception:
-                ui._embedded_browser_ready = False
+        service = None
+        try:
+            service = ui._motion_service()
+            if not getattr(ui, "_native_browser_ready", False):
+                caps = await service.motion_capabilities(timeout=1.5)
+                ui._native_browser_ready = caps.get("native_browser") is True
+                if "embedded_browser" in caps:
+                    ui._embedded_browser_ready = caps.get("embedded_browser") is True
+        except Exception:
+            ui._native_browser_ready = False
         if (not allowed(ui) or scope != ui._cache_scope() or host is not ui.screen_host
                 or ui._secondary_stack):
             return
-        if not ui._embedded_browser_ready:
+        if getattr(ui, "_native_browser_ready", False):
+            await ui.dismiss_search_input(wait_for_focus=False)
+            if (not allowed(ui) or scope != ui._cache_scope() or host is not ui.screen_host
+                    or ui._secondary_stack):
+                return
+            controller = NativeBrowserPage(ui, service)
+            ui._embedded_browser = controller
+            try:
+                await controller.open(query.strip(), url)
+            except asyncio.CancelledError:
+                # Flet timing out/cancelling the invoke does not cancel an
+                # already queued Android launch. Release the Python owner now,
+                # then tombstone its request even if cancellation arrives twice.
+                controller.release()
+                cleanup = asyncio.create_task(controller.stop())
+                try:
+                    await asyncio.wait_for(asyncio.shield(cleanup), 2.5)
+                except (Exception, asyncio.CancelledError):
+                    pass  # stop() itself has a bounded native invoke timeout.
+                raise
+            except Exception:
+                await controller.stop()
+                if controller.current():
+                    ui.show_snack("浏览器暂时无法打开，请重试；若仍失败请安装新版 APK", True)
+                controller.release()
+            return
+        if not getattr(ui, "_embedded_browser_ready", False):
             ui.show_snack("当前客户端尚未包含内嵌浏览器，请安装新增此功能后的 APK", True)
             return
         try:
@@ -118,11 +154,110 @@ def detach(ui: Any) -> None:
     controller = getattr(ui, "_embedded_browser", None)
     if controller is not None:
         controller.detached = True
+        if isinstance(controller, NativeBrowserPage):
+            controller.cancel_watch()
         ui._embedded_browser = None
         try:
             ui.page.run_task(controller.stop)
         except (RuntimeError, AssertionError):
             pass  # Native disposal still releases the unmounted WebView.
+
+
+class NativeBrowserPage:
+    """One independent Android Activity; only its lifecycle crosses Python.
+
+    WebView progress, redirects, scrolling, toolbar and history are owned by the
+    Activity, never by a retained Flet page/platform-view rebuilding cycle.
+    """
+
+    POLL_INTERVAL = 0.75
+
+    def __init__(self, ui: Any, service: Any) -> None:
+        self.ui, self.service = ui, service
+        self.scope, self.host = ui._cache_scope(), ui.screen_host
+        self.client_request_id = uuid4().hex
+        self.session_id: str | None = None
+        self.detached = self.closing = self.navigating_back = False
+        self._watch_task: Any = None
+
+    def current(self) -> bool:
+        ui = self.ui
+        return bool(not self.detached and allowed(ui) and self.scope == ui._cache_scope()
+                    and self.host is ui.screen_host and not ui._secondary_stack
+                    and getattr(ui, "_embedded_browser", None) is self)
+
+    async def open(self, query: str, url: str) -> None:
+        reply = await self.service.open_native_browser(
+            url, query=query, dark=self.ui.dark, bgcolor=self.ui.palette.bg,
+            accent=self.ui.palette.accent, text_color=self.ui.palette.text,
+            client_request_id=self.client_request_id, timeout=3.5)
+        session = reply.get("session_id") if isinstance(reply, dict) else None
+        if (not isinstance(reply, dict) or reply.get("opened") is not True
+                or not isinstance(session, str) or not session or len(session) > 200):
+            raise RuntimeError("Native browser returned an invalid session")
+        self.session_id = session
+        if not self.current():
+            await self.stop()  # Logout/restriction may have arrived during launch.
+            self.release()
+            return
+        self._watch_task = self.ui.page.run_task(self.watch)
+
+    def cancel_watch(self) -> None:
+        task, self._watch_task = self._watch_task, None
+        if task is not None:
+            task.cancel()
+
+    def release(self) -> None:
+        self.detached = True
+        if getattr(self.ui, "_embedded_browser", None) is self:
+            self.ui._embedded_browser = None
+
+    async def watch(self) -> None:
+        try:
+            while self.current() and not self.closing:
+                await asyncio.sleep(self.POLL_INTERVAL)
+                if not self.current() or self.closing:
+                    break
+                # Do not poll URL/progress/content or update the underlying UI.
+                # A finite timeout also permits detach while a client is paused.
+                try:
+                    state = await self.service.native_browser_state(self.session_id, timeout=2)
+                except Exception:
+                    continue  # Transient transport loss must not reload a webpage.
+                if not self.current():
+                    break
+                if isinstance(state, dict) and state.get("open") is False:
+                    self.release()
+                    return
+            await self.stop()
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._watch_task = None
+            # Guarded identity: an old Activity response cannot detach a newer one.
+            if not self.current():
+                self.release()
+
+    async def back(self) -> None:
+        # Android's Activity handles web history itself. This is the outer app's
+        # explicit close path (for example when a session is revoked).
+        try:
+            self.closing = True
+            self.cancel_watch()
+            await self.stop()
+            self.release()
+        finally:
+            self.navigating_back = False
+
+    async def stop(self) -> None:
+        session = self.session_id
+        try:
+            if session is None:
+                await self.service.cancel_native_browser_request(self.client_request_id, timeout=2)
+            else:
+                await self.service.close_native_browser(session, timeout=2)
+        except Exception:
+            pass  # Native Activity/engine disposal also destroys its WebView.
 
 
 class BrowserPage:

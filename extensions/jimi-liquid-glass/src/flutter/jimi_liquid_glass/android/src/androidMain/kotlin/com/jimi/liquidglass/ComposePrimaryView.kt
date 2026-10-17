@@ -58,6 +58,7 @@ private class ComposePrimaryView(
     private val channel = MethodChannel(messenger, "jimi/compose_primary/$viewId")
     private var disposed = false
     private var model by mutableStateOf(parse(args?.get("model") as? String))
+    private val modelGate = PrimaryModelGate(model)
     private val view = ComposeView(context)
     private var recomposer: Recomposer? = null
     private var activityState = (activity as? LifecycleOwner)?.lifecycle?.currentState
@@ -94,7 +95,10 @@ private class ComposePrimaryView(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         ensureCompositionContext()
         view.setContent {
-            JimiComposePrimary(model) { action ->
+            val generation = model.optString("generation")
+            JimiComposePrimary(model, onPrimaryMotionChanged = { moving ->
+                if (!disposed) modelGate.motionChanged(moving, generation)?.let { model = it }
+            }) { action ->
                 if (!disposed) channel.invokeMethod("action", action.toString())
             }
         }
@@ -104,9 +108,7 @@ private class ComposePrimaryView(
             else if (call.method == "model") {
                 try {
                     val next = JSONObject(call.arguments as String)
-                    // Model delivery may overtake a delayed async callback. Never roll it back.
-                    if (next.optString("generation") != model.optString("generation") ||
-                        next.optLong("revision") >= model.optLong("revision")) model = next
+                    modelGate.accept(next)?.let { model = it }
                     result.success(null)
                 } catch (error: Exception) {
                     result.error("invalid_model", "Invalid Compose presentation model", null)
@@ -142,6 +144,7 @@ private class ComposePrimaryView(
     override fun getView(): View = host
     override fun dispose() {
         if (disposed) return
+        modelGate.motionChanged(false)?.let { model = it }
         disposed = true
         channel.setMethodCallHandler(null)
         activity?.application?.unregisterActivityLifecycleCallbacks(this)
