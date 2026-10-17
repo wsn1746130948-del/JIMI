@@ -61,6 +61,7 @@ import jimi_liquid_ui as liquid_design
 from jimi_ui_components import UIComponents
 from jimi_ui_tokens import ACCENT_CHOICES, ThemePalette, _mix_hex, _with_opacity
 from jimi_storage_cleanup import CACHE_GUARD, protect_cache_path
+import jimi_performance
 
 
 APP_NAME = "基米Talk"
@@ -977,6 +978,8 @@ class MobileUI:
         self._registration_policy_version = ""
         self._auth_policy_changed: Callable[[], None] | None = None
         self.dark = bool(self.store.settings.get("dark", False))
+        self.performance_mode = self.store.settings.get("performance_mode") is True
+        self._performance = jimi_performance.PerformanceMode(self)
         self.ui_version = str(self.store.settings.get("ui_version") or "new")
         if self.ui_version not in {"new", "legacy", "millennium", "liquid"}:
             self.ui_version = "new"
@@ -1627,6 +1630,7 @@ class MobileUI:
             self.page.run_task(self.dismiss_search_input)
 
     def stop(self) -> None:
+        self._performance.suspend()
         cleanup = getattr(self, "_storage_cleanup_ui", None)
         if cleanup is not None:
             cleanup.detach()
@@ -1673,6 +1677,7 @@ class MobileUI:
             return
         was_stopped = self._stopped
         self._stopped = False
+        self._performance.resume()
         cleanup = getattr(self, "_storage_cleanup_ui", None)
         if cleanup is not None:
             cleanup.resume()
@@ -1697,6 +1702,8 @@ class MobileUI:
     async def _handle_online_lifecycle(self, event: Any) -> None:
         if event.state in (ft.AppLifecycleState.RESUME, ft.AppLifecycleState.SHOW):
             await self._resume_online_tasks()
+        else:
+            self._performance.suspend()
 
     async def heartbeat_loop(self, generation: int, wakeup: asyncio.Event) -> None:
         try:
@@ -1781,6 +1788,7 @@ class MobileUI:
             controls=[self.screen_host, self.bottom_nav],
         )
         self._mount_scene_host()
+        self._performance.background = False
         self.show_primary("chat", animate=False)
         self._mark_update_ui_ready()
         self.page.run_task(self._allow_system_orientation)
@@ -1878,6 +1886,7 @@ class MobileUI:
             self.page.pop_dialog()
         except Exception:
             pass
+        self._performance.schedule()
 
     def show_dialog(
         self,
@@ -2031,6 +2040,8 @@ class MobileUI:
     def _show_policy_gate(self) -> None:
         if not self._policy_pending() or self._full_account_ban:
             return
+        self._performance.cancel()
+        self._performance.sync_native()
         if not self._policy_gate_visible:
             self._policy_gate_visible = True
             self.chat_epoch += 1
@@ -2267,6 +2278,8 @@ class MobileUI:
     def _show_full_ban_page(self) -> None:
         if not self._full_account_ban:
             return
+        self._performance.cancel()
+        self._performance.sync_native()
         message = self._full_account_ban["message"]
         if self._full_ban_screen and getattr(self, "_full_ban_label", None) is not None:
             self._full_ban_label.value = message
@@ -3776,8 +3789,10 @@ class MobileUI:
         mine_key = (self.phone, self.session.get("nickname"), self.session.get("avatar"))
         rebuild = wrapper.content.content is None
         rebuild |= tab == "mine" and self._primary_mine_key != mine_key
-        # Keep the existing search-entry behavior; only chat/mine are cached.
-        rebuild |= tab == "search" and (previous != tab or not animate)
+        # Performance mode also retains the input/results and their native
+        # controls, so returning to search does not reconstruct its whole tree.
+        rebuild |= (tab == "search" and not self.performance_mode
+                    and (previous != tab or not animate))
         if rebuild:
             wrapper.content.content = self._primary_view(tab)
             if tab == "mine":
@@ -3818,6 +3833,7 @@ class MobileUI:
             self.page.run_task(self._animate_primary_in, wrapper, old, direction, generation)
         if tab == "chat":
             self.page.run_task(self.refresh_contacts, False)
+        self._performance.schedule()
 
     async def _animate_primary_in(
         self, wrapper: ft.Container, old: ft.Container | None,
@@ -3854,6 +3870,7 @@ class MobileUI:
         self._liquid_primary_target = None
         if self.liquid_ui and queued and queued != self.active_tab and not self._secondary_stack:
             self.page.run_task(self.navigate_primary, queued)
+        self._performance.schedule()
 
     def _clear_secondary_views(self, *, update: bool = True) -> None:
         ui_picker.dispose_active_picker(self, update=False)
@@ -3923,6 +3940,7 @@ class MobileUI:
             self.page.update()
         if not self._secondary_stack and self.effective_navigation_style == "orb":
             self.page.run_task(self._start_orb_flow, self._orb_flow, self._orb_drift)
+        self._performance.schedule()
         return True
 
     def _handle_system_view_pop(self, _: Any = None) -> None:
@@ -9457,6 +9475,15 @@ class MobileUI:
         self.palette = self._make_palette()
         self.refresh_appearance_in_place()
 
+    def change_performance_mode(self, enabled: bool) -> None:
+        if bool(enabled) == self.performance_mode:
+            return
+        self.performance_mode = bool(enabled)
+        self.store.settings["performance_mode"] = self.performance_mode
+        self.store.save_settings()
+        self._performance.cancel()
+        self._performance.schedule()
+
     def app_icon_settings_card(self) -> ft.Control:
         """Reuse the style row, arrow anchor and popup animation unchanged."""
         from jimi_ui_picker import StylePicker
@@ -9636,6 +9663,7 @@ class MobileUI:
                             controls=[
                                 self._ui_version_selector(),
                                 self.app_icon_settings_card(),
+                                self.navigation_style_settings_card(),
                                 ui_picker.appearance_section(self,
                                     ft.Row(
                                         controls=[
@@ -9676,6 +9704,7 @@ class MobileUI:
                                     ),
                                     padding=18,
                                 ),
+                                jimi_performance.settings_card(self),
                                 ui_picker.appearance_section(self,
                                     ft.Column(
                                         tight=True,
@@ -9702,7 +9731,6 @@ class MobileUI:
                                     ),
                                     padding=18,
                                 ),
-                                self.navigation_style_settings_card(),
                                 self.wallpaper_settings_card(),
                             ],
                         ),

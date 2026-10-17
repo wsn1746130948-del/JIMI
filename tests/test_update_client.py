@@ -201,6 +201,57 @@ class UpdateClientTests(unittest.TestCase):
         self.assertEqual(sha256_file(result), sha256_file(new))
         self.assertEqual(len(self.f.calls), 2)
 
+    def residual_release(self):
+        native = random.Random(171).randbytes(1024 * 1024)
+        changed = bytearray(native)
+        for index in range(31, len(changed), 64):
+            changed[index] ^= 0x11
+        assets = {"assets/unchanged.dat": random.Random(172).randbytes(2 * 1024 * 1024)}
+        old = self.f.make_apk("residual-old.apk", native=native, assets=assets)
+        self.f.publisher.publish(old, "installed")
+        self.f.engine.set_runtime(old)
+        new = self.f.make_apk("residual-new.apk", native=bytes(changed), assets=assets)
+        envelope = self.f.publisher.publish(new, "changed native")
+        self.assertEqual(len(envelope["payload"]["deltas"]), 1)
+        self.assertEqual(len(envelope["payload"]["deltas_v2"]), 1)
+        return new, envelope
+
+    def test_native_residual_is_preferred_by_size_and_served_as_signed_artifact(self):
+        new, envelope = self.residual_release()
+        residual = envelope["payload"]["deltas_v2"][0]
+        legacy = envelope["payload"]["deltas"][0]
+        self.assertLess(residual["size"], legacy["size"] * 0.15)
+        restored = self.f.engine.prepare_apk(envelope)
+        self.assertEqual(restored.read_bytes(), new.read_bytes())
+        self.assertEqual([url for url, _ in self.f.calls], ["https://fixture.invalid" + residual["url"]])
+
+    def test_corrupt_residual_tries_compatible_patch_before_full_apk(self):
+        new, envelope = self.residual_release()
+        residual = envelope["payload"]["deltas_v2"][0]
+        legacy = envelope["payload"]["deltas"][0]
+        self.f.bad_urls.add(residual["url"])
+        restored = self.f.engine.prepare_apk(envelope)
+        self.assertEqual(restored.read_bytes(), new.read_bytes())
+        self.assertEqual([url for url, _ in self.f.calls],
+                         ["https://fixture.invalid" + residual["url"], "https://fixture.invalid" + legacy["url"]])
+
+    def test_invalid_residual_descriptor_is_rejected_before_network(self):
+        _, envelope = self.residual_release()
+        payload = envelope["payload"]
+        for field, value in (("from_sha256", "invalid"), ("to_sha256", "0" * 64),
+                             ("output_size", payload["apk"]["size"] + 1), ("size", 0),
+                             ("url", "https://external.invalid/untrusted.delta")):
+            changed = copy.deepcopy(payload)
+            changed["deltas_v2"][0][field] = value
+            with self.subTest(field=field), self.assertRaises(UpdateError):
+                self.f.engine.prepare_apk(self.f.sign(changed))
+        for value in ({}, [payload["deltas_v2"][0]] * 9):
+            changed = copy.deepcopy(payload)
+            changed["deltas_v2"] = value
+            with self.assertRaises(UpdateError):
+                self.f.engine.prepare_apk(self.f.sign(changed))
+        self.assertEqual(self.f.calls, [])
+
     def test_resume_range_and_200_reset_never_append_wrong_content(self):
         for ignore in (False, True):
             with self.subTest(ignore=ignore):

@@ -1,0 +1,225 @@
+"""Offline opt-in warmup, state retention and background cancellation tests."""
+import asyncio
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import jimi_performance as performance
+import test_liquid_contacts as fixtures
+from test_ui_versions import app, ft, walk
+
+
+class PerformanceModeTests(unittest.TestCase):
+    setUp = fixtures.LiquidContactsTests.setUp
+    make_ui = fixtures.LiquidContactsTests.make_ui
+
+    @staticmethod
+    async def immediate_sleep(_):
+        pass
+
+    def prepare(self, ui):
+        token = ui._performance.pending
+        self.assertIsNotNone(token)
+        with patch.object(performance.asyncio, "sleep", new=self.immediate_sleep):
+            asyncio.run(ui._performance._prepare(token))
+
+    def test_picker_order_and_persistent_switch_in_every_style(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                ui.open_appearance_page()
+                view = ui._secondary_stack[-1]["body"].content
+                rows = [node for node in walk(view) if isinstance(node, ft.Row)
+                        and any(isinstance(c, ft.Text) and c.value == "性能模式"
+                                for c in node.controls)]
+                self.assertEqual(len(rows), 1)
+                switch = next(c for c in rows[0].controls if isinstance(c, ft.Switch))
+                entry, tab = ui._secondary_stack[-1], ui.active_tab
+                switch.value = True
+                switch.on_change(SimpleNamespace(control=switch))
+                self.assertTrue(ui.performance_mode)
+                self.assertTrue(app.LocalStore().settings["performance_mode"])
+                self.assertIs(ui._secondary_stack[-1], entry)
+                self.assertEqual(ui.active_tab, tab)
+                if style == "legacy":
+                    settings = next(node for node in walk(view) if isinstance(node, ft.Column)
+                                    and ui._app_icon_picker.control in node.controls)
+                    icon_at = settings.controls.index(ui._app_icon_picker.control)
+                    self.assertIs(settings.controls[icon_at + 1], ui._navigation_style_picker.control)
+                ui.change_performance_mode(False)
+                self.assertFalse(app.LocalStore().settings["performance_mode"])
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_prepares_only_missing_panes_and_retains_search_without_changing_selection(self):
+        ui = self.make_ui("legacy")
+        context, record = [{"role": "user", "content": "保留上下文"}], {"id": "record"}
+        ui.ai_context, ui.current_ai_record = context, record
+        ui.change_performance_mode(True)
+        with patch.object(ui, "_primary_view", wraps=ui._primary_view) as build:
+            self.prepare(ui)
+            self.assertEqual([call.args[0] for call in build.call_args_list], ["mine", "search"])
+            self.assertEqual(ui.active_tab, "chat")
+            self.assertIs(ui.ai_context, context)
+            self.assertIs(ui.current_ai_record, record)
+            ui._performance.schedule()
+            self.assertIsNone(ui._performance.pending)
+            ui.show_primary("search", animate=False)
+            field, host = ui.aurora_input, ui.search_result_host
+            field.value = "本地输入"
+            ui.show_primary("mine", animate=False)
+            ui.show_primary("search", animate=False)
+            self.assertIs(ui.aurora_input, field)
+            self.assertIs(ui.search_result_host, host)
+            self.assertEqual(field.value, "本地输入")
+            self.assertEqual(build.call_count, 2)
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_off_does_not_schedule_and_switching_off_cancels_queued_preparation(self):
+        ui = self.make_ui("new")
+        self.assertIsNone(ui._performance.pending)
+        ui.change_performance_mode(True)
+        token = ui._performance.pending
+        ui.change_performance_mode(False)
+        with patch.object(ui, "_primary_view") as build:
+            with patch.object(performance.asyncio, "sleep", new=self.immediate_sleep):
+                asyncio.run(ui._performance._prepare(token))
+            build.assert_not_called()
+        self.assertIsNone(ui._performance.pending)
+
+    def test_all_styles_prepare_and_backgrounding_prevents_hidden_builds(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                ui.change_performance_mode(False)
+                ui.change_performance_mode(True)
+                token = ui._performance.pending
+                ui._performance.suspend()
+                with patch.object(ui, "_primary_view") as build:
+                    with patch.object(performance.asyncio, "sleep", new=self.immediate_sleep):
+                        asyncio.run(ui._performance._prepare(token))
+                    build.assert_not_called()
+                ui._performance.resume()
+                self.prepare(ui)
+                self.assertTrue(all(p.content.content is not None for p in ui._primary_panes.values()))
+                self.assertEqual(ui.active_tab, "chat")
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_native_timeout_releases_uncertain_enable(self):
+        ui = self.make_ui("liquid")
+        async def setter(enabled, **_):
+            if enabled:
+                raise asyncio.TimeoutError()
+        service = SimpleNamespace(
+            motion_capabilities=AsyncMock(return_value={"performance_mode": True}),
+            set_performance_mode=AsyncMock(side_effect=setter),
+        )
+        ui._liquid_capability_service = service
+        ui.change_performance_mode(True)
+        asyncio.run(ui._performance._apply_native())
+        self.assertEqual([c.args[0] for c in service.set_performance_mode.await_args_list], [True, False])
+        self.assertFalse(ui._performance.native_supported)
+
+    def test_preparation_yields_to_secondary_route_and_reschedules_on_return(self):
+        ui = self.make_ui("legacy")
+        ui.change_performance_mode(True)
+        ui.open_appearance_page()
+        with patch.object(ui, "_primary_view") as build:
+            self.prepare(ui)
+            build.assert_not_called()
+        self.assertIsNone(ui._performance.pending)
+        ui._pop_secondary_now()
+        self.prepare(ui)
+        self.assertTrue(all(p.content.content is not None for p in ui._primary_panes.values()))
+
+    def test_modal_opening_defers_preparation_until_it_closes(self):
+        ui = self.make_ui("legacy")
+        ui.change_performance_mode(True)
+        ui.show_dialog("添加好友", ft.Text("好友申请"))
+        with patch.object(ui, "_primary_view") as build:
+            self.prepare(ui)
+            build.assert_not_called()
+        ui.close_dialog()
+        self.prepare(ui)
+        self.assertTrue(all(p.content.content is not None for p in ui._primary_panes.values()))
+
+    def test_native_method_rejection_is_not_recorded_as_applied(self):
+        ui = self.make_ui("legacy")
+        ui._liquid_capability_service = SimpleNamespace(
+            motion_capabilities=AsyncMock(return_value={"performance_mode": True}),
+            set_performance_mode=AsyncMock(return_value={"supported": False}),
+        )
+        ui.change_performance_mode(True)
+        asyncio.run(ui._performance._apply_native())
+        self.assertFalse(ui._performance.native_supported)
+        self.assertIsNone(ui._performance.native_applied)
+
+    def test_scene_replacement_invalidates_old_preparation(self):
+        ui = self.make_ui("legacy")
+        ui.change_performance_mode(True)
+        old = ui._performance.pending
+        ui.dark = True
+        ui.palette = ui._make_palette()
+        ui.show_primary("chat", animate=False)
+        new = ui._performance.pending
+        self.assertNotEqual(old, new)
+        with patch.object(ui, "_primary_view") as build:
+            with patch.object(performance.asyncio, "sleep", new=self.immediate_sleep):
+                asyncio.run(ui._performance._prepare(old))
+            build.assert_not_called()
+        self.assertEqual(ui._performance.pending, new)
+        self.prepare(ui)
+
+    def test_native_lifecycle_releases_budget_and_mode_persists(self):
+        ui = self.make_ui("liquid")
+        service = SimpleNamespace(
+            motion_capabilities=AsyncMock(return_value={"performance_mode": True}),
+            set_performance_mode=AsyncMock(return_value={"enabled": True}),
+        )
+        ui._liquid_capability_service = service
+        ui.change_performance_mode(True)
+        asyncio.run(ui._performance._apply_native())
+        service.set_performance_mode.assert_awaited_with(True, warm_glass=True, timeout=4.0)
+        ui._performance.suspend()
+        self.assertIsNone(ui._performance.pending)
+        asyncio.run(ui._performance._apply_native())
+        service.set_performance_mode.assert_awaited_with(False, warm_glass=False, timeout=4.0)
+        self.assertTrue(ui.store.settings["performance_mode"])
+        ui._performance.resume()
+        asyncio.run(ui._performance._apply_native())
+        self.assertEqual(service.set_performance_mode.await_count, 3)
+
+    def test_switch_off_during_native_call_cannot_leave_performance_enabled(self):
+        ui = self.make_ui("liquid")
+        async def setter(enabled, **_):
+            if enabled:
+                ui.change_performance_mode(False)
+        service = SimpleNamespace(
+            motion_capabilities=AsyncMock(return_value={"performance_mode": True}),
+            set_performance_mode=AsyncMock(side_effect=setter),
+        )
+        ui._liquid_capability_service = service
+        ui.change_performance_mode(True)
+        asyncio.run(ui._performance._apply_native())
+        self.assertEqual([c.args[0] for c in service.set_performance_mode.await_args_list], [True, False])
+
+    def test_old_native_client_probed_once_and_python_preload_still_works(self):
+        ui = self.make_ui("legacy")
+        service = SimpleNamespace(
+            motion_capabilities=AsyncMock(return_value={"scene_snapshot_motion": True}),
+            set_performance_mode=AsyncMock(),
+        )
+        ui._liquid_capability_service = service
+        ui.change_performance_mode(True)
+        asyncio.run(ui._performance._apply_native())
+        self.prepare(ui)
+        ui._performance.schedule()
+        service.motion_capabilities.assert_awaited_once()
+        service.set_performance_mode.assert_not_awaited()
+        self.assertTrue(all(p.content.content is not None for p in ui._primary_panes.values()))
+
+
+if __name__ == "__main__":
+    unittest.main()

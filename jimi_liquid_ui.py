@@ -438,6 +438,7 @@ def search_page(ui: Any) -> ft.Control:
 def appearance_page(ui: Any, *, replace: bool = False,
                      accent_choices: Mapping[str, str] | None = None) -> None:
     from jimi_ui_picker import appearance_section
+    from jimi_performance import settings_card
 
     p = ui.palette
     switch = ft.Switch(value=ui.dark, adaptive=True, active_color=p.accent,
@@ -463,7 +464,8 @@ def appearance_page(ui: Any, *, replace: bool = False,
         spacing=0, controls=[header(ui, "外观", back=ui.go_back),
             ft.Container(expand=True, padding=ft.Padding(18, 4, 18, 20),
                 content=ft.ListView(expand=True, spacing=12, controls=[
-                    ui._ui_version_selector(), ui.app_icon_settings_card(), dark_row, colors,
+                    ui._ui_version_selector(), ui.app_icon_settings_card(), dark_row,
+                    settings_card(ui), colors,
                     ui.wallpaper_settings_card()]))]))
     ui.show_secondary(view, origin=ft.Alignment(-0.68, 0.04), kind="appearance",
                        replace=replace, animate=not replace)

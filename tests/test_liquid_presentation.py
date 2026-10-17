@@ -242,7 +242,10 @@ class LiquidPresentationTests(unittest.TestCase):
         labels = [control.value for control in controls if isinstance(control, ft.Text)]
         for navigation_label in ("底部导航栏样式", "悬浮方块", "独立圆球"):
             self.assertNotIn(navigation_label, labels)
-        switch = next(control for control in controls if isinstance(control, ft.Switch))
+        dark_row = next(control for control in controls if isinstance(control, ft.Row)
+                        and any(isinstance(child, ft.Text) and child.value == "深色模式"
+                                for child in control.controls))
+        switch = next(control for control in dark_row.controls if isinstance(control, ft.Switch))
         switch.value = True
         switch.on_change(SimpleNamespace(control=switch))
         self.assertIn(("dark", True), ui.events)

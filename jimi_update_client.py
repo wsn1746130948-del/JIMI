@@ -147,16 +147,17 @@ def validate_payload(payload: dict) -> dict:
         records = {item["path"]: {"sha256": item["sha256"], "size": item["size"]} for item in files}
         if hashlib.sha256(canonical_json(records)).hexdigest() != hot["id"]:
             raise UpdateError("局部更新指纹不一致")
-    deltas = payload.get("deltas", [])
-    if not isinstance(deltas, list) or len(deltas) > 8:
-        raise UpdateError("APK差分描述无效")
-    for delta in deltas:
-        _file_descriptor(delta)
-        _hash(delta.get("from_sha256"))
-        if delta.get("to_sha256") != payload["apk"]["sha256"]:
-            raise UpdateError("APK差分目标不一致")
-        if delta.get("output_size") != payload["apk"]["size"]:
-            raise UpdateError("APK差分目标大小不一致")
+    for field in ("deltas", "deltas_v2"):
+        deltas = payload.get(field, [])
+        if not isinstance(deltas, list) or len(deltas) > 8:
+            raise UpdateError("APK差分描述无效")
+        for delta in deltas:
+            _file_descriptor(delta)
+            _hash(delta.get("from_sha256"))
+            if delta.get("to_sha256") != payload["apk"]["sha256"]:
+                raise UpdateError("APK差分目标不一致")
+            if delta.get("output_size") != payload["apk"]["size"]:
+                raise UpdateError("APK差分目标大小不一致")
     return payload
 
 
@@ -566,7 +567,11 @@ class HybridUpdateClient:
         self._own_path(output)
         if output.is_file() and sha256_file(output) == payload["apk"]["sha256"]:
             return output
-        for delta in payload.get("deltas", []):
+        # Match the physically installed APK, not the last hot snapshot; prefer
+        # the smallest supported patch even if publications list it later.
+        candidates = sorted(payload.get("deltas", []) + payload.get("deltas_v2", []),
+                            key=lambda descriptor: descriptor["size"])
+        for delta in candidates:
             if delta["from_sha256"] != runtime.get("sha256") or delta["size"] >= payload["apk"]["size"]:
                 continue
             try:
@@ -583,7 +588,9 @@ class HybridUpdateClient:
                 return output
             except (OSError, ValueError, urllib.error.URLError):
                 self._check_cancel()
-                break  # Corrupt/missing patch -> verified full APK, never a partial install.
+                # Try the other authenticated format before falling back to a
+                # verified full APK. Atomic patch application preserves output.
+                continue
         result = self._download(payload["apk"], output, progress)
         if payload["sequence"] < self.state().get("highest_sequence", 0):
             raise UpdateError("下载期间更新发布已改变")

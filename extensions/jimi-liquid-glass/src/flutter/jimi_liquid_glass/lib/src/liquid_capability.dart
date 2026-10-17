@@ -2,11 +2,13 @@ import 'package:flet/flet.dart';
 
 import 'liquid_frame_metrics.dart';
 import 'liquid_surface.dart';
+import 'performance_mode.dart';
 
 class LiquidCapabilityService extends FletService {
   LiquidCapabilityService({required super.control});
 
   final LiquidFrameMetrics _metrics = LiquidFrameMetrics();
+  final NativePerformanceMode _performance = NativePerformanceMode();
 
   @override
   void init() {
@@ -20,6 +22,7 @@ class LiquidCapabilityService extends FletService {
         'native_page_motion': true,
         'scene_snapshot_motion': true,
         'primary_motion_scope': true,
+        'performance_mode': true,
       };
     }
     if (method == 'capabilities') {
@@ -29,12 +32,21 @@ class LiquidCapabilityService extends FletService {
         'native_page_motion': true,
         'scene_snapshot_motion': true,
         'primary_motion_scope': true,
+        'performance_mode': true,
       };
     }
     if (arguments != null && arguments is! Map) {
-      throw ArgumentError('Frame metrics arguments must be a map');
+      throw ArgumentError('Capability arguments must be a map');
     }
     final args = arguments as Map? ?? const {};
+    if (method == 'set_performance_mode') {
+      final enabled = args['enabled'];
+      final warmGlass = args['warm_glass'] ?? false;
+      if (enabled is! bool || warmGlass is! bool) {
+        throw ArgumentError('enabled and warm_glass must be booleans');
+      }
+      return _performance.setEnabled(enabled, warmGlass: warmGlass);
+    }
     if (method == 'start_frame_metrics') {
       final target = args['target_hz'] ?? 120;
       final capacity = args['max_samples'] ?? 240;
@@ -55,6 +67,7 @@ class LiquidCapabilityService extends FletService {
 
   @override
   void dispose() {
+    _performance.dispose();
     _metrics.dispose();
     control.removeInvokeMethodListener(_invoke);
     super.dispose();

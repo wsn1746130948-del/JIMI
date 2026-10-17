@@ -119,6 +119,24 @@ class LiquidCapability(ft.Service):
         result = await self._invoke_method("motion_capabilities", timeout=timeout)
         return result if isinstance(result, dict) else {}
 
+    async def set_performance_mode(self, enabled: bool, *,
+                                   warm_glass: bool = False,
+                                   timeout: float = 3.5) -> dict[str, Any]:
+        """Request foreground latency/refresh hints without running idle frames.
+
+        Native lifecycle handling releases the hints in the background. Optional
+        glass warm-up is once-only and does not block this method's response.
+        Older clients may reject the method; the caller can keep Python-side
+        bounded page preloading without the optional native preference.
+        """
+        if type(enabled) is not bool or type(warm_glass) is not bool:
+            raise ValueError("enabled and warm_glass must be booleans")
+        self._validate_metrics_timeout(timeout)
+        result = await self._invoke_method("set_performance_mode", {
+            "enabled": enabled, "warm_glass": warm_glass,
+        }, timeout=timeout)
+        return result if isinstance(result, dict) else {"supported": False}
+
     async def capabilities(self, timeout: float = 3.5) -> dict[str, Any]:
         result = await self._invoke_method("capabilities", timeout=timeout)
         if not isinstance(result, dict):

@@ -1,9 +1,10 @@
 """Bounded, standard-library update primitives shared by publisher and phone.
 
 Envelope signatures are RSA PKCS#1 v1.5 / SHA-256 over ``canonical_json(payload)``.
-An APK delta copies *compressed member bytes*, never re-encodes APK members: all
-local headers, descriptors, signing blocks and central directories are literals.
-Consequently applying a delta reproduces the signed APK byte for byte.
+An APK delta copies exact byte ranges, including unchanged regions inside changed
+members. New bytes are DEFLATE-compressed in the transport only; APK members are
+never re-encoded. Applying a delta reproduces the signed APK byte for byte, using
+the original schema-1 copy/literal commands understood by existing phones.
 """
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ import struct
 import tempfile
 import tomllib
 import zipfile
+import zlib
 
 MAX_FILE_SIZE = 32 * 1024 * 1024
 MAX_BUNDLE_SIZE = 256 * 1024 * 1024
@@ -35,6 +37,15 @@ MAX_COMMANDS = 20000
 MAX_MANIFEST_SIZE = 8 * 1024 * 1024
 MAX_LITERAL_SIZE = 16 * 1024 * 1024
 _BLOCK = 1024 * 1024
+# Publisher-only bounded matching. Content anchors survive insertions/removals
+# and do not depend on the member's offset in the rebuilt APK. Search runs in C
+# (bytes/regex); never scan a large library one Python iteration per byte.
+_MATCH_MAX_MEMBER = 64 * 1024 * 1024
+_MATCH_ANCHOR = re.compile(b"[\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\xcc\xdd\xee\xff]\x00")
+_MATCH_KEY = 32
+_MATCH_MIN = 256
+_MATCH_LIMIT = 4000
+_MATCH_SCAN_LIMIT = 262144
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 _MODULE = re.compile(r"^jimi_[a-z0-9_]+\.(?:py|pyc)$")
 _CORE = ("jimi_update_protocol", "jimi_update_client", "jimi_update_boot")
@@ -637,54 +648,189 @@ def _temporary_output(output):
     return destination, descriptor, Path(temporary)
 
 
-def create_apk_delta(old_path, new_path, output_path) -> dict:
+def _common_bytes(left, right, a, b, maximum, *, backward=False):
+    """Length of an exact common range; comparisons execute in bounded C slices."""
+    matched = 0
+    def same(count):
+        if backward:
+            return left[a - matched - count:a - matched] == right[b - matched - count:b - matched]
+        return left[a + matched:a + matched + count] == right[b + matched:b + matched + count]
+    while matched < maximum:
+        amount = min(64 * 1024, maximum - matched)
+        if same(amount):
+            matched += amount
+            continue
+        low, high = 0, amount
+        while high - low > 1:
+            middle = (low + high) // 2
+            if same(middle):
+                low = middle
+            else:
+                high = middle
+        return matched + low
+    return matched
+
+
+def _member_matches(old, new, *, limit=_MATCH_LIMIT):
+    """Return disjoint (new offset, old offset, length) exact byte ranges.
+
+    A small number of alternative anchors handles repeated machine instructions.
+    The match budget bounds manifest size and adversarial repeated input. Missing
+    an anchor only increases transport size; output correctness is hash checked.
+    """
+    prefix = _common_bytes(old, new, 0, 0, min(len(old), len(new)))
+    suffix = _common_bytes(old, new, len(old), len(new), min(len(old), len(new)) - prefix,
+                           backward=True)
+    matches = [(0, 0, prefix)] if prefix >= _MATCH_MIN else []
+    begin = prefix if matches else 0
+    end_old, end_new = len(old) - suffix, len(new) - suffix
+    index, cursor = {}, begin
+    while cursor + _MATCH_KEY <= end_old:
+        anchor = _MATCH_ANCHOR.search(old, cursor, end_old - _MATCH_KEY + 2)
+        if anchor is None:
+            break
+        position = anchor.start()
+        key = old[position:position + _MATCH_KEY]
+        positions = index.setdefault(key, [])
+        if len(positions) < 4:
+            positions.append(position)
+        cursor = position + 128
+    cursor, consumed, scans = begin, begin, 0
+    while (index and cursor + _MATCH_KEY <= end_new and len(matches) < limit
+           and scans < _MATCH_SCAN_LIMIT):
+        anchor = _MATCH_ANCHOR.search(new, cursor, end_new - _MATCH_KEY + 2)
+        if anchor is None:
+            break
+        scans += 1
+        position = anchor.start()
+        best = None
+        for old_position in index.get(new[position:position + _MATCH_KEY], ()):
+            before = _common_bytes(old, new, old_position, position,
+                                   min(old_position, position - consumed), backward=True)
+            after = _common_bytes(old, new, old_position, position,
+                                  min(end_old - old_position, end_new - position))
+            length = before + after
+            if length >= _MATCH_MIN and (best is None or length > best[2]):
+                best = (position - before, old_position - before, length)
+        if best:
+            matches.append(best)
+            consumed = best[0] + best[2]
+            cursor = consumed
+        else:
+            cursor = position + 1
+    if suffix >= _MATCH_MIN:
+        matches.append((end_new, end_old, suffix))
+    return matches
+
+
+def _xor_bytes(left, right):
+    # Big-int XOR is implemented in C; callers bound each buffer to <=1 MiB.
+    if len(left) != len(right):
+        raise ValueError("Incorrect residual source size")
+    return (int.from_bytes(left, "little") ^ int.from_bytes(right, "little")).to_bytes(len(left), "little")
+
+
+def create_apk_delta(old_path, new_path, output_path, *, residual=False) -> dict:
     _different_paths(output_path, old_path, new_path)
     old_size, old_spans = _raw_spans(old_path)
     new_size, new_spans = _raw_spans(new_path)
     old_hash, new_hash = sha256_file(old_path), sha256_file(new_path)
     lookup = {identity: (offset, length) for offset, length, identity in old_spans}
+    by_name = {identity[0]: (offset, length) for offset, length, identity in old_spans}
     ranges = []
-    def append(op, offset, length):
+    def append(op, offset, length, sources=()):
         if not length:
             return
-        if ranges and ranges[-1][0] == op and ranges[-1][1] + ranges[-1][2] == offset:
+        if (ranges and not sources and not ranges[-1][3]
+                and ranges[-1][0] == op and ranges[-1][1] + ranges[-1][2] == offset):
             previous = ranges.pop()
             length += previous[2]
             offset = previous[1]
-        ranges.append((op, offset, length))
+        ranges.append((op, offset, length, sources))
     cursor = 0
-    for offset, length, identity in new_spans:
-        append("literal", cursor, offset - cursor)
-        if identity in lookup:
-            old_offset, old_length = lookup[identity]
-            append("copy", old_offset, old_length)
-        else:
-            append("literal", offset, length)
-        cursor = offset + length
+    with open(old_path, "rb") as original, open(new_path, "rb") as target:
+        for member_index, (offset, length, identity) in enumerate(new_spans):
+            append("literal", cursor, offset - cursor)
+            if identity in lookup:
+                old_offset, old_length = lookup[identity]
+                append("copy", old_offset, old_length)
+            else:
+                candidate = by_name.get(identity[0])
+                matches = []
+                # Leave space for headers, remaining ZIP members and literal
+                # splitting; extreme inputs fall back to compressed literals.
+                match_budget = min(_MATCH_LIMIT, (MAX_COMMANDS - len(ranges)
+                    - 2 * (len(new_spans) - member_index) - MAX_APK_SIZE // _BLOCK - 16) // 2)
+                if (candidate and min(length, candidate[1]) >= _MATCH_MIN
+                        and max(length, candidate[1]) <= _MATCH_MAX_MEMBER
+                        and match_budget > 0):
+                    original.seek(candidate[0])
+                    target.seek(offset)
+                    matches = _member_matches(original.read(candidate[1]), target.read(length), limit=match_budget)
+                within = 0
+                previous_delta = 0
+                for new_start, old_start, amount in matches:
+                    source_offsets = ()
+                    if residual and candidate:
+                        source_offsets = tuple(dict.fromkeys(
+                            candidate[0] + within + shift
+                            for shift in (previous_delta, old_start - new_start, 0)
+                            if 0 <= within + shift
+                            and within + shift + new_start - within <= candidate[1]))
+                    append("literal", offset + within, new_start - within, source_offsets)
+                    append("copy", candidate[0] + old_start, amount)
+                    within = new_start + amount
+                    previous_delta = old_start - new_start
+                source_offsets = ()
+                if residual and candidate:
+                    source_offsets = tuple(dict.fromkeys(
+                        candidate[0] + within + shift for shift in (previous_delta, candidate[1] - length, 0)
+                        if 0 <= within + shift and within + shift + length - within <= candidate[1]))
+                append("literal", offset + within, length - within, source_offsets)
+            cursor = offset + length
     append("literal", cursor, new_size - cursor)
     destination, descriptor, temporary = _temporary_output(output_path)
     os.close(descriptor)
     commands = []
     try:
-        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as patch, open(new_path, "rb") as source:
-            for op, offset, length in ranges:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED,
+                             compresslevel=9, allowZip64=True) as patch, open(new_path, "rb") as source, \
+                open(old_path, "rb") as original:
+            for op, offset, length, sources in ranges:
                 if op == "copy":
                     commands.append({"op": op, "offset": offset, "length": length})
                     continue
                 source.seek(offset)
+                consumed = 0
                 while length:
-                    amount = min(length, MAX_LITERAL_SIZE)
+                    # <=1 MiB keeps even a zero-filled literal inside old
+                    # clients' expansion-ratio limits; unchanged decoder works.
+                    amount = min(length, MAX_LITERAL_SIZE, _BLOCK)
                     data = source.read(amount)
                     if len(data) != amount:
                         raise ValueError("APK changed while making delta")
+                    encoded, residual_offset = data, None
+                    if sources and amount >= _MATCH_MIN:
+                        best_size = len(zlib.compress(data, 9))
+                        for start in sources:
+                            original.seek(start + consumed)
+                            candidate = _xor_bytes(original.read(amount), data)
+                            compressed_size = len(zlib.compress(candidate, 9))
+                            if compressed_size + 64 < best_size:
+                                encoded, residual_offset, best_size = candidate, start + consumed, compressed_size
                     name = f"chunks/{len(commands):06d}.bin"
-                    patch.writestr(name, data)
-                    commands.append({"op": "literal", "path": name, "length": amount,
-                                     "sha256": hashlib.sha256(data).hexdigest()})
+                    patch.writestr(name, encoded)
+                    command = {"op": "literal" if residual_offset is None else "xor", "path": name,
+                               "length": amount, "sha256": hashlib.sha256(encoded).hexdigest()}
+                    if residual_offset is not None:
+                        command["offset"] = residual_offset
+                    commands.append(command)
                     length -= amount
+                    consumed += amount
             if len(commands) > MAX_COMMANDS:
                 raise ValueError("Delta has too many commands")
-            manifest = {"schema": 1, "format": "jimi-apk-member-delta", "from_sha256": old_hash,
+            manifest = {"schema": 2 if residual else 1,
+                        "format": "jimi-apk-byte-delta" if residual else "jimi-apk-member-delta", "from_sha256": old_hash,
                         "to_sha256": new_hash, "from_size": old_size, "output_size": new_size,
                         "commands": commands}
             encoded = canonical_json(manifest)
@@ -749,8 +895,9 @@ def apply_apk_delta(old_path, patch_path, output_path, expected_sha256=None) -> 
             canonical_json(manifest)
             required = {"schema", "format", "from_sha256", "to_sha256", "from_size", "output_size", "commands"}
             if (type(manifest) is not dict or set(manifest) != required
-                    or type(manifest["schema"]) is not int or manifest["schema"] != 1
-                    or manifest["format"] != "jimi-apk-member-delta"):
+                    or type(manifest["schema"]) is not int
+                    or (manifest["schema"], manifest["format"]) not in (
+                        (1, "jimi-apk-member-delta"), (2, "jimi-apk-byte-delta"))):
                 raise ValueError("Unsupported delta format")
             from_hash = _require_hash(manifest["from_sha256"])
             to_hash = _require_hash(manifest["to_sha256"])
@@ -774,8 +921,16 @@ def apply_apk_delta(old_path, patch_path, output_path, expected_sha256=None) -> 
                             or type(command["offset"]) is not int or command["offset"] < 0
                             or command["offset"] + length > manifest["from_size"]):
                         raise ValueError("Copy range is outside the original APK")
-                elif command.get("op") == "literal":
-                    if set(command) != {"op", "path", "length", "sha256"} or length > MAX_LITERAL_SIZE:
+                elif command.get("op") in ("literal", "xor"):
+                    residual_command = command["op"] == "xor"
+                    expected = {"op", "path", "length", "sha256"}
+                    if residual_command:
+                        expected.add("offset")
+                        if (manifest["schema"] != 2 or type(command.get("offset")) is not int
+                                or command["offset"] < 0 or command["offset"] + length > manifest["from_size"]
+                                or length > _BLOCK):
+                            raise ValueError("Residual range is outside the original APK")
+                    if set(command) != expected or length > MAX_LITERAL_SIZE:
                         raise ValueError("Invalid literal command")
                     name = safe_relative_path(command["path"])
                     if not re.fullmatch(r"chunks/[0-9]{6}\.bin", name) or name in used or name not in members:
@@ -802,16 +957,20 @@ def apply_apk_delta(old_path, patch_path, output_path, expected_sha256=None) -> 
                         source = old
                     else:
                         source = patch.open(members[command["path"]])
+                        if command["op"] == "xor":
+                            old.seek(command["offset"])
                     try:
                         while remaining:
                             data = source.read(min(_BLOCK, remaining))
                             if not data:
                                 raise ValueError("Truncated delta data")
+                            literal_digest.update(data)
+                            if command["op"] == "xor":
+                                data = _xor_bytes(old.read(len(data)), data)
                             output.write(data)
                             digest.update(data)
-                            literal_digest.update(data)
                             remaining -= len(data)
-                        if command["op"] == "literal":
+                        if command["op"] in ("literal", "xor"):
                             if source.read(1) or literal_digest.hexdigest() != command["sha256"]:
                                 raise ValueError("Delta chunk digest mismatch")
                     finally:

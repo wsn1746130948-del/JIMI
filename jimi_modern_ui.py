@@ -471,6 +471,7 @@ def ui_version_selector(ui: Any) -> ft.Container:
 
 def new_appearance_page(ui: Any, *, replace: bool = False) -> None:
     from jimi_ui_picker import appearance_section
+    from jimi_performance import settings_card
 
     p = ui.palette
 
@@ -501,6 +502,7 @@ def new_appearance_page(ui: Any, *, replace: bool = False) -> None:
                     horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                     controls=[ui_version_selector(ui), ui.app_icon_settings_card(),
                               appearance_section(ui, dark_row, padding=0),
+                              settings_card(ui),
                               ui.wallpaper_settings_card()])),
         ]),
     )

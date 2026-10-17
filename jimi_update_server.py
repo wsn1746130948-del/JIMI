@@ -28,6 +28,7 @@ _LOCKS = {}
 _LOCKS_GUARD = threading.Lock()
 _RELEASE_ID = re.compile(r"[0-9a-f]{32}\Z")
 _FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}\Z")
+_MAX_BASES = 8  # Also understood by the original schema-1 phone validator.
 
 
 def _atomic_json(path, value):
@@ -184,6 +185,45 @@ class HybridPublisher:
             raise ValueError("release ID does not match directory")
         return envelope
 
+    def _base_releases(self, state, newest=None):
+        """Recent APKs plus the installed anchor of each recent native lineage.
+
+        A hot update changes Python files, not Android's installed APK. Keeping
+        only the last few publications silently loses the user's real baseline.
+        Existing releases are immutable; walk their signed metadata to migrate
+        old three-base states without copying or downloading any APK.
+        """
+        records, seen = [], set()
+        if newest is not None:
+            records.append(newest)
+            seen.add(newest[1]["apk"]["sha256"])
+        for release_id in reversed(state["releases"]):
+            payload = self._read_release(release_id)["payload"]
+            if not payload.get("enabled") or not payload.get("apk"):
+                continue
+            digest = payload["apk"]["sha256"]
+            if digest not in seen:
+                records.append((release_id, payload))
+                seen.add(digest)
+        if not records:
+            return []
+        # Reserve at most half the slots for native-lineage anchors; remaining
+        # slots cover the latest APKs installed directly by users.
+        native_order = list(dict.fromkeys(payload["native_id"] for _, payload in records))[:4]
+        anchors = {}
+        for item in records:
+            if item[1]["native_id"] in native_order:
+                anchors[item[1]["native_id"]] = item
+        chosen = [records[0]]
+        chosen_ids = {records[0][0]}
+        for item in [anchors[native] for native in native_order] + records[1:]:
+            if item[0] not in chosen_ids:
+                chosen.append(item)
+                chosen_ids.add(item[0])
+            if len(chosen) == _MAX_BASES:
+                break
+        return chosen
+
     @staticmethod
     def _url(release_id, filename):
         return f"/api/mobile_update/artifact/{release_id}/{filename}"
@@ -208,7 +248,8 @@ class HybridPublisher:
             payload = self._read_release(release_id)["payload"]
             if not payload.get("enabled"):
                 return None
-            candidates = [payload["apk"]] + list(payload.get("deltas", []))
+            candidates = ([payload["apk"]] + list(payload.get("deltas", []))
+                          + list(payload.get("deltas_v2", [])))
             if payload.get("hot"):
                 candidates += payload["hot"]["files"]
             expected_url = self._url(release_id, filename)
@@ -323,12 +364,12 @@ class HybridPublisher:
                                           "url": self._url(release_id, wire_name), "encoding": encoding,
                                           "wire_sha256": sha256_file(stage / wire_name), "wire_size": len(wire)})
                     hot = {"id": inventory["bundle_fingerprint"], "entry": entry, "files": hot_files}
-                deltas = []
+                deltas, deltas_v2 = [], []
                 # The full-APK choice intentionally publishes no automatic hot/patch alternative.
                 if allow_hot:
                     seen_hashes = set()
-                    for base_id in state["bases"][:3]:
-                        old = self._read_release(base_id)["payload"]["apk"]
+                    for base_id, base_payload in self._base_releases(state):
+                        old = base_payload["apk"]
                         if old["sha256"] in seen_hashes or old["sha256"] == inventory["sha256"]:
                             continue
                         seen_hashes.add(old["sha256"])
@@ -347,12 +388,28 @@ class HybridPublisher:
                             deltas[-1]["url"] = self._url(release_id, delta_name)
                         else:
                             delta_path.unlink()
+                        # Publish advanced residuals separately: old phones
+                        # ignore this optional field and keep using schema 1.
+                        residual_name = f"residual-{old['sha256'][:24]}.jdp"
+                        residual_path = stage / residual_name
+                        advanced = create_apk_delta(self.directory / base_id / old_filename,
+                                                    apk_path, residual_path, residual=True)
+                        if (advanced["from_sha256"] != old["sha256"]
+                                or advanced["to_sha256"] != inventory["sha256"]
+                                or advanced["output_size"] != inventory["size"]):
+                            raise UpdatePublicationError("二进制差分验证失败，当前发布未替换。")
+                        if advanced["size"] < min(metadata["size"], inventory["size"]) * 0.90:
+                            deltas_v2.append({name: advanced[name] for name in (
+                                "from_sha256", "to_sha256", "sha256", "size", "output_size")})
+                            deltas_v2[-1]["url"] = self._url(release_id, residual_name)
+                        else:
+                            residual_path.unlink()
                 payload = {
                     "schema": 1, "release_id": release_id, "sequence": state["sequence"] + 1,
                     "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "display_version": str(display_version).strip(), "notes": str(notes),
                     "native_id": inventory["native_id"], "apk": apk_item,
-                    "hot": hot, "deltas": deltas, "enabled": True,
+                    "hot": hot, "deltas": deltas, "deltas_v2": deltas_v2, "enabled": True,
                 }
                 envelope = self._sign(payload, private_key)
                 _atomic_json(stage / "manifest.json", envelope)
@@ -361,15 +418,7 @@ class HybridPublisher:
                     rollback = commit_callback(envelope, final_directory / filename)
                     if rollback is not None and not callable(rollback):
                         raise UpdatePublicationError("更新事务回滚回调无效，当前签名更新未替换。")
-                next_bases = [release_id]
-                base_hashes = {inventory["sha256"]}
-                for base_id in state["bases"]:
-                    base_hash = self._read_release(base_id)["payload"]["apk"]["sha256"]
-                    if base_hash not in base_hashes:
-                        next_bases.append(base_id)
-                        base_hashes.add(base_hash)
-                    if len(next_bases) == 3:
-                        break
+                next_bases = [item[0] for item in self._base_releases(state, (release_id, payload))]
                 next_state = dict(state, sequence=payload["sequence"], current=release_id,
                                   releases=state["releases"] + [release_id],
                                   bases=next_bases)

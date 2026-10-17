@@ -176,6 +176,7 @@ class HybridServerTests(unittest.TestCase):
         full = self.publisher.publish(self.make_apk("three.apk"), "完整版", allow_hot=False)["payload"]
         self.assertIsNone(full["hot"])
         self.assertEqual(full["deltas"], [])
+        self.assertEqual(full.get("deltas_v2", []), [])
 
     def test_old_artifact_is_immutable_and_range_download_works(self):
         old = self.publish()["payload"]
@@ -309,14 +310,14 @@ class HybridServerTests(unittest.TestCase):
         envelope = self.publish("two.apk", code=b"print('new')\n")
         self.assertEqual(validate_payload(envelope["payload"]), envelope["payload"])
 
-    def test_concurrent_publishers_share_persisted_sequence_and_no_more_than_three_bases(self):
+    def test_concurrent_publishers_share_persisted_sequence_and_retained_bases(self):
         paths = [self.make_apk(f"{index}.apk", native=f"native-{index}".encode()) for index in range(4)]
         publishers = [server.HybridPublisher(self.update_dir, self.private, self.public_key) for _ in paths]
         with ThreadPoolExecutor(max_workers=4) as executor:
             envelopes = list(executor.map(lambda pair: pair[0].publish(pair[1], "concurrent"), zip(publishers, paths)))
         self.assertEqual(sorted(value["payload"]["sequence"] for value in envelopes), [1, 2, 3, 4])
         state = json.loads(self.publisher.state_path.read_text())
-        self.assertEqual(len(state["bases"]), 3)
+        self.assertEqual(len(state["bases"]), 4)
         restored = server.HybridPublisher(self.update_dir, self.private, self.public_key)
         self.assertEqual(restored.latest_manifest()["payload"]["sequence"], 4)
 
@@ -329,6 +330,38 @@ class HybridServerTests(unittest.TestCase):
         self.assertEqual(repeated["payload"]["deltas"], [])
         state = json.loads(self.publisher.state_path.read_text())
         self.assertEqual(state["bases"], [repeated["payload"]["release_id"]])
+
+    def test_installed_apk_base_survives_many_hot_releases_before_native_update(self):
+        first = self.publish()
+        installed_hash = first["payload"]["apk"]["sha256"]
+        for index in range(10):
+            release = self.publish(f"hot-{index}.apk", code=f"print('hot {index}')\n".encode())
+            self.assertIsNotNone(release["payload"]["hot"])
+        native = self.publish("native-change.apk", native=b"changed native runtime")
+        deltas = native["payload"]["deltas"]
+        self.assertLessEqual(len(deltas), 8)
+        selected = next((item for item in deltas if item["from_sha256"] == installed_hash), None)
+        self.assertIsNotNone(selected, "Hot updates do not change the installed APK; its base must remain usable.")
+        patch_path = self.directory / "original-install.delta"
+        patch_path.write_bytes(self.client.get(selected["url"]).data)
+        restored = self.directory / "original-install-restored.apk"
+        apply_apk_delta(self.directory / "one.apk", patch_path, restored, native["payload"]["apk"]["sha256"])
+        self.assertEqual(restored.read_bytes(), (self.directory / "native-change.apk").read_bytes())
+
+    def test_legacy_three_base_state_recovers_earlier_installed_native_lineage(self):
+        first = self.publish()
+        recent = []
+        for index in range(5):
+            recent.append(self.publish(f"legacy-hot-{index}.apk", code=f"print('legacy hot {index}')\n".encode()))
+        # Existing servers retained only three recent releases in `bases`, but
+        # still have immutable APKs in releases. Upgrading must recover them.
+        state = json.loads(self.publisher.state_path.read_text())
+        state["bases"] = [item["payload"]["release_id"] for item in reversed(recent[-3:])]
+        self.publisher.state_path.write_bytes(canonical_json(state))
+        restarted = server.HybridPublisher(self.update_dir, self.private, self.public_key)
+        target = restarted.publish(self.make_apk("after-server-upgrade.apk", native=b"new native"), "new")
+        self.assertIn(first["payload"]["apk"]["sha256"],
+                      {item["from_sha256"] for item in target["payload"]["deltas"]})
 
     def test_legacy_three_channels_external_urls_and_new_mobile_artifact(self):
         entries = {"desktop": {"display_version": "PC", "release_id": "desktop-old", "enabled": True,
