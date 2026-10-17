@@ -85,6 +85,7 @@ class EmbeddedBrowserTests(unittest.TestCase):
                 self.assertEqual(controller.entry["kind"], "web_search")
                 self.assertTrue(controller.entry["surface"].platform_content)
                 self.assertIn(controller.browser, list(walk(controller.root)))
+                self.assertNotIn("联网搜索", labels(controller.root))
                 ui._pop_secondary_now()
                 self.assertIsNone(ui._embedded_browser)
                 self.assertTrue(controller.detached)

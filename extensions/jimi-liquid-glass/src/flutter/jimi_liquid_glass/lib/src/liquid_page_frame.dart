@@ -10,6 +10,16 @@ import 'liquid_surface.dart';
 import 'scene_snapshot.dart';
 import 'advanced_motion.dart';
 
+List<Color> _backgroundColors(Control control) {
+  final values = control.get<dynamic>('background_colors');
+  if (values is! List || values.length != 4) return const [];
+  final colors = values
+      .map((value) => value is String ? HexColor.fromString(null, value) : null)
+      .whereType<Color>()
+      .toList(growable: false);
+  return colors.length == 4 ? colors : const [];
+}
+
 class LiquidPageFrameControl extends StatelessWidget {
   const LiquidPageFrameControl({super.key, required this.control});
   final Control control;
@@ -39,6 +49,7 @@ class LiquidPageFrameControl extends StatelessWidget {
       color:
           HexColor.fromString(null, control.getString('bgcolor')) ??
           const Color(0xfffafafa),
+      backgroundColors: _backgroundColors(control),
       dark: control.getBool('dark', false)!,
       onSettled: (opened) =>
           control.triggerEvent('settled', {'opened': opened}),
@@ -64,6 +75,7 @@ class NativeLiquidPageFrame extends StatefulWidget {
     this.platformContent = false,
     this.target = EdgeInsets.zero,
     this.targetRadius = 0,
+    this.backgroundColors = const [],
   });
   final Widget child;
   final EdgeInsets source;
@@ -75,6 +87,7 @@ class NativeLiquidPageFrame extends StatefulWidget {
   final bool platformContent;
   final EdgeInsets target;
   final double targetRadius;
+  final List<Color> backgroundColors;
 
   @override
   State<NativeLiquidPageFrame> createState() => NativeLiquidPageFrameState();
@@ -214,11 +227,13 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     advancedMaterial: widget.advancedMaterial,
     radius: widget.radius,
     color: widget.color,
+    backgroundColors: widget.backgroundColors,
     dark: widget.dark,
     retired: _retired,
     closing: !widget.opened,
     child: SceneSnapshot(
-      frozen: _snapshotting && !widget.advancedMaterial && !widget.platformContent,
+      frozen:
+          _snapshotting && !widget.advancedMaterial && !widget.platformContent,
       child: LiquidMotionScope(
         motion: widget.advancedMaterial
             ? _motion
@@ -241,6 +256,7 @@ class _PagePaint extends SingleChildRenderObjectWidget {
     required this.target,
     required this.targetRadius,
     required this.advancedMaterial,
+    required this.backgroundColors,
     required super.child,
   });
   final Animation<double> motion;
@@ -253,6 +269,7 @@ class _PagePaint extends SingleChildRenderObjectWidget {
   final EdgeInsets target;
   final double targetRadius;
   final bool advancedMaterial;
+  final List<Color> backgroundColors;
 
   @override
   RenderLiquidPageFrame createRenderObject(BuildContext context) =>
@@ -267,6 +284,7 @@ class _PagePaint extends SingleChildRenderObjectWidget {
         target,
         targetRadius,
         advancedMaterial,
+        backgroundColors,
       );
 
   @override
@@ -281,6 +299,7 @@ class _PagePaint extends SingleChildRenderObjectWidget {
       target,
       targetRadius,
       advancedMaterial,
+      backgroundColors,
     );
   }
 }
@@ -297,6 +316,7 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     this.target,
     this.targetRadius,
     this.advancedMaterial,
+    this.backgroundColors,
   );
   final Animation<double> motion;
   EdgeInsets source;
@@ -308,11 +328,14 @@ class RenderLiquidPageFrame extends RenderProxyBox {
   EdgeInsets target;
   double targetRadius;
   bool advancedMaterial;
+  List<Color> backgroundColors;
   int debugLayoutCount = 0;
   final _clip = LayerHandle<ClipRRectLayer>();
   final _transform = LayerHandle<TransformLayer>();
   final _returnOpacity = LayerHandle<OpacityLayer>();
   final _returnBlur = LayerHandle<ImageFilterLayer>();
+  ui.Shader? _backgroundShader;
+  Rect? _backgroundShaderBounds;
 
   void update(
     EdgeInsets next,
@@ -324,6 +347,7 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     EdgeInsets nextTarget,
     double nextTargetRadius,
     bool nextAdvanced,
+    List<Color> nextBackgroundColors,
   ) {
     if (source == next &&
         radius == nextRadius &&
@@ -333,7 +357,8 @@ class RenderLiquidPageFrame extends RenderProxyBox {
         closing == nextClosing &&
         target == nextTarget &&
         targetRadius == nextTargetRadius &&
-        advancedMaterial == nextAdvanced)
+        advancedMaterial == nextAdvanced &&
+        _sameBackgroundColors(backgroundColors, nextBackgroundColors))
       return;
     source = next;
     radius = nextRadius;
@@ -345,6 +370,10 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     target = nextTarget;
     targetRadius = nextTargetRadius;
     advancedMaterial = nextAdvanced;
+    if (!_sameBackgroundColors(backgroundColors, nextBackgroundColors)) {
+      _backgroundShader = null;
+      backgroundColors = nextBackgroundColors;
+    }
     if (layoutChanged) markNeedsLayout();
     markNeedsPaint();
     markNeedsSemanticsUpdate();
@@ -427,6 +456,37 @@ class RenderLiquidPageFrame extends RenderProxyBox {
   Rect get sourceRect => _normalizedRect(source);
   Rect get targetRect => _normalizedRect(target);
   Rect get frame => Rect.lerp(sourceRect, targetRect, progress)!;
+
+  static bool _sameBackgroundColors(List<Color> a, List<Color> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var index = 0; index < a.length; index++) {
+      if (a[index] != b[index]) return false;
+    }
+    return true;
+  }
+
+  Paint _backgroundPaint(Rect rect, {double opacity = 1, bool veil = false}) {
+    if (backgroundColors.length == 4) {
+      if (_backgroundShader == null || _backgroundShaderBounds != rect) {
+        _backgroundShaderBounds = rect;
+        _backgroundShader = ui.Gradient.linear(
+          rect.topLeft,
+          rect.bottomRight,
+          backgroundColors,
+          const [0, .34, .70, 1],
+        );
+      }
+      return Paint()
+        ..shader = _backgroundShader
+        ..color = Color.fromRGBO(255, 255, 255, opacity);
+    }
+    final fill = veil && color.a == 0
+        ? (dark ? const Color(0xff121212) : const Color(0xfffafafa))
+        : color;
+    return Paint()..color = veil ? fill.withValues(alpha: opacity) : fill;
+  }
+
   Matrix4 get pageTransform {
     final start = math.min(
       sourceRect.width / math.max(1, targetRect.width),
@@ -467,9 +527,13 @@ class RenderLiquidPageFrame extends RenderProxyBox {
       final alpha = ((1 - returnHandover) * 255).round();
       if (alpha == 0) return;
       void paintFrame(PaintingContext frameContext, Offset frameOffset) {
+        final paintedFrame = frame.shift(frameOffset);
+        final backdropBounds = frameOffset & size;
+        // A uniformly scaled full page does not fill a wide source card yet.
+        // Fill that letterbox with the same theme material, not a white slab.
         frameContext.canvas.drawRect(
-          frame.shift(frameOffset),
-          Paint()..color = color,
+          paintedFrame,
+          _backgroundPaint(backdropBounds),
         );
         void paintContents(
           PaintingContext contentsContext,
@@ -510,12 +574,9 @@ class RenderLiquidPageFrame extends RenderProxyBox {
         // A gradually denser theme-colored veil covers outgoing text before
         // the actual retained source card becomes visible through the frame.
         if (returnVeil > 0) {
-          final veilColor = color.a == 0
-              ? (dark ? const Color(0xff121212) : const Color(0xfffafafa))
-              : color;
           frameContext.canvas.drawRect(
-            frame.shift(frameOffset),
-            Paint()..color = veilColor.withValues(alpha: returnVeil),
+            paintedFrame,
+            _backgroundPaint(backdropBounds, opacity: returnVeil, veil: true),
           );
         }
       }

@@ -2,8 +2,10 @@ package com.jimi.liquidglass
 
 import android.app.Activity
 import android.net.Uri
+import android.os.Looper
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.FrameLayout
@@ -12,6 +14,8 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.StandardMethodCodec
 import io.flutter.plugin.platform.PlatformView
 import java.nio.ByteBuffer
+import java.time.Duration
+import java.io.ByteArrayInputStream
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
@@ -158,11 +162,131 @@ class EmbeddedBrowserLifecycleTest {
         }
     }
 
-    private fun request(url: String, main: Boolean) = object : WebResourceRequest {
+    @Test fun stalledMainNavigationTimesOutAndLateCallbacksCannotRestartItsSpinner() {
+        configure()
+        val state = shadowOf(web)
+        val client = state.webViewClient
+        val chrome = state.webChromeClient
+        client.onPageStarted(web, "https://www.baidu.com/s?wd=JIMI", null)
+        chrome.onProgressChanged(web, 25)
+        advanceSeconds(19)
+        assertEquals("", messenger.states.last().getString("error"))
+        advanceSeconds(1)
+        val timedOut = messenger.states.last().toString()
+        assertTrue(messenger.states.last().getString("error").contains("超时"))
+        assertEquals(1.0, messenger.states.last().getDouble("progress"), 0.0)
+        client.onPageStarted(web, "https://example.com/late-redirect", null)
+        client.onPageFinished(web, "https://example.com/late-redirect")
+        client.doUpdateVisitedHistory(web, "https://example.com/late-redirect", false)
+        chrome.onProgressChanged(web, 10)
+        chrome.onReceivedTitle(web, "late title")
+        assertEquals(timedOut, messenger.states.last().toString())
+        assertTrue(client.shouldOverrideUrlLoading(web,
+            request("https://example.com/late-redirect", true, gesture = false, redirect = true)))
+    }
+
+    @Test fun redirectLoopSharesOneDeadlineAndStalePageFinishesDoNotCancelIt() {
+        configure()
+        val client = shadowOf(web).webViewClient
+        repeat(4) { step ->
+            advanceSeconds(4)
+            val next = "https://example.com/redirect-$step"
+            assertFalse(client.shouldOverrideUrlLoading(web,
+                request(next, true, gesture = false, redirect = true)))
+            client.onPageStarted(web, next, null)
+            client.onPageFinished(web, "https://example.com/previous-$step")
+        }
+        advanceSeconds(4)
+        assertTrue(messenger.states.last().getString("error").contains("超时"))
+    }
+
+    @Test fun reloadAndExplicitNavigationStartFreshBudgetsAfterAStall() {
+        configure()
+        advanceSeconds(20)
+        assertTrue(messenger.states.last().getString("error").contains("超时"))
+        messenger.call("reload")
+        assertEquals("", messenger.states.last().getString("error"))
+        assertEquals(0.0, messenger.states.last().getDouble("progress"), 0.0)
+        advanceSeconds(19)
+        assertEquals("", messenger.states.last().getString("error"))
+        messenger.call("navigate", mapOf("url" to "https://example.com/new"))
+        advanceSeconds(19)
+        assertEquals("", messenger.states.last().getString("error"))
+        advanceSeconds(1)
+        assertTrue(messenger.states.last().getString("error").contains("超时"))
+    }
+
+    @Test fun userLinkGestureAndBackStartANewNavigationBudget() {
+        configure()
+        val state = shadowOf(web)
+        advanceSeconds(19)
+        assertFalse(state.webViewClient.shouldOverrideUrlLoading(web,
+            request("https://example.com/tapped", true)))
+        state.webViewClient.onPageStarted(web, "https://example.com/tapped", null)
+        advanceSeconds(19)
+        assertEquals("", messenger.states.last().getString("error"))
+        state.setCanGoBack(true)
+        assertEquals(true, messenger.call("go_back"))
+        advanceSeconds(19)
+        assertEquals("", messenger.states.last().getString("error"))
+        advanceSeconds(1)
+        assertTrue(messenger.states.last().getString("error").contains("超时"))
+    }
+
+    @Test fun completionMainErrorAndStopCancelTheWatchdog() {
+        configure()
+        val state = shadowOf(web)
+        val url = "https://www.baidu.com/s?wd=JIMI"
+        state.webViewClient.onPageStarted(web, url, null)
+        state.webViewClient.onPageFinished(web, url)
+        advanceSeconds(25)
+        assertEquals("", messenger.states.last().getString("error"))
+        assertEquals(1.0, messenger.states.last().getDouble("progress"), 0.0)
+        messenger.call("reload")
+        state.webViewClient.onReceivedHttpError(web, request(url, true),
+            WebResourceResponse("text/plain", "UTF-8", 503, "Service Unavailable",
+                emptyMap(), ByteArrayInputStream(ByteArray(0))))
+        val failed = messenger.states.last().getString("error")
+        advanceSeconds(25)
+        assertEquals(failed, messenger.states.last().getString("error"))
+        messenger.call("reload")
+        messenger.call("stop")
+        val stopped = messenger.states.last().toString()
+        state.webChromeClient.onProgressChanged(web, 10)
+        advanceSeconds(25)
+        assertEquals(stopped, messenger.states.last().toString())
+    }
+
+    @Test fun watchdogCannotEmitAfterTheBrowserIsDisposed() {
+        configure()
+        platform.dispose()
+        val before = messenger.states.size
+        advanceSeconds(25)
+        assertEquals(before, messenger.states.size)
+    }
+
+    @Test fun sameDocumentHistoryChangesDoNotTurnACompletedPageIntoATimeout() {
+        configure()
+        val state = shadowOf(web)
+        val document = "https://www.baidu.com/s?wd=JIMI"
+        state.webViewClient.onPageStarted(web, document, null)
+        state.webViewClient.doUpdateVisitedHistory(web, "https://www.baidu.com/s?wd=JIMI#results", false)
+        state.webViewClient.onPageFinished(web, document)
+        advanceSeconds(25)
+        assertEquals("", messenger.states.last().getString("error"))
+        assertEquals(1.0, messenger.states.last().getDouble("progress"), 0.0)
+        assertEquals("https://www.baidu.com/s?wd=JIMI#results", messenger.states.last().getString("url"))
+    }
+
+    private fun advanceSeconds(seconds: Long) =
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(seconds))
+
+    private fun request(url: String, main: Boolean, gesture: Boolean = true,
+                        redirect: Boolean = false) = object : WebResourceRequest {
         override fun getUrl() = Uri.parse(url)
         override fun isForMainFrame() = main
-        override fun isRedirect() = false
-        override fun hasGesture() = true
+        override fun isRedirect() = redirect
+        override fun hasGesture() = gesture
         override fun getMethod() = "GET"
         override fun getRequestHeaders() = emptyMap<String, String>()
     }

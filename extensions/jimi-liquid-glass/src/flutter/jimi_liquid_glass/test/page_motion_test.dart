@@ -10,6 +10,92 @@ import 'performance_test.dart' show sample;
 
 void main() {
   testWidgets(
+    'early wide source frame fills its letterbox with the viewport theme gradient',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      const colors = [
+        Color(0xff263448),
+        Color(0xff547aa3),
+        Color(0xff759274),
+        Color(0xffb58b87),
+      ];
+      const gradient = LinearGradient(
+        begin: Alignment.topLeft,
+        end: Alignment.bottomRight,
+        colors: colors,
+        stops: [0, .34, .70, 1],
+      );
+      final capture = GlobalKey();
+      Widget scene(bool framed) => MaterialApp(
+        home: RepaintBoundary(
+          key: capture,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              const DecoratedBox(decoration: BoxDecoration(gradient: gradient)),
+              if (framed)
+                NativeLiquidPageFrame(
+                  source: const EdgeInsets.fromLTRB(.05, .2, .05, .7),
+                  color: Colors.white,
+                  backgroundColors: colors,
+                  onSettled: (_) {},
+                  child: const ColoredBox(color: Colors.red),
+                ),
+            ],
+          ),
+        ),
+      );
+      const points = [Offset(45, 190), Offset(345, 230)];
+      await tester.pumpWidget(scene(false));
+      final expected = <List<int>>[];
+      for (final point in points) {
+        expected.add(
+          await sample(tester, capture, point.dx.toInt(), point.dy.toInt()),
+        );
+      }
+      await tester.pumpWidget(scene(true));
+      await tester.pump();
+      final render = tester.allRenderObjects
+          .whereType<RenderLiquidPageFrame>()
+          .toSet()
+          .single;
+      expect(render.progress, 0);
+      final miniature = MatrixUtils.transformRect(
+        render.pageTransform,
+        Offset.zero & render.targetRect.size,
+      );
+      for (var index = 0; index < points.length; index++) {
+        final point = points[index];
+        expect(render.frame.contains(point), true);
+        expect(miniature.contains(point), false);
+        final actual = await sample(
+          tester,
+          capture,
+          point.dx.toInt(),
+          point.dy.toInt(),
+        );
+        for (var channel = 0; channel < 4; channel++) {
+          expect(actual[channel], closeTo(expected[index][channel], 1));
+        }
+        expect(
+          actual.take(3).any((value) => value < 240),
+          true,
+          reason: 'the letterbox must not flash as the old flat white fill',
+        );
+      }
+      final layouts = render.debugLayoutCount;
+      for (var frame = 0; frame < 8; frame++) {
+        await tester.pump(const Duration(microseconds: 8333));
+        expect(render.debugLayoutCount, layouts);
+      }
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
+  testWidgets(
     'late return blurs and covers contents before revealing the source card',
     (tester) async {
       final capture = GlobalKey();
@@ -167,6 +253,7 @@ void main() {
           'source_top': .2,
           'source_right': .05,
           'source_bottom': .7,
+          'background_colors': ['#FAFAFA', '#DCEEFF', '#E9E4FA', '#F3FBFC'],
         },
       );
       final text = Control(
@@ -188,6 +275,17 @@ void main() {
       await tester.pumpAndSettle();
       expect(backend.events, ['501:settled']);
       expect(backend.data.single, {'opened': true});
+      expect(
+        tester
+            .widget<NativeLiquidPageFrame>(find.byType(NativeLiquidPageFrame))
+            .backgroundColors,
+        const [
+          Color(0xfffafafa),
+          Color(0xffdceeff),
+          Color(0xffe9e4fa),
+          Color(0xfff3fbfc),
+        ],
+      );
       final state = tester.state<NativeLiquidPageFrameState>(
         find.byType(NativeLiquidPageFrame),
       );

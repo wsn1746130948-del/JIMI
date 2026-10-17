@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
@@ -78,6 +79,11 @@ internal fun FlatContactTabs(
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
     val base = if (dark) Color(0xff212730).copy(alpha = .4f)
         else Color(0xfff4f8fd).copy(alpha = .4f)
+    // Refraction must sample the finished frosted rail, not the raw list below
+    // it. Sampling the list again would punch a clear window through the blur.
+    // Export only the material, before the fixed labels are drawn, so this
+    // reuses the rail's blur pass without magnifying its text or icons.
+    val frostedRail = rememberLayerBackdrop()
     val choose: (Int) -> Unit = { index ->
         selection?.cancel()
         selection = scope.launch {
@@ -111,6 +117,7 @@ internal fun FlatContactTabs(
                 backdrop = backdrop, shape = { RoundedCornerShape(16.dp) },
                 effects = { vibrancy(); blur(16.dp.toPx()) },
                 highlight = { Highlight.Default.copy(alpha = .18f) }, shadow = null,
+                exportedBackdrop = frostedRail,
                 onDrawSurface = { drawRect(base) },
             ))
             Box(Modifier.padding(start = 3.dp, top = 3.dp)
@@ -119,7 +126,7 @@ internal fun FlatContactTabs(
                     scaleX = 1f + .045f * expansion.value
                     scaleY = 1f + .12f * expansion.value
                 }.width(tabWidth).height(40.dp)
-                .drawBackdrop(backdrop = backdrop, shape = { RoundedCornerShape(13.dp) },
+                .drawBackdrop(backdrop = frostedRail, shape = { RoundedCornerShape(13.dp) },
                     effects = { lens(10.dp.toPx() * amount.value, 14.dp.toPx() * amount.value,
                         chromaticAberration = true) },
                     highlight = { Highlight.Default.copy(alpha = .18f + .27f * amount.value) },

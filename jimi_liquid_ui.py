@@ -481,6 +481,10 @@ def appearance_page(ui: Any, *, replace: bool = False,
     from jimi_ui_picker import appearance_section
     from jimi_performance import settings_card
 
+    # This page creates several pickers. Preserve the actual entrance card
+    # before their construction, not after the press-origin freshness window.
+    capture = getattr(ui, "_transition_source", None)
+    source_geometry = capture(ft.Alignment(-0.68, 0.04), False) if callable(capture) and not replace else None
     p = ui.palette
     switch = ft.Switch(value=ui.dark, adaptive=True, active_color=p.accent,
         on_change=lambda event: ui.change_dark_mode(bool(event.control.value)))
@@ -509,7 +513,7 @@ def appearance_page(ui: Any, *, replace: bool = False,
                     settings_card(ui), colors,
                     ui.wallpaper_settings_card()]))]))
     ui.show_secondary(view, origin=ft.Alignment(-0.68, 0.04), kind="appearance",
-                       replace=replace, animate=not replace)
+                       replace=replace, animate=not replace, source_geometry=source_geometry)
 
 
 def _message_surface(control: ft.Container) -> bool:
@@ -597,6 +601,12 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
     return walk(root)
 
 
+def wallpaper_colors(ui: Any) -> list[str]:
+    """The same full-window palette for live content and morph letterboxing."""
+    return (["#121212", "#17283A", "#211C31", "#121212"] if ui.dark else
+            ["#FAFAFA", "#DCEEFF", "#E9E4FA", "#F3FBFC"])
+
+
 def wallpaper_art(ui: Any, path: str = "", *, chat: bool = False) -> ft.Control:
     """A persistent color veil (or saved photograph) behind native refraction."""
     p = ui.palette
@@ -607,8 +617,7 @@ def wallpaper_art(ui: Any, path: str = "", *, chat: bool = False) -> ft.Control:
             ft.Container(bgcolor=ft.Colors.with_opacity(0.20 if chat else 0.30,
                           "#121212" if ui.dark else "#FAFAFA"))])
     else:
-        colors = (["#121212", "#17283A", "#211C31", "#121212"] if ui.dark else
-                  ["#FAFAFA", "#DCEEFF", "#E9E4FA", "#F3FBFC"])
+        colors = wallpaper_colors(ui)
         content = ft.Container(gradient=ft.LinearGradient(begin=ft.Alignment.TOP_LEFT,
             end=ft.Alignment.BOTTOM_RIGHT, colors=colors, stops=[0.0, 0.34, 0.70, 1.0]))
     result = ft.Container(expand=True, bgcolor=p.bg, ignore_interactions=True, content=content)

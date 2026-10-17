@@ -52,6 +52,9 @@ class LiquidPageFrame(ft.LayoutControl):
     source_bottom: float = 0.0
     source_radius: float = 24.0
     bgcolor: str = "#FAFAFA"
+    # Optional four-stop theme fill for the morph's uncovered letterbox/veil.
+    # An empty list retains the existing flat-color behavior for other themes.
+    background_colors: list[str] = field(default_factory=list)
     dark: bool = False
     advanced_material: bool = False
     # Android platform views cannot be copied into a Flutter image texture.

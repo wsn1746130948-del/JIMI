@@ -4689,11 +4689,16 @@ class MobileUI:
         self, view: ft.Control, *, origin: ft.Alignment = ft.Alignment.CENTER,
         kind: str = "secondary", replace: bool = False,
         fullscreen: bool = False, animate: bool = True,
+        source_geometry: tuple[Any, ...] | None = None,
     ) -> None:
         """完整二级画布从入口缩略展开；保留已有页面与返回动画。"""
         self._last_exit_back_at = None
         if self._full_account_ban or (self._policy_pending() and kind != "policies"):
             return
+        if source_geometry is None and not replace and not self._secondary_closing:
+            # Validate/consume the press before traversing a heavy settings tree.
+            # Material preparation must not age a real card into the fallback.
+            source_geometry = self._transition_source(origin, fullscreen)
         if self.liquid_ui and kind != "image":
             view = liquid_design.normalize_tree(self, view)
             liquid_design.track_motion(view, animate and not replace
@@ -4703,13 +4708,15 @@ class MobileUI:
         elif self.millennium_ui and kind != "image":
             millennium_design.normalize_tree(self, view)
         wallpaper = self._wallpaper_path()
+        wrapped = view if fullscreen else ft.SafeArea(content=view, expand=True)
         if (wallpaper or self.liquid_ui) and not fullscreen and kind not in {"chat", "image", "profile"}:
             if isinstance(view, ft.Container):
                 view.bgcolor = "#00000000"
-            view = ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[
-                ft.Container(ignore_interactions=True, content=self._wallpaper_art(wallpaper)), view,
+            # Wallpaper covers status/camera and gesture safe areas as well.
+            # Only the foreground is inset, avoiding a flat white outer band.
+            wrapped = ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[
+                ft.Container(ignore_interactions=True, content=self._wallpaper_art(wallpaper)), wrapped,
             ])
-        wrapped = view if fullscreen else ft.SafeArea(content=view, expand=True)
         if replace and self._secondary_stack:
             # 换肤、AI 回答和资料加载都只更新原页面，不再重复播放入场。
             entry = self._secondary_stack[-1]
@@ -4725,11 +4732,11 @@ class MobileUI:
             return
         if (self._native_scene_motion or (self.liquid_ui and self._liquid_native_page_motion)) and kind != "image":
             self._show_native_liquid_secondary(wrapped, origin=origin, kind=kind,
-                                               fullscreen=fullscreen, animate=animate)
+                fullscreen=fullscreen, animate=animate, source_geometry=source_geometry)
             return
         self._secondary_serial += 1
         width, height = float(self.page.width or 390), float(self.page.height or 844)
-        bounds, radius, source_control = self._transition_source(origin, fullscreen)
+        bounds, radius, source_control = source_geometry or self._transition_source(origin, fullscreen)
         photo_transition = kind == "image"
         chat_transition = kind == "chat"
         miniature_entry = animate and not photo_transition
@@ -4861,9 +4868,10 @@ class MobileUI:
             entry["ready"].set()
 
     def _show_native_liquid_secondary(self, wrapped: ft.Control, *, origin: ft.Alignment,
-                                     kind: str, fullscreen: bool, animate: bool) -> None:
+                                     kind: str, fullscreen: bool, animate: bool,
+                                     source_geometry: tuple[Any, ...] | None = None) -> None:
         """One native clock owns layout-independent entry, reversal and completion."""
-        bounds, radius, source = self._transition_source(origin, fullscreen)
+        bounds, radius, source = source_geometry or self._transition_source(origin, fullscreen)
         width, height = float(self.page.width or 390), float(self.page.height or 844)
         body = ft.Container(expand=True, content=wrapped)
         entry: dict[str, Any] = {}
@@ -4882,6 +4890,7 @@ class MobileUI:
             source_left=bounds[0] / width, source_top=bounds[1] / height,
             source_right=bounds[2] / width, source_bottom=bounds[3] / height,
             source_radius=radius, bgcolor=self.palette.bg, dark=self.dark,
+            background_colors=liquid_design.wallpaper_colors(self) if self.liquid_ui else [],
             animate_entry=animate, on_settled=settled,
             advanced_material=self.advanced_material_active,
             platform_content=kind == "web_search",
@@ -5025,6 +5034,20 @@ class MobileUI:
                 ),
             ],
         )
+        # Status belongs to the existing header row, not a separate vertical
+        # lane that changes the selector/list position when connectivity fails.
+        header_row = header.content
+        inline_status = isinstance(header_row, ft.Row) and bool(header_row.controls)
+        if inline_status:
+            header_row.controls[0].expand = False
+            self._contacts_status.expand = True
+            self._contacts_status.height = 44
+            message = self._contacts_status.controls[1]
+            message.expand = True
+            message.max_lines = 2
+            message.overflow = ft.TextOverflow.ELLIPSIS
+            message.text_align = ft.TextAlign.CENTER
+            header_row.controls.insert(1, self._contacts_status)
         if self.liquid_ui:
             if not self._liquid_ready:
                 raise RuntimeError("液态玻璃原生组件尚未就绪")
@@ -5074,7 +5097,7 @@ class MobileUI:
             content=ft.Column(
                 expand=True,
                 spacing=0,
-                controls=[header, self._contacts_status, self.contacts_tabs],
+                controls=[header, *([] if inline_status else [self._contacts_status]), self.contacts_tabs],
             ),
         )
 

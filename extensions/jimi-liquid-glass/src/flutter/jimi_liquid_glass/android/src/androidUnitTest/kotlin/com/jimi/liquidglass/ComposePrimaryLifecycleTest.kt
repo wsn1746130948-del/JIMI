@@ -1,22 +1,34 @@
 package com.jimi.liquidglass
 
 import android.app.Activity
+import android.graphics.Region
 import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.asAndroidPath
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.dp
@@ -49,6 +61,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 
 /** Exercises Android attachment and Compose frames without Flutter, accounts, or GPU shaders. */
@@ -179,6 +192,163 @@ class ComposePrimaryLifecycleTest {
             advanceFrames()
             assertEquals(compose.height.toFloat(), viewport.height)
             assertEquals(heading.bottom, firstCard.top)
+        }
+    }
+
+    @Test
+    fun mineCardsHaveAFullHeightViewportInsteadOfAHeaderEdgeShadowClip() {
+        val largeHeading = mutableStateOf(false)
+        var viewport = Rect.Zero
+        var firstCard = Rect.Zero
+        var heading = Rect.Zero
+        compose.setContent {
+            MinePageLayout(rememberLayerBackdrop(), header = {
+                Box(Modifier.fillMaxWidth().height(if (largeHeading.value) 92.dp else 64.dp)
+                    .onGloballyPositioned { heading = it.boundsInRoot() })
+            }) { headerHeight ->
+                LazyColumn(contentPadding = PaddingValues(top = headerHeight + 4.dp),
+                    modifier = Modifier.fillMaxSize().onGloballyPositioned { viewport = it.boundsInRoot() }) {
+                    item {
+                        Box(Modifier.fillMaxWidth().height(80.dp)
+                            .onGloballyPositioned { firstCard = it.boundsInRoot() })
+                    }
+                }
+            }
+        }
+        attachAndMeasure()
+        for (large in listOf(false, true, false)) {
+            largeHeading.value = large
+            advanceFrames()
+            measureHost()
+            advanceFrames()
+            // The first card stays below the fixed title, while the drawing
+            // viewport extends above it. A 24dp shadow is no longer cut off
+            // by a LazyColumn whose top starts at the title's bottom.
+            assertEquals(0f, viewport.top)
+            assertEquals(compose.height.toFloat(), viewport.height)
+            assertTrue(firstCard.top > heading.bottom)
+            assertTrue(firstCard.top - viewport.top > heading.height)
+        }
+    }
+
+    @Test
+    fun mineCurtainBlocksCoveredCardsButNotTheVisibleListBelowIt() {
+        var taps = 0
+        var state: LazyListState? = null
+        compose.setContent {
+            val list = rememberLazyListState()
+            SideEffect { state = list }
+            MinePageLayout(rememberLayerBackdrop(), header = {
+                Box(Modifier.fillMaxWidth().height(64.dp))
+            }) {
+                // Model cards that have already scrolled behind the heading.
+                // The first row deliberately starts at y=0 under the curtain.
+                LazyColumn(state = list, modifier = Modifier.fillMaxSize()) {
+                    items(20) {
+                        Box(Modifier.fillMaxWidth().height(80.dp).clickable { taps++ })
+                    }
+                }
+            }
+        }
+        attachAndMeasure()
+        val density = controller.get().resources.displayMetrics.density
+        fun gesture(points: List<Pair<Int, Float>>) {
+            val down = SystemClock.uptimeMillis()
+            points.forEachIndexed { index, (action, y) ->
+                val event = MotionEvent.obtain(down, down + index * 20L, action,
+                    30f * density, y * density, 0)
+                try { root.dispatchTouchEvent(event) } finally { event.recycle() }
+                advanceFrames()
+            }
+        }
+        gesture(listOf(MotionEvent.ACTION_DOWN to 24f, MotionEvent.ACTION_UP to 24f))
+        assertEquals(0, taps)
+        gesture(listOf(MotionEvent.ACTION_DOWN to 100f, MotionEvent.ACTION_UP to 100f))
+        assertEquals(1, taps)
+        gesture(listOf(MotionEvent.ACTION_DOWN to 220f, MotionEvent.ACTION_MOVE to 180f,
+            MotionEvent.ACTION_MOVE to 140f, MotionEvent.ACTION_MOVE to 90f,
+            MotionEvent.ACTION_UP to 90f))
+        val actual = requireNotNull(state)
+        assertTrue(actual.firstVisibleItemIndex > 0 || actual.firstVisibleItemScrollOffset > 0)
+        assertEquals(1, taps)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun appearancePaletteHasARealThumbNotchInsteadOfADottedCircle() {
+        // Region.setPath is a raster operation. Legacy Robolectric graphics
+        // do not populate it from Compose's AndroidPath; use real Skia here
+        // so both the interior and the concave thumb opening are exercised.
+        val silhouette = Region().apply {
+            setPath(appearancePaletteOutline(100f, 100f).asAndroidPath(), Region(0, 0, 100, 100))
+        }
+        assertTrue(silhouette.contains(25, 50))
+        assertTrue(silhouette.contains(50, 25))
+        assertTrue(silhouette.contains(45, 80))
+        // This point lies inside the previous circular glyph, but must be
+        // cut out by a palette's concave lower-right thumb opening.
+        assertFalse(silhouette.contains(75, 68))
+        assertFalse(silhouette.contains(5, 50))
+    }
+
+    @Test
+    fun contactConnectionNoticeSharesTheActionRowWithoutPushingDownTheSelector() {
+        val status = mutableStateOf("")
+        var header = Rect.Zero
+        var selector = Rect.Zero
+        val actions = mutableMapOf<Int, Rect>()
+        compose.setContent {
+          Box(Modifier.fillMaxSize()) {
+            Column(Modifier.width(320.dp)) {
+                Header("聊天", status = status.value,
+                    modifier = Modifier.onGloballyPositioned { header = it.boundsInRoot() }) {
+                    repeat(2) { index ->
+                        Box(Modifier.size(46.dp).onGloballyPositioned {
+                            actions[index] = it.boundsInRoot()
+                        })
+                    }
+                }
+                Box(Modifier.fillMaxWidth().height(46.dp)
+                    .onGloballyPositioned { selector = it.boundsInRoot() })
+            }
+          }
+        }
+        attachAndMeasure()
+        val initialHeader = header
+        val initialSelector = selector
+        val initialActions = actions.toMap()
+        for (notice in listOf("列表暂未同步，正在重试…", "网络暂时不可用，正在重新连接服务器，请稍候。", "")) {
+            status.value = notice
+            advanceFrames()
+            measureHost()
+            advanceFrames()
+            assertEquals(initialHeader, header)
+            assertEquals(initialSelector, selector)
+            assertEquals(initialActions, actions)
+            assertEquals(2, actions.size)
+            assertTrue(actions.values.all { it.width == it.height && it.center.y == header.center.y })
+        }
+    }
+
+    @Test
+    fun contactSelectorKeepsItsForegroundFixedWhileTheLensCrossesTheRail() {
+        var pager: PagerState? = null
+        val icons = mutableMapOf<Int, Rect>()
+        compose.setContent {
+            val state = rememberPagerState { 2 }
+            SideEffect { pager = state }
+            FlatContactTabs(state, rememberLayerBackdrop(), Modifier.fillMaxWidth()) { index, _ ->
+                Box(Modifier.size(24.dp).onGloballyPositioned { icons[index] = it.boundsInRoot() })
+            }
+        }
+        attachAndMeasure()
+        val initial = icons.toMap()
+        assertEquals(2, initial.size)
+        for (offset in listOf(.25f, .5f, .75f, 1f, .5f, 0f)) {
+            val page = offset.toInt()
+            requireNotNull(pager).requestScrollToPage(page, offset - page)
+            advanceFrames()
+            assertEquals(initial, icons)
         }
     }
 

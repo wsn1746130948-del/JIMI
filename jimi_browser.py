@@ -146,7 +146,7 @@ class BrowserPage:
                     self.error_text, ui.primary_button("重试", self.reload, height=44)]))
         self.root = ft.Container(expand=True, bgcolor=ui.palette.bg, content=ft.Column(
             expand=True, spacing=0, controls=[
-                ui.page_header("联网搜索", back=lambda _: ui.go_back(), actions=[
+                ui.page_header("", back=lambda _: ui.go_back(), actions=[
                     ui.round_icon_button(ft.Icons.REFRESH_ROUNDED, self.reload,
                                          tooltip="刷新网页", size=40),
                     ui.round_icon_button(ft.Icons.CLOSE_ROUNDED, self.close,

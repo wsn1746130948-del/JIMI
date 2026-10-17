@@ -99,6 +99,7 @@ void main() {
     expect(base.settings.blurRadius, 16);
     expect(base.settings.lensHeight, 0);
     expect(base.settings.lensAmount, 0);
+    expect(lens.settings.blurRadius, base.settings.blurRadius);
     expect(lens.settings.lensAmount, greaterThan(0));
     expect(lens.settings.dispersion, isTrue);
     await clean(tester);

@@ -829,8 +829,11 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                                 advancedMaterial: widget.advancedMaterial,
                                 borderRadius: BorderRadius.circular(13),
                                 settings: LiquidSettings(
-                                  blurRadius: 0,
-                                  saturation: 1,
+                                  // The fallback renderer has no exported
+                                  // material texture. Retain frost in this
+                                  // small lens too instead of exposing raw text.
+                                  blurRadius: 16,
+                                  saturation: 1.15,
                                   lensHeight: 8 + 2 * progress,
                                   lensAmount: 12 + 2 * progress,
                                   dispersion: true,

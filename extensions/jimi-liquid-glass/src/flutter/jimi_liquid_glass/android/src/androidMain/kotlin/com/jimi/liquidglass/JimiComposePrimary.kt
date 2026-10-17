@@ -43,8 +43,13 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.ImeAction
@@ -64,6 +69,7 @@ import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.shadow.Shadow
 import kotlinx.coroutines.isActive
 import org.json.JSONArray
 import org.json.JSONObject
@@ -73,6 +79,12 @@ private fun JSONObject.rows(name: String): List<JSONObject> = optJSONArray(name)
 }
 private fun color(value: String, fallback: Color): Color =
     try { Color(android.graphics.Color.parseColor(value)) } catch (_: Exception) { fallback }
+
+// Cards do not need the upstream navigation's broad 24dp shadow. Keep depth
+// while bounding offscreen blur area on high-DPR, 120Hz phone viewports.
+internal val PrimaryCardShadow = Shadow(radius = 8.dp,
+    offset = androidx.compose.ui.unit.DpOffset(0.dp, 2.dp),
+    color = Color.Black.copy(alpha = .08f))
 
 /** Navigation, real wallpaper and all three primary pages share THIS Compose backdrop. */
 @Composable
@@ -161,13 +173,16 @@ internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
 @Composable
 private fun Wallpaper(model: JSONObject, dark: Boolean) {
     val path = model.optString("wallpaper")
-    val colors = if (dark) listOf(Color(0xff121212), Color(0xff17283a), Color(0xff211c31))
+    val colors = if (dark) listOf(Color(0xff121212), Color(0xff17283a), Color(0xff211c31), Color(0xff121212))
         else listOf(Color(0xfffafafa), Color(0xffdceeff), Color(0xffe9e4fa), Color(0xfff3fbfc))
-    Box(Modifier.fillMaxSize().background(Brush.linearGradient(colors)))
+    // Same stops and photograph veil as the Flutter full-window wallpaper,
+    // including the status/camera region and native -> secondary handoff.
+    Box(Modifier.fillMaxSize().background(Brush.linearGradient(
+        0f to colors[0], .34f to colors[1], .70f to colors[2], 1f to colors[3])))
     if (path.isNotBlank()) {
         AsyncImage(model = imageRequest(path), contentDescription = null, contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize())
-        Box(Modifier.fillMaxSize().background((if (dark) Color.Black else Color.White).copy(alpha = .25f)))
+        Box(Modifier.fillMaxSize().background((if (dark) Color(0xff121212) else Color(0xfffafafa)).copy(alpha = .30f)))
     }
 }
 
@@ -181,14 +196,27 @@ private fun Glass(backdrop: Backdrop, modifier: Modifier = Modifier,
     // An outer clickable would paint a rectangular pressed indication.
     Column(modifier.drawBackdrop(backdrop = backdrop, shape = { shape },
         effects = { vibrancy(); blur(8.dp.toPx()); lens(24.dp.toPx(), 24.dp.toPx()) },
+        shadow = { PrimaryCardShadow },
         onDrawSurface = { drawRect(surface) }).then(interaction).padding(16.dp), content = content)
 }
 
 @Composable
-private fun Header(title: String, busy: Boolean = false, actions: @Composable RowScope.() -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+internal fun Header(title: String, busy: Boolean = false, status: String = "",
+                   modifier: Modifier = Modifier, actions: @Composable RowScope.() -> Unit = {}) {
+    Row(modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(title, fontSize = 27.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        Text(title, fontSize = 27.sp, fontWeight = FontWeight.Bold, maxLines = 1,
+            modifier = if (status.isBlank()) Modifier.weight(1f) else Modifier)
+        if (status.isNotBlank()) {
+            // The notice shares the action row instead of inserting another
+            // line above the selector. Keep actions/title at their full size;
+            // only the central notice wraps, within the same 46dp row.
+            Box(Modifier.weight(1f).height(46.dp), contentAlignment = Alignment.Center) {
+                Text(status, fontSize = 12.sp, lineHeight = 17.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+        }
         if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         actions()
@@ -203,18 +231,14 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, disp
     }
     ContactHeaderLayout(backdrop = backdrop, header = { headerBackdrop ->
       Column(Modifier.fillMaxWidth()) {
-        Header("聊天", busy = model.optBoolean("contacts_loading")) {
+        Header("聊天", busy = model.optBoolean("contacts_loading"),
+            status = if (model.optBoolean("contacts_loading")) "" else model.optString("contacts_error")) {
             BadgedBox(badge = { val count = model.optInt("requests"); if (count > 0) Badge { Text(if (count > 99) "99+" else "$count") } }) {
                 ContactActionButton(headerBackdrop, group = false,
                     onClick = { dispatch("add_friend", null) })
             }
             ContactActionButton(headerBackdrop, group = true,
                 onClick = { dispatch("create_group", null) })
-        }
-        if (!model.optBoolean("contacts_loading") && model.optString("contacts_error").isNotBlank()) {
-            Text(model.optString("contacts_error"), fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().padding(start = 22.dp, end = 22.dp, top = 4.dp, bottom = 8.dp))
         }
         FlatContactTabs(pager = pager, backdrop = headerBackdrop,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
@@ -433,9 +457,10 @@ private class SearchRingRenderer {
 
 @Composable
 private fun Mine(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispatch: (String, JSONObject?) -> Unit) {
-    Column(Modifier.fillMaxSize()) {
-        Header("我的")
-        LazyColumn(contentPadding = PaddingValues(18.dp, 4.dp, 18.dp, scrollTail + 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    MinePageLayout(backdrop, header = { Header("我的") }) { headerHeight ->
+        LazyColumn(modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(18.dp, headerHeight + 4.dp, 18.dp, scrollTail + 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 var bounds by remember { mutableStateOf(Rect.Zero) }
                 val density = LocalDensity.current.density
@@ -473,6 +498,63 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispatch
     }
 }
 
+/** A card shadow must fade through the header, not be clipped at its bottom.
+ * Keep the list's viewport full-height and restore only the wallpaper beneath
+ * the fixed heading. This copies the shared, globally positioned wallpaper;
+ * it does not restart a local gradient or add another blur/refraction pass.
+ */
+@Composable
+internal fun MinePageLayout(
+    backdrop: Backdrop,
+    modifier: Modifier = Modifier,
+    header: @Composable () -> Unit,
+    content: @Composable (Dp) -> Unit,
+) {
+    SubcomposeLayout(modifier.fillMaxSize()) { constraints ->
+        val headerConstraints = constraints.copy(minHeight = 0)
+        val headings = subcompose("heading", header).map { it.measure(headerConstraints) }
+        val headingHeight = headings.maxOfOrNull { it.height } ?: 0
+        val pages = subcompose("pages") { content(headingHeight.toDp()) }
+            .map { it.measure(constraints) }
+        val curtain = subcompose("wallpaper") {
+            Box(Modifier.fillMaxWidth().height(headingHeight.toDp())
+                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                .drawWithContent {
+                    drawContent()
+                    val fadeStart = ((size.height - 20.dp.toPx()) /
+                        size.height.coerceAtLeast(1f)).coerceIn(0f, .999f)
+                    drawRect(Brush.verticalGradient(0f to Color.White,
+                        fadeStart to Color.White, 1f to Color.Transparent),
+                        blendMode = BlendMode.DstIn)
+                }
+                .drawBackdrop(backdrop = backdrop, shape = { RectangleShape },
+                    effects = {}, highlight = null, shadow = null)
+                // Only the heading-sized curtain owns these hits. Cards can
+                // scroll behind it, but a hidden card must not open when the
+                // user touches the fixed title; the list below stays intact.
+                .pointerInput(Unit) { detectTapGestures { } })
+        }.map { it.measure(headerConstraints) }
+        layout(constraints.maxWidth, constraints.maxHeight) {
+            pages.forEach { it.placeRelative(0, 0) }
+            curtain.forEach { it.placeRelative(0, 0) }
+            headings.forEach { it.placeRelative(0, 0) }
+        }
+    }
+}
+
+/** Recognisable paint palette silhouette, rather than a dotted circular disc. */
+internal fun appearancePaletteOutline(w: Float, h: Float): Path = Path().apply {
+    moveTo(w * .53f, h * .12f)
+    cubicTo(w * .29f, h * .07f, w * .11f, h * .25f, w * .11f, h * .48f)
+    cubicTo(w * .11f, h * .73f, w * .30f, h * .90f, w * .54f, h * .88f)
+    cubicTo(w * .65f, h * .87f, w * .70f, h * .78f, w * .63f, h * .71f)
+    cubicTo(w * .58f, h * .65f, w * .63f, h * .56f, w * .71f, h * .56f)
+    lineTo(w * .77f, h * .56f)
+    cubicTo(w * .91f, h * .56f, w * .94f, h * .40f, w * .86f, h * .28f)
+    cubicTo(w * .80f, h * .18f, w * .67f, h * .12f, w * .53f, h * .12f)
+    close()
+}
+
 @Composable
 private fun Glyph(kind: Int, modifier: Modifier = Modifier, tint: Color = MaterialTheme.colorScheme.onBackground) {
     Canvas(modifier) {
@@ -500,7 +582,13 @@ private fun Glyph(kind: Int, modifier: Modifier = Modifier, tint: Color = Materi
             }
             3 -> { drawCircle(tint,w*.16f,Offset(w*.35f,h*.3f),style=stroke); drawArc(tint,180f,180f,false,Offset(w*.07f,h*.58f),androidx.compose.ui.geometry.Size(w*.55f,h*.5f),style=stroke); drawLine(tint,Offset(w*.72f,h*.45f),Offset(w*.72f,h*.8f),stroke.width); drawLine(tint,Offset(w*.55f,h*.62f),Offset(w*.9f,h*.62f),stroke.width) }
             4 -> { drawCircle(tint,w*.15f,Offset(w*.34f,h*.3f),style=stroke); drawCircle(tint,w*.13f,Offset(w*.73f,h*.35f),style=stroke); drawArc(tint,180f,180f,false,Offset(w*.05f,h*.58f),androidx.compose.ui.geometry.Size(w*.59f,h*.5f),style=stroke); drawArc(tint,200f,160f,false,Offset(w*.51f,h*.62f),androidx.compose.ui.geometry.Size(w*.44f,h*.44f),style=stroke) }
-            5 -> { drawCircle(tint,w*.36f,center,style=stroke); listOf(Offset(.35f,.33f), Offset(.62f,.3f),Offset(.72f,.55f),Offset(.3f,.6f)).forEach { drawCircle(tint,w*.055f,Offset(it.x*w,it.y*h)) } }
+            5 -> {
+                drawPath(appearancePaletteOutline(w, h), tint, style = stroke)
+                listOf(Offset(.30f, .39f), Offset(.45f, .27f), Offset(.63f, .28f),
+                    Offset(.77f, .40f)).forEach {
+                    drawCircle(tint, w * .048f, Offset(it.x * w, it.y * h))
+                }
+            }
             6 -> { drawCircle(tint,w*.36f,center,style=stroke); drawLine(tint,center,Offset(w*.5f,h*.26f),stroke.width,StrokeCap.Round); drawLine(tint,center,Offset(w*.68f,h*.58f),stroke.width,StrokeCap.Round) }
             7 -> { val star = Path(); repeat(10) { index -> val angle = -Math.PI/2 + index*Math.PI/5; val r = if (index%2==0) w*.4f else w*.19f; val x=w*.5f+r*kotlin.math.cos(angle).toFloat(); val y=h*.5f+r*kotlin.math.sin(angle).toFloat(); if (index==0) star.moveTo(x,y) else star.lineTo(x,y) }; star.close(); drawPath(star,tint,style=stroke) }
             8 -> { drawLine(tint,Offset(w*.2f,h*.28f),Offset(w*.8f,h*.28f),stroke.width); drawLine(tint,Offset(w*.38f,h*.13f),Offset(w*.62f,h*.13f),stroke.width); val body=Path().apply { moveTo(w*.28f,h*.38f); lineTo(w*.32f,h*.85f); lineTo(w*.68f,h*.85f); lineTo(w*.72f,h*.38f) }; drawPath(body,tint,style=stroke) }

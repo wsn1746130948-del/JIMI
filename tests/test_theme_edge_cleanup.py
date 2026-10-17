@@ -1,6 +1,7 @@
 """Offline checks for full-size theme backgrounds and one safe-inset owner."""
 import asyncio
 import json
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -125,6 +126,9 @@ class ThemeEdgeCleanupTests(unittest.TestCase):
         self.assertEqual(model["safe_insets"], {"top": 24, "left": 0, "right": 0, "bottom": 34})
         ui.open_appearance_page()
         secondary = ui._secondary_stack[-1]["body"].content
+        self.assertIsInstance(secondary, ft.Stack)
+        self.assertTrue(secondary.controls[0].ignore_interactions)
+        secondary = secondary.controls[1]
         self.assertIsInstance(secondary, ft.SafeArea)
         self.assertIsNot(secondary, ui._root_safe_area)
         self.assertIsNone(secondary.top)
@@ -148,6 +152,43 @@ class ThemeEdgeCleanupTests(unittest.TestCase):
         self.assertTrue(json.loads(view.model)["dark"])
         self.assert_safe_owner(ui, compose=True)
         self.urlopen.assert_not_called()
+
+    def test_appearance_keeps_real_card_origin_through_slow_picker_construction(self):
+        ui = self.native_ui()
+        ui._native_scene_motion = True
+        now = [100.0]
+        ui._last_press_source = {"left": 18., "top": 220., "width": 354., "height": 64.,
+            "radius": 22., "timestamp": now[0], "control": None}
+        original = ui._ui_version_selector
+        def slow_picker():
+            now[0] += 2.0
+            return original()
+        with patch.object(time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(ui, "_ui_version_selector", side_effect=slow_picker):
+            ui.open_appearance_page()
+        frame = ui._secondary_stack[-1]["surface"]
+        self.assertTrue(frame.animate_entry)
+        self.assertAlmostEqual(frame.source_left, 18 / ui.page.width)
+        self.assertAlmostEqual(frame.source_top, 220 / ui.page.height)
+        self.assertAlmostEqual(frame.source_bottom, (ui.page.height - 284) / ui.page.height)
+        self.assertIsNone(ui._last_press_source)
+
+    def test_secondary_background_covers_safe_edges_but_controls_remain_inset(self):
+        for dark in (False, True):
+            ui = self.make_ui(dark=dark)
+            ui._native_scene_motion = True
+            ui.open_account_page()
+            canvas = ui._secondary_stack[-1]["body"].content
+            self.assertIsInstance(canvas, ft.Stack)
+            background, foreground = canvas.controls
+            self.assertTrue(background.ignore_interactions)
+            self.assertIsInstance(foreground, ft.SafeArea)
+            self.assertIsNotNone(background.content)
+            self.assertNotIsInstance(background.content, ft.SafeArea)
+            self.assertEqual(foreground.content.bgcolor, "#00000000")
+            frame = ui._secondary_stack[-1]["surface"]
+            self.assertEqual(frame.background_colors,
+                             app.liquid_design.wallpaper_colors(ui))
 
     def test_rotation_and_keyboard_send_logical_safe_insets_once(self):
         ui = self.native_ui()

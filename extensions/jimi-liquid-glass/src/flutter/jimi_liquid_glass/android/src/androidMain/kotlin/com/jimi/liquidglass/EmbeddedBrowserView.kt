@@ -9,6 +9,8 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -68,6 +70,22 @@ private class EmbeddedBrowserView(
     private var lastState = ""
     private var lastProgressAt = 0L
     private val pendingProgress = Runnable { emit() }
+    private val navigationHandler = Handler(Looper.getMainLooper())
+    private var navigationDeadline = 0L
+    private var navigationUrl = ""
+    private var navigationInFlight = false
+    private var callbacksBlocked = false
+    private val navigationWatchdog = Runnable {
+        if (!disposed && navigationInFlight) {
+            // A redirect shares the original deadline, rather than buying
+            // another twenty seconds for every onPageStarted callback.
+            callbacksBlocked = true
+            finishNavigation()
+            try { web?.stopLoading() } catch (_: RuntimeException) {
+            } catch (_: LinkageError) { }
+            fail("网页加载超时，请检查网络后点击重试")
+        }
+    }
 
     init {
         applyColor(args?.get("bgcolor") as? String)
@@ -160,9 +178,30 @@ private class EmbeddedBrowserView(
     }
 
     private fun fail(message: String) {
+        callbacksBlocked = true
+        finishNavigation()
         error = message
         progress = 100
         emit()
+    }
+
+    private fun beginNavigation(url: String) {
+        finishNavigation()
+        callbacksBlocked = false
+        navigationInFlight = true
+        navigationDeadline = SystemClock.uptimeMillis() + 20_000L
+        navigationHandler.postAtTime(navigationWatchdog, navigationDeadline)
+        error = ""
+        title = ""
+        progress = 0
+        if (BrowserUrlPolicy.allowed(url)) { currentUrl = url; navigationUrl = url }
+        emit()
+    }
+
+    private fun finishNavigation() {
+        navigationHandler.removeCallbacks(navigationWatchdog)
+        navigationInFlight = false
+        navigationDeadline = 0L
     }
 
     private fun navigate(url: String) {
@@ -171,11 +210,7 @@ private class EmbeddedBrowserView(
             return
         }
         val view = createWeb() ?: return
-        error = ""
-        title = ""
-        progress = 0
-        currentUrl = url
-        emit()
+        beginNavigation(url)
         view.loadUrl(url)
     }
 
@@ -202,7 +237,7 @@ private class EmbeddedBrowserView(
                 }
                 "go_back" -> {
                     val canGoBack = web?.canGoBack() == true
-                    if (canGoBack) { error = ""; web?.goBack() }
+                    if (canGoBack) { beginNavigation(currentUrl); web?.goBack() }
                     result.success(canGoBack)
                 }
                 "navigate" -> {
@@ -212,14 +247,14 @@ private class EmbeddedBrowserView(
                 "reload" -> {
                     val target = currentUrl.ifEmpty { requestedUrl }
                     if (web == null) navigate(target) else {
-                        error = ""
-                        progress = 0
-                        emit()
+                        beginNavigation(target)
                         web?.reload()
                     }
                     result.success(null)
                 }
                 "stop" -> {
+                    callbacksBlocked = true
+                    finishNavigation()
                     web?.stopLoading()
                     progress = 100
                     emit()
@@ -240,7 +275,13 @@ private class EmbeddedBrowserView(
     private inner class BrowserClient : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             if (!isCurrent(view)) return true
-            if (BrowserUrlPolicy.allowed(request.url.toString())) return false
+            if (BrowserUrlPolicy.allowed(request.url.toString())) {
+                if (request.isForMainFrame && request.hasGesture() && !request.isRedirect) {
+                    beginNavigation(request.url.toString())
+                }
+                // Late renderer redirects must not restart a failed request.
+                return request.isForMainFrame && callbacksBlocked
+            }
             if (request.isForMainFrame) fail("已阻止外部应用跳转或不安全的网页链接")
             return true
         }
@@ -248,7 +289,7 @@ private class EmbeddedBrowserView(
         @Deprecated("Legacy WebView compatibility")
         override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
             if (!isCurrent(view)) return true
-            if (BrowserUrlPolicy.allowed(url)) return false
+            if (BrowserUrlPolicy.allowed(url)) return callbacksBlocked
             fail("已阻止外部应用跳转或不安全的网页链接")
             return true
         }
@@ -261,7 +302,10 @@ private class EmbeddedBrowserView(
 
         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
             if (!isCurrent(view)) return
+            if (callbacksBlocked) return
             if (!BrowserUrlPolicy.allowed(url)) { view.stopLoading(); return }
+            if (!navigationInFlight) beginNavigation(url)
+            navigationUrl = url
             currentUrl = url
             title = ""
             error = ""
@@ -270,31 +314,33 @@ private class EmbeddedBrowserView(
         }
 
         override fun onPageFinished(view: WebView, url: String) {
-            if (!isCurrent(view)) return
-            if (BrowserUrlPolicy.allowed(url)) currentUrl = url
+            // SPA history.replaceState may change the address before this
+            // callback. Compare the actual main document, not its display URL.
+            if (!acceptCallbacks(view) || !BrowserUrlPolicy.allowed(url) || url != navigationUrl) return
+            finishNavigation()
             progress = 100
             emit()
         }
 
         override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
-            if (!isCurrent(view)) return
+            if (!acceptCallbacks(view)) return
             if (BrowserUrlPolicy.allowed(url)) currentUrl = url
             emit()
         }
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-            if (!isCurrent(view)) return
+            if (!acceptCallbacks(view)) return
             if (request.isForMainFrame) fail("网页加载失败，请检查网络后重试")
         }
 
         override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
-            if (!isCurrent(view)) return
+            if (!acceptCallbacks(view)) return
             if (request.isForMainFrame) fail("网页暂时无法访问（${response.statusCode}），请稍后重试")
         }
 
         override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, ssl: SslError) {
             handler.cancel()
-            if (isCurrent(view) && ssl.url == currentUrl) fail("网页安全证书验证失败，已停止访问")
+            if (acceptCallbacks(view) && ssl.url == currentUrl) fail("网页安全证书验证失败，已停止访问")
         }
 
         override fun onReceivedHttpAuthRequest(view: WebView, handler: HttpAuthHandler, host: String, realm: String) {
@@ -315,7 +361,7 @@ private class EmbeddedBrowserView(
 
     private inner class ChromeClient : WebChromeClient() {
         override fun onProgressChanged(view: WebView, newProgress: Int) {
-            if (!isCurrent(view)) return
+            if (!acceptCallbacks(view)) return
             // Bound bridge traffic; the native browser still renders every frame.
             if (newProgress == 100 || kotlin.math.abs(newProgress - progress) >= 3) {
                 progress = newProgress
@@ -323,7 +369,7 @@ private class EmbeddedBrowserView(
             }
         }
         override fun onReceivedTitle(view: WebView, value: String?) {
-            if (isCurrent(view)) { title = value.orEmpty(); emit() }
+            if (acceptCallbacks(view)) { title = value.orEmpty(); emit() }
         }
         override fun onPermissionRequest(request: PermissionRequest) { request.deny() }
         override fun onGeolocationPermissionsShowPrompt(origin: String, callback: GeolocationPermissions.Callback) {
@@ -336,6 +382,7 @@ private class EmbeddedBrowserView(
     }
 
     private fun isCurrent(view: WebView): Boolean = !disposed && web === view
+    private fun acceptCallbacks(view: WebView): Boolean = isCurrent(view) && !callbacksBlocked
 
     private fun applyLifecycle() {
         if (active && foreground) web?.onResume() else web?.onPause()
@@ -343,6 +390,8 @@ private class EmbeddedBrowserView(
     }
 
     private fun destroyWeb() {
+        callbacksBlocked = true
+        finishNavigation()
         val view = web ?: return
         web = null
         root.removeView(view)
@@ -361,6 +410,7 @@ private class EmbeddedBrowserView(
     override fun dispose() {
         if (disposed) return
         disposed = true
+        finishNavigation()
         root.removeCallbacks(pendingProgress)
         channel.setMethodCallHandler(null)
         owner?.application?.unregisterActivityLifecycleCallbacks(this)
