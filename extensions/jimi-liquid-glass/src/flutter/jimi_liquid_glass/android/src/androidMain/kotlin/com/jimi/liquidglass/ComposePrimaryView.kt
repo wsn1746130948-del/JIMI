@@ -6,10 +6,13 @@ import android.content.Context
 import android.os.Build
 import android.os.Bundle
 import android.view.View
+import android.widget.FrameLayout
+import androidx.compose.runtime.Recomposer
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.createLifecycleAwareWindowRecomposer
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -56,6 +59,29 @@ private class ComposePrimaryView(
     private var disposed = false
     private var model by mutableStateOf(parse(args?.get("model") as? String))
     private val view = ComposeView(context)
+    private var recomposer: Recomposer? = null
+    private var activityState = (activity as? LifecycleOwner)?.lifecycle?.currentState
+        ?.coerceAtLeast(Lifecycle.State.CREATED) ?: Lifecycle.State.RESUMED
+    private val host = object : FrameLayout(context) {
+        override fun onAttachedToWindow() {
+            // Before ComposeView's own attach callback can create its composition.
+            ensureCompositionContext()
+            super.onAttachedToWindow()
+            syncLifecycle(attached = true)
+        }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            // Flutter may measure a platform view before it is attached.
+            ensureCompositionContext()
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        }
+
+        override fun onDetachedFromWindow() {
+            syncLifecycle(attached = false)
+            releaseComposition()
+            super.onDetachedFromWindow()
+        }
+    }
 
     init {
         saved.performAttach()
@@ -64,19 +90,14 @@ private class ComposePrimaryView(
         view.setViewTreeLifecycleOwner(this)
         view.setViewTreeSavedStateRegistryOwner(this)
         view.setViewTreeViewModelStoreOwner(this)
+        host.addView(view, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        ensureCompositionContext()
         view.setContent {
             JimiComposePrimary(model) { action ->
                 if (!disposed) channel.invokeMethod("action", action.toString())
             }
         }
-        view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-            override fun onViewAttachedToWindow(v: View) {
-                if (!disposed) registry.currentState = Lifecycle.State.RESUMED
-            }
-            override fun onViewDetachedFromWindow(v: View) {
-                if (!disposed) registry.currentState = Lifecycle.State.CREATED
-            }
-        })
         activity?.application?.registerActivityLifecycleCallbacks(this)
         channel.setMethodCallHandler { call, result ->
             if (disposed) result.error("disposed", "Compose view disposed", null)
@@ -94,27 +115,66 @@ private class ComposePrimaryView(
         }
     }
 
-    override fun getView(): View = view
+    private fun ensureCompositionContext() {
+        if (disposed || recomposer != null) return
+        // The FlutterView window root has no ViewTreeLifecycleOwner. Owners on
+        // ComposeView alone do not fix WindowRecomposer's *root* lookup. Use a
+        // private, lifecycle-aware parent context instead of modifying Flutter's
+        // shared window tree or globally replacing WindowRecomposerPolicy.
+        val next = view.createLifecycleAwareWindowRecomposer(lifecycle = registry)
+        recomposer = next
+        view.setParentCompositionContext(next)
+    }
+
+    private fun releaseComposition() {
+        view.disposeComposition()
+        recomposer?.cancel()
+        recomposer = null
+        // Do not let a reattached view reuse a cancelled recomposer.
+        // ensureCompositionContext replaces it before the next attach/measure.
+    }
+
+    private fun syncLifecycle(attached: Boolean = host.isAttachedToWindow) {
+        if (!disposed) registry.currentState =
+            if (attached) activityState else Lifecycle.State.CREATED
+    }
+
+    override fun getView(): View = host
     override fun dispose() {
         if (disposed) return
         disposed = true
         channel.setMethodCallHandler(null)
         activity?.application?.unregisterActivityLifecycleCallbacks(this)
         registry.currentState = Lifecycle.State.DESTROYED
-        view.disposeComposition()
+        releaseComposition()
+        host.removeAllViews() // Flutter can still measure the host while removing it.
         viewModelStore.clear()
     }
     override fun onActivityResumed(a: Activity) {
-        if (a === activity && !disposed && view.isAttachedToWindow) registry.currentState = Lifecycle.State.RESUMED
+        if (a === activity && !disposed) {
+            activityState = Lifecycle.State.RESUMED
+            syncLifecycle()
+        }
     }
     override fun onActivityPaused(a: Activity) {
-        if (a === activity && !disposed) registry.currentState = Lifecycle.State.STARTED
+        if (a === activity && !disposed) {
+            activityState = Lifecycle.State.STARTED
+            syncLifecycle()
+        }
     }
     override fun onActivityStopped(a: Activity) {
-        if (a === activity && !disposed) registry.currentState = Lifecycle.State.CREATED
+        if (a === activity && !disposed) {
+            activityState = Lifecycle.State.CREATED
+            syncLifecycle()
+        }
     }
     override fun onActivityDestroyed(a: Activity) { if (a === activity) dispose() }
-    override fun onActivityStarted(a: Activity) {}
+    override fun onActivityStarted(a: Activity) {
+        if (a === activity && !disposed) {
+            activityState = Lifecycle.State.STARTED
+            syncLifecycle()
+        }
+    }
     override fun onActivityCreated(a: Activity, state: Bundle?) {}
     override fun onActivitySaveInstanceState(a: Activity, state: Bundle) {}
 

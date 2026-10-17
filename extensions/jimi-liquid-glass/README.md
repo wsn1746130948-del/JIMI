@@ -50,6 +50,26 @@ plugin at the checked-out sources; it does not edit generated files. These tasks
 do not package or install an APK. Normal Flet builds copy the fixed scripts from
 the local extension automatically; no Flutter-wide cleanup is required.
 
+### Native startup lifecycle regression
+
+The 0.6.3 startup crash captured on the phone was
+`ViewTreeLifecycleOwner not found from io.flutter.embedding.android.FlutterView`.
+Installing owners only on the inner ComposeView is insufficient: the default
+window recomposer looks for an owner at the Flutter window root. The native host
+now installs its own lifecycle-aware parent recomposer before either attachment
+or measurement, without tagging Flutter's shared root. Detached compositions are
+disposed and their recomposer cancelled; reattachment creates a fresh parent.
+Activity stop/resume pauses/resumes frames, and disposal removes the child so a
+late Flutter measurement cannot recreate it.
+
+Run `:jimi_liquid_glass:testReleaseUnitTest` with the same real-host init script
+and environment above. Robolectric tests use a plain Activity with an ownerless
+window root and simple text instead of shaders; they exercise attach, pre-attach
+measurement, reattachment/recomposition, background/resume and disposal. Test
+dependencies do not ship in the release APK. This is not a device installation
+or a claim that all rendering has been verified on the phone. The fix is native
+and requires rebuilding the APK; a Python-only update cannot repair the old APK.
+
 ## Flutter compatibility path
 
 Project-local Flet 0.86.5 extension for Flutter 3.44.8 or later. It ports Kyant
