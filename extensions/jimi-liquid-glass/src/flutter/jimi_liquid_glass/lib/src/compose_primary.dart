@@ -134,11 +134,7 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (legacy != null)
-            Offstage(
-              offstage: true,
-              child: TickerMode(enabled: false, child: legacy),
-            ),
+          if (legacy != null) RetainedPrimaryProjection(child: legacy),
           AndroidView(
             viewType: 'jimi/compose_primary',
             layoutDirection: Directionality.of(context),
@@ -158,6 +154,64 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
     _channel?.setMethodCallHandler(null);
     _pending = null;
     super.dispose();
+  }
+}
+
+/// Keep the Flet control tree mounted for business updates, not for rendering.
+/// Offstage alone still lays out all three legacy pages on every IME frame.
+/// The visible Android viewport continues to resize normally; only this hidden
+/// projection retains its last unobscured constraints and ignores keyboard data.
+class RetainedPrimaryProjection extends StatefulWidget {
+  const RetainedPrimaryProjection({super.key, required this.child});
+  final Widget child;
+
+  @override
+  State<RetainedPrimaryProjection> createState() =>
+      _RetainedPrimaryProjectionState();
+}
+
+class _RetainedPrimaryProjectionState extends State<RetainedPrimaryProjection> {
+  Size? _unobscured;
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.maybeOf(context);
+    final keyboard = media?.viewInsets.bottom ?? 0;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final size = constraints.biggest;
+        if (size.isFinite &&
+            (_unobscured == null ||
+                keyboard == 0 ||
+                _unobscured!.width != size.width)) {
+          _unobscured = size;
+        }
+        final retained = _unobscured;
+        Widget child = TickerMode(enabled: false, child: widget.child);
+        if (media != null) {
+          child = MediaQuery(
+            data: media.copyWith(
+              viewInsets: EdgeInsets.zero,
+              padding: media.viewPadding,
+            ),
+            child: child,
+          );
+        }
+        return Offstage(
+          offstage: true,
+          child: retained == null
+              ? child
+              : OverflowBox(
+                  alignment: Alignment.topLeft,
+                  minWidth: retained.width,
+                  maxWidth: retained.width,
+                  minHeight: retained.height,
+                  maxHeight: retained.height,
+                  child: child,
+                ),
+        );
+      },
+    );
   }
 }
 

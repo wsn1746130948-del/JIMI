@@ -3,5 +3,6 @@
 from .controls import LiquidCapability, LiquidContacts, LiquidGlass, LiquidTabChangeEvent, LiquidTabs, LiquidPageFrame, PrimaryMotionScope, PrimaryPages, SceneStack
 from .dialog import LiquidDialog
 from .controls import ComposePrimary, ComposeActionEvent
+from .controls import EmbeddedBrowser, BrowserStateEvent
 
-__all__ = ["LiquidCapability", "LiquidContacts", "LiquidDialog", "LiquidGlass", "LiquidTabChangeEvent", "LiquidTabs", "LiquidPageFrame", "PrimaryMotionScope", "PrimaryPages", "SceneStack", "ComposePrimary", "ComposeActionEvent"]
+__all__ = ["LiquidCapability", "LiquidContacts", "LiquidDialog", "LiquidGlass", "LiquidTabChangeEvent", "LiquidTabs", "LiquidPageFrame", "PrimaryMotionScope", "PrimaryPages", "SceneStack", "ComposePrimary", "ComposeActionEvent", "EmbeddedBrowser", "BrowserStateEvent"]

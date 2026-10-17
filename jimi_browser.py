@@ -1,0 +1,257 @@
+"""Opt-in web search; browser traffic never goes through the chat or AI API.
+
+Only native navigation state crosses the bridge, never cookies or page content.
+Opening/closing retains the search page. Older APKs/previews fail closed.
+"""
+from __future__ import annotations
+
+import asyncio
+import importlib
+import json
+import math
+import time
+from typing import Any
+from urllib.parse import urlencode, urlsplit
+
+import flet as ft
+
+MAX_QUERY = 4096
+
+
+def search_url(query: str) -> str:
+    if not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY:
+        raise ValueError("请输入搜索内容（最多 4096 个字符）")
+    # Treat all input as text, not a caller-supplied URL or script.
+    return "https://www.baidu.com/s?" + urlencode({"wd": query.strip()})
+
+
+def safe_web_url(value: Any) -> str:
+    if not isinstance(value, str) or len(value) > 16384 or any(ord(c) < 32 for c in value):
+        return ""
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme.lower() not in {"https", "http"} or not parsed.hostname:
+            return ""
+        if parsed.username is not None or parsed.password is not None or "\\" in value:
+            return ""
+        parsed.port
+        return value
+    except ValueError:
+        return ""
+
+
+def allowed(ui: Any) -> bool:
+    return not (ui._stopped or ui._full_account_ban or ui._policy_pending()
+                or ui._ui_switch_pending or ui._secondary_closing)
+
+
+def footer(ui: Any, query: str) -> ft.Control:
+    return ft.Container(padding=ft.Padding(0, 6, 0, 8), content=ft.Column(
+        tight=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+        controls=[ui.primary_button("联网搜索",
+            lambda _: ui.page.run_task(open_search, ui, query),
+            icon=ft.Icons.SEARCH_ROUNDED)]))
+
+
+async def open_search(ui: Any, query: str) -> None:
+    if not allowed(ui) or ui._secondary_stack or getattr(ui, "_browser_opening", False):
+        return
+    try:
+        url = search_url(query)
+    except ValueError as exc:
+        ui.show_snack(str(exc), True)
+        return
+    scope, host = ui._cache_scope(), ui.screen_host
+    source = getattr(ui, "_last_press_source", None)
+    source = dict(source) if isinstance(source, dict) else None
+    ui._browser_opening = True
+    try:
+        if ui.page.platform != ft.PagePlatform.ANDROID:
+            ui.show_snack("内嵌浏览器需要在 Android 安装版中使用", True)
+            return
+        if not getattr(ui, "_embedded_browser_ready", False):
+            try:
+                caps = await ui._motion_service().motion_capabilities(timeout=1.5)
+                ui._embedded_browser_ready = caps.get("embedded_browser") is True
+            except Exception:
+                ui._embedded_browser_ready = False
+        if (not allowed(ui) or scope != ui._cache_scope() or host is not ui.screen_host
+                or ui._secondary_stack):
+            return
+        if not ui._embedded_browser_ready:
+            ui.show_snack("当前客户端尚未包含内嵌浏览器，请安装新增此功能后的 APK", True)
+            return
+        try:
+            native = importlib.import_module("jimi_liquid_glass").EmbeddedBrowser
+        except (ImportError, AttributeError):
+            ui.show_snack("当前客户端尚未包含内嵌浏览器，请安装新版 APK", True)
+            return
+        await ui.dismiss_search_input(wait_for_focus=False)
+        if (not allowed(ui) or scope != ui._cache_scope() or host is not ui.screen_host
+                or ui._secondary_stack):
+            return
+        controller = BrowserPage(ui, native, query.strip(), url)
+        ui._embedded_browser = controller
+        if source is not None:
+            source["timestamp"] = time.monotonic()
+            ui._last_press_source = source
+        ui.show_secondary(controller.root, kind="web_search")
+        if ui._secondary_stack and ui._secondary_stack[-1].get("kind") == "web_search":
+            controller.entry = ui._secondary_stack[-1]
+        else:
+            detach(ui)
+    finally:
+        ui._browser_opening = False
+
+
+def intercept_back(ui: Any) -> bool:
+    controller = getattr(ui, "_embedded_browser", None)
+    if controller is None or not controller.current() or controller.closing:
+        return False
+    if not controller.navigating_back:
+        controller.navigating_back = True
+        ui.page.run_task(controller.back)
+    return True
+
+
+def detach(ui: Any) -> None:
+    controller = getattr(ui, "_embedded_browser", None)
+    if controller is not None:
+        controller.detached = True
+        ui._embedded_browser = None
+        try:
+            ui.page.run_task(controller.stop)
+        except (RuntimeError, AssertionError):
+            pass  # Native disposal still releases the unmounted WebView.
+
+
+class BrowserPage:
+    def __init__(self, ui: Any, native: Any, query: str, url: str) -> None:
+        self.ui, self.scope = ui, ui._cache_scope()
+        self.entry = None
+        self.detached = self.closing = self.navigating_back = False
+        self.browser = native(expand=True, url=url, dark=ui.dark,
+                              bgcolor=ui.palette.bg, on_state=self.state)
+        self.input = ui.input_field("搜索网页", value=query, on_submit=self.submit)
+        self.input.expand = True
+        self.location = ft.Text("www.baidu.com · 搜索内容会发送给百度", size=11,
+                                max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
+                                color=ui.palette.subtext)
+        self.progress = ft.ProgressBar(value=0, height=3, color=ui.palette.accent)
+        self.error_text = ft.Text("", color=ui.palette.subtext, text_align=ft.TextAlign.CENTER)
+        self.error = ft.Container(visible=False, expand=True, bgcolor=ui.palette.bg,
+            alignment=ft.Alignment.CENTER, padding=24, content=ft.Column(tight=True,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=16, controls=[
+                    ft.Icon(ft.Icons.CLOUD_OFF_ROUNDED, size=38, color=ui.palette.subtext),
+                    self.error_text, ui.primary_button("重试", self.reload, height=44)]))
+        self.root = ft.Container(expand=True, bgcolor=ui.palette.bg, content=ft.Column(
+            expand=True, spacing=0, controls=[
+                ui.page_header("联网搜索", back=lambda _: ui.go_back(), actions=[
+                    ui.round_icon_button(ft.Icons.REFRESH_ROUNDED, self.reload,
+                                         tooltip="刷新网页", size=40),
+                    ui.round_icon_button(ft.Icons.CLOSE_ROUNDED, self.close,
+                                         tooltip="关闭网页并返回搜索", size=40)]),
+                ft.Container(padding=ft.Padding(16, 0, 16, 8), content=ft.Row(spacing=8,
+                    controls=[self.input, ui.round_icon_button(ft.Icons.SEARCH_ROUNDED,
+                        self.submit, tooltip="搜索网页", size=46)])),
+                ft.Container(padding=ft.Padding(16, 0, 16, 8), content=self.location),
+                self.progress,
+                ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[self.browser, self.error]),
+            ]))
+
+    def current(self) -> bool:
+        ui = self.ui
+        return bool(not self.detached and allowed(ui) and self.scope == ui._cache_scope()
+                    and getattr(ui, "_embedded_browser", None) is self
+                    and ui._secondary_stack and ui._secondary_stack[-1] is self.entry)
+
+    def update(self) -> None:
+        if self.current():
+            self.root.update()
+
+    def show_error(self, message: str) -> None:
+        if not self.current():
+            return
+        self.progress.visible = False
+        self.error_text.value = message
+        self.error.visible = True
+        self.update()
+
+    def state(self, event: Any) -> None:
+        if not self.current():
+            return
+        try:
+            data = json.loads(event.payload)
+        except (ValueError, TypeError, AttributeError):
+            return
+        if not isinstance(data, dict):
+            return
+        url = safe_web_url(data.get("url"))
+        if url:
+            parsed = urlsplit(url)
+            self.location.value = ("未加密连接 · " if parsed.scheme == "http" else "") + parsed.netloc
+        progress = data.get("progress")
+        if type(progress) in (int, float) and math.isfinite(progress):
+            self.progress.value = max(0.0, min(1.0, progress))
+            self.progress.visible = progress < 1
+        error = data.get("error")
+        if isinstance(error, str):
+            self.error.visible = bool(error)
+            self.error_text.value = error[:300]
+            if error:
+                self.progress.visible = False
+        self.update()
+
+    async def submit(self, _: Any = None) -> None:
+        if not self.current():
+            return
+        try:
+            url = search_url(self.input.value)
+        except ValueError as exc:
+            self.ui.show_snack(str(exc), True)
+            return
+        self.error.visible = False
+        self.progress.value, self.progress.visible = 0, True
+        self.update()
+        try:
+            # An explicit command also handles resubmitting the original query
+            # after following a result, without resetting state on UI updates.
+            await asyncio.wait_for(self.browser.navigate(url), 6)
+        except Exception:
+            self.show_error("网页暂时无法加载，请检查网络后重试")
+
+    async def reload(self, _: Any = None) -> None:
+        if not self.current():
+            return
+        self.error.visible = False
+        self.progress.value, self.progress.visible = 0, True
+        self.update()
+        try:
+            await asyncio.wait_for(self.browser.reload(), 5)
+        except Exception:
+            self.show_error("网页暂时无法加载，请检查网络后重试")
+
+    async def back(self) -> None:
+        try:
+            if not self.current() or self.closing:
+                return
+            try:
+                went_back = await asyncio.wait_for(self.browser.go_back(), 2)
+            except Exception:
+                went_back = False
+            if self.current() and not went_back:
+                self.close()
+        finally:
+            self.navigating_back = False
+
+    def close(self, _: Any = None) -> None:
+        if self.current() and not self.closing:
+            self.closing = True
+            self.ui.page.run_task(self.stop)
+            self.ui.go_back()
+
+    async def stop(self) -> None:
+        try:
+            await asyncio.wait_for(self.browser.stop(), 2)
+        except Exception:
+            pass

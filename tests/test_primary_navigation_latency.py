@@ -88,6 +88,25 @@ class PrimaryNavigationLatencyTests(unittest.TestCase):
         self.urlopen.assert_not_called()
         self.connect.assert_not_called()
 
+    def test_all_styles_keep_search_controls_results_and_context_between_tabs(self):
+        for version in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(version=version):
+                ui = self.make_ui(version)
+                ui.show_primary("search", animate=False)
+                pane = ui._primary_panes["search"]
+                view, input_control, result_host = pane.content.content, ui.aurora_input, ui.search_result_host
+                input_control.value = "保留输入"
+                context = ui.ai_context = [{"role": "user", "content": "保留上下文"}]
+                ui.render_normal_search_results("保留结果", [{"title": "结果", "url": "https://example.invalid"}])
+                for target in ("mine", "chat", "search") * 2:
+                    ui.show_primary(target, animate=False)
+                self.assertIs(pane.content.content, view)
+                self.assertIs(ui.aurora_input, input_control)
+                self.assertEqual(ui.aurora_input.value, "保留输入")
+                self.assertIs(ui.search_result_host, result_host)
+                self.assertIs(ui.ai_context, context)
+        self.urlopen.assert_not_called()
+
     def test_nonanimated_reset_cancels_motion_and_stale_finish_cannot_revive_it(self):
         ui = self.make_scoped_ui()
         with patch.object(app.liquid_design, "track_motion",

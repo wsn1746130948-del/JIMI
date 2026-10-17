@@ -24,11 +24,17 @@ public final class JimiLiquidGlassPlugin
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
         binding.getPlatformViewRegistry().registerViewFactory(
                 "jimi/compose_primary", new ComposePrimaryFactory(binding.getBinaryMessenger(), () -> activity));
+        binding.getPlatformViewRegistry().registerViewFactory(
+                "jimi/embedded_browser", new EmbeddedBrowserFactory(binding.getBinaryMessenger(), () -> activity));
         channel = new MethodChannel(binding.getBinaryMessenger(), "jimi/liquid_glass/performance");
         channel.setMethodCallHandler(this);
     }
 
     @Override public void onMethodCall(MethodCall call, MethodChannel.Result result) {
+        if ("embeddedBrowserSupported".equals(call.method)) {
+            result.success(android.os.Build.VERSION.SDK_INT >= 24 && activity != null);
+            return;
+        }
         if ("composeCapabilities".equals(call.method)) {
             java.util.Map<String, Object> caps = new java.util.HashMap<>();
             caps.put("compose_primary", android.os.Build.VERSION.SDK_INT >= 33 && activity != null);

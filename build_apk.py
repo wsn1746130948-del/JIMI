@@ -33,6 +33,7 @@ REQUIRED_APP_FILES = (
     "jimi_modern_ui.py", "jimi_ui_picker.py", "jimi_update_boot.py",
     "jimi_update_client.py", "jimi_update_protocol.py",
     "jimi_storage_cleanup.py", "jimi_storage_ui.py",
+    "jimi_browser.py", "jimi_compose_ui.py",
     "jimi_update_trust.json", "pyproject.toml",
 )
 

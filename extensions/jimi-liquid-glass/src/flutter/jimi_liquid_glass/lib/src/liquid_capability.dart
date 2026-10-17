@@ -4,6 +4,7 @@ import 'liquid_frame_metrics.dart';
 import 'liquid_surface.dart';
 import 'performance_mode.dart';
 import 'compose_primary.dart';
+import 'embedded_browser.dart';
 import 'liquid_capability_probe.dart';
 
 class LiquidCapabilityService extends FletService {
@@ -20,12 +21,13 @@ class LiquidCapabilityService extends FletService {
 
   Future<dynamic> _invoke(String method, dynamic arguments) async {
     if (method == 'motion_capabilities') {
-      return probeMotionCapabilities();
+      return probeMotionCapabilities(browser: embeddedBrowserSupported);
     }
     if (method == 'capabilities') {
       final result = await probeLiquidCapabilities(
         shader: LiquidProgram.capabilities,
         compose: originalComposeCapabilities,
+        browser: embeddedBrowserSupported,
       );
       return {...result, ...nativeMotionCapabilities};
     }

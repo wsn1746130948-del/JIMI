@@ -59,6 +59,7 @@ import jimi_millennium_ui as millennium_design
 import jimi_ui_picker as ui_picker
 import jimi_liquid_ui as liquid_design
 import jimi_compose_ui as compose_design
+import jimi_browser as browser_design
 from jimi_ui_components import UIComponents
 from jimi_ui_tokens import ACCENT_CHOICES, ThemePalette, _mix_hex, _with_opacity
 from jimi_storage_cleanup import CACHE_GUARD, protect_cache_path
@@ -989,6 +990,9 @@ class MobileUI:
         self._compose_primary_ready = False
         self._compose_edge_to_edge_ready = False
         self._compose_primary = None
+        self._embedded_browser_ready = False
+        self._embedded_browser = None
+        self._browser_opening = False
         self._liquid_native_page_motion = False
         self._native_scene_motion = False
         self._native_primary_motion_scope = False
@@ -1167,6 +1171,7 @@ class MobileUI:
                 and liquid_design.supports_primary_motion_scope())
             self._advanced_material_ready = result.get("advanced_materials") is True
             self._native_direct_primary_motion = result.get("direct_primary_motion") is True
+            self._embedded_browser_ready = result.get("embedded_browser") is True
         except Exception:
             # Stock previews and older APKs keep their compatible controls.
             self._native_scene_motion = False
@@ -1202,6 +1207,7 @@ class MobileUI:
                 and result.get("compose_primary") is True and result.get("compose_protocol") == 1)
             self._compose_edge_to_edge_ready = bool(self._compose_primary_ready
                 and result.get("compose_edge_to_edge") is True)
+            self._embedded_browser_ready = result.get("embedded_browser") is True
             self._liquid_ready = (isinstance(result, dict)
                 and result.get("available") is True and result.get("shader_ready") is True)
             self._liquid_native_page_motion = bool(self._liquid_ready
@@ -1335,7 +1341,7 @@ class MobileUI:
                                               "#000000" if self.dark else "#FFFFFF")),
         ])
 
-    def _sync_global_wallpaper(self) -> None:
+    def _sync_global_wallpaper(self, *, sync_compose: bool = True) -> None:
         safe_area = getattr(self, "_root_safe_area", None)
         if safe_area is not None:
             # Only clients advertising explicit inset support paint through
@@ -1360,7 +1366,8 @@ class MobileUI:
             view = pane.content.content
             if isinstance(view, ft.Container):
                 view.bgcolor = "#00000000" if path or self.liquid_ui else self.palette.bg
-        compose_design.sync(self)
+        if sync_compose:
+            compose_design.sync(self)
 
     def _refresh_wallpaper_ui(self, friend_id: str | None) -> None:
         if friend_id is None:
@@ -1690,7 +1697,9 @@ class MobileUI:
     def _handle_page_media_change(self, media: Any) -> None:
         """覆盖 Android 返回手势先收起软键盘、未触发 View pop 的情况。"""
         self._sync_legacy_search_layout()
-        compose_design.sync(self)
+        # IME animation sends many inset samples. It is geometry, not a reason
+        # to serialize every contact/result or look up each cached avatar.
+        compose_design.sync_geometry(self)
         try:
             bottom = float(media.view_insets.bottom or 0.0)
         except (AttributeError, TypeError, ValueError):
@@ -1707,6 +1716,7 @@ class MobileUI:
             self.page.run_task(self.dismiss_search_input)
 
     def stop(self) -> None:
+        browser_design.detach(self)
         self._performance.suspend()
         cleanup = getattr(self, "_storage_cleanup_ui", None)
         if cleanup is not None:
@@ -3911,7 +3921,7 @@ class MobileUI:
                 if error is None:
                     self.render_normal_search_results(query, results)
                 else:
-                    host.content = self.empty_state(ft.Icons.CLOUD_OFF_ROUNDED, "搜索失败", error)
+                    host.content = self._normal_search_error_content(query, error)
                     host.update()
         if (getattr(self, "_contacts_render_pending", False)
                 and self.active_tab == "chat" and self.active_chat is None
@@ -3944,7 +3954,7 @@ class MobileUI:
         if compose_design.enabled(self):
             # The native path returns before the Flutter page sync below.
             # Refresh its full-size shell before showing the platform view.
-            self._sync_global_wallpaper()
+            self._sync_global_wallpaper(sync_compose=False)
         if compose_design.show_primary(self, tab, APP_VERSION):
             return
         reset = self._ensure_primary_scenes()
@@ -3959,10 +3969,8 @@ class MobileUI:
         mine_key = (self.phone, self.session.get("nickname"), self.session.get("avatar"))
         rebuild = wrapper.content.content is None
         rebuild |= tab == "mine" and self._primary_mine_key != mine_key
-        # Retain liquid search input/results even with advanced optics off.
-        # Theme/identity changes already invalidate the entire scene key.
-        rebuild |= (tab == "search" and not self.liquid_ui
-                    and (previous != tab or not animate))
+        # Keep every style's input/results mounted. Theme/identity changes
+        # already invalidate the scene key; tab taps are not data changes.
         if rebuild:
             wrapper.content.content = self._primary_view(tab)
             if tab == "mine":
@@ -4079,6 +4087,7 @@ class MobileUI:
         self._performance.schedule()
 
     def _clear_secondary_views(self, *, update: bool = True) -> None:
+        browser_design.detach(self)
         ui_picker.dispose_active_picker(self, update=False)
         for entry in self._secondary_stack:
             self._restore_secondary_source(entry)
@@ -4098,7 +4107,9 @@ class MobileUI:
         if not entry:
             return
         kind = str(entry.get("kind") or "")
-        if kind == "chat":
+        if kind == "web_search":
+            browser_design.detach(self)
+        elif kind == "chat":
             self.chat_epoch += 1
             self.active_chat = None
             self.chat_messages = []
@@ -4168,6 +4179,8 @@ class MobileUI:
         if self._ui_switch_pending:
             return
         if self._full_account_ban:
+            return
+        if browser_design.intercept_back(self):
             return
         if self._secondary_stack and not self._secondary_closing:
             self._last_press_source = None
@@ -4871,6 +4884,7 @@ class MobileUI:
             source_radius=radius, bgcolor=self.palette.bg, dark=self.dark,
             animate_entry=animate, on_settled=settled,
             advanced_material=self.advanced_material_active,
+            platform_content=kind == "web_search",
         )
         entry.update(kind=kind, origin=origin, wrapper=frame, surface=frame, body=body,
                      fullscreen=fullscreen, underlay=self._scene_host.controls[-1],
@@ -8625,7 +8639,7 @@ class MobileUI:
             if self._defer_search_paint():
                 self._retained_search_result = (generation, scope, host, query, [], str(exc))
             else:
-                host.content = self.empty_state(ft.Icons.CLOUD_OFF_ROUNDED, "搜索失败", str(exc))
+                host.content = self._normal_search_error_content(query, str(exc))
                 host.update()
         except asyncio.CancelledError:
             if self._normal_search_current(generation, scope, host):
@@ -8685,6 +8699,14 @@ class MobileUI:
         host.update()
         await self._refresh_normal_search(query, generation, scope, host)
 
+    def _normal_search_error_content(self, query: str, message: str) -> ft.Control:
+        return ft.ListView(expand=True, spacing=10, padding=ft.Padding(16, 2, 16, 18),
+            controls=[self.empty_state(ft.Icons.CLOUD_OFF_ROUNDED, "搜索失败",
+                message, expand=False), browser_design.footer(self, query)])
+
+    async def open_network_search(self, query: str) -> None:
+        await browser_design.open_search(self, query)
+
     def render_normal_search_results(
         self, query: str, results: list[dict[str, str]]
     ) -> None:
@@ -8697,14 +8719,15 @@ class MobileUI:
                 self.search_result_host, query, results, None)
             return
         self._retained_search_result = None
+        cards: list[ft.Control] = []
         if not results:
-            content = self.empty_state(
+            cards.append(self.empty_state(
                 ft.Icons.SEARCH_OFF_ROUNDED,
                 "暂无内容",
-                f"没有找到与“{query}”相关的内容",
-            )
+                "暂未找到相关内容，可以试试联网搜索。",
+                expand=False,
+            ))
         else:
-            cards: list[ft.Control] = []
             for index, result in enumerate(results, 1):
                 url = str(result.get("url") or "")
                 title = str(result.get("title") or query)
@@ -8785,12 +8808,13 @@ class MobileUI:
                         radius=16,
                     )
                 )
-            content = ft.ListView(
-                expand=True,
-                spacing=10,
-                padding=ft.Padding(16, 2, 16, 18),
-                controls=cards,
-            )
+        cards.append(browser_design.footer(self, query))
+        content = ft.ListView(
+            expand=True,
+            spacing=10,
+            padding=ft.Padding(16, 2, 16, 18),
+            controls=cards,
+        )
         self.search_result_host.content = content
         self.search_result_host.update()
 

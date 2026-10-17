@@ -176,8 +176,11 @@ class NavigationClearanceTests(unittest.TestCase):
             viewport = ui.search_result_host.content
             self.assertIsInstance(viewport, ft.ListView)
             self.assertTrue(viewport.expand)
-            self.assertEqual(len(viewport.controls), 40)
-            self.assertIn("打开", labels(viewport.controls[-1]))
+            # The pending browser feature adds one explicit opt-in footer, not
+            # another result. It must remain inside the same scroll viewport.
+            self.assertEqual(len(viewport.controls), 41)
+            self.assertIn("打开", labels(viewport.controls[-2]))
+            self.assertIn("联网搜索", labels(viewport.controls[-1]))
             self.assert_offline(ui)
 
     def test_landscape_search_controls_and_results_each_get_an_expanded_viewport(self):

@@ -1,0 +1,201 @@
+import 'dart:async';
+import 'dart:convert';
+import 'package:flet/flet.dart';
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+
+/// Independent of Compose, shaders and display refresh hints (Android API 24+).
+Future<bool> embeddedBrowserSupported() async {
+  if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return false;
+  try {
+    return await const MethodChannel('jimi/liquid_glass/performance')
+            .invokeMethod<bool>('embeddedBrowserSupported')
+            .timeout(const Duration(milliseconds: 500)) ==
+        true;
+  } on MissingPluginException {
+    return false;
+  } on PlatformException {
+    return false;
+  } on TimeoutException {
+    return false;
+  }
+}
+
+class EmbeddedBrowserControl extends StatefulWidget {
+  const EmbeddedBrowserControl({super.key, required this.control});
+  final Control control;
+  @override
+  State<EmbeddedBrowserControl> createState() => _EmbeddedBrowserControlState();
+}
+
+class _EmbeddedBrowserControlState extends State<EmbeddedBrowserControl>
+    with WidgetsBindingObserver {
+  MethodChannel? _channel;
+  Map<String, dynamic>? _last;
+  Map<String, dynamic>? _pending;
+  bool _sending = false;
+  bool _foreground = true;
+  bool _visible = true;
+  final _ready = Completer<void>();
+
+  Map<String, dynamic> get _configuration => {
+    'url': widget.control.getString('url', '')!,
+    'dark': widget.control.getBool('dark', false)!,
+    'bgcolor': widget.control.getString('bgcolor', '#FFFFFF')!,
+    'active': _foreground && _visible,
+  };
+
+  @override
+  void initState() {
+    super.initState();
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _foreground = lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    WidgetsBinding.instance.addObserver(this);
+    widget.control.addInvokeMethodListener(_invoke);
+  }
+
+  Future<dynamic> _invoke(String method, dynamic arguments) async {
+    if (!const {'go_back', 'reload', 'stop', 'navigate'}.contains(method)) {
+      throw StateError('Unknown embedded browser method: $method');
+    }
+    await _ready.future.timeout(const Duration(seconds: 5));
+    if (!mounted || _channel == null) throw StateError('Browser is closed');
+    if (method == 'navigate' &&
+        (arguments is! Map || arguments['url'] is! String)) {
+      throw ArgumentError('navigate requires a URL string');
+    }
+    return _channel!
+        .invokeMethod(method, arguments)
+        .timeout(const Duration(seconds: 5));
+  }
+
+  void _queue() {
+    _pending = _configuration;
+    _flush();
+  }
+
+  void _failed() {
+    if (!mounted) return;
+    widget.control.triggerEvent('state', {
+      'payload': jsonEncode({
+        'url': '',
+        'title': '',
+        'progress': 1.0,
+        'can_go_back': false,
+        'error': '浏览组件暂不可用，请关闭后重试',
+      }),
+    });
+  }
+
+  Future<void> _flush() async {
+    if (_sending || _channel == null) return;
+    _sending = true;
+    try {
+      while (mounted && _pending != null) {
+        final next = _pending!;
+        _pending = null;
+        if (mapEquals(_last, next)) continue;
+        await _channel!
+            .invokeMethod('configure', next)
+            .timeout(const Duration(seconds: 4));
+        if (!mounted) break;
+        _last = next;
+      }
+    } on PlatformException {
+      _failed();
+    } on MissingPluginException {
+      _failed();
+    } on TimeoutException {
+      _failed();
+    } finally {
+      _sending = false;
+    }
+  }
+
+  Future<void> _created(int id) async {
+    if (!mounted) return;
+    _channel?.setMethodCallHandler(null);
+    _last = null;
+    _channel = MethodChannel('jimi/embedded_browser/$id');
+    _channel!.setMethodCallHandler((call) async {
+      if (!mounted || call.method != 'state' || call.arguments is! String)
+        return;
+      try {
+        final data = jsonDecode(call.arguments as String);
+        if (data is! Map ||
+            data['url'] is! String ||
+            data['title'] is! String ||
+            data['progress'] is! num ||
+            data['can_go_back'] is! bool ||
+            data['error'] is! String)
+          return;
+        widget.control.triggerEvent('state', {'payload': call.arguments});
+      } on FormatException {
+        // Never turn arbitrary website content into Flutter control messages.
+      }
+    });
+    _pending = _configuration;
+    await _flush();
+    if (!_ready.isCompleted) _ready.complete();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _visible = TickerMode.valuesOf(context).enabled;
+    _queue();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    _queue();
+  }
+
+  @override
+  void didUpdateWidget(EmbeddedBrowserControl oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.control, widget.control)) {
+      oldWidget.control.removeInvokeMethodListener(_invoke);
+      widget.control.addInvokeMethodListener(_invoke);
+    }
+    _queue();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return LayoutControl(
+        control: widget.control,
+        child: const SizedBox.shrink(),
+      );
+    }
+    return LayoutControl(
+      control: widget.control,
+      child: AndroidView(
+        viewType: 'jimi/embedded_browser',
+        layoutDirection: Directionality.of(context),
+        creationParams: {'bgcolor': _configuration['bgcolor']},
+        creationParamsCodec: const StandardMessageCodec(),
+        // Web pages own scrolling, text selection and pinch zoom in this region.
+        gestureRecognizers: {
+          Factory<OneSequenceGestureRecognizer>(EagerGestureRecognizer.new),
+        },
+        onPlatformViewCreated: _created,
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    widget.control.removeInvokeMethodListener(_invoke);
+    _channel?.setMethodCallHandler(null);
+    _channel = null;
+    _pending = null;
+    if (!_ready.isCompleted) _ready.complete();
+    super.dispose();
+  }
+}

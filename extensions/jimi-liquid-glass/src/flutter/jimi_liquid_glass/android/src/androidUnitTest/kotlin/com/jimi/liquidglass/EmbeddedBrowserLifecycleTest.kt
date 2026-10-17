@@ -1,0 +1,195 @@
+package com.jimi.liquidglass
+
+import android.app.Activity
+import android.net.Uri
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.widget.FrameLayout
+import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.StandardMethodCodec
+import io.flutter.plugin.platform.PlatformView
+import java.nio.ByteBuffer
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.LooperMode
+
+/** Real WebView factory/channel lifecycle in a shadow runtime: never contacts a website. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [33], manifest = Config.NONE)
+@LooperMode(LooperMode.Mode.PAUSED)
+class EmbeddedBrowserLifecycleTest {
+    private lateinit var activity: ActivityController<Activity>
+    private lateinit var messenger: BrowserMessenger
+    private lateinit var platform: PlatformView
+    private val root: FrameLayout get() = platform.view as FrameLayout
+    private val web: WebView get() = root.getChildAt(0) as WebView
+
+    @Before fun setUp() {
+        activity = Robolectric.buildActivity(Activity::class.java).setup().visible()
+        messenger = BrowserMessenger()
+        platform = EmbeddedBrowserFactory(messenger) { activity.get() }
+            .create(activity.get(), 91, null)
+    }
+
+    @After fun tearDown() {
+        platform.dispose()
+        activity.pause().stop().destroy()
+    }
+
+    private fun configure(url: String = "https://www.baidu.com/s?wd=JIMI", active: Boolean = true) =
+        messenger.call("configure", mapOf("url" to url, "active" to active, "bgcolor" to "#FFFFFF"))
+
+    @Test fun factoryDoesNotCreateAWebViewBeforeTheListenerIsConfigured() {
+        assertEquals(0, root.childCount)
+        assertTrue(messenger.states.isEmpty())
+        configure()
+        assertEquals(1, root.childCount)
+        assertEquals("https://www.baidu.com/s?wd=JIMI", shadowOf(web).lastLoadedUrl)
+        assertEquals(0.0, messenger.states.first().getDouble("progress"), 0.0)
+    }
+
+    @Test fun browsingHistoryBackIsHandledBeforeExitingTheBrowserPage() {
+        configure()
+        val state = shadowOf(web)
+        state.setCanGoBack(false)
+        assertEquals(false, messenger.call("go_back"))
+        state.setCanGoBack(true)
+        assertEquals(true, messenger.call("go_back"))
+        assertEquals(1, state.goBackInvocations)
+        messenger.call("navigate", mapOf("url" to "https://example.com/next"))
+        assertEquals("https://example.com/next", state.lastLoadedUrl)
+        state.webViewClient.onPageStarted(web, "https://example.com/next", null)
+        // An appearance/lifecycle configure must not return to the original search URL.
+        configure(active = false)
+        assertEquals("https://example.com/next", state.lastLoadedUrl)
+        messenger.call("reload")
+        assertEquals(1, state.reloadInvocations)
+    }
+
+    @Test fun localFilesAppIntentsAndCredentialUrlsCannotEscapeTheWebPage() {
+        configure()
+        val state = shadowOf(web)
+        for (bad in listOf("file:///sdcard/private", "content://contacts", "javascript:alert(1)",
+            "intent://search/#Intent;scheme=baidu;end", "https://u:p@example.com/")) {
+            messenger.call("navigate", mapOf("url" to bad))
+            assertEquals("https://www.baidu.com/s?wd=JIMI", state.lastLoadedUrl)
+            assertFalse(messenger.states.last().getString("error").isEmpty())
+            assertTrue(state.webViewClient.shouldOverrideUrlLoading(web, request(bad, true)))
+            val denied = state.webViewClient.shouldInterceptRequest(web, request(bad, false))
+            assertEquals(403, denied?.statusCode)
+        }
+        assertNull(state.webViewClient.shouldInterceptRequest(web, request("https://example.com/a.js", false)))
+    }
+
+    @Test fun webViewSettingsDoNotExposeFilesOrImplicitNativePermissions() {
+        configure()
+        val settings = web.settings
+        assertTrue(settings.javaScriptEnabled)
+        assertTrue(settings.domStorageEnabled)
+        assertFalse(settings.allowFileAccess)
+        assertFalse(settings.allowContentAccess)
+        assertFalse(settings.javaScriptCanOpenWindowsAutomatically)
+        assertEquals(WebSettings.MIXED_CONTENT_NEVER_ALLOW, settings.mixedContentMode)
+        assertEquals(WebSettings.LOAD_NO_CACHE, settings.cacheMode)
+        assertTrue(settings.mediaPlaybackRequiresUserGesture)
+    }
+
+    @Test fun rendererFailureCanBeReloadedAndOldCallbacksCannotCorruptTheReplacement() {
+        configure()
+        val old = web
+        val oldState = shadowOf(old)
+        val client = oldState.webViewClient
+        val chrome = oldState.webChromeClient
+        val gone = object : RenderProcessGoneDetail() {
+            override fun didCrash() = true
+            override fun rendererPriorityAtExit() = 0
+        }
+        assertTrue(client.onRenderProcessGone(old, gone))
+        assertEquals(0, root.childCount)
+        assertTrue(oldState.wasDestroyCalled())
+        assertTrue(messenger.states.last().getString("error").contains("刷新"))
+        messenger.call("reload")
+        val replacement = web
+        assertNotSame(old, replacement)
+        val before = messenger.states.size
+        client.onPageStarted(old, "https://example.com/stale", null)
+        client.onPageFinished(old, "https://example.com/stale")
+        client.doUpdateVisitedHistory(old, "https://example.com/stale", false)
+        chrome.onReceivedTitle(old, "stale title")
+        chrome.onProgressChanged(old, 100)
+        client.onRenderProcessGone(old, gone)
+        assertSame(replacement, web)
+        assertEquals(before, messenger.states.size)
+    }
+
+    @Test fun activityPauseAndDisposalReleaseTheViewWithoutClearingGlobalBrowserData() {
+        configure()
+        val state = shadowOf(web)
+        activity.pause()
+        assertTrue(state.wasOnPauseCalled())
+        activity.resume()
+        assertTrue(state.wasOnResumeCalled())
+        platform.dispose()
+        platform.dispose()
+        assertEquals(0, root.childCount)
+        assertTrue(state.wasDestroyCalled())
+        assertFalse(state.wasClearCacheCalled())
+        assertFalse(messenger.handlers.containsKey("jimi/embedded_browser/91"))
+    }
+
+    @Test fun urlPolicyAcceptsWebSearchButRejectsMalformedPortsAndEncodedAuthorityConfusion() {
+        for (valid in listOf("https://www.baidu.com/s?wd=%E4%B8%AD%E6%96%87", "http://example.com:8080/a#b", "HTTPS://example.com/")) {
+            assertTrue(valid, BrowserUrlPolicy.allowed(valid))
+        }
+        for (bad in listOf("", "https://example.com:99999/", "https://example.com:0/", "https://example.com\\@evil.com/", "https://%65xample.com/", "https://example.com/\n", "//example.com/")) {
+            assertFalse(bad, BrowserUrlPolicy.allowed(bad))
+        }
+    }
+
+    private fun request(url: String, main: Boolean) = object : WebResourceRequest {
+        override fun getUrl() = Uri.parse(url)
+        override fun isForMainFrame() = main
+        override fun isRedirect() = false
+        override fun hasGesture() = true
+        override fun getMethod() = "GET"
+        override fun getRequestHeaders() = emptyMap<String, String>()
+    }
+
+    private class BrowserMessenger : BinaryMessenger {
+        val handlers = mutableMapOf<String, BinaryMessenger.BinaryMessageHandler>()
+        val states = mutableListOf<JSONObject>()
+        override fun send(channel: String, message: ByteBuffer?) { record(message) }
+        override fun send(channel: String, message: ByteBuffer?, callback: BinaryMessenger.BinaryReply?) {
+            record(message)
+            callback?.reply(null)
+        }
+        private fun record(message: ByteBuffer?) {
+            if (message == null) return
+            val call = StandardMethodCodec.INSTANCE.decodeMethodCall(message.duplicate().apply { flip() })
+            if (call.method == "state") states.add(JSONObject(call.arguments as String))
+        }
+        override fun setMessageHandler(channel: String, handler: BinaryMessenger.BinaryMessageHandler?) {
+            if (handler == null) handlers.remove(channel) else handlers[channel] = handler
+        }
+        fun call(method: String, args: Any? = null): Any? {
+            val encoded = StandardMethodCodec.INSTANCE.encodeMethodCall(MethodCall(method, args)).apply { flip() }
+            var value: Any? = null
+            requireNotNull(handlers["jimi/embedded_browser/91"]).onMessage(encoded) { response ->
+                value = StandardMethodCodec.INSTANCE.decodeEnvelope(requireNotNull(response).apply { flip() })
+            }
+            return value
+        }
+    }
+}

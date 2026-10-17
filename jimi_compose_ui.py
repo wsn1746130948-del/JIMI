@@ -6,6 +6,7 @@ page motion. This module transports durable state and validates user actions.
 from __future__ import annotations
 
 import importlib
+import asyncio
 import json
 import math
 import secrets
@@ -48,12 +49,19 @@ def sync(ui: Any) -> None:
         controller.sync()
 
 
+def sync_geometry(ui: Any) -> None:
+    controller = current(ui)
+    if controller is not None:
+        controller.sync_geometry()
+
+
 def search_results(ui: Any, query: str, results: list[dict]) -> bool:
     ui._compose_last_search = (ui._cache_scope(), query, [dict(item) for item in results], "")
     controller = current(ui)
     if controller is None:
         return False
     controller.results = [dict(item) for item in results]
+    controller.result_query = query
     controller.result_generation += 1
     controller.searched = True
     controller.error = ""
@@ -66,6 +74,7 @@ def search_error(ui: Any, message: str) -> None:
     controller = current(ui)
     if controller is not None:
         controller.results = []
+        controller.result_query = ui.search_draft
         controller.result_generation += 1
         controller.searched = True
         controller.error = message
@@ -94,10 +103,15 @@ def show_primary(ui: Any, tab: str, version: str, *, native_event: bool = False)
     ui._primary_current = ui._primary_panes[tab]
     ui._navigation_transitioning = False
     ui.bottom_nav.visible = False
+    if native_event:
+        # Native selection/physics has already started. Acknowledge without
+        # walking offstage Flutter trees or rebuilding the complete data model.
+        controller.sync_navigation()
+        ui.page.run_task(controller.after_navigation, controller.nav_ack)
+        return True
     ui._flush_primary_content()
-    controller.sync(update=native_event)
-    if not native_event:
-        ui.page.update()
+    controller.sync(update=False)
+    ui.page.update()
     ui._performance.sync_native()
     if tab == "chat":
         ui.page.run_task(ui.refresh_contacts, False)
@@ -112,16 +126,18 @@ class Controller:
         self.generation = secrets.token_hex(12)
         self.nav_ack = self.revision = self.dismiss_focus = self.result_generation = 0
         self.results: list[dict] = []
+        self.result_query = ""
         self.searched = False
         self.error = ""
         previous = getattr(ui, "_compose_last_search", None)
         if previous is not None and previous[0] == self.scope:
+            self.result_query = previous[1]
             self.results, self.error = previous[2:]
             self.searched = True
         self.busy: set[str] = set()
         self.control = None
-        self._previous = ""
-        self._content_previous = ""
+        self._model: dict = {}
+        self._content_previous: dict = {}
         self._content_revision = 0
 
     def current(self) -> bool:
@@ -189,6 +205,8 @@ class Controller:
             "searched": self.searched, "search_error": self.error,
             "search_loading": "search" in self.busy or bool(ui._normal_search_pending),
             "result_generation": self.result_generation,
+            "result_query": self.result_query,
+            "web_available": bool(getattr(ui, "_embedded_browser_ready", False)),
             "results": [{"title": str(row.get("title") or ui.search_draft),
                          "domain": urlparse(str(row.get("url") or "")).netloc,
                          "favorite": ui.is_favorite("result", row)} for row in self.results]}
@@ -196,20 +214,49 @@ class Controller:
     def sync(self, update: bool = True) -> None:
         if not self.current():
             return
-        encoded = json.dumps(self.model(), ensure_ascii=False, sort_keys=True)
-        if encoded == self._previous:
+        self._publish(self.model(), update=update)
+
+    def sync_geometry(self) -> None:
+        insets = _safe_insets(self.ui)
+        if not self.current() or not self._model or insets == self._model.get("safe_insets"):
             return
-        self._previous = encoded
+        self._publish({**self._model, "safe_insets": insets})
+
+    def sync_navigation(self) -> None:
+        if not self.current():
+            return
+        if not self._model:
+            self.sync()
+            return
+        self._publish({**self._model, "tab": TABS.index(self.ui.active_tab),
+                       "nav_ack": self.nav_ack, "dismiss_focus": self.dismiss_focus})
+
+    async def after_navigation(self, serial: int) -> None:
+        # Read-only refreshes and offstage Flutter mutations need not compete
+        # with the navigation spring. A newer tap/session owns its own refresh.
+        await asyncio.sleep(0.4)
+        if (not self.current() or serial != self.nav_ack or self.ui._secondary_stack
+                or self.ui._full_account_ban or self.ui._policy_pending()):
+            return
+        self.ui._flush_primary_content()
+        if self.ui.active_tab == "chat":
+            await self.ui.refresh_contacts(False)
+
+    def _publish(self, model: dict, *, update: bool = True) -> None:
+        if model == self._model:
+            return
+        self._model = model
         self.revision += 1
-        model = json.loads(encoded)
-        content = {k: v for k, v in model.items() if k not in {"tab", "nav_ack", "dismiss_focus", "generation"}}
-        content_encoded = json.dumps(content, sort_keys=True, ensure_ascii=False)
-        if content_encoded != self._content_previous:
-            self._content_previous = content_encoded
+        # Geometry is consumed outside the retained page content in Compose.
+        # In particular keyboard/safe-area changes must not restart its lists.
+        content = {k: v for k, v in model.items() if k not in {
+            "tab", "nav_ack", "dismiss_focus", "generation", "safe_insets"}}
+        if content != self._content_previous:
+            self._content_previous = content
             self._content_revision += 1
-        model["content_revision"] = self._content_revision
-        model["revision"] = self.revision
-        self.control.model = json.dumps(model, ensure_ascii=False, separators=(",", ":"))
+        self.control.model = json.dumps({**model, "content_revision": self._content_revision,
+                                        "revision": self.revision},
+                                       ensure_ascii=False, separators=(",", ":"))
         if update:
             try:
                 self.control.update()
@@ -271,6 +318,13 @@ class Controller:
         if name in self.busy:
             return
         self.origin(payload)
+        if name == "web_search":
+            if (not self.searched or "search" in self.busy or ui._normal_search_pending
+                    or payload.get("result_generation") != self.result_generation
+                    or payload.get("query") != self.result_query or not self.result_query):
+                return
+            await ui.open_network_search(self.result_query)
+            return
         if name in {"chat", "profile"}:
             group = payload.get("group") is True
             rows = ui.groups if group else ui.friends
@@ -291,6 +345,7 @@ class Controller:
         if name in {"search", "ai", "update"}:
             self.busy.add(name)
             if name == "search":
+                self.result_query = str(payload.get("query") or "").strip()
                 self.searched, self.error = True, ""
                 self.results = []
                 self.result_generation += 1

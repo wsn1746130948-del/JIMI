@@ -1,13 +1,8 @@
 package com.jimi.liquidglass
 
 import android.content.res.Configuration
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,11 +19,11 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
@@ -69,7 +64,6 @@ import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 import org.json.JSONArray
 import org.json.JSONObject
@@ -86,7 +80,9 @@ internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
     val generation = model.optString("generation")
     val dark = model.optBoolean("dark")
     val accent = color(model.optString("accent"), Color(0xff0088ff))
-    val colors = if (dark) darkColorScheme(primary = accent) else lightColorScheme(primary = accent)
+    val colors = remember(dark, accent) {
+        if (dark) darkColorScheme(primary = accent) else lightColorScheme(primary = accent)
+    }
     val safe = model.optJSONObject("safe_insets")
     fun inset(edge: String) = (safe?.optDouble(edge, 0.0) ?: 0.0)
         .takeIf { it.isFinite() && it >= 0.0 }?.toFloat()?.dp ?: 0.dp
@@ -95,9 +91,12 @@ internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
     val safeLeft = inset("left")
     val safeRight = inset("right")
     val scrollTail = 84.dp + safeBottom
-    val configuration = Configuration(LocalConfiguration.current).apply {
-        uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
-            (if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO)
+    val originalConfiguration = LocalConfiguration.current
+    val configuration = remember(originalConfiguration, dark) {
+        Configuration(originalConfiguration).apply {
+            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
+                (if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO)
+        }
     }
     CompositionLocalProvider(LocalConfiguration provides configuration) {
     MaterialTheme(colorScheme = colors) {
@@ -107,9 +106,12 @@ internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
             var selected by rememberSaveable { mutableIntStateOf(model.optInt("tab")) }
             var serial by remember { mutableLongStateOf(0L) }
             val focus = LocalFocusManager.current
-            val dispatch: (String, JSONObject?) -> Unit = { name, payload ->
-                send(JSONObject().put("generation", generation).put("name", name)
-                    .put("payload", payload ?: JSONObject()))
+            val currentSend by rememberUpdatedState(send)
+            val dispatch: (String, JSONObject?) -> Unit = remember(generation) {
+                { name, payload ->
+                    currentSend(JSONObject().put("generation", generation).put("name", name)
+                        .put("payload", payload ?: JSONObject()))
+                }
             }
             LaunchedEffect(model.optLong("nav_ack"), model.optInt("tab")) {
                 if (model.optLong("nav_ack") >= serial) selected = model.optInt("tab").coerceIn(0, 2)
@@ -117,7 +119,6 @@ internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
             LaunchedEffect(model.optLong("dismiss_focus")) { focus.clearFocus() }
             val source = rememberLayerBackdrop()
             val wallpaper = rememberLayerBackdrop()
-            val pageState = rememberSaveableStateHolder()
             val choose: (Int) -> Unit = { index ->
                 if (index != selected) {
                     focus.clearFocus()
@@ -129,19 +130,12 @@ internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
             Box(Modifier.fillMaxSize().background(colors.background)) {
                 Box(Modifier.fillMaxSize().layerBackdrop(source)) {
                     Box(Modifier.fillMaxSize().layerBackdrop(wallpaper)) { Wallpaper(contentModel, dark) }
-                    AnimatedContent(selected, modifier = Modifier.fillMaxSize().padding(
-                        top = safeTop, start = safeLeft, end = safeRight), label = "primary",
-                        transitionSpec = {
-                            val sign = if (targetState > initialState) 1 else -1
-                            slideInHorizontally(spring(dampingRatio = 1f, stiffness = 500f)) { it * sign } togetherWith
-                                slideOutHorizontally(spring(dampingRatio = 1f, stiffness = 500f)) { -it * sign }
-                        }) { tab ->
-                        pageState.SaveableStateProvider(tab) {
-                            when (tab) {
-                                0 -> Contacts(contentModel, wallpaper, scrollTail, dispatch)
-                                1 -> Search(contentModel, wallpaper, scrollTail, dispatch)
-                                else -> Mine(contentModel, wallpaper, scrollTail, dispatch)
-                            }
+                    RetainedPrimaryPages(selected, modifier = Modifier.fillMaxSize().padding(
+                        top = safeTop, start = safeLeft, end = safeRight)) { tab ->
+                        when (tab) {
+                            0 -> Contacts(contentModel, wallpaper, scrollTail, dispatch)
+                            1 -> Search(contentModel, wallpaper, scrollTail, selected == 1, dispatch)
+                            else -> Mine(contentModel, wallpaper, scrollTail, dispatch)
                         }
                     }
                 }
@@ -312,13 +306,14 @@ private fun imageRequest(path: String): ImageRequest {
 }
 
 @Composable
-private fun Search(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispatch: (String, JSONObject?) -> Unit) {
+private fun Search(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, active: Boolean, dispatch: (String, JSONObject?) -> Unit) {
     var query by rememberSaveable { mutableStateOf(model.optString("query")) }
     var focused by remember { mutableStateOf(false) }
-    val focusAmount = animateFloatAsState(if (focused) 1f else 0f, spring(dampingRatio = 1f, stiffness = 400f), label = "focus")
+    val focusAmount = animateFloatAsState(if (focused && active) 1f else 0f, spring(dampingRatio = 1f, stiffness = 400f), label = "focus")
     var phase by rememberSaveable { mutableFloatStateOf(0f) }
-    LaunchedEffect(focused) {
-        if (focused) {
+    val ring = remember { SearchRingRenderer() }
+    LaunchedEffect(focused, active) {
+        if (focused && active) {
             var previous = withFrameNanos { it }
             while (isActive) withFrameNanos { now ->
                 phase = (phase + (now - previous) / 1_000_000_000f * 48f) % 360f
@@ -327,6 +322,11 @@ private fun Search(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispat
         }
     }
     val focus = LocalFocusManager.current
+    LaunchedEffect(active) { if (!active) focused = false }
+    LaunchedEffect(model.optString("query")) {
+        // A retained search page must still accept history/restored-query updates.
+        if (!focused) query = model.optString("query")
+    }
     val submit: (String) -> Unit = { name ->
         focus.clearFocus()
         dispatch(name, JSONObject().put("query", query))
@@ -339,15 +339,16 @@ private fun Search(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispat
             Box(Modifier.fillMaxWidth().graphicsLayer { translationY = -3.dp.toPx() * focusAmount.value }) {
             if (!model.optBoolean("advanced")) Canvas(Modifier.matchParentSize()
                 .blur(10.dp, BlurredEdgeTreatment.Unbounded).graphicsLayer { alpha = focusAmount.value }) {
-                drawSearchRing(phase, 7.dp.toPx())
+                ring.draw(this, phase, 7.dp.toPx())
             }
             OutlinedTextField(value = query, onValueChange = { query = it; dispatch("query", JSONObject().put("query", it)) },
-                modifier = Modifier.fillMaxWidth().drawBehind {
+                modifier = Modifier.fillMaxWidth().focusProperties { canFocus = active }.drawBehind {
                     if (!model.optBoolean("advanced") && focusAmount.value > .001f) {
-                        drawSearchRing(phase, 1.5.dp.toPx(), focusAmount.value)
+                        ring.draw(this, phase, 1.5.dp.toPx(), focusAmount.value)
                     }
                 }.onFocusChanged { focused = it.isFocused; dispatch("focus", JSONObject().put("active", it.isFocused)) },
                 placeholder = { Text("搜索内容，或让小基米联网思考", fontSize = 14.sp) }, singleLine = true,
+                readOnly = !active,
                 shape = RoundedCornerShape(18.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { submit("search") }))
             }
@@ -380,21 +381,54 @@ private fun Search(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispat
                     }
                 }
             }
+            // Use the completed search, never the text the user may be editing now.
+            val resultQuery = model.optString("result_query")
+            if (searched && !model.optBoolean("search_loading") && resultQuery.isNotBlank()) item {
+                var bounds by remember { mutableStateOf(Rect.Zero) }
+                val density = LocalDensity.current.density
+                Button(onClick = {
+                    focus.clearFocus()
+                    // Older native builds are explained by the shared action handler.
+                    dispatch("web_search", JSONObject().put("query", resultQuery)
+                        .put("result_generation", model.optLong("result_generation"))
+                        .put("bounds", JSONArray(listOf(bounds.left / density, bounds.top / density,
+                            bounds.width / density, bounds.height / density))))
+                }, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)
+                        .onGloballyPositioned { bounds = it.boundsInRoot() }) {
+                    Glyph(1, Modifier.size(20.dp), MaterialTheme.colorScheme.onPrimary)
+                    Spacer(Modifier.width(10.dp))
+                    Text("联网搜索", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
         }
     }
 }
 
-private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawSearchRing(phase: Float, width: Float, alpha: Float = 1f) {
-    val colors = intArrayOf(0xffff63a7.toInt(), 0xffbe83ff.toInt(), 0xff66b5ff.toInt(),
+/** The halo is draw-phase-only: no gradient/paint/matrix allocation at 120 Hz. */
+private class SearchRingRenderer {
+    private val colors = intArrayOf(0xffff63a7.toInt(), 0xffbe83ff.toInt(), 0xff66b5ff.toInt(),
         0xff67dfce.toInt(), 0xffffd38c.toInt(), 0xffff63a7.toInt())
-    val shader = android.graphics.SweepGradient(size.width / 2, size.height / 2, colors, null)
-    shader.setLocalMatrix(android.graphics.Matrix().apply { setRotate(phase, size.width / 2, size.height / 2) })
-    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-        this.shader = shader; strokeWidth = width; style = android.graphics.Paint.Style.STROKE
-        this.alpha = (alpha * 255).toInt()
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        style = android.graphics.Paint.Style.STROKE
     }
-    drawIntoCanvas { it.nativeCanvas.drawRoundRect(width/2, width/2, size.width-width/2,
-        size.height-width/2, 18.dp.toPx(), 18.dp.toPx(), paint) }
+    private val matrix = android.graphics.Matrix()
+    private var shader: android.graphics.SweepGradient? = null
+    private var lastSize = androidx.compose.ui.geometry.Size.Unspecified
+
+    fun draw(scope: androidx.compose.ui.graphics.drawscope.DrawScope,
+             phase: Float, width: Float, alpha: Float = 1f) = with(scope) {
+        if (lastSize != size) {
+            lastSize = size
+            shader = android.graphics.SweepGradient(size.width / 2, size.height / 2, colors, null)
+            paint.shader = shader
+        }
+        matrix.setRotate(phase, size.width / 2, size.height / 2)
+        shader?.setLocalMatrix(matrix)
+        paint.strokeWidth = width
+        paint.alpha = (alpha.coerceIn(0f, 1f) * 255).toInt()
+        drawIntoCanvas { it.nativeCanvas.drawRoundRect(width/2, width/2, size.width-width/2,
+            size.height-width/2, 18.dp.toPx(), 18.dp.toPx(), paint) }
+    }
 }
 
 @Composable

@@ -21,6 +21,7 @@ class LiquidPageFrameControl extends StatelessWidget {
       opened: control.getBool('opened', true)!,
       animateEntry: control.getBool('animate_entry', true)!,
       advancedMaterial: control.getBool('advanced_material', false)!,
+      platformContent: control.getBool('platform_content', false)!,
       target: EdgeInsets.fromLTRB(
         control.getDouble('target_left', 0)!,
         control.getDouble('target_top', 0)!,
@@ -60,6 +61,7 @@ class NativeLiquidPageFrame extends StatefulWidget {
     this.radius = 24,
     this.dark = false,
     this.advancedMaterial = false,
+    this.platformContent = false,
     this.target = EdgeInsets.zero,
     this.targetRadius = 0,
   });
@@ -70,6 +72,7 @@ class NativeLiquidPageFrame extends StatefulWidget {
   final bool opened, animateEntry, dark;
   final double radius;
   final bool advancedMaterial;
+  final bool platformContent;
   final EdgeInsets target;
   final double targetRadius;
 
@@ -215,7 +218,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     retired: _retired,
     closing: !widget.opened,
     child: SceneSnapshot(
-      frozen: _snapshotting && !widget.advancedMaterial,
+      frozen: _snapshotting && !widget.advancedMaterial && !widget.platformContent,
       child: LiquidMotionScope(
         motion: widget.advancedMaterial
             ? _motion

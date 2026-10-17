@@ -11,11 +11,14 @@ import 'primary_motion_scope.dart';
 import 'scene_stack.dart';
 import 'primary_pages.dart';
 import 'compose_primary.dart';
+import 'embedded_browser.dart';
 
 class Extension extends FletExtension {
   @override
   Widget? createWidget(Key? key, Control control) {
     switch (control.type) {
+      case 'JimiEmbeddedBrowser':
+        return EmbeddedBrowserControl(key: key, control: control);
       case 'JimiComposePrimary':
         return ComposePrimaryControl(key: key, control: control);
       case 'JimiPrimaryPages':

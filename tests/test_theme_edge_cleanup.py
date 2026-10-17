@@ -152,13 +152,16 @@ class ThemeEdgeCleanupTests(unittest.TestCase):
     def test_rotation_and_keyboard_send_logical_safe_insets_once(self):
         ui = self.native_ui()
         view = ui.screen_host.content
-        original_revision = json.loads(view.model)["content_revision"]
+        original = json.loads(view.model)
         media = self.media(ui, top=0, left=30, right=12, bottom=20)
         ui._handle_page_media_change(media)
         rotated = json.loads(view.model)
         self.assertIs(ui.screen_host.content, view)
         self.assertEqual(rotated["safe_insets"], {"top": 0, "left": 30, "right": 12, "bottom": 20})
-        self.assertGreater(rotated["content_revision"], original_revision)
+        self.assertGreater(rotated["revision"], original["revision"])
+        # Insets update geometry outside retained page content; a rotation/IME
+        # must not rebuild every contact and result just to move the safe edge.
+        self.assertEqual(rotated["content_revision"], original["content_revision"])
         media = self.media(ui, top=24, bottom=0, keyboard=300)
         ui._handle_page_media_change(media)
         self.assertEqual(json.loads(view.model)["safe_insets"],

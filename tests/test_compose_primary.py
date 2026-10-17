@@ -57,6 +57,55 @@ class ComposePrimaryTests(unittest.TestCase):
         compose.sync(ui)
         self.assertEqual(view.model, old)
 
+    def test_keyboard_samples_and_navigation_ack_do_not_rebuild_business_model(self):
+        ui = self.native_ui()
+        ui._compose_edge_to_edge_ready = True
+        controller = ui._compose_primary
+        with patch.object(controller, "model", side_effect=AssertionError("full model during IME/tap")), \
+             patch.object(controller, "media", side_effect=AssertionError("avatar lookup during IME/tap")), \
+             patch.object(ui, "_flush_primary_content") as flush:
+            revision = json.loads(controller.control.model)["content_revision"]
+            for bottom in (10, 70, 180, 290, 320):
+                ui._handle_page_media_change(SimpleNamespace(view_insets=SimpleNamespace(bottom=bottom)))
+            asyncio.run(self.send(ui, "tab", index=2, serial=1))
+            self.assertEqual(json.loads(controller.control.model)["content_revision"], revision)
+            flush.assert_not_called()
+        self.assertEqual(ui.active_tab, "mine")
+
+    def test_geometry_only_updates_do_not_change_content_revision(self):
+        ui = self.native_ui()
+        ui._compose_edge_to_edge_ready = True
+        controller = ui._compose_primary
+        before = json.loads(controller.control.model)
+        with patch.object(compose, "_safe_insets", return_value={"top": 28., "bottom": 0., "left": 0., "right": 0.}), \
+             patch.object(controller, "model", side_effect=AssertionError("geometry rebuilt content")):
+            compose.sync_geometry(ui)
+            after = json.loads(controller.control.model)
+            self.assertGreater(after["revision"], before["revision"])
+            self.assertEqual(after["content_revision"], before["content_revision"])
+            self.assertEqual(after["safe_insets"]["top"], 28.)
+            compose.sync_geometry(ui)
+            self.assertEqual(json.loads(controller.control.model)["revision"], after["revision"])
+
+    def test_delayed_refresh_cannot_update_after_new_navigation_or_logout(self):
+        ui = self.native_ui()
+        controller = ui._compose_primary
+        async def scenario():
+            with patch.object(compose.asyncio, "sleep", new_callable=AsyncMock), \
+                 patch.object(ui, "refresh_contacts", new_callable=AsyncMock) as refresh, \
+                 patch.object(ui, "_flush_primary_content") as flush:
+                controller.nav_ack = 2
+                await controller.after_navigation(1)
+                refresh.assert_not_awaited()
+                flush.assert_not_called()
+                await controller.after_navigation(2)
+                refresh.assert_awaited_once_with(False)
+                flush.assert_called_once()
+                ui._stopped = True
+                await controller.after_navigation(2)
+                self.assertEqual(refresh.await_count, 1)
+        asyncio.run(scenario())
+
     def test_actions_use_existing_business_and_source_bounds(self):
         ui = self.native_ui()
         with patch.object(ui, "open_chat") as chat:

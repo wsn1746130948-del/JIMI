@@ -54,6 +54,8 @@ class LiquidPageFrame(ft.LayoutControl):
     bgcolor: str = "#FAFAFA"
     dark: bool = False
     advanced_material: bool = False
+    # Android platform views cannot be copied into a Flutter image texture.
+    platform_content: bool = False
     target_left: float = 0.0
     target_top: float = 0.0
     target_right: float = 0.0
@@ -115,6 +117,39 @@ class ComposePrimary(ft.LayoutControl):
     model: str = "{}"
     legacy_content: Optional[ft.Control] = None
     on_action: Optional[ft.EventHandler[ComposeActionEvent]] = None
+
+
+@dataclass
+class BrowserStateEvent(ft.Event["EmbeddedBrowser"]):
+    payload: str = "{}"
+
+
+@ft.control("JimiEmbeddedBrowser")
+class EmbeddedBrowser(ft.LayoutControl):
+    """Android system WebView; check motion_capabilities.embedded_browser first.
+
+    The URL is a navigation command: do not copy state URLs back into this field.
+    No browser chrome, downloads, external-app handoffs or JavaScript bridge are
+    exposed. State includes url/title/progress/can_go_back/error.
+    """
+
+    url: str = ""
+    dark: bool = False
+    bgcolor: str = "#FFFFFF"
+    on_state: Optional[ft.EventHandler[BrowserStateEvent]] = None
+
+    async def go_back(self) -> bool:
+        return await self._invoke_method("go_back") is True
+
+    async def reload(self) -> None:
+        await self._invoke_method("reload")
+
+    async def navigate(self, url: str) -> None:
+        """Navigate even when the requested URL equals the original URL field."""
+        await self._invoke_method("navigate", {"url": url})
+
+    async def stop(self) -> None:
+        await self._invoke_method("stop")
 
 
 @ft.control("JimiLiquidContacts")
