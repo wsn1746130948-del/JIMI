@@ -80,22 +80,6 @@ Future<void> _prepare(WidgetTester tester) async {
   );
 }
 
-LiquidSettings _withoutLens(LiquidSettings settings) => LiquidSettings(
-  blurRadius: settings.blurRadius,
-  saturation: settings.saturation,
-  lensHeight: 0,
-  lensAmount: 0,
-  dark: settings.dark,
-  highlight: settings.highlight,
-  highlightBlendMode: settings.highlightBlendMode,
-  press: settings.press,
-  pointer: settings.pointer,
-  innerShadow: settings.innerShadow,
-  surfaceColor: settings.surfaceColor,
-  surfaceOverlayColor: settings.surfaceOverlayColor,
-  softHighlight: settings.softHighlight,
-);
-
 void main() {
   testWidgets(
     'live glass preserves opaque backdrop and matches Flutter composition during fades',
@@ -333,21 +317,14 @@ void main() {
         final selector = tester.renderObject<RenderLiquidSurface>(
           find.byKey(const ValueKey('liquid-tabs-lens')),
         );
-        final baseSettings = tester
-            .renderObject<RenderLiquidSurface>(
-              find.byKey(const ValueKey('liquid-tabs-base')),
-            )
-            .debugSettings;
-        final restSettings = selector.debugSettings;
         final dynamic state = navigation.currentState;
         final Rect restBounds = state.debugLensBounds;
         final restingHeight = selector.debugSettings.lensHeight;
-        if (advanced) {
-          expect(selector.debugLensShaderActive, isTrue);
-          expect(restingHeight, 8);
-          expect(selector.debugSettings.lensAmount, 12);
-        }
-        await tester.tapAt(const Offset(62, 96));
+        expect(selector.debugLensShaderActive, isFalse);
+        expect(restingHeight, 0);
+        expect(selector.debugSettings.lensAmount, 0);
+        final shortPress = await tester.startGesture(const Offset(62, 96));
+        await tester.pump(const Duration(milliseconds: 100));
         await tester.pump();
         for (var i = 0; i < 8; i++) {
           await tester.pump(const Duration(microseconds: 8333));
@@ -359,6 +336,7 @@ void main() {
           _difference(rest, tapped, const Rect.fromLTRB(8, 78, 116, 116)),
           greaterThan(.25),
         );
+        await shortPress.up();
         await tester.pumpAndSettle();
         final gesture = await tester.startGesture(const Offset(62, 96));
         await tester.pump(const Duration(milliseconds: 200));
@@ -377,58 +355,8 @@ void main() {
         );
         await gesture.up();
         await tester.pumpAndSettle();
-        if (advanced) {
-          // Hold all shading, tint and blur constant and remove only the local
-          // lens from an otherwise identical optical stack. Compare at its rim,
-          // away from foreground text: this proves actual distortion at rest,
-          // rather than merely testing that a shader object exists.
-          await tester.pumpWidget(
-            MaterialApp(
-              home: RepaintBoundary(
-                key: boundary,
-                child: Stack(
-                  children: [
-                    const Positioned.fill(child: CustomPaint(painter: _Grid())),
-                    Positioned(
-                      left: 0,
-                      top: 64,
-                      width: 360,
-                      height: 64,
-                      child: LiquidSurface(
-                        settings: baseSettings,
-                        borderRadius: BorderRadius.circular(32),
-                        child: const SizedBox.expand(),
-                      ),
-                    ),
-                    Positioned(
-                      left: 4,
-                      top: 68,
-                      width: (360 - 8) / 3,
-                      height: 56,
-                      child: LiquidSurface(
-                        settings: _withoutLens(restSettings),
-                        borderRadius: BorderRadius.circular(28),
-                        child: const SizedBox.expand(),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-          await tester.pumpAndSettle();
-          final reference = await _capture(
-            tester,
-            boundary,
-            '$prefix-rest-no-lens-reference',
-          );
-          final actualRefraction = _difference(
-            rest,
-            reference,
-            const Rect.fromLTRB(6, 86, 22, 107),
-          );
-          expect(actualRefraction, greaterThan(1));
-        }
+        expect(selector.debugSettings.press, 0);
+        expect(selector.debugLensShaderActive, isFalse);
         await tester.pumpWidget(const SizedBox.shrink());
       },
     );

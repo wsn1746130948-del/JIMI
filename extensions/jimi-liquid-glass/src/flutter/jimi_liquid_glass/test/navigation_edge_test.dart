@@ -12,25 +12,24 @@ const _frame = Duration(microseconds: 8333);
 List<RenderLiquidSurface> _navigationSurfaces(WidgetTester tester) {
   expect(
     tester.allRenderObjects.whereType<RenderLiquidSurface>().toSet(),
-    hasLength(2),
-    reason: 'The base and capsule share one foreground glyph row',
+    hasLength(3),
+    reason: 'The base, blue icon map, and capsule remain live glass layers',
   );
   return [
-    for (final name in ['base', 'lens'])
+    for (final name in ['base', 'blue-map', 'lens'])
       tester.renderObject<RenderLiquidSurface>(
         find.byKey(ValueKey('liquid-tabs-$name')),
       ),
   ];
 }
 
-void _expectAligned(WidgetTester tester, dynamic motion) {
-  final clip = tester
-      .getRect(find.byKey(const ValueKey('liquid-tabs-lens')))
-      .shift(-tester.getTopLeft(find.byType(NativeLiquidTabs)));
+void _expectAligned(dynamic motion) {
+  final Rect? clip = motion.debugBlueMapClipBounds;
   final Rect? lens = motion.debugLensBounds;
+  expect(clip, isNotNull);
   expect(lens, isNotNull);
   for (final pair in [
-    [clip.left, lens!.left],
+    [clip!.left, lens!.left],
     [clip.top, lens.top],
     [clip.right, lens.right],
     [clip.bottom, lens.bottom],
@@ -38,7 +37,7 @@ void _expectAligned(WidgetTester tester, dynamic motion) {
     expect(
       pair.first,
       closeTo(pair.last, 0.000001),
-      reason: 'The visible selector follows its track-local bounds every frame',
+      reason: 'The blue map and lens share track-local bounds on every frame',
     );
   }
 }
@@ -57,6 +56,11 @@ void _expectOptics(List<RenderLiquidSurface> surfaces) {
   expect(settings.first.lensHeight, 24);
   expect(settings.first.lensAmount, 24);
   expect(surfaces.first.debugLensShaderActive, isTrue);
+  expect(settings[1].blurRadius, 8);
+  expect(settings[1].saturation, 1.5);
+  expect(settings[1].highlight, closeTo(0.12 * press, 0.000001));
+  expect(settings[1].lensHeight, closeTo(24 * press, 0.000001));
+  expect(settings[1].lensAmount, closeTo(24 * press, 0.000001));
   expect(settings.last.blurRadius, 0);
   expect(settings.last.saturation, 1);
   expect(settings.last.highlight, closeTo(0.12 * press, 0.000001));
@@ -65,6 +69,7 @@ void _expectOptics(List<RenderLiquidSurface> surfaces) {
   expect(settings.last.dispersion, isTrue);
   expect(settings.last.innerShadow, isTrue);
   if (press > 0) {
+    expect(settings[1].highlight, greaterThan(0));
     expect(settings.last.highlight, greaterThan(0));
     expect(surfaces.every((surface) => surface.debugLensShaderActive), isTrue);
   }
@@ -171,7 +176,7 @@ void main() {
         final dynamic motion = tester.state(find.byType(NativeLiquidTabs));
         final surfaces = _navigationSurfaces(tester);
         _expectOptics(surfaces);
-        _expectAligned(tester, motion);
+        _expectAligned(motion);
         final Rect initialBounds = motion.debugLensBounds as Rect;
         expect(initialBounds.top, closeTo(4, 0.000001));
         expect(
@@ -191,16 +196,11 @@ void main() {
         for (var frame = 0; frame < 72; frame++) {
           await tester.pump(_frame);
           _expectOptics(surfaces);
-          _expectAligned(tester, motion);
+          _expectAligned(motion);
           tapping.expectUnchanged(motion, surfaces);
           sawPressedLens |= surfaces.last.debugSettings.press > 0;
         }
-        expect(
-          sawPressedLens,
-          isTrue,
-          reason:
-              'A quick tap must paint its bounded live-liquid pulse after lift',
-        );
+        expect(sawPressedLens, isTrue);
         await tester.pumpAndSettle();
         expect(changes, [2]);
         expect(surfaces.last.debugSettings.press, 0);
@@ -212,7 +212,7 @@ void main() {
           (motion.debugLensBounds as Rect).center.dx,
           closeTo(rtl ? 52.666667 : 247.333333, 0.01),
         );
-        _expectAligned(tester, motion);
+        _expectAligned(motion);
         _expectIdle(tester, motion);
 
         await mount(
@@ -235,7 +235,7 @@ void main() {
         );
         expect(surfaces.every((surface) => surface.debugSettings.dark), isTrue);
         _expectOptics(surfaces);
-        _expectAligned(tester, motion);
+        _expectAligned(motion);
 
         final held = _RetainedCounts(motion, surfaces);
         final Rect beforeHold = motion.debugLensBounds as Rect;
@@ -246,7 +246,7 @@ void main() {
         for (var frame = 0; frame < 96; frame++) {
           await tester.pump(_frame);
           _expectOptics(surfaces);
-          _expectAligned(tester, motion);
+          _expectAligned(motion);
           held.expectUnchanged(motion, surfaces);
         }
         await tester.pumpAndSettle();
@@ -262,13 +262,13 @@ void main() {
           await gesture.moveBy(Offset(rtl ? 55 : -55, 0));
           await tester.pump(_frame);
           _expectOptics(surfaces);
-          _expectAligned(tester, motion);
+          _expectAligned(motion);
           held.expectUnchanged(motion, surfaces);
         }
         for (var frame = 0; frame < 24; frame++) {
           await tester.pump(_frame);
           _expectOptics(surfaces);
-          _expectAligned(tester, motion);
+          _expectAligned(motion);
           held.expectUnchanged(motion, surfaces);
         }
         expect(
@@ -286,13 +286,13 @@ void main() {
         for (var frame = 0; frame < 72; frame++) {
           await tester.pump(_frame);
           _expectOptics(surfaces);
-          _expectAligned(tester, motion);
+          _expectAligned(motion);
           releasing.expectUnchanged(motion, surfaces);
         }
         await tester.pumpAndSettle();
         expect(changes, [2, 0]);
         expect(surfaces.last.debugSettings.press, 0);
-        _expectAligned(tester, motion);
+        _expectAligned(motion);
         _expectIdle(tester, motion);
 
         // Removing the track must also cancel a drag sample queued before paint.

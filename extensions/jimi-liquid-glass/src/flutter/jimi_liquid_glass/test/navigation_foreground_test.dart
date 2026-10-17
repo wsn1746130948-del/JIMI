@@ -1,25 +1,9 @@
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jimi_liquid_glass/jimi_liquid_glass.dart';
 import 'package:jimi_liquid_glass/src/liquid_surface.dart';
-
-Future<List<int>> _pixels(WidgetTester tester, GlobalKey key) async =>
-    (await tester.runAsync(() async {
-      final boundary =
-          key.currentContext!.findRenderObject() as RenderRepaintBoundary;
-      final image = await boundary.toImage(pixelRatio: 1);
-      try {
-        final bytes = await image.toByteData(
-          format: ui.ImageByteFormat.rawRgba,
-        );
-        return bytes!.buffer.asUint8List().toList();
-      } finally {
-        image.dispose();
-      }
-    }))!;
 
 class _BusyBackdrop extends CustomPainter {
   @override
@@ -41,7 +25,7 @@ void main() {
     for (final dark in [false, true]) {
       testWidgets(
         '${advanced ? 'advanced' : 'normal'} ${dark ? 'dark' : 'light'} '
-        'tap crosses search without activating or filtering its glyph',
+        '0.5.8 layered lens crosses search without selecting it',
         (tester) async {
           tester.view.devicePixelRatio = 1;
           tester.view.physicalSize = const Size(390, 650);
@@ -81,32 +65,49 @@ void main() {
             ),
           );
           await tester.pumpAndSettle();
-          expect(find.byIcon(Icons.search_rounded), findsOneWidget);
-          expect(find.text('搜索'), findsOneWidget);
-          final original = await _pixels(tester, boundary);
-          final origin = tester.getTopLeft(find.byKey(boundary));
-          final glyph = tester
-              .getRect(find.byIcon(Icons.search_rounded))
-              .shift(-origin);
-          final neutral = dark ? 221 : 51;
-          // Only fully covered glyph pixels are compared. Background changes and
-          // anti-aliased edges can vary, but opaque foreground pixels must remain
-          // exactly sharp and neutral even when the live lens passes underneath.
-          final opaqueGlyph = <int>[];
-          for (var y = glyph.top.ceil(); y < glyph.bottom.floor(); y++) {
-            for (var x = glyph.left.ceil(); x < glyph.right.floor(); x++) {
-              final offset = (y * 360 + x) * 4;
-              if (original[offset] == neutral &&
-                  original[offset + 1] == neutral &&
-                  original[offset + 2] == neutral) {
-                opaqueGlyph.add(offset);
-              }
-            }
+          for (final icon in [
+            Icons.chat_bubble_outline_rounded,
+            Icons.search_rounded,
+            Icons.person_outline_rounded,
+          ]) {
+            expect(find.byIcon(icon), findsNWidgets(2));
           }
-          expect(opaqueGlyph.length, greaterThan(12));
+          for (final label in ['聊天', '搜索', '我的']) {
+            expect(find.text(label), findsNWidgets(2));
+            expect(find.bySemanticsLabel(label), findsOneWidget);
+          }
+          final base = find.byKey(const ValueKey('liquid-tabs-base'));
+          final blueMap = find.byKey(const ValueKey('liquid-tabs-blue-map'));
+          final lens = find.byKey(const ValueKey('liquid-tabs-lens'));
+          final surfaces = tester.allRenderObjects
+              .whereType<RenderLiquidSurface>()
+              .toSet();
+          expect(surfaces.length, 3);
+          final baseSurface = tester.renderObject<RenderLiquidSurface>(base);
+          final mapSurface = tester.renderObject<RenderLiquidSurface>(blueMap);
+          final lensSurface = tester.renderObject<RenderLiquidSurface>(lens);
+          expect(
+            baseSurface.debugBackdropKey,
+            same(mapSurface.debugBackdropKey),
+          );
+          expect(
+            lensSurface.debugBackdropKey,
+            isNot(same(baseSurface.debugBackdropKey)),
+          );
+          final search = find.descendant(
+            of: base,
+            matching: find.byIcon(Icons.search_rounded),
+          );
+          final origin = tester.getTopLeft(find.byKey(boundary));
+          final glyph = tester.getRect(search).shift(-origin);
           final dynamic state = navigation.currentState;
           await tester.tapAt(
-            tester.getCenter(find.byIcon(Icons.person_outline_rounded)),
+            tester.getCenter(
+              find.descendant(
+                of: base,
+                matching: find.byIcon(Icons.person_outline_rounded),
+              ),
+            ),
           );
           expect(state.debugSelectedIndex, 2);
           await tester.pump();
@@ -116,28 +117,34 @@ void main() {
           var refracted = false;
           for (var frame = 0; frame < 24; frame++) {
             await tester.pump(const Duration(microseconds: 8333));
-            final Rect lens = state.debugLensBounds;
-            if (lens.contains(glyph.center)) {
-              crossedSearch = true;
-              final actual = await _pixels(tester, boundary);
-              for (final offset in opaqueGlyph) {
-                expect(
-                  actual.sublist(offset, offset + 4),
-                  original.sublist(offset, offset + 4),
-                  reason:
-                      'Search must stay crisp and neutral under a passing lens',
-                );
-              }
-            }
-            final selector = tester.renderObject<RenderLiquidSurface>(
-              find.byKey(const ValueKey('liquid-tabs-lens')),
-            );
-            refracted |= selector.debugLensShaderActive;
-            expect(selector.debugSettings.blurRadius, 0);
+            final Rect lensBounds = state.debugLensBounds;
+            final Rect mapBounds = state.debugBlueMapClipBounds;
+            crossedSearch |= lensBounds.contains(glyph.center);
+            expect(mapBounds.left, closeTo(lensBounds.left, 1e-7));
+            expect(mapBounds.top, closeTo(lensBounds.top, 1e-7));
+            expect(mapBounds.width, closeTo(lensBounds.width, 1e-7));
+            expect(mapBounds.height, closeTo(lensBounds.height, 1e-7));
+            refracted |= lensSurface.debugLensShaderActive;
+            expect(baseSurface.debugSettings.blurRadius, 8);
+            expect(mapSurface.debugSettings.blurRadius, 8);
+            expect(lensSurface.debugSettings.blurRadius, 0);
             expect(
-              tester.widget<Icon>(find.byIcon(Icons.search_rounded)).color,
+              tester.widget<Icon>(search).color,
               Color(dark ? 0xffdddddd : 0xff333333),
             );
+            expect(
+              tester
+                  .widget<Icon>(
+                    find.descendant(
+                      of: blueMap,
+                      matching: find.byIcon(Icons.search_rounded),
+                    ),
+                  )
+                  .color,
+              const Color(0xff0088ff),
+            );
+            expect(state.debugSelectedIndex, 2);
+            expect(changes, [2]);
             expect(
               tester
                   .getSemantics(find.bySemanticsLabel('搜索'))
@@ -155,16 +162,6 @@ void main() {
             reason: 'The selector retains real local optics',
           );
           expect(changes, [2]);
-          final surfaces = tester.allRenderObjects
-              .whereType<RenderLiquidSurface>()
-              .toSet()
-              .toList();
-          expect(surfaces.length, 2);
-          expect(
-            surfaces.first.debugBackdropKey,
-            isNot(same(surfaces.last.debugBackdropKey)),
-            reason: 'Overlapping shells cannot reuse one backdrop input',
-          );
           await tester.pumpAndSettle();
           expect(state.debugSelectedIndex, 2);
           expect(state.debugHasActiveMotion, isFalse);

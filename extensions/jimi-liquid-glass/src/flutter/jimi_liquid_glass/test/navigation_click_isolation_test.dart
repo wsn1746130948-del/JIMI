@@ -90,7 +90,7 @@ void main() {
     final surfaces = tester.allRenderObjects
         .whereType<RenderLiquidSurface>()
         .toSet();
-    expect(surfaces, hasLength(2));
+    expect(surfaces, hasLength(3));
     final initialSurfacePaints = surfaces
         .map((surface) => surface.debugPaintCount)
         .toList();
@@ -115,7 +115,7 @@ void main() {
     );
     expect(changes, [2]);
     // A repaint boundary is a display-list boundary, not a frozen photograph:
-    // the shared glass must still see changed pixels behind the bar.
+    // all three glass filters must still see changed pixels behind the bar.
     await tester.pumpAndSettle();
     final red = await _sample(tester, boundary, 150, 174);
     background.value = const Color(0xff2874e8);

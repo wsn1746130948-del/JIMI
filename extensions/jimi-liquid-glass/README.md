@@ -52,26 +52,26 @@ callbacks, queued-frame cancellation, idle tickers and refresh request lifetime.
 The local inner-shadow path is retained while press, size and corner radii stay
 unchanged, including across drag translation and deformation.
 
-The tabs compose a live glass base and a refractive selector with distinct
-backdrop inputs, followed by one sharp foreground icon/label row. Overlapping
-filters must not share a BackdropKey: the selector samples the composed base,
-not a sharp copy of the original image punched through that base. Selection color
-follows the committed target, so tapping across an intermediate tab cannot
-briefly activate its glyph. The moving capsule retains its continuous spring,
-tap pulse and held refraction, but it never samples foreground text. This is a
+The bottom tabs restore the JIMI 0.5.8 presentation: neutral-icon glass base,
+lens-clipped active-icon map, and moving refractive selection lens. The base and
+active map share their original source input; the final lens samples the
+composed navigation separately. Press starts the original 78/56 expansion
+springs immediately, dragging uses the original damped chase, and release
+waits for the selection to approach its target before shrinking back.
+The `advancedMaterial` navigation argument remains API-compatible but does not
+replace this restored navigation style; advanced pages, contacts and dialogs
+retain their current behavior. The source baseline is Git `9ba1507`, verified
+against the `liquid_tabs.dart` SHA-256 in the supplied JIMI0.5.8.apk's embedded
+package RECORD, not inferred just from a file name or timestamp. This is a
 Flutter adaptation of the pinned source's optics and spring parameters.
 Flutter and Compose rasterizers are not claimed to produce bit-identical pixels.
 
 The navigation alone uses a gentler, alpha-composited edge reflection, avoiding
 additive highlights saturating into a hard white stripe over bright photos.
 Other ordinary glass surfaces retain their original additive highlight.
-Advanced material retains translucent caller tints and distinguishes a regular
-base from a clear, zero-blur selector with a resting refractive rim that becomes
-stronger on press. The advanced base keeps enough live image detail for this
-lens to remain visible; it does not turn into a blur-only substitute.
 Navigation spring repaints are isolated at the native track's repaint boundary,
 so a local tap or finger-chasing drag does not repaint the entire Flet page.
-The two GPU backdrop layers remain live; this boundary retains display lists,
+The three GPU backdrop layers remain live; this boundary retains display lists,
 not a screenshot, and changed background pixels still pass through the lenses.
 
 Root `pyproject.toml` must list `jimi-liquid-glass` as a dependency and map it in

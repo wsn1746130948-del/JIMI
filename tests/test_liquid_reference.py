@@ -207,54 +207,40 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         cls.surface = (cls.source / "lib" / "src" / "liquid_surface.dart").read_text(encoding="utf-8")
         cls.tabs = (cls.source / "lib" / "src" / "liquid_tabs.dart").read_text(encoding="utf-8")
 
-    def test_independent_overlapping_backdrops_and_reference_lens_dimensions(self):
-        markers = ("liquid-tabs-base", "liquid-tabs-foreground", "liquid-tabs-lens")
+    def test_three_layers_and_reference_lens_dimensions(self):
+        markers = ("liquid-tabs-base", "liquid-tabs-blue-map", "liquid-tabs-lens")
         positions = [self.tabs.index(marker) for marker in markers]
         self.assertEqual(positions, sorted(positions))
         self.assertTrue(all(self.tabs.count(marker) == 1 for marker in markers))
         settings = function_body(self.tabs, "_settings")
-        self.assertRegex(settings, r"lensHeight:\s*24\b")
-        self.assertRegex(settings, r"lensAmount:\s*24\b")
-        self.assertRegex(settings, r"lensHeight:\s*widget\.advancedMaterial\s*\?\s*8\s*\+\s*6\s*\*\s*progress\s*:\s*10\s*\*\s*progress")
-        self.assertRegex(settings, r"lensAmount:\s*widget\.advancedMaterial\s*\?\s*12\s*\+\s*10\s*\*\s*progress\s*:\s*14\s*\*\s*progress")
+        self.assertRegex(settings, r"lensHeight:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress")
+        self.assertRegex(settings, r"lensAmount:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress")
+        self.assertRegex(settings, r"lensHeight:\s*10\s*\*\s*progress")
+        self.assertRegex(settings, r"lensAmount:\s*14\s*\*\s*progress")
         self.assertRegex(settings, r"dispersion:\s*true")
-        for layer in (0, 2):
+        for layer in range(3):
             self.assertRegex(self.tabs, rf"paintSettings:\s*\(\)\s*=>\s*_settings\({layer},\s*width,\s*ltr\)")
-        self.assertNotIn("liquid-tabs-blue-map", self.tabs)
-        # Overlapping surfaces cannot reuse the same backdrop key: the lens
-        # needs the composed frosted base, not its unfiltered input.
-        self.assertNotIn("_sourceBackdrop", self.tabs)
-        for name in ("_baseBackdrop", "_selectorBackdrop"):
-            self.assertEqual(self.tabs.count(f"backdropKey: {name}"), 1)
-            self.assertIn(f"final {name} = BackdropKey();", self.tabs)
         self.assertRegex(self.tabs, r"\(width\s*-\s*8\)\s*/\s*widget\.labels\.length")
 
-    def test_selected_foreground_keeps_whole_column_feedback_and_reference_base(self):
-        base = self.tabs[self.tabs.index("liquid-tabs-base"):self.tabs.index("liquid-tabs-foreground")]
-        foreground = self.tabs[self.tabs.index("liquid-tabs-foreground"):self.tabs.index("liquid-tabs-lens")].rsplit("LiquidSurface(", 1)[0]
+    def test_blue_map_has_its_own_reference_effects_and_whole_column_scale(self):
+        base = self.tabs[self.tabs.index("liquid-tabs-base"):self.tabs.index("liquid-tabs-blue-map")]
+        blue = self.tabs[self.tabs.index("liquid-tabs-blue-map"):self.tabs.index("liquid-tabs-lens")]
         self.assertIn("_settings(0, width, ltr)", base)
-        self.assertNotIn("LiquidSurface(", foreground)
-        self.assertIn("child: foregroundIcons", foreground)
+        self.assertIn("_settings(1, width, ltr)", blue)
         settings = function_body(self.tabs, "_settings")
-        for pattern in (r"blurRadius:\s*widget\.advancedMaterial\s*\?\s*4\.5\s*:\s*8\b", r"saturation:\s*1\.5\b",
-                        r"lensHeight:\s*24\b", r"lensAmount:\s*24\b",
-                        r"withValues\(alpha:\s*widget\.advancedMaterial\s*\?\s*\.32\s*:\s*\.4\)",
-                        r"highlight:\s*_navigationEdgeHighlight\b"):
+        for pattern in (r"blurRadius:\s*8\b", r"saturation:\s*1\.5\b",
+                        r"lensHeight:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress",
+                        r"lensAmount:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress",
+                        r"withValues\(alpha:\s*0\.4\)",
+                        r"highlight:\s*layer\s*==\s*0\s*\?\s*_navigationEdgeHighlight\s*:\s*_navigationEdgeHighlight\s*\*\s*progress"):
             self.assertRegex(settings, pattern)
         self.assertIn("const Color(0xff121212)", settings)
         self.assertIn("const Color(0xfffafafa)", settings)
-        self.assertRegex(self.tabs, r"scale:\s*\(\)\s*=>\s*widget\.advancedMaterial\s*\|\|\s*index\s*!=\s*_selected\s*\?\s*1\s*:\s*1\s*\+\s*\.2\s*\*\s*debugOpticalProgress")
-        self.assertIn("child: glyphs[index]", self.tabs)
-        # The retained glyph layer uses the same live optical progress as the
-        # lens: a short tap contributes a bounded pulse; a held press still
-        # reaches the full reference optics instead of replacing them.
-        self.assertIn("press: debugOpticalProgress", function_body(self.tabs, "_geometry"))
-        self.assertRegex(self.tabs, r"double\s+get\s+debugOpticalProgress\s*=>\s*math\.max\(\s*_press\.value\.clamp\(0\.0,\s*1\.0\)")
-        self.assertRegex(self.tabs, r"_tapOptics\s*\*\s*math\.max\(debugTapProgress")
-        glyphs = self.tabs[self.tabs.index("_glyphs(Color neutral)"):
+        self.assertRegex(self.tabs, r"Transform\.scale\(\s*scale:\s*1\s*\+\s*0\.2\s*\*\s*progress,\s*child:\s*glyphs\[index\]")
+        self.assertIn("_LiquidGlyphScale(scale: paintScale, child: glyphs[index])", self.tabs)
+        self.assertRegex(blue, r"paintScale:\s*\(\)\s*=>\s*1\s*\+\s*0\.2\s*\*\s*_press\.value\.clamp\(0\.0,\s*1\.0\)")
+        glyphs = self.tabs[self.tabs.index("_glyphs(Color color)"):
                           self.tabs.index("Widget _icons(")]
-        self.assertIn("index == _selected ? widget.accent : neutral", glyphs)
-        self.assertNotIn("_value.value", glyphs)
         self.assertIn("Column(", glyphs)
         self.assertIn("RepaintBoundary(", glyphs)
         self.assertIn("Icon(icon", glyphs)
@@ -265,20 +251,17 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         self.assertRegex(self.tabs, r"const\s+double\s+_navigationEdgeHighlight\s*=\s*0\.12\s*;")
         settings = function_body(self.tabs, "_settings")
         self.assertNotRegex(settings, r"highlight:\s*0\.5")
-        self.assertRegex(settings, r"highlight:\s*_navigationEdgeHighlight\s*\*\s*\(widget\.advancedMaterial\s*\?\s*\.45\s*\+\s*\.55\s*\*\s*progress\s*:\s*progress\)")
+        self.assertRegex(settings, r"highlight:\s*_navigationEdgeHighlight\s*\*\s*progress")
         self.assertRegex(self.surface, r"this\.highlight\s*=\s*0\.5")
         self.assertRegex(self.surface, r"this\.highlightBlendMode\s*=\s*ui\.BlendMode\.plus")
         self.assertIn("_settings.highlightBlendMode", function_body(self.surface, "_paintHighlight"))
         self.assertEqual(settings.count("highlightBlendMode: BlendMode.srcOver"), 2)
 
-    def test_navigation_foreground_is_painted_after_every_optical_layer(self):
-        self.assertIn("for (final current in [base, lens, foreground])", self.tabs)
-        self.assertNotIn("blueClip", self.tabs)
-        transform = function_body(self.tabs, "transform")
-        self.assertIn("final isTrack = index != 2", transform)
-        self.assertIn("isTrack ? 0 : 4", transform)
-        self.assertIn("isTrack ? baseScale : sx", transform)
-        self.assertIn("isTrack ? baseScale : sy", transform)
+    def test_navigation_map_clip_matches_lens_local_origin_and_deformation(self):
+        clip = self.tabs.split("RRect get blueClip {", 1)[1].split("Matrix4 transform(", 1)[0]
+        self.assertRegex(clip, r"center:\s*Offset\(selectedLeft\s*\+\s*tabWidth\s*/\s*2,\s*28\)")
+        self.assertRegex(clip, r"Radius\.elliptical\(28\s*\*\s*sx,\s*28\s*\*\s*sy\)")
+        self.assertIn("index == 0 ? 0 : 4", function_body(self.tabs, "transform"))
 
     def test_selected_capsule_has_constant_outer_shadow_and_separate_black_overlay(self):
         self.assertRegex(self.tabs, r"blurRadius:\s*24\b")

@@ -373,15 +373,12 @@ void main() {
             .whereType<RenderLiquidSurface>()
             .toSet()
             .toList();
-        expect(surfaces.length, 2);
+        expect(surfaces.length, 3);
         expect(surfaces.first.debugSettings.blurRadius, 8);
         expect(surfaces.first.debugSettings.saturation, 1.5);
         expect(surfaces.first.debugSettings.lensHeight, 24);
         expect(surfaces.last.debugSettings.dispersion, true);
-        expect(
-          surfaces.last.debugSettings.press,
-          inExclusiveRange(0, 0.350001),
-        );
+        expect(surfaces.last.debugSettings.press, greaterThan(0));
         expect(surfaces.last.debugLensShaderActive, true);
         final red = await sample(tester, boundary, 150, 169);
         background.value = const Color(0xff35becf);
@@ -453,7 +450,7 @@ void main() {
         .whereType<RenderLiquidSurface>()
         .toSet()
         .toList();
-    expect(surfaces.length, 2);
+    expect(surfaces.length, 3);
     final int builds = motion.debugMotionBuildCount;
     final int trackLayouts = motion.debugTrackLayoutCount;
     final updates = surfaces
@@ -492,7 +489,7 @@ void main() {
       1,
       reason: 'Only the selected semantics/configuration may rebuild',
     );
-    expect(summary['surface_widget_updates'], 2);
+    expect(summary['surface_widget_updates'], 3);
     expect(
       summary['track_layouts'],
       0,
@@ -633,7 +630,7 @@ void main() {
     );
     await tester.pump();
     final glyphs = tester.widgetList<Text>(find.byType(Text)).toList();
-    expect(glyphs.length, 3);
+    expect(glyphs.length, 6);
     final lens = find.byKey(const ValueKey('liquid-tabs-lens'));
     final initialCenter = tester.getCenter(lens).dx;
     final gesture = await tester.startGesture(const Offset(45, 190));

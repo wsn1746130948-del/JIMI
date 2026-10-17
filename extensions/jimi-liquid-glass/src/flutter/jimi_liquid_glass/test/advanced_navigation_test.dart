@@ -82,80 +82,103 @@ void main() {
     },
   );
 
-  testWidgets(
-    'advanced taps retarget immediately 20 times with current velocity',
-    (tester) async {
-      await prepare(tester);
-      final key = GlobalKey(), changes = <int>[];
-      await mountTabs(tester, key, changes);
-      final dynamic state = key.currentState;
-      for (var i = 0; i < 20; i++) {
-        final target = [2, 0, 1][i % 3];
-        final before = state.debugPosition as double;
-        final velocity = state.debugPositionVelocity as double;
-        await tester.tapAt(Offset(60 + target * 120, 532));
-        expect(state.debugSelectedIndex, target);
-        expect(state.debugPosition, closeTo(before, 1e-6));
-        expect(state.debugPositionVelocity, closeTo(velocity, 1e-5));
+  for (final advanced in [false, true]) {
+    testWidgets(
+      '0.5.8 taps retain current position and velocity advanced=$advanced',
+      (tester) async {
+        await prepare(tester);
+        final key = GlobalKey(), changes = <int>[];
+        await mountTabs(tester, key, changes, advanced: advanced);
+        final dynamic state = key.currentState;
+        for (var i = 0; i < 20; i++) {
+          final target = [2, 0, 1][i % 3];
+          final before = state.debugPosition as double;
+          final velocity = state.debugPositionVelocity as double;
+          await tester.tapAt(Offset(60 + target * 120, 532));
+          expect(state.debugSelectedIndex, target);
+          expect(state.debugPosition, closeTo(before, 1e-6));
+          expect(state.debugPositionVelocity, closeTo(velocity, 1e-5));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        await tester.pumpAndSettle();
+        expect(state.debugSelectedIndex, 0);
+        expect(state.debugPosition, closeTo(0, .001));
+        expect(changes.length, 20);
+        expect(state.debugHasActiveMotion, isFalse);
+        await clean(tester);
+      },
+    );
+
+    testWidgets(
+      '0.5.8 drag spring catches a stationary target advanced=$advanced',
+      (tester) async {
+        await prepare(tester);
+        final key = GlobalKey(), changes = <int>[];
+        await mountTabs(tester, key, changes, advanced: advanced);
+        final dynamic state = key.currentState;
+        final gesture = await tester.startGesture(const Offset(60, 532));
+        await gesture.moveBy(const Offset(25, 0));
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 30));
-      }
-      await tester.pumpAndSettle();
-      expect(state.debugSelectedIndex, 0);
-      expect(state.debugPosition, closeTo(0, .001));
-      expect(changes.length, 20);
-      expect(state.debugHasActiveMotion, isFalse);
-      await clean(tester);
-    },
-  );
+        final start = state.debugPosition as double;
+        await gesture.moveBy(const Offset(80, 0));
+        final target = start + 80 / (352 / 3);
+        expect(state.debugPosition, closeTo(start, .001));
+        expect(state.debugHasPendingDragFrame, isTrue);
+        await tester.pump();
+        expect(state.debugDragRetargetCount, 1);
+        expect(state.debugHasPendingDragFrame, isFalse);
+        await tester.pump(const Duration(milliseconds: 80));
+        final chasing = state.debugPosition as double;
+        expect(chasing, greaterThan(start));
+        expect(chasing, lessThan(target));
+        final velocity = state.debugPositionVelocity as double;
+        await mountTabs(tester, key, changes, advanced: !advanced);
+        expect(key.currentState, same(state));
+        expect(state.debugPosition, closeTo(chasing, 1e-6));
+        expect(state.debugPositionVelocity, closeTo(velocity, 1e-5));
+        expect(state.debugHasActiveMotion, isTrue);
+        await tester.pump(const Duration(milliseconds: 180));
+        expect(state.debugPosition, greaterThan(chasing));
+        expect(state.debugPosition, closeTo(target, .01));
+        expect(state.debugSelectedIndex, 0);
+        expect(changes, isEmpty);
+        await gesture.up();
+        await tester.pumpAndSettle();
+        expect(state.debugSelectedIndex, 1);
+        expect(state.debugPosition, closeTo(1, .001));
+        expect(changes, [1]);
+        await clean(tester);
+      },
+    );
 
-  testWidgets(
-    'advanced drag is direct, stationary finger stays put, cancel restores selection',
-    (tester) async {
+    testWidgets('0.5.8 regrab keeps its spring position advanced=$advanced', (
+      tester,
+    ) async {
       await prepare(tester);
       final key = GlobalKey(), changes = <int>[];
-      await mountTabs(tester, key, changes);
+      await mountTabs(tester, key, changes, advanced: advanced);
       final dynamic state = key.currentState;
-      final gesture = await tester.startGesture(const Offset(60, 532));
-      await gesture.moveBy(const Offset(25, 0));
+      await tester.tapAt(const Offset(300, 532));
       await tester.pump();
-      final start = state.debugPosition as double;
-      await gesture.moveBy(const Offset(58.6666667, 0));
-      expect(state.debugPosition, closeTo(start + .5, .001));
-      await tester.pump(const Duration(milliseconds: 180));
-      expect(state.debugPosition, closeTo(start + .5, .001));
-      expect(state.debugDragRetargetCount, 0);
+      await tester.pump(const Duration(milliseconds: 60));
+      final before = state.debugPosition as double;
+      final gesture = await tester.startGesture(const Offset(160, 532));
+      await gesture.moveBy(const Offset(-25, 0));
+      expect(state.debugPosition, closeTo(before, .001));
+      await gesture.moveBy(const Offset(-20, 0));
+      expect(state.debugPosition, closeTo(before, .001));
+      expect(state.debugHasPendingDragFrame, isTrue);
+      await tester.pump();
+      expect(state.debugDragRetargetCount, 1);
       expect(state.debugHasPendingDragFrame, isFalse);
-      await gesture.cancel();
+      await gesture.up();
       await tester.pumpAndSettle();
-      expect(state.debugPosition, closeTo(0, .001));
-      expect(changes, isEmpty);
       await clean(tester);
-    },
-  );
+    });
+  }
 
-  testWidgets('regrabbing a moving advanced lens keeps its visible position', (
-    tester,
-  ) async {
-    await prepare(tester);
-    final key = GlobalKey(), changes = <int>[];
-    await mountTabs(tester, key, changes);
-    final dynamic state = key.currentState;
-    await tester.tapAt(const Offset(300, 532));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 60));
-    final before = state.debugPosition as double;
-    final gesture = await tester.startGesture(const Offset(160, 532));
-    await gesture.moveBy(const Offset(-25, 0));
-    expect(state.debugPosition, closeTo(before, .001));
-    await gesture.moveBy(const Offset(-20, 0));
-    expect(state.debugPosition, closeTo(before - 20 / (352 / 3), .001));
-    await gesture.up();
-    await tester.pumpAndSettle();
-    await clean(tester);
-  });
-
-  testWidgets('advanced material is opt in; normal hold size stays unchanged', (
+  testWidgets('both material settings retain the 0.5.8 hold height', (
     tester,
   ) async {
     await prepare(tester);
@@ -165,17 +188,16 @@ void main() {
       final dynamic state = key.currentState;
       final gesture = await tester.startGesture(const Offset(60, 532));
       await tester.pump(const Duration(milliseconds: 100));
-      await tester.pump(const Duration(milliseconds: 350));
-      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pumpAndSettle();
       final height = (state.debugLensBounds as Rect).height;
-      expect(height, advanced ? inInclusiveRange(54, 58) : greaterThan(70));
+      expect(height, closeTo(78, .06));
       await gesture.cancel();
       await clean(tester);
     }
   });
 
   testWidgets(
-    'reduced motion selects immediately and large labels expose semantics',
+    '0.5.8 spring and selected semantics survive accessibility settings',
     (tester) async {
       await prepare(tester);
       final semantics = tester.ensureSemantics();
@@ -187,12 +209,12 @@ void main() {
         reduced: true,
         dark: true,
         contrast: true,
-        textScale: 3.2,
+        textScale: 1.4,
       );
       await tester.tapAt(const Offset(300, 532));
       final dynamic state = key.currentState;
-      expect(state.debugPosition, 2);
-      expect(state.debugHasActiveMotion, isFalse);
+      expect(state.debugPosition, 0);
+      expect(state.debugHasActiveMotion, isTrue);
       await tester.pump();
       expect(
         tester
@@ -201,29 +223,31 @@ void main() {
             .isSelected,
         ui.Tristate.isTrue,
       );
+      await tester.pumpAndSettle();
+      expect(state.debugPosition, closeTo(2, .001));
+      expect(state.debugHasActiveMotion, isFalse);
       expect(tester.takeException(), isNull);
       semantics.dispose();
       await clean(tester);
     },
   );
 
-  testWidgets(
-    'disabling advanced navigation mid gesture releases every ticker',
-    (tester) async {
-      await prepare(tester);
-      final key = GlobalKey();
-      await mountTabs(tester, key, []);
-      final gesture = await tester.startGesture(const Offset(60, 532));
-      await gesture.moveBy(const Offset(25, 0));
-      await gesture.moveBy(const Offset(50, 0));
-      await tester.pump();
-      await mountTabs(tester, key, [], enabled: false);
-      await gesture.cancel();
-      await tester.pumpAndSettle();
-      expect((key.currentState as dynamic).debugHasActiveMotion, isFalse);
-      await clean(tester);
-    },
-  );
+  testWidgets('disabling navigation mid gesture releases every ticker', (
+    tester,
+  ) async {
+    await prepare(tester);
+    final key = GlobalKey();
+    await mountTabs(tester, key, []);
+    final gesture = await tester.startGesture(const Offset(60, 532));
+    await gesture.moveBy(const Offset(25, 0));
+    await gesture.moveBy(const Offset(50, 0));
+    await tester.pump();
+    await mountTabs(tester, key, [], enabled: false);
+    await gesture.cancel();
+    await tester.pumpAndSettle();
+    expect((key.currentState as dynamic).debugHasActiveMotion, isFalse);
+    await clean(tester);
+  });
 
   testWidgets(
     'advanced contact tabs spring retarget, direct drag and cancel without late commit',
