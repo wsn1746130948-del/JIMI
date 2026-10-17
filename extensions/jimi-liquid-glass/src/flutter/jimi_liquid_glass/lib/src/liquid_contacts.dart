@@ -594,17 +594,14 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
     );
   }
 
-  void _down() {
+  void _down({bool held = false}) {
     if (!widget.enabled) return;
     if (_reducedMotion) return;
     _spring(_press, 1);
-    if (widget.advancedMaterial) {
-      _spring(_sx, AdvancedMotion.pressScale);
-      _spring(_sy, AdvancedMotion.pressScale);
-      return;
-    }
-    _spring(_sx, 1.04, stiffness: 250, damping: 0.6);
-    _spring(_sy, 1.075, stiffness: 250, damping: 0.7);
+    // A tap stays quiet; holding or dragging visibly expands only the shell.
+    // Keep this direction the same in normal and advanced material modes.
+    _spring(_sx, held ? 1.045 : 1.012, stiffness: 350, damping: 0.85);
+    _spring(_sy, held ? 1.075 : 1.018, stiffness: 350, damping: 0.9);
   }
 
   void _up() {
@@ -619,7 +616,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
     _dragging = true;
     _dragStart = x;
     _dragValue = widget.progress.value;
-    _down();
+    _down(held: true);
     widget.onDragStart();
   }
 
@@ -773,10 +770,10 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                     final progress = _press.value.clamp(0.0, 1.0);
                     final value = widget.progress.value.clamp(0.0, 1.0);
                     final sx = widget.advancedMaterial
-                        ? (_sx.value + _edge.value.abs() * .1).clamp(.97, 1.03)
+                        ? (_sx.value + _edge.value.abs() * .1).clamp(.97, 1.07)
                         : _sx.value.clamp(0.96, 1.09);
                     final sy = widget.advancedMaterial
-                        ? (_sy.value - _edge.value.abs() * .1).clamp(.97, 1.03)
+                        ? (_sy.value - _edge.value.abs() * .1).clamp(.97, 1.1)
                         : _sy.value.clamp(0.96, 1.12);
                     final visualWidth = math.min(_slot * sx, width - 6);
                     final centerX =
@@ -814,15 +811,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                                             : const Color(0xfff4f8fd))
                                         .withValues(alpha: 0.4),
                               ),
-                              child: ExcludeSemantics(child: neutral),
-                            ),
-                          ),
-                          Positioned.fill(
-                            child: ExcludeSemantics(
-                              child: ClipPath(
-                                clipper: _SegmentClipper(rect),
-                                child: active,
-                              ),
+                              child: const SizedBox.expand(),
                             ),
                           ),
                           Positioned(
@@ -854,6 +843,19 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                                   ),
                                 ),
                                 child: const SizedBox.expand(),
+                              ),
+                            ),
+                          ),
+                          // Foreground is painted after both optical layers.
+                          // The expanding lens must never scale or refract text.
+                          Positioned.fill(
+                            child: ExcludeSemantics(child: neutral),
+                          ),
+                          Positioned.fill(
+                            child: ExcludeSemantics(
+                              child: ClipPath(
+                                clipper: _SegmentClipper(rect),
+                                child: active,
                               ),
                             ),
                           ),

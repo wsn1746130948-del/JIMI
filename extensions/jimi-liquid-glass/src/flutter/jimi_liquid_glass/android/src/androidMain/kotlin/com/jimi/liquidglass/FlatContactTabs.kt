@@ -17,28 +17,27 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
-import com.kyant.backdrop.backdrops.layerBackdrop
-import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
-import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** Same 46/40dp, 16/13dp geometry as NativeLiquidContactSegment, not a second bottom bar. */
@@ -52,21 +51,33 @@ internal fun FlatContactTabs(
     val scope = rememberCoroutineScope()
     val press = remember { MutableInteractionSource() }
     val pressed by press.collectIsPressedAsState()
+    var held by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     var dragPosition by remember { mutableFloatStateOf(0f) }
     var selection by remember { mutableStateOf<Job?>(null) }
     val ltr = LocalLayoutDirection.current == LayoutDirection.Ltr
+    val holdDelay = LocalViewConfiguration.current.longPressTimeoutMillis
+    LaunchedEffect(pressed, holdDelay) {
+        // A release/cancel also cancels the pending hold, so a quick tap cannot
+        // grow the shell after the finger has already left the selector.
+        held = false
+        if (pressed) {
+            delay(holdDelay)
+            held = true
+        }
+    }
     val progress = { (pager.currentPage + pager.currentPageOffsetFraction).coerceIn(0f, 1f) }
     val amount = animateFloatAsState(
-        if (dragging || pager.isScrollInProgress) 1f else if (pressed) .6f else 0f,
+        if (held || dragging || pager.isScrollInProgress) 1f else if (pressed) .18f else 0f,
         spring(dampingRatio = 1f, stiffness = 700f), label = "contactGlass")
+    val expansion = animateFloatAsState(
+        if (held || dragging) 1f else if (pressed) .18f else 0f,
+        spring(dampingRatio = .8f, stiffness = 500f), label = "contactHoldExpansion")
     val foreground = MaterialTheme.colorScheme.onSurfaceVariant
     val accent = MaterialTheme.colorScheme.primary
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
     val base = if (dark) Color(0xff212730).copy(alpha = .4f)
         else Color(0xfff4f8fd).copy(alpha = .4f)
-    val labels = rememberLayerBackdrop()
-    val input = rememberCombinedBackdrop(backdrop, labels)
     val choose: (Int) -> Unit = { index ->
         selection?.cancel()
         selection = scope.launch {
@@ -96,52 +107,58 @@ internal fun FlatContactTabs(
                 choose(dragPosition.roundToInt())
             },
         )) {
-            Row(Modifier.fillMaxSize().drawBackdrop(
+            Box(Modifier.fillMaxSize().drawBackdrop(
                 backdrop = backdrop, shape = { RoundedCornerShape(16.dp) },
                 effects = { vibrancy(); blur(16.dp.toPx()) },
                 highlight = { Highlight.Default.copy(alpha = .18f) }, shadow = null,
                 onDrawSurface = { drawRect(base) },
-            ).padding(3.dp), verticalAlignment = Alignment.CenterVertically) {
-                repeat(2) { index ->
-                    Row(Modifier.weight(1f).fillMaxHeight().selectable(
-                        selected = pager.currentPage == index,
-                        interactionSource = press, indication = null, role = Role.Tab,
-                        onClick = { choose(index) }),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically) {
-                        icon(index, foreground)
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (index == 0) "好友" else "群聊", color = foreground,
-                            fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
-            // A native backdrop layer carries the accent labels into the lens.
-            // It does not paint another visible row or handle pointer events.
-            Row(Modifier.fillMaxSize().clearAndSetSemantics {}.alpha(0f)
-                .layerBackdrop(labels).padding(3.dp), verticalAlignment = Alignment.CenterVertically) {
-                repeat(2) { index ->
-                    Row(Modifier.weight(1f), horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically) {
-                        icon(index, accent)
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (index == 0) "好友" else "群聊", color = accent,
-                            fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-            }
+            ))
             Box(Modifier.padding(start = 3.dp, top = 3.dp)
                 .graphicsLayer {
                     translationX = (if (ltr) progress() else 1f - progress()) * slot
-                    scaleX = 1f + .025f * amount.value
-                    scaleY = 1f + .05f * amount.value
+                    scaleX = 1f + .045f * expansion.value
+                    scaleY = 1f + .12f * expansion.value
                 }.width(tabWidth).height(40.dp)
-                .drawBackdrop(backdrop = input, shape = { RoundedCornerShape(13.dp) },
+                .drawBackdrop(backdrop = backdrop, shape = { RoundedCornerShape(13.dp) },
                     effects = { lens(10.dp.toPx() * amount.value, 14.dp.toPx() * amount.value,
                         chromaticAberration = true) },
                     highlight = { Highlight.Default.copy(alpha = .18f + .27f * amount.value) },
                     shadow = null,
                     onDrawSurface = { drawRect(Color.White.copy(alpha = if (dark) .06f else .12f)) }))
+            // Foreground is drawn once, above the optical shell. A moving or
+            // growing lens must never magnify, warp, or duplicate these labels.
+            FlatContactLabels(pager, press, foreground, accent, choose, icon)
+        }
+    }
+}
+
+@Composable
+private fun FlatContactLabels(
+    pager: PagerState,
+    press: MutableInteractionSource,
+    foreground: Color,
+    accent: Color,
+    choose: (Int) -> Unit,
+    icon: @Composable (Int, Color) -> Unit,
+) {
+    // Keep per-frame foreground color reads here; they must not recompose the
+    // backdrop and gesture tree for every sample of a list swipe.
+    val progress = (pager.currentPage + pager.currentPageOffsetFraction).coerceIn(0f, 1f)
+    Row(Modifier.fillMaxSize().padding(3.dp), verticalAlignment = Alignment.CenterVertically) {
+        repeat(2) { index ->
+            val selectedAmount = (1f - abs(progress - index)).coerceIn(0f, 1f)
+            val labelColor = lerp(foreground, accent, selectedAmount)
+            Row(Modifier.weight(1f).fillMaxHeight().selectable(
+                selected = pager.currentPage == index,
+                interactionSource = press, indication = null, role = Role.Tab,
+                onClick = { choose(index) }),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically) {
+                icon(index, labelColor)
+                Spacer(Modifier.width(6.dp))
+                Text(if (index == 0) "好友" else "群聊", color = labelColor,
+                    fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+            }
         }
     }
 }

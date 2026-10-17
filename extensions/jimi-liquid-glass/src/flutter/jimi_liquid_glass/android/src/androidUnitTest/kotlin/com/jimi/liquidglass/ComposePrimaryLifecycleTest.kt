@@ -5,10 +5,22 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.dp
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.snapshots.Snapshot
@@ -127,6 +139,46 @@ class ComposePrimaryLifecycleTest {
         } finally {
             actual.dispose()
             root.removeView(actualHost)
+        }
+    }
+
+    @Test
+    fun frostedHeaderMeasuresBeforeListAndKeepsTheFullScrollViewport() {
+        val showNotice = mutableStateOf(false)
+        var viewport = Rect.Zero
+        var firstCard = Rect.Zero
+        var heading = Rect.Zero
+        compose.setContent {
+            ContactHeaderLayout(rememberLayerBackdrop(), header = {
+                Box(Modifier.fillMaxWidth().height(if (showNotice.value) 156.dp else 128.dp)
+                    .onGloballyPositioned { heading = it.boundsInRoot() })
+            }) { headerHeight ->
+                LazyColumn(contentPadding = PaddingValues(top = headerHeight),
+                    modifier = Modifier.fillMaxSize().onGloballyPositioned { viewport = it.boundsInRoot() }) {
+                    item {
+                        Box(Modifier.fillMaxWidth().height(72.dp)
+                            .onGloballyPositioned { firstCard = it.boundsInRoot() })
+                    }
+                }
+            }
+        }
+        attachAndMeasure()
+        // Robolectric's Activity can remeasure the manually sized host to its
+        // window size while frames advance. Compare to the actual viewport.
+        assertEquals(compose.height.toFloat(), viewport.height)
+        assertEquals(0f, viewport.top)
+        assertEquals(heading.bottom, firstCard.top)
+
+        // Reconnect notices can appear/disappear without shortening the list
+        // or briefly laying its first row underneath the buttons.
+        for (notice in listOf(true, false, true, false)) {
+            showNotice.value = notice
+            advanceFrames()
+            measureHost()
+            host.layout(0, 0, host.measuredWidth, host.measuredHeight)
+            advanceFrames()
+            assertEquals(compose.height.toFloat(), viewport.height)
+            assertEquals(heading.bottom, firstCard.top)
         }
     }
 

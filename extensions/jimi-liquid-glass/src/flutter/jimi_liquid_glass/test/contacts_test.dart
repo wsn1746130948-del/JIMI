@@ -14,6 +14,7 @@ Future<void> mount(
   double width = 390,
   bool rtl = false,
   bool enabled = true,
+  bool advanced = false,
   bool copy = false,
   int selected = 0,
   ScrollController? friends,
@@ -33,6 +34,7 @@ Future<void> mount(
               child: NativeLiquidContacts(
                 key: const ValueKey('pager'),
                 enabled: enabled,
+                advancedMaterial: advanced,
                 selectedIndex: selected,
                 transitionCopy: copy,
                 onChange: changes.add,
@@ -120,6 +122,54 @@ void main() {
     expect(changes, [1]);
     await clean(tester);
   });
+
+  for (final advanced in [false, true]) {
+    testWidgets(
+      'hold grows only the contact shell and keeps foreground fixed advanced=$advanced',
+      (tester) async {
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        final changes = <int>[];
+        await mount(tester, changes, advanced: advanced);
+        final shell = find.byKey(const ValueKey('contacts-liquid-selector'));
+        final baseline = tester.getRect(shell);
+        final foreground = find.descendant(
+          of: find.byType(NativeLiquidContactSegment),
+          matching: find.byWidgetPredicate(
+            (widget) => widget is Text || widget is Icon,
+          ),
+        );
+        final bounds = foreground.evaluate().map((element) {
+          final box = element.renderObject! as RenderBox;
+          return box.localToGlobal(Offset.zero) & box.size;
+        }).toList();
+        final gesture = await tester.startGesture(baseline.center);
+        await tester.pump(const Duration(milliseconds: 600));
+        await tester.pump(const Duration(milliseconds: 180));
+        final held = tester.getRect(shell);
+        expect(held.width, greaterThan(baseline.width * 1.03));
+        expect(held.height, greaterThan(baseline.height * 1.06));
+        final now = foreground.evaluate().map((element) {
+          final box = element.renderObject! as RenderBox;
+          return box.localToGlobal(Offset.zero) & box.size;
+        }).toList();
+        expect(
+          now,
+          bounds,
+          reason: 'Glass growth must not move or resize icons or labels',
+        );
+        expect(changes, isEmpty);
+        await gesture.up();
+        await tester.pumpAndSettle();
+        final released = tester.getRect(shell);
+        expect(released.width, closeTo(baseline.width, .25));
+        expect(released.height, closeTo(baseline.height, .05));
+        expect(released.center.dy, closeTo(baseline.center.dy, .01));
+        expect(changes, isEmpty);
+        await clean(tester);
+      },
+    );
+  }
 
   testWidgets(
     'long press drag directly controls list, holds still and retains glyphs',

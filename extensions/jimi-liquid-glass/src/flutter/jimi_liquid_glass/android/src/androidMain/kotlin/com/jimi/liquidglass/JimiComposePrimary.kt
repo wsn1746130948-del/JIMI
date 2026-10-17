@@ -51,6 +51,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.BlurredEdgeTreatment
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -190,10 +191,12 @@ private fun Glass(backdrop: Backdrop, modifier: Modifier = Modifier,
 }
 
 @Composable
-private fun Header(title: String, actions: @Composable RowScope.() -> Unit = {}) {
+private fun Header(title: String, busy: Boolean = false, actions: @Composable RowScope.() -> Unit = {}) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(title, fontSize = 27.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
         actions()
     }
 }
@@ -204,22 +207,30 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, disp
     LaunchedEffect(pager) {
         snapshotFlow { pager.settledPage }.collect { dispatch("contact_tab", JSONObject().put("index", it)) }
     }
-    Column(Modifier.fillMaxSize()) {
-        Header("聊天") {
+    ContactHeaderLayout(backdrop = backdrop, header = { headerBackdrop ->
+      Column(Modifier.fillMaxWidth()) {
+        Header("聊天", busy = model.optBoolean("contacts_loading")) {
             BadgedBox(badge = { val count = model.optInt("requests"); if (count > 0) Badge { Text(if (count > 99) "99+" else "$count") } }) {
-                IconButton(onClick = { dispatch("add_friend", null) }) { Glyph(3, Modifier.size(25.dp)) }
+                ContactActionButton(headerBackdrop, group = false,
+                    onClick = { dispatch("add_friend", null) })
             }
-            IconButton(onClick = { dispatch("create_group", null) }) { Glyph(4, Modifier.size(25.dp)) }
+            ContactActionButton(headerBackdrop, group = true,
+                onClick = { dispatch("create_group", null) })
         }
-        FlatContactTabs(pager = pager, backdrop = backdrop,
+        if (!model.optBoolean("contacts_loading") && model.optString("contacts_error").isNotBlank()) {
+            Text(model.optString("contacts_error"), fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(start = 22.dp, end = 22.dp, top = 4.dp, bottom = 8.dp))
+        }
+        FlatContactTabs(pager = pager, backdrop = headerBackdrop,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
             icon = { index, tint -> Glyph(if (index == 0) 2 else 4, Modifier.size(18.dp), tint) })
-        if (model.optBoolean("contacts_loading")) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 22.dp))
-        else if (model.optString("contacts_error").isNotBlank()) Text(model.optString("contacts_error"),
-            fontSize = 12.sp, modifier = Modifier.padding(horizontal = 22.dp))
-        HorizontalPager(state = pager, modifier = Modifier.weight(1f), beyondViewportPageCount = 1) { page ->
+        Spacer(Modifier.height(10.dp))
+      }
+    }) { headerHeight ->
+        HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1) { page ->
             val rows = model.rows(if (page == 0) "friends" else "groups")
-            LazyColumn(contentPadding = PaddingValues(18.dp, 12.dp, 18.dp, scrollTail + 12.dp),
+            LazyColumn(contentPadding = PaddingValues(18.dp, headerHeight + 12.dp, 18.dp, scrollTail + 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxSize()) {
                 if (rows.isEmpty()) item { Text(if (page == 0) "还没有好友" else "还没有群聊", modifier = Modifier.padding(24.dp)) }
@@ -245,6 +256,42 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, disp
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ContactActionButton(backdrop: Backdrop, group: Boolean, onClick: () -> Unit) {
+    val tint = MaterialTheme.colorScheme.surface.copy(alpha = .46f)
+    Box(Modifier.size(46.dp).drawBackdrop(backdrop = backdrop, shape = { CircleShape },
+        effects = { vibrancy(); blur(10.dp.toPx()) },
+        highlight = { com.kyant.backdrop.highlight.Highlight.Default.copy(alpha = .24f) },
+        shadow = null, onDrawSurface = { drawRect(tint) })
+        .clip(CircleShape).clickable(onClickLabel = if (group) "创建群聊" else "添加好友 / 申请入群", onClick = onClick),
+        contentAlignment = Alignment.Center) {
+        ContactActionGlyph(group, Modifier.size(23.dp), MaterialTheme.colorScheme.onBackground)
+    }
+}
+
+@Composable
+private fun ContactActionGlyph(group: Boolean, modifier: Modifier, tint: Color) {
+    Canvas(modifier) {
+        val w = size.width; val h = size.height
+        if (group) {
+            drawCircle(tint, w * .13f, Offset(w * .61f, h * .29f))
+            drawPath(Path().apply {
+                moveTo(w * .48f, h * .52f); cubicTo(w * .69f, h * .46f, w * .81f, h * .57f, w * .81f, h * .74f)
+                lineTo(w * .81f, h * .88f); lineTo(w * .48f, h * .88f); close()
+            }, tint)
+        }
+        drawCircle(tint, w * .16f, Offset(w * .35f, h * .27f))
+        drawPath(Path().apply {
+            moveTo(w * .04f, h * .79f); cubicTo(w * .04f, h * .57f, w * .17f, h * .51f, w * .35f, h * .51f)
+            cubicTo(w * .53f, h * .51f, w * .66f, h * .57f, w * .66f, h * .79f)
+            lineTo(w * .66f, h * .88f); lineTo(w * .04f, h * .88f); close()
+        }, tint)
+        val x = if (group) .84f else .83f
+        drawLine(tint, Offset(w * x, h * .28f), Offset(w * x, h * .51f), w * .075f, StrokeCap.Square)
+        drawLine(tint, Offset(w * (x - .115f), h * .395f), Offset(w * (x + .115f), h * .395f), w * .075f, StrokeCap.Square)
     }
 }
 
@@ -318,7 +365,9 @@ private fun Search(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, dispat
             val results = model.rows("results")
             if (!searched) item { Glass(backdrop, Modifier.fillMaxWidth()) { Text("公告", fontWeight = FontWeight.Bold); Spacer(Modifier.height(10.dp)); Text(model.optString("announcement")) } }
             else if (error.isNotBlank()) item { Text(error, color = MaterialTheme.colorScheme.error) }
-            else if (results.isEmpty() && !model.optBoolean("search_loading")) item { Text("暂无内容", modifier = Modifier.padding(20.dp)) }
+            else if (results.isEmpty() && !model.optBoolean("search_loading")) item {
+                Text("暂未找到相关内容，可以试试联网搜索。", modifier = Modifier.padding(20.dp))
+            }
             itemsIndexed(results) { index, row ->
                 val data = JSONObject().put("index", index).put("result_generation", model.optLong("result_generation"))
                 Glass(backdrop, Modifier.fillMaxWidth()) {
@@ -395,9 +444,26 @@ private fun Glyph(kind: Int, modifier: Modifier = Modifier, tint: Color = Materi
     Canvas(modifier) {
         val w = size.width; val h = size.height; val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
         when (kind) {
-            0 -> { val path = Path().apply { moveTo(w*.15f,h*.15f); lineTo(w*.85f,h*.15f); lineTo(w*.85f,h*.7f); lineTo(w*.45f,h*.7f); lineTo(w*.25f,h*.88f); lineTo(w*.25f,h*.7f); lineTo(w*.15f,h*.7f); close() }; drawPath(path,tint,style=stroke) }
-            1 -> { drawCircle(tint,w*.27f,Offset(w*.42f,h*.4f),style=stroke); drawLine(tint,Offset(w*.63f,h*.63f),Offset(w*.88f,h*.88f),stroke.width,StrokeCap.Round) }
-            2 -> { drawCircle(tint,w*.17f,Offset(w*.5f,h*.28f),style=stroke); drawArc(tint,180f,180f,false,Offset(w*.18f,h*.55f),androidx.compose.ui.geometry.Size(w*.64f,h*.6f),style=stroke) }
+            0 -> {
+                val bubble = Path().apply {
+                    moveTo(w*.18f,h*.14f); lineTo(w*.82f,h*.14f)
+                    quadraticTo(w*.88f,h*.14f,w*.88f,h*.20f); lineTo(w*.88f,h*.66f)
+                    quadraticTo(w*.88f,h*.72f,w*.82f,h*.72f); lineTo(w*.31f,h*.72f)
+                    lineTo(w*.12f,h*.88f); lineTo(w*.12f,h*.20f)
+                    quadraticTo(w*.12f,h*.14f,w*.18f,h*.14f); close()
+                }
+                drawPath(bubble,tint,style=stroke)
+            }
+            1 -> { drawCircle(tint,w*.28f,Offset(w*.42f,h*.40f),style=stroke); drawLine(tint,Offset(w*.63f,h*.61f),Offset(w*.88f,h*.87f),stroke.width,StrokeCap.Round) }
+            2 -> {
+                drawCircle(tint,w*.15f,Offset(w*.5f,h*.26f),style=stroke)
+                drawPath(Path().apply {
+                    moveTo(w*.15f,h*.89f); lineTo(w*.15f,h*.77f)
+                    cubicTo(w*.15f,h*.64f,w*.34f,h*.57f,w*.5f,h*.57f)
+                    cubicTo(w*.66f,h*.57f,w*.85f,h*.64f,w*.85f,h*.77f)
+                    lineTo(w*.85f,h*.89f); close()
+                },tint,style=stroke)
+            }
             3 -> { drawCircle(tint,w*.16f,Offset(w*.35f,h*.3f),style=stroke); drawArc(tint,180f,180f,false,Offset(w*.07f,h*.58f),androidx.compose.ui.geometry.Size(w*.55f,h*.5f),style=stroke); drawLine(tint,Offset(w*.72f,h*.45f),Offset(w*.72f,h*.8f),stroke.width); drawLine(tint,Offset(w*.55f,h*.62f),Offset(w*.9f,h*.62f),stroke.width) }
             4 -> { drawCircle(tint,w*.15f,Offset(w*.34f,h*.3f),style=stroke); drawCircle(tint,w*.13f,Offset(w*.73f,h*.35f),style=stroke); drawArc(tint,180f,180f,false,Offset(w*.05f,h*.58f),androidx.compose.ui.geometry.Size(w*.59f,h*.5f),style=stroke); drawArc(tint,200f,160f,false,Offset(w*.51f,h*.62f),androidx.compose.ui.geometry.Size(w*.44f,h*.44f),style=stroke) }
             5 -> { drawCircle(tint,w*.36f,center,style=stroke); listOf(Offset(.35f,.33f), Offset(.62f,.3f),Offset(.72f,.55f),Offset(.3f,.6f)).forEach { drawCircle(tint,w*.055f,Offset(it.x*w,it.y*h)) } }
