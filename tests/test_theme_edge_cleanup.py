@@ -49,7 +49,33 @@ class ThemeEdgeCleanupTests(unittest.TestCase):
     def assert_safe_owner(self, ui, *, compose):
         self.assertIs(ui._root_safe_area.content, ui.root_stack)
         for side in ("top", "left", "right", "bottom"):
-            self.assertEqual(getattr(ui._root_safe_area, side), not compose)
+            self.assertIs(getattr(ui._root_safe_area, "avoid_intrusions_" + side), not compose)
+            # LayoutControl's same-named coordinates must stay numeric/None.
+            # bool passes Python's number handling but crashes Dart's getDouble.
+            self.assertIsNone(getattr(ui._root_safe_area, side))
+
+    def test_cold_start_and_login_mount_all_styles_with_valid_safe_area_fields(self):
+        for style, native in (("legacy", False), ("new", False), ("millennium", False),
+                              ("liquid", False), ("liquid", True)):
+            with self.subTest(style=style, native=native):
+                store = app.LocalStore()
+                store.settings.update(ui_version=style, phone="13800000000", nickname="Offline user",
+                                      server_url="http://127.0.0.1:1")
+                store.save_settings()
+                ui = app.MobileUI(fixtures.FakePage())
+                self.addCleanup(ui.stop)
+                if style == "liquid":
+                    ui.ui_version, ui._liquid_ready = style, True
+                    ui.palette = ui._make_palette()
+                ui._compose_primary_ready = ui._compose_edge_to_edge_ready = native
+                ui._startup_access_ready = True
+                ui.mount()
+                self.assert_safe_owner(ui, compose=native)
+                # Login uses this same path after obtaining the account details.
+                ui.mount_shell()
+                self.assert_safe_owner(ui, compose=native)
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
 
     def test_style_round_trips_replace_edge_wallpaper_without_replacing_shell(self):
         ui = self.make_ui("legacy")

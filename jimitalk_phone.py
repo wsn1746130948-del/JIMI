@@ -1319,7 +1319,10 @@ class MobileUI:
             # Only clients advertising explicit inset support paint through
             # system bars. Older APKs retain this shared SafeArea.
             safe = not (compose_design.enabled(self) and self._compose_edge_to_edge_ready)
-            safe_area.left = safe_area.top = safe_area.right = safe_area.bottom = safe
+            # Flet's left/top/right/bottom are numeric positioning fields.
+            # The system-inset switches have separate avoid_intrusions_* names.
+            safe_area.avoid_intrusions_left = safe_area.avoid_intrusions_top = safe
+            safe_area.avoid_intrusions_right = safe_area.avoid_intrusions_bottom = safe
         root = getattr(self, "_root_scene", None)
         if root is not None:
             root.bgcolor = self.palette.bg
