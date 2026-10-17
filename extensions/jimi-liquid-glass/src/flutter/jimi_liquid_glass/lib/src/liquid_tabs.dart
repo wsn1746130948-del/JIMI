@@ -140,7 +140,11 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   int _dragRetargetCount = 0;
   int _motionBuildCount = 0;
   final _trackKey = GlobalKey();
-  final _sourceBackdrop = BackdropKey();
+  // The lens overlaps the base. Grouping both under one key makes Impeller
+  // reuse the pre-base input and punch a sharp, un-tinted hole in the bar.
+  // They need separate live inputs; neither one is a captured bitmap.
+  final _baseBackdrop = BackdropKey();
+  final _selectorBackdrop = BackdropKey();
   final _budget = LiquidMotionBudget();
 
   @visibleForTesting
@@ -753,11 +757,17 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
       return LiquidSettings(
         blurRadius: 0,
         saturation: 1,
-        lensHeight: 10 * progress,
-        lensAmount: 14 * progress,
+        // Advanced glass keeps a visible resting meniscus. A tap strengthens
+        // it rather than switching from an identity shader to a tiny 3 px rim.
+        lensHeight: widget.advancedMaterial ? 8 + 6 * progress : 10 * progress,
+        lensAmount: widget.advancedMaterial
+            ? 12 + 10 * progress
+            : 14 * progress,
         dispersion: true,
         dark: widget.dark,
-        highlight: _navigationEdgeHighlight * progress,
+        highlight:
+            _navigationEdgeHighlight *
+            (widget.advancedMaterial ? .45 + .55 * progress : progress),
         highlightBlendMode: BlendMode.srcOver,
         press: progress,
         pointer: Offset(_tabWidth / 2, 28),
@@ -771,18 +781,20 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
       );
     }
     return LiquidSettings(
-      blurRadius: 8,
+      // Keep a frosted base, but retain enough live detail for the clear
+      // selection lens above it to visibly refract instead of a flat smear.
+      blurRadius: widget.advancedMaterial ? 4.5 : 8,
       saturation: 1.5,
       lensHeight: 24,
       lensAmount: 24,
       dark: widget.dark,
       highlight: _navigationEdgeHighlight,
       highlightBlendMode: BlendMode.srcOver,
-      press: progress,
+      press: widget.advancedMaterial ? 0 : progress,
       pointer: Offset(geometry.selectedLeft + _tabWidth / 2, 32),
       surfaceColor:
           (widget.dark ? const Color(0xff121212) : const Color(0xfffafafa))
-              .withValues(alpha: 0.4),
+              .withValues(alpha: widget.advancedMaterial ? .32 : .4),
     );
   }
 
@@ -871,12 +883,12 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
                 width: width,
                 count: widget.labels.length,
                 children: [
-                  // A shared live backdrop, one moving shell, and one sharp
+                  // Separate overlapping live optical inputs and one sharp
                   // foreground row. The renderer paints the row last so no
                   // optical layer can blur/refract text or intermediate icons.
                   LiquidSurface(
                     key: const ValueKey('liquid-tabs-base'),
-                    backdropKey: _sourceBackdrop,
+                    backdropKey: _baseBackdrop,
                     transitionCopy: widget.transitionCopy,
                     trackTransform: widget.trackTransform,
                     advancedMaterial: widget.advancedMaterial,
@@ -890,7 +902,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
                   ),
                   LiquidSurface(
                     key: const ValueKey('liquid-tabs-lens'),
-                    backdropKey: _sourceBackdrop,
+                    backdropKey: _selectorBackdrop,
                     transitionCopy: widget.transitionCopy,
                     trackTransform: widget.trackTransform,
                     advancedMaterial: widget.advancedMaterial,

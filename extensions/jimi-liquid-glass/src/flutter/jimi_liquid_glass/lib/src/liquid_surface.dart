@@ -10,8 +10,8 @@ import 'liquid_motion_budget.dart';
 import 'scene_snapshot.dart';
 import 'liquid_refresh_budget.dart';
 
-/// A selector sitting on glass shares that glass's backdrop. Its own shell
-/// keeps local refraction without a second blur or opaque foundation.
+/// A selector samples the composed glass underneath through a distinct input.
+/// Its own shell keeps local refraction without a second blur or opaque fill.
 enum LiquidMaterialRole { regular, selector }
 
 @immutable
@@ -108,12 +108,12 @@ class LiquidSettings {
     return LiquidSettings(
       blurRadius: 0,
       saturation: 1,
-      lensHeight: opaque ? 0 : lensHeight.clamp(0.0, 12.0),
-      lensAmount: opaque ? 0 : lensAmount.clamp(0.0, 16.0),
+      lensHeight: opaque ? 0 : lensHeight.clamp(0.0, 16.0),
+      lensAmount: opaque ? 0 : lensAmount.clamp(0.0, 24.0),
       dark: dark,
       highlight: opaque ? 0 : highlight.clamp(0.0, .12),
       highlightBlendMode: ui.BlendMode.srcOver,
-      press: reduceMotion || opaque ? 0 : press.clamp(0.0, 1.0) * .30,
+      press: reduceMotion || opaque ? 0 : press.clamp(0.0, 1.0) * .65,
       pointer: pointer,
       surfaceColor: opaque
           ? (dark ? const Color(0xff353b44) : const Color(0xffdbe3ed))
@@ -479,6 +479,10 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     _paintEnabled = TickerMode.valuesOf(context).enabled;
+    // A retained page can become visible at a different global transform.
+    // Its ticker was muted, so waiting for the next motion event would reuse
+    // the last page's shader rectangle for the first visible display frame.
+    if (_paintEnabled) _repaint();
     _updateTransformTracking();
     final ancestor = TickerMode.valuesOf(context).enabled
         ? LiquidMotionScope.maybeOf(context)
@@ -824,7 +828,12 @@ class RenderLiquidSurface extends RenderProxyBox {
     } else {
       filterLayer = _filterLayer.layer ??= BackdropFilterLayer();
       filterLayer.filter = _lensFilter!;
-      filterLayer.blendMode = ui.BlendMode.src;
+      // A translated/rounded capture can contain uncovered input pixels at
+      // the viewport edge. `src` replaces the already painted opaque scene
+      // with those transparent samples (dark bands, even alpha holes on fades).
+      // Match BackdropFilter's standard composition: opaque refracted samples
+      // still replace their destination, partial coverage preserves the scene.
+      filterLayer.blendMode = ui.BlendMode.srcOver;
       filterLayer.backdropKey = _backdropKey;
     }
     _clipLayer.layer = context.pushClipRRect(

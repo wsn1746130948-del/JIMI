@@ -5953,7 +5953,10 @@ class MobileUI:
         self.pending_mentions.clear()
         self.chat_epoch += 1
         view = self.build_chat_detail()
-        self.render_chat_messages()
+        # The new liquid scene is normalized once by show_secondary below.
+        # Normalizing every bubble here as well walks the whole history twice
+        # before the native opening animation can even start.
+        self.render_chat_messages(normalize=not self.liquid_ui)
         self.show_secondary(
             view,
             origin=ft.Alignment(-0.72, -0.18),
@@ -6222,7 +6225,7 @@ class MobileUI:
         except ApiError:
             pass
 
-    def render_chat_messages(self) -> None:
+    def render_chat_messages(self, *, normalize: bool = True) -> None:
         if self.chat_list is None:
             return
         if not self.chat_messages:
@@ -6250,7 +6253,7 @@ class MobileUI:
                 bubble = (
                     cached[1] if cached and cached[0] == signature else ft.Container(
                         key=anchor_key,
-                        content=self.build_message_bubble(message),
+                        content=self.build_message_bubble(message, normalize=normalize),
                     )
                 )
                 controls.append(bubble)
@@ -6265,6 +6268,8 @@ class MobileUI:
         ):
             return
         self.chat_list.controls = controls
+        if not normalize:
+            return  # Initial, unmounted liquid scene is committed as one tree.
         try:
             self.chat_list.update()
         except Exception:
@@ -6450,7 +6455,7 @@ class MobileUI:
             "avatar": str(message.get("avatar") or message.get("sender_avatar") or ""),
         }
 
-    def build_message_bubble(self, message: dict[str, Any]) -> ft.Control:
+    def build_message_bubble(self, message: dict[str, Any], *, normalize: bool = True) -> ft.Control:
         sender = str(message.get("sender") or "")
         own = sender == self.phone
         ai = sender == AI_ID
@@ -6695,6 +6700,8 @@ class MobileUI:
             alignment=ft.MainAxisAlignment.END if own else ft.MainAxisAlignment.START,
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
+        if not normalize:
+            return message_row
         if self.liquid_ui:
             return liquid_design.normalize_tree(self, message_row)
         if self.millennium_ui:

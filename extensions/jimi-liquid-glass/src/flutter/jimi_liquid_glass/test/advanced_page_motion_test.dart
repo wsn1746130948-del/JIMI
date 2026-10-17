@@ -6,10 +6,54 @@ import 'package:jimi_liquid_glass/src/primary_motion_scope.dart';
 import 'package:jimi_liquid_glass/src/scene_stack.dart';
 import 'package:jimi_liquid_glass/src/scene_snapshot.dart';
 import 'package:jimi_liquid_glass/src/liquid_surface.dart'
-    show LiquidMotionScope;
+    show LiquidMotionScope, LiquidTransformClock;
 import 'performance_test.dart' show sample, pixels;
 
 void main() {
+  testWidgets(
+    'native primary motion does not start a duplicate fallback clock',
+    (tester) async {
+      final native = ValueNotifier<double>(0);
+      addTearDown(native.dispose);
+      var pulses = 0;
+      Widget scene(bool ancestor) => MaterialApp(
+        home: ancestor
+            ? LiquidMotionScope(
+                motion: native,
+                child: NativePrimaryMotionScope(
+                  moving: true,
+                  child: _MotionProbe(onPulse: () => pulses++),
+                ),
+              )
+            : NativePrimaryMotionScope(
+                moving: true,
+                child: _MotionProbe(onPulse: () => pulses++),
+              ),
+      );
+      await tester.pumpWidget(scene(true));
+      expect(LiquidTransformClock.debugListenerCount, 0);
+      final initial = pulses;
+      native.value = 1;
+      expect(pulses, initial + 1);
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(
+        pulses,
+        initial + 1,
+        reason: 'only the real transform clock pulses leaves',
+      );
+      await tester.pumpWidget(scene(false));
+      expect(LiquidTransformClock.debugListenerCount, 1);
+      await tester.pump(const Duration(milliseconds: 20));
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(
+        pulses,
+        greaterThan(initial + 1),
+        reason: 'legacy transform fallback still runs',
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(LiquidTransformClock.debugListenerCount, 0);
+    },
+  );
   testWidgets('anchored panel never retires its scene background at settle', (
     tester,
   ) async {

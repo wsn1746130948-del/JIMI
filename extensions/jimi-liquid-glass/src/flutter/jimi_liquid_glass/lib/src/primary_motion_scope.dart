@@ -57,7 +57,11 @@ class _NativePrimaryMotionScopeState extends State<NativePrimaryMotionScope> {
       _ancestor = ancestor;
       _ancestor?.addListener(_signal.pulse);
     }
-    final tracking = widget.moving && ticker.enabled;
+    // A native track already pulses on every transform change. Starting the
+    // fallback clock as well doubles notifications across every glass leaf and
+    // can keep scheduling frames while a delayed Python 'moving=false' arrives.
+    // Keep the fallback only for the older Python/implicit-transform path.
+    final tracking = widget.moving && ticker.enabled && ancestor == null;
     if (_tracking == tracking &&
         (!tracking || _forceFrames == ticker.forceFrames)) {
       return;

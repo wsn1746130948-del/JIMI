@@ -110,7 +110,7 @@ void main() {
   });
 
   test(
-    'advanced materials preserve light callers and share selector optics',
+    'advanced materials preserve light callers and clear selector optics',
     () {
       const light = LiquidSettings(
         blurRadius: 2,
@@ -122,10 +122,10 @@ void main() {
       final clear = light.withInteraction(1, Offset.zero).advancedSelector();
       expect(clear.blurRadius, 0);
       expect(clear.saturation, 1);
-      expect(clear.lensHeight, 12);
-      expect(clear.lensAmount, 16);
+      expect(clear.lensHeight, 16);
+      expect(clear.lensAmount, 24);
       expect(clear.surfaceColor, light.surfaceColor);
-      expect(clear.press, .3);
+      expect(clear.press, .65);
       expect(
         light.advancedSelector(reduceTransparency: true).surfaceColor!.a,
         1,

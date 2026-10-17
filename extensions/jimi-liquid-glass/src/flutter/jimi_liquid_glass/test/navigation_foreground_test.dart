@@ -162,7 +162,8 @@ void main() {
           expect(surfaces.length, 2);
           expect(
             surfaces.first.debugBackdropKey,
-            same(surfaces.last.debugBackdropKey),
+            isNot(same(surfaces.last.debugBackdropKey)),
+            reason: 'Overlapping shells cannot reuse one backdrop input',
           );
           await tester.pumpAndSettle();
           expect(state.debugSelectedIndex, 2);

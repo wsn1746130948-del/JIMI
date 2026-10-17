@@ -52,8 +52,10 @@ callbacks, queued-frame cancellation, idle tickers and refresh request lifetime.
 The local inner-shadow path is retained while press, size and corner radii stay
 unchanged, including across drag translation and deformation.
 
-The tabs compose a live glass base and a refractive selector sharing the same
-backdrop input, followed by one sharp foreground icon/label row. Selection color
+The tabs compose a live glass base and a refractive selector with distinct
+backdrop inputs, followed by one sharp foreground icon/label row. Overlapping
+filters must not share a BackdropKey: the selector samples the composed base,
+not a sharp copy of the original image punched through that base. Selection color
 follows the committed target, so tapping across an intermediate tab cannot
 briefly activate its glyph. The moving capsule retains its continuous spring,
 tap pulse and held refraction, but it never samples foreground text. This is a
@@ -64,7 +66,9 @@ The navigation alone uses a gentler, alpha-composited edge reflection, avoiding
 additive highlights saturating into a hard white stripe over bright photos.
 Other ordinary glass surfaces retain their original additive highlight.
 Advanced material retains translucent caller tints and distinguishes a regular
-base from a clear, zero-blur selector with local press-driven refraction.
+base from a clear, zero-blur selector with a resting refractive rim that becomes
+stronger on press. The advanced base keeps enough live image detail for this
+lens to remain visible; it does not turn into a blur-only substitute.
 Navigation spring repaints are isolated at the native track's repaint boundary,
 so a local tap or finger-chasing drag does not repaint the entire Flet page.
 The two GPU backdrop layers remain live; this boundary retains display lists,
@@ -108,6 +112,16 @@ spring frame must not rebuild the glass subtree or relayout the navigation Stack
 External route transforms share one native frame clock across mounted surfaces;
 it stops when the last tracked surface settles or unmounts. These changes retain
 the analytic chasing springs and the actual live backdrop, not a frozen image.
+Native primary tracks already provide that signal, so their motion scopes do
+not also run a redundant fallback clock. Re-enabled retained surfaces invalidate
+their global shader geometry before the first visible frame, not one tick later.
+Live backdrop output uses source-over composition so transparent filter-input
+edges cannot replace an opaque viewport with a dark/transparent strip. Pixel
+tests compare moving light/dark surfaces and patterned backdrops at DPR 1/3,
+including retained-page re-entry and opacity-group composition.
+Initial liquid chat construction normalizes the complete mounted message tree
+once, rather than separately normalizing each bubble and then the whole history.
+Incremental messages still normalize independently and reuse unchanged rows.
 Nonpositive lens height or lens amount is an identity lens: use the existing live
 blur/vibrancy filter directly rather than an extra identity runtime shader.
 Positive lenses still use the original refractive shader and dispersion samples.
