@@ -1,0 +1,306 @@
+"""Android Compose presentation bridge; business operations stay in MobileUI.
+
+There are no frame callbacks here. The native view owns gestures, springs and
+page motion. This module transports durable state and validates user actions.
+"""
+from __future__ import annotations
+
+import importlib
+import json
+import math
+import secrets
+import time
+from typing import Any
+from urllib.parse import urlparse
+
+import flet as ft
+
+TABS = ("chat", "search", "mine")
+
+
+def enabled(ui: Any) -> bool:
+    return bool(getattr(ui, "liquid_ui", False) and getattr(ui, "_compose_primary_ready", False))
+
+
+def current(ui: Any) -> Any:
+    controller = getattr(ui, "_compose_primary", None)
+    return controller if controller is not None and controller.current() else None
+
+
+def sync(ui: Any) -> None:
+    controller = current(ui)
+    if controller is not None:
+        controller.sync()
+
+
+def search_results(ui: Any, query: str, results: list[dict]) -> bool:
+    ui._compose_last_search = (ui._cache_scope(), query, [dict(item) for item in results], "")
+    controller = current(ui)
+    if controller is None:
+        return False
+    controller.results = [dict(item) for item in results]
+    controller.result_generation += 1
+    controller.searched = True
+    controller.error = ""
+    controller.sync()
+    return True
+
+
+def search_error(ui: Any, message: str) -> None:
+    ui._compose_last_search = (ui._cache_scope(), ui.search_draft, [], message)
+    controller = current(ui)
+    if controller is not None:
+        controller.results = []
+        controller.result_generation += 1
+        controller.searched = True
+        controller.error = message
+        controller.sync()
+
+
+def dismiss_focus(ui: Any) -> bool:
+    controller = current(ui)
+    if controller is None:
+        return False
+    ui.aurora_active = False
+    controller.dismiss_focus += 1
+    controller.sync()
+    return True
+
+
+def show_primary(ui: Any, tab: str, version: str, *, native_event: bool = False) -> bool:
+    if not enabled(ui):
+        return False
+    controller = current(ui)
+    if controller is None:
+        controller = Controller(ui, version)
+        ui._compose_primary = controller
+        controller.mount()
+    ui.active_tab = tab
+    ui._primary_current = ui._primary_panes[tab]
+    ui._navigation_transitioning = False
+    ui.bottom_nav.visible = False
+    ui._flush_primary_content()
+    controller.sync(update=native_event)
+    if not native_event:
+        ui.page.update()
+    ui._performance.sync_native()
+    if tab == "chat":
+        ui.page.run_task(ui.refresh_contacts, False)
+    return True
+
+
+class Controller:
+    def __init__(self, ui: Any, version: str) -> None:
+        self.ui, self.version = ui, version
+        self.scope = ui._cache_scope()
+        self.host = ui.screen_host
+        self.generation = secrets.token_hex(12)
+        self.nav_ack = self.revision = self.dismiss_focus = self.result_generation = 0
+        self.results: list[dict] = []
+        self.searched = False
+        self.error = ""
+        previous = getattr(ui, "_compose_last_search", None)
+        if previous is not None and previous[0] == self.scope:
+            self.results, self.error = previous[2:]
+            self.searched = True
+        self.busy: set[str] = set()
+        self.control = None
+        self._previous = ""
+        self._content_previous = ""
+        self._content_revision = 0
+
+    def current(self) -> bool:
+        ui = self.ui
+        return (enabled(ui) and not ui._stopped and self.scope == ui._cache_scope()
+                and self.host is ui.screen_host and self.control is not None
+                and ui.screen_host.content is self.control)
+
+    def mount(self) -> None:
+        ui = self.ui
+        # These offstage controls retain existing search/account callback targets.
+        # They never paint or tick; the visible primary pages are all Compose.
+        ui._primary_panes = {tab: ft.Container(expand=True,
+            content=ft.Semantics(hidden=True, content=ui._primary_view(tab))) for tab in TABS}
+        ui._primary_stack = ft.Stack(expand=True, controls=list(ui._primary_panes.values()))
+        ui._primary_scene_key = (self.scope, "compose", self.generation)
+        ui._primary_parked = set()
+        native = importlib.import_module("jimi_liquid_glass")
+        self.control = native.ComposePrimary(expand=True, legacy_content=ui._primary_stack,
+                                            on_action=self.action)
+        ui.screen_host.content = self.control
+        scene = getattr(ui, "_scene_host", None)
+        if getattr(scene, "_c", "") == "JimiSceneStack":
+            # Platform views cannot be copied into a Flutter image texture.
+            scene.platform_primary = True
+
+    def media(self, value: Any) -> str:
+        url = self.ui.api.absolute_media_url(str(value or ""))
+        # Same account-scoped cache as Flutter: offline avatars remain visible.
+        if url:
+            source = str(self.ui._media_source(url) or "")
+            # Let the existing Python downloader own HTTP, credentials, retries
+            # and disk cleanup. Compose receives only the finished local image.
+            return "" if urlparse(source).scheme in {"http", "https"} else source
+        return ""
+
+    def rows(self, group: bool) -> list[dict]:
+        ui = self.ui
+        result = []
+        for row in (ui.groups if group else ui.friends):
+            unread, mention = int(row.get("unread_count") or 0), int(row.get("mention_count") or 0)
+            result.append({"id": str(row.get("id") if group else row.get("phone") or ""),
+                "name": str(row.get("name") or "群聊") if group else ui._chat_display_name(row),
+                "avatar": self.media(row.get("avatar")),
+                "subtitle": f"{int(row.get('member_count') or len(row.get('members', [])))} 位成员" if group else "",
+                "badge": f"@ {mention}" if mention else str(min(unread, 99)) if unread else ""})
+        return result
+
+    def model(self) -> dict:
+        ui = self.ui
+        status = getattr(ui, "_contacts_status", None)
+        return {"generation": self.generation, "nav_ack": self.nav_ack,
+            "tab": TABS.index(ui.active_tab) if ui.active_tab in TABS else 0,
+            "dark": ui.dark, "accent": ui.palette.accent, "advanced": ui.advanced_material_active,
+            "wallpaper": ui._wallpaper_path() or "", "version": self.version,
+            "nickname": ui.session.get("nickname") or "用户", "uid": ui.session.get("uid") or "待同步",
+            "avatar": self.media(ui.session.get("avatar")),
+            "friends": self.rows(False), "groups": self.rows(True),
+            "contact_tab": int(ui.contact_mode == "groups"), "requests": len(ui.pending_friend_requests()),
+            "contacts_loading": bool(status and status.controls[0].visible),
+            "contacts_error": str(status.controls[1].value or "") if status else "",
+            "query": ui.search_draft, "dismiss_focus": self.dismiss_focus,
+            "announcement": ui._announcement_display_text(),
+            "searched": self.searched, "search_error": self.error,
+            "search_loading": "search" in self.busy or bool(ui._normal_search_pending),
+            "result_generation": self.result_generation,
+            "results": [{"title": str(row.get("title") or ui.search_draft),
+                         "domain": urlparse(str(row.get("url") or "")).netloc,
+                         "favorite": ui.is_favorite("result", row)} for row in self.results]}
+
+    def sync(self, update: bool = True) -> None:
+        if not self.current():
+            return
+        encoded = json.dumps(self.model(), ensure_ascii=False, sort_keys=True)
+        if encoded == self._previous:
+            return
+        self._previous = encoded
+        self.revision += 1
+        model = json.loads(encoded)
+        content = {k: v for k, v in model.items() if k not in {"tab", "nav_ack", "dismiss_focus", "generation"}}
+        content_encoded = json.dumps(content, sort_keys=True, ensure_ascii=False)
+        if content_encoded != self._content_previous:
+            self._content_previous = content_encoded
+            self._content_revision += 1
+        model["content_revision"] = self._content_revision
+        model["revision"] = self.revision
+        self.control.model = json.dumps(model, ensure_ascii=False, separators=(",", ":"))
+        if update:
+            try:
+                self.control.update()
+            except (AssertionError, RuntimeError):
+                pass  # Initial mount; the enclosing page update sends the model.
+
+    def origin(self, payload: dict) -> None:
+        self.ui._last_press_source = None
+        bounds = payload.get("bounds")
+        if (isinstance(bounds, list) and len(bounds) == 4
+                and all(type(v) in (float, int) and math.isfinite(v) for v in bounds)
+                and bounds[2] > 0 and bounds[3] > 0):
+            self.ui._last_press_source = dict(zip(("left", "top", "width", "height"), bounds),
+                timestamp=time.monotonic(), radius=22, control=None)
+
+    async def action(self, event: Any) -> None:
+        ui = self.ui
+        if (not self.current() or ui._ui_switch_pending or ui._secondary_stack or ui._secondary_closing
+                or ui._full_account_ban or ui._policy_pending()):
+            return
+        try:
+            data = json.loads(event.payload)
+        except (TypeError, ValueError, AttributeError):
+            return
+        if not isinstance(data, dict) or data.get("generation") != self.generation:
+            return
+        name, payload = data.get("name"), data.get("payload", {})
+        if not isinstance(name, str) or not isinstance(payload, dict):
+            return
+        if name == "tab":
+            index, serial = payload.get("index"), payload.get("serial")
+            if type(index) is int and 0 <= index < 3 and type(serial) is int and serial > self.nav_ack:
+                self.nav_ack = serial
+                ui.aurora_active = False
+                show_primary(ui, TABS[index], self.version, native_event=True)
+            return
+        if name == "contact_tab":
+            if type(payload.get("index")) is int and payload["index"] in (0, 1):
+                ui.contact_mode = "groups" if payload["index"] else "friends"
+            return
+        if name == "focus":
+            ui.aurora_active = payload.get("active") is True
+            return
+        if name in {"query", "search", "ai"}:
+            query = payload.get("query")
+            if not isinstance(query, str):
+                return
+            ui.search_draft = query
+            ui.aurora_input.value = query
+            if name == "query":
+                return
+            ui.aurora_active = False
+        if name == "renderer_error":
+            ui._compose_primary_ready = False
+            ui.show_primary(ui.active_tab, animate=False)
+            ui.show_snack("原生界面通信异常，已恢复兼容界面", True)
+            return
+        if name in self.busy:
+            return
+        self.origin(payload)
+        if name in {"chat", "profile"}:
+            group = payload.get("group") is True
+            rows = ui.groups if group else ui.friends
+            row = next((r for r in rows if str(r.get("id") if group else r.get("phone") or "") == payload.get("id")), None)
+            if row is not None:
+                if name == "profile" and not group:
+                    ui.open_user_profile(row)
+                else:
+                    ui.open_chat(row, is_group=group)
+            return
+        actions = {"account": ui.open_account_page, "appearance": ui.open_appearance_page,
+            "history": ui.open_history_page, "favorites": ui.open_favorites_page,
+            "cleanup": ui.open_storage_cleanup, "policies": ui.open_policies_page,
+            "add_friend": ui.open_add_friend_dialog, "create_group": ui.open_create_group_dialog}
+        if name in actions:
+            actions[name]()
+            return
+        if name in {"search", "ai", "update"}:
+            self.busy.add(name)
+            if name == "search":
+                self.searched, self.error = True, ""
+                self.results = []
+                self.result_generation += 1
+            self.sync()
+            try:
+                if name == "search":
+                    await ui.perform_normal_search()
+                elif name == "ai":
+                    await ui.perform_ai_search()
+                else:
+                    await ui.check_mobile_update()
+            finally:
+                self.busy.discard(name)
+                self.sync()
+            return
+        if name in {"result_open", "result_share", "result_favorite"}:
+            index = payload.get("index")
+            if (payload.get("result_generation") != self.result_generation
+                    or type(index) is not int or not 0 <= index < len(self.results)):
+                return
+            row = dict(self.results[index])
+            if name == "result_share":
+                ui.open_share_result_dialog(row)
+            elif name == "result_favorite":
+                ui.toggle_favorite("result", row)
+                self.sync()
+            else:
+                url = str(row.get("url") or "")
+                if urlparse(url).scheme in {"http", "https"}:
+                    await ft.UrlLauncher().launch_url(url)

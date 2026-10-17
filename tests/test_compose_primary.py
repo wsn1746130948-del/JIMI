@@ -1,0 +1,183 @@
+"""Offline integration of the native model/action boundary, not an FPS claim."""
+import asyncio
+import json
+import hashlib
+from pathlib import Path
+import tomllib
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import test_liquid_contacts as fixtures
+from test_ui_versions import app, ft
+import jimi_compose_ui as compose
+
+
+class ComposePrimaryTests(unittest.TestCase):
+    setUp = fixtures.LiquidContactsTests.setUp
+    make_ui = fixtures.LiquidContactsTests.make_ui
+
+    def native_ui(self):
+        ui = self.make_ui()
+        ui._compose_primary_ready = True
+        ui._native_scene_motion = True
+        ui._mount_scene_host()
+        ui.show_primary("chat", animate=False)
+        return ui
+
+    def send(self, ui, name, **payload):
+        controller = ui._compose_primary
+        return controller.action(SimpleNamespace(payload=json.dumps({
+            "generation": controller.generation, "name": name, "payload": payload})))
+
+    def test_mount_replaces_visible_flutter_pages_and_navigation(self):
+        ui = self.native_ui()
+        self.assertEqual(ui.screen_host.content._c, "JimiComposePrimary")
+        self.assertFalse(ui.bottom_nav.visible)
+        self.assertTrue(ui._scene_host.platform_primary)
+        self.assertFalse(ui._uses_native_primary)
+        model = json.loads(ui.screen_host.content.model)
+        self.assertEqual(model["friends"][0]["name"], "Offline friend")
+        self.assertNotIn("13900000000", model["friends"][0]["subtitle"])
+        self.assertEqual(model["groups"][0]["name"], "Offline group")
+        self.assertTrue(all(p.content.content is not None for p in ui._primary_panes.values()))
+        self.urlopen.assert_not_called()
+
+    def test_tabs_retain_native_view_and_ignore_old_ack(self):
+        ui = self.native_ui()
+        view = ui.screen_host.content
+        content_revision = json.loads(view.model)["content_revision"]
+        asyncio.run(self.send(ui, "tab", index=2, serial=2))
+        asyncio.run(self.send(ui, "tab", index=1, serial=1))
+        self.assertEqual(ui.active_tab, "mine")
+        self.assertIs(ui.screen_host.content, view)
+        self.assertEqual(json.loads(view.model)["nav_ack"], 2)
+        self.assertEqual(json.loads(view.model)["content_revision"], content_revision)
+        old = view.model
+        compose.sync(ui)
+        self.assertEqual(view.model, old)
+
+    def test_actions_use_existing_business_and_source_bounds(self):
+        ui = self.native_ui()
+        with patch.object(ui, "open_chat") as chat:
+            asyncio.run(self.send(ui, "chat", id="13900000000", group=False, bounds=[10, 70, 340, 76]))
+            chat.assert_called_once_with(ui.friends[0], is_group=False)
+            self.assertEqual(ui._last_press_source["top"], 70)
+            asyncio.run(self.send(ui, "chat", id="untrusted", group=False))
+            self.assertEqual(chat.call_count, 1)
+        for name, method in {"account": "open_account_page", "appearance": "open_appearance_page",
+                             "favorites": "open_favorites_page", "add_friend": "open_add_friend_dialog",
+                             "create_group": "open_create_group_dialog", "history": "open_history_page",
+                             "cleanup": "open_storage_cleanup", "policies": "open_policies_page"}.items():
+            with patch.object(ui, method) as action:
+                asyncio.run(self.send(ui, name))
+                action.assert_called_once_with()
+
+    def test_gate_rejects_stale_account_secondary_ban_and_policy(self):
+        ui = self.native_ui()
+        with patch.object(ui, "open_account_page") as action:
+            for field, value in [("_full_account_ban", True), ("_ui_switch_pending", True), ("_secondary_stack", [1])]:
+                with patch.object(ui, field, value):
+                    asyncio.run(self.send(ui, "account"))
+            with patch.object(ui, "_policy_pending", return_value=True):
+                asyncio.run(self.send(ui, "account"))
+            with patch.object(ui, "_cache_scope", return_value="another-account"):
+                asyncio.run(self.send(ui, "account"))
+            asyncio.run(ui._compose_primary.action(SimpleNamespace(payload='{"name":"account","generation":"old"}')))
+            action.assert_not_called()
+
+    def test_real_cached_search_updates_compose_and_favorite(self):
+        ui = self.native_ui()
+        ui._search_catalogs[ui._cache_scope()] = {"测试": ["https://example.invalid/result"]}
+        asyncio.run(self.send(ui, "tab", index=1, serial=1))
+        asyncio.run(self.send(ui, "search", query="测试"))
+        model = json.loads(ui.screen_host.content.model)
+        self.assertEqual(model["results"][0]["title"], "测试")
+        self.assertFalse(model["search_loading"])
+        asyncio.run(self.send(ui, "result_favorite", index=0, result_generation=model["result_generation"]))
+        self.assertTrue(json.loads(ui.screen_host.content.model)["results"][0]["favorite"])
+        with patch.object(ui, "open_share_result_dialog") as share:
+            asyncio.run(self.send(ui, "result_share", index=0, result_generation=-1))
+            share.assert_not_called()
+            asyncio.run(self.send(ui, "result_share", index=0, result_generation=model["result_generation"]))
+            share.assert_called_once()
+        self.urlopen.assert_not_called()
+
+    def test_search_errors_and_offline_announcement_are_mirrored(self):
+        ui = self.native_ui()
+        ui.announcement_cache = "离线公告"
+        compose.search_error(ui, "暂时无法联网")
+        model = json.loads(ui.screen_host.content.model)
+        self.assertEqual(model["announcement"], "离线公告")
+        self.assertEqual(model["search_error"], "暂时无法联网")
+        self.assertTrue(model["searched"])
+
+    def test_focus_dismissal_does_not_run_hidden_python_glow(self):
+        ui = self.native_ui()
+        asyncio.run(self.send(ui, "focus", active=True))
+        self.assertTrue(ui.aurora_active)
+        with patch.object(ui, "set_aurora_focus") as old:
+            asyncio.run(ui.dismiss_search_input())
+            old.assert_not_called()
+        self.assertFalse(ui.aurora_active)
+        self.assertEqual(json.loads(ui.screen_host.content.model)["dismiss_focus"], 1)
+
+    def test_actual_secondary_return_keeps_compose_identity(self):
+        ui = self.native_ui()
+        view = ui.screen_host.content
+        asyncio.run(self.send(ui, "account", bounds=[20, 200, 350, 70]))
+        self.assertTrue(ui._secondary_stack)
+        self.assertIs(ui.screen_host.content, view)
+        ui._pop_secondary_now()
+        self.assertFalse(ui._secondary_stack)
+        self.assertIs(ui.screen_host.content, view)
+        self.assertFalse(ui.bottom_nav.visible)
+
+    def test_old_apk_and_other_styles_do_not_receive_platform_control(self):
+        ui = self.make_ui()
+        self.assertFalse(compose.enabled(ui))
+        self.assertNotEqual(ui.screen_host.content._c, "JimiComposePrimary")
+        ui._compose_primary_ready = True
+        for style in ("legacy", "new", "millennium"):
+            ui.ui_version = style
+            self.assertFalse(compose.enabled(ui))
+
+    def test_native_transport_error_returns_to_existing_renderer(self):
+        ui = self.native_ui()
+        asyncio.run(self.send(ui, "renderer_error", message="invalid_model"))
+        self.assertFalse(ui._compose_primary_ready)
+        self.assertNotEqual(ui.screen_host.content._c, "JimiComposePrimary")
+
+    def test_theme_changes_retain_view_and_refresh_native_palette(self):
+        ui = self.native_ui()
+        view = ui.screen_host.content
+        asyncio.run(self.send(ui, "appearance"))
+        ui.change_dark_mode(True)
+        self.assertIs(ui.screen_host.content, view)
+        self.assertTrue(json.loads(view.model)["dark"])
+        self.assertTrue(ui._secondary_stack)
+
+    def test_native_avatars_use_existing_cache_not_a_second_http_client(self):
+        ui = self.native_ui()
+        with patch.object(ui, "_media_source", return_value="http://example.invalid/avatar.png"):
+            self.assertEqual(ui._compose_primary.media("/avatar.png"), "")
+        with patch.object(ui, "_media_source", return_value="/data/jimi/media/avatar.png"):
+            self.assertEqual(ui._compose_primary.media("/avatar.png"), "/data/jimi/media/avatar.png")
+
+    def test_vendored_source_hashes_and_wheel_inclusion(self):
+        extension = Path(__file__).resolve().parents[1] / "extensions/jimi-liquid-glass"
+        root = extension / "src/flutter/jimi_liquid_glass/android/upstream"
+        manifest = json.loads((root / "PROVENANCE.json").read_text())
+        self.assertEqual(manifest["commit"], "65ab177e90e5c1d8c62e70cf7755841982da65f6")
+        self.assertEqual(len(manifest["files"]), 41)
+        for path, digest in manifest["files"].items():
+            content = (root / path).read_text(encoding="utf-8").rstrip() + "\n"
+            self.assertEqual(hashlib.sha256(content.encode()).hexdigest(), digest, path)
+        config = tomllib.loads((extension / "pyproject.toml").read_text())
+        includes = config["tool"]["setuptools"]["package-data"]["flutter.jimi_liquid_glass"]
+        self.assertIn("android/upstream/**/*.kt", includes)
+        self.assertIn("android/src/androidMain/kotlin/**/*.kt", includes)
+
+
+if __name__ == "__main__":
+    unittest.main()

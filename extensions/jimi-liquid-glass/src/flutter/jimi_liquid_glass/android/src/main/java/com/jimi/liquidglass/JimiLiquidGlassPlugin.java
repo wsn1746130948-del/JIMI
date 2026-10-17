@@ -22,11 +22,20 @@ public final class JimiLiquidGlassPlugin
     private float requestedRate;
 
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
+        binding.getPlatformViewRegistry().registerViewFactory(
+                "jimi/compose_primary", new ComposePrimaryFactory(binding.getBinaryMessenger(), () -> activity));
         channel = new MethodChannel(binding.getBinaryMessenger(), "jimi/liquid_glass/performance");
         channel.setMethodCallHandler(this);
     }
 
     @Override public void onMethodCall(MethodCall call, MethodChannel.Result result) {
+        if ("composeCapabilities".equals(call.method)) {
+            java.util.Map<String, Object> caps = new java.util.HashMap<>();
+            caps.put("compose_primary", android.os.Build.VERSION.SDK_INT >= 33 && activity != null);
+            caps.put("compose_protocol", 1);
+            result.success(caps);
+            return;
+        }
         if (!"setActive".equals(call.method)) {
             result.notImplemented();
             return;

@@ -67,6 +67,7 @@ class SceneStack(ft.Stack):
     """Retain hidden pages, freezing only the immediate return destination."""
 
     advanced_material: bool = False
+    platform_primary: bool = False
 
 
 @ft.control("JimiPrimaryPages")
@@ -100,6 +101,20 @@ class LiquidTabs(ft.LayoutControl):
     track_transform: bool = False
     advanced_material: bool = False
     on_change: Optional[ft.EventHandler[LiquidTabChangeEvent]] = None
+
+
+@dataclass
+class ComposeActionEvent(ft.Event["ComposePrimary"]):
+    payload: str = "{}"
+
+
+@ft.control("JimiComposePrimary")
+class ComposePrimary(ft.LayoutControl):
+    """Original Compose/Backdrop primary UI; business actions only cross the bridge."""
+
+    model: str = "{}"
+    legacy_content: Optional[ft.Control] = None
+    on_action: Optional[ft.EventHandler[ComposeActionEvent]] = None
 
 
 @ft.control("JimiLiquidContacts")

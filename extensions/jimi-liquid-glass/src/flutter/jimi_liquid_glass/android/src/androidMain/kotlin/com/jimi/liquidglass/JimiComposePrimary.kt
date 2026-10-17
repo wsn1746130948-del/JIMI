@@ -1,0 +1,398 @@
+package com.jimi.liquidglass
+
+import android.content.res.Configuration
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.CachePolicy
+import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.backdrop.catalog.components.LiquidBottomTab
+import com.kyant.backdrop.catalog.components.LiquidBottomTabs
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
+import org.json.JSONArray
+import org.json.JSONObject
+
+private fun JSONObject.rows(name: String): List<JSONObject> = optJSONArray(name).let { array ->
+    if (array == null) emptyList() else (0 until array.length()).mapNotNull { array.optJSONObject(it) }
+}
+private fun color(value: String, fallback: Color): Color =
+    try { Color(android.graphics.Color.parseColor(value)) } catch (_: Exception) { fallback }
+
+/** Navigation, real wallpaper and all three primary pages share THIS Compose backdrop. */
+@Composable
+internal fun JimiComposePrimary(model: JSONObject, send: (JSONObject) -> Unit) {
+    val generation = model.optString("generation")
+    val dark = model.optBoolean("dark")
+    val accent = color(model.optString("accent"), Color(0xff0088ff))
+    val colors = if (dark) darkColorScheme(primary = accent) else lightColorScheme(primary = accent)
+    val configuration = Configuration(LocalConfiguration.current).apply {
+        uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or
+            (if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO)
+    }
+    CompositionLocalProvider(LocalConfiguration provides configuration) {
+    MaterialTheme(colorScheme = colors) {
+        key(generation) {
+            // Navigation acknowledgements must not rebuild every list/card mid-spring.
+            val contentModel = remember(model.optLong("content_revision")) { model }
+            var selected by rememberSaveable { mutableIntStateOf(model.optInt("tab")) }
+            var serial by remember { mutableLongStateOf(0L) }
+            val focus = LocalFocusManager.current
+            val dispatch: (String, JSONObject?) -> Unit = { name, payload ->
+                send(JSONObject().put("generation", generation).put("name", name)
+                    .put("payload", payload ?: JSONObject()))
+            }
+            LaunchedEffect(model.optLong("nav_ack"), model.optInt("tab")) {
+                if (model.optLong("nav_ack") >= serial) selected = model.optInt("tab").coerceIn(0, 2)
+            }
+            LaunchedEffect(model.optLong("dismiss_focus")) { focus.clearFocus() }
+            val source = rememberLayerBackdrop()
+            val wallpaper = rememberLayerBackdrop()
+            val pageState = rememberSaveableStateHolder()
+            val choose: (Int) -> Unit = { index ->
+                if (index != selected) {
+                    focus.clearFocus()
+                    selected = index
+                    serial++
+                    dispatch("tab", JSONObject().put("index", index).put("serial", serial))
+                }
+            }
+            Box(Modifier.fillMaxSize().background(colors.background)) {
+                Box(Modifier.fillMaxSize().layerBackdrop(source)) {
+                    Box(Modifier.fillMaxSize().layerBackdrop(wallpaper)) { Wallpaper(contentModel, dark) }
+                    AnimatedContent(selected, modifier = Modifier.fillMaxSize(), label = "primary",
+                        transitionSpec = {
+                            val sign = if (targetState > initialState) 1 else -1
+                            slideInHorizontally(spring(dampingRatio = 1f, stiffness = 500f)) { it * sign } togetherWith
+                                slideOutHorizontally(spring(dampingRatio = 1f, stiffness = 500f)) { -it * sign }
+                        }) { tab ->
+                        pageState.SaveableStateProvider(tab) {
+                            when (tab) {
+                                0 -> Contacts(contentModel, wallpaper, dispatch)
+                                1 -> Search(contentModel, wallpaper, dispatch)
+                                else -> Mine(contentModel, wallpaper, dispatch)
+                            }
+                        }
+                    }
+                }
+                // Original upstream component, not a Flutter rewrite or a screenshot overlay.
+                LiquidBottomTabs(selectedTabIndex = { selected }, onTabSelected = choose,
+                    backdrop = source, tabsCount = 3,
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    listOf("聊天", "搜索", "我的").forEachIndexed { index, title ->
+                        LiquidBottomTab(onClick = { choose(index) }) {
+                            Glyph(index, Modifier.size(24.dp), MaterialTheme.colorScheme.onBackground)
+                            Text(title, fontSize = 12.sp, color = MaterialTheme.colorScheme.onBackground)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+}
+
+@Composable
+private fun Wallpaper(model: JSONObject, dark: Boolean) {
+    val path = model.optString("wallpaper")
+    val colors = if (dark) listOf(Color(0xff121212), Color(0xff17283a), Color(0xff211c31))
+        else listOf(Color(0xfffafafa), Color(0xffdceeff), Color(0xffe9e4fa), Color(0xfff3fbfc))
+    Box(Modifier.fillMaxSize().background(Brush.linearGradient(colors)))
+    if (path.isNotBlank()) {
+        AsyncImage(model = imageRequest(path), contentDescription = null, contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize())
+        Box(Modifier.fillMaxSize().background((if (dark) Color.Black else Color.White).copy(alpha = .25f)))
+    }
+}
+
+@Composable
+private fun Glass(backdrop: Backdrop, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    val surface = MaterialTheme.colorScheme.surface.copy(alpha = .4f)
+    Column(modifier.drawBackdrop(backdrop = backdrop, shape = { RoundedCornerShape(22.dp) },
+        effects = { vibrancy(); blur(8.dp.toPx()); lens(24.dp.toPx(), 24.dp.toPx()) },
+        onDrawSurface = { drawRect(surface) }).padding(16.dp), content = content)
+}
+
+@Composable
+private fun Header(title: String, actions: @Composable RowScope.() -> Unit = {}) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(title, fontSize = 27.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        actions()
+    }
+}
+
+@Composable
+private fun Contacts(model: JSONObject, backdrop: Backdrop, dispatch: (String, JSONObject?) -> Unit) {
+    val pager = rememberPagerState(initialPage = model.optInt("contact_tab")) { 2 }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(pager) {
+        snapshotFlow { pager.settledPage }.collect { dispatch("contact_tab", JSONObject().put("index", it)) }
+    }
+    Column(Modifier.fillMaxSize().padding(bottom = 94.dp)) {
+        Header("聊天") {
+            BadgedBox(badge = { val count = model.optInt("requests"); if (count > 0) Badge { Text(if (count > 99) "99+" else "$count") } }) {
+                IconButton(onClick = { dispatch("add_friend", null) }) { Glyph(3, Modifier.size(25.dp)) }
+            }
+            IconButton(onClick = { dispatch("create_group", null) }) { Glyph(4, Modifier.size(25.dp)) }
+        }
+        LiquidBottomTabs(selectedTabIndex = { pager.currentPage }, onTabSelected = { index ->
+            if (index != pager.currentPage) scope.launch { pager.animateScrollToPage(index) }
+        }, backdrop = backdrop, tabsCount = 2, modifier = Modifier.padding(horizontal = 18.dp)) {
+            listOf("好友", "群聊").forEachIndexed { index, title ->
+                LiquidBottomTab(onClick = { scope.launch { pager.animateScrollToPage(index) } }) { Text(title) }
+            }
+        }
+        if (model.optBoolean("contacts_loading")) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 22.dp))
+        else if (model.optString("contacts_error").isNotBlank()) Text(model.optString("contacts_error"),
+            fontSize = 12.sp, modifier = Modifier.padding(horizontal = 22.dp))
+        HorizontalPager(state = pager, modifier = Modifier.weight(1f), beyondViewportPageCount = 1) { page ->
+            val rows = model.rows(if (page == 0) "friends" else "groups")
+            LazyColumn(contentPadding = PaddingValues(18.dp, 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxSize()) {
+                if (rows.isEmpty()) item { Text(if (page == 0) "还没有好友" else "还没有群聊", modifier = Modifier.padding(24.dp)) }
+                itemsIndexed(rows, key = { index, row -> "${row.optString("id")}:$index" }) { _, row ->
+                    var bounds by remember { mutableStateOf(Rect.Zero) }
+                    val density = LocalDensity.current.density
+                    val payload = { JSONObject().put("id", row.optString("id")).put("group", page == 1)
+                        .put("bounds", JSONArray(listOf(bounds.left / density, bounds.top / density, bounds.width / density, bounds.height / density))) }
+                    Glass(backdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }
+                        .pointerInput(row.optString("id")) { detectTapGestures(onTap = { dispatch("chat", payload()) }) }) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Avatar(row.optString("name"), row.optString("avatar"))
+                            Column(Modifier.weight(1f)) {
+                                Text(row.optString("name"), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val subtitle = row.optString("subtitle")
+                                if (subtitle.isNotBlank()) Text(subtitle, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            val badge = row.optString("badge")
+                            if (badge.isNotBlank()) Badge { Text(badge) }
+                            Text("›", fontSize = 24.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Avatar(name: String, url: String) {
+    Box(Modifier.size(48.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary.copy(alpha = .12f)), contentAlignment = Alignment.Center) {
+        Text(name.take(1), color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+        if (url.isNotBlank()) AsyncImage(model = imageRequest(url), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+    }
+}
+
+@Composable
+private fun imageRequest(path: String): ImageRequest {
+    val context = LocalContext.current
+    // The existing account-scoped Python cache remains the single disk owner.
+    return remember(context, path) { ImageRequest.Builder(context).data(path)
+        .diskCachePolicy(CachePolicy.DISABLED).build() }
+}
+
+@Composable
+private fun Search(model: JSONObject, backdrop: Backdrop, dispatch: (String, JSONObject?) -> Unit) {
+    var query by rememberSaveable { mutableStateOf(model.optString("query")) }
+    var focused by remember { mutableStateOf(false) }
+    val focusAmount = animateFloatAsState(if (focused) 1f else 0f, spring(dampingRatio = 1f, stiffness = 400f), label = "focus")
+    var phase by rememberSaveable { mutableFloatStateOf(0f) }
+    LaunchedEffect(focused) {
+        if (focused) {
+            var previous = withFrameNanos { it }
+            while (isActive) withFrameNanos { now ->
+                phase = (phase + (now - previous) / 1_000_000_000f * 48f) % 360f
+                previous = now
+            }
+        }
+    }
+    val focus = LocalFocusManager.current
+    val submit: (String) -> Unit = { name ->
+        focus.clearFocus()
+        dispatch(name, JSONObject().put("query", query))
+    }
+    Column(Modifier.fillMaxSize().padding(bottom = 94.dp).pointerInput(Unit) {
+        detectTapGestures { focus.clearFocus() }
+    }) {
+        Header("搜索")
+        Glass(backdrop, Modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
+            Box(Modifier.fillMaxWidth().graphicsLayer { translationY = -3.dp.toPx() * focusAmount.value }) {
+            if (!model.optBoolean("advanced")) Canvas(Modifier.matchParentSize()
+                .blur(10.dp, BlurredEdgeTreatment.Unbounded).graphicsLayer { alpha = focusAmount.value }) {
+                drawSearchRing(phase, 7.dp.toPx())
+            }
+            OutlinedTextField(value = query, onValueChange = { query = it; dispatch("query", JSONObject().put("query", it)) },
+                modifier = Modifier.fillMaxWidth().drawBehind {
+                    if (!model.optBoolean("advanced") && focusAmount.value > .001f) {
+                        drawSearchRing(phase, 1.5.dp.toPx(), focusAmount.value)
+                    }
+                }.onFocusChanged { focused = it.isFocused; dispatch("focus", JSONObject().put("active", it.isFocused)) },
+                placeholder = { Text("搜索内容，或让小基米联网思考", fontSize = 14.sp) }, singleLine = true,
+                shape = RoundedCornerShape(18.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { submit("search") }))
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(onClick = { submit("search") }, modifier = Modifier.weight(1f)) { Text("搜索") }
+                Button(onClick = { submit("ai") }, modifier = Modifier.weight(1f)) { Text("基米思考") }
+            }
+        }
+        if (model.optBoolean("search_loading")) LinearProgressIndicator(Modifier.fillMaxWidth().padding(18.dp))
+        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(18.dp, 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val searched = model.optBoolean("searched")
+            val error = model.optString("search_error")
+            val results = model.rows("results")
+            if (!searched) item { Glass(backdrop, Modifier.fillMaxWidth()) { Text("公告", fontWeight = FontWeight.Bold); Spacer(Modifier.height(10.dp)); Text(model.optString("announcement")) } }
+            else if (error.isNotBlank()) item { Text(error, color = MaterialTheme.colorScheme.error) }
+            else if (results.isEmpty() && !model.optBoolean("search_loading")) item { Text("暂无内容", modifier = Modifier.padding(20.dp)) }
+            itemsIndexed(results) { index, row ->
+                val data = JSONObject().put("index", index).put("result_generation", model.optLong("result_generation"))
+                Glass(backdrop, Modifier.fillMaxWidth()) {
+                    Text(row.optString("title"), fontWeight = FontWeight.SemiBold)
+                    Text(row.optString("domain"), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { dispatch("result_open", data) }) { Text("打开") }
+                        TextButton(onClick = { dispatch("result_share", data) }) { Text("分享") }
+                        TextButton(onClick = { dispatch("result_favorite", data) }) { Text(if (row.optBoolean("favorite")) "★" else "☆", fontSize = 24.sp) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawSearchRing(phase: Float, width: Float, alpha: Float = 1f) {
+    val colors = intArrayOf(0xffff63a7.toInt(), 0xffbe83ff.toInt(), 0xff66b5ff.toInt(),
+        0xff67dfce.toInt(), 0xffffd38c.toInt(), 0xffff63a7.toInt())
+    val shader = android.graphics.SweepGradient(size.width / 2, size.height / 2, colors, null)
+    shader.setLocalMatrix(android.graphics.Matrix().apply { setRotate(phase, size.width / 2, size.height / 2) })
+    val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        this.shader = shader; strokeWidth = width; style = android.graphics.Paint.Style.STROKE
+        this.alpha = (alpha * 255).toInt()
+    }
+    drawIntoCanvas { it.nativeCanvas.drawRoundRect(width/2, width/2, size.width-width/2,
+        size.height-width/2, 18.dp.toPx(), 18.dp.toPx(), paint) }
+}
+
+@Composable
+private fun Mine(model: JSONObject, backdrop: Backdrop, dispatch: (String, JSONObject?) -> Unit) {
+    Column(Modifier.fillMaxSize()) {
+        Header("我的")
+        LazyColumn(contentPadding = PaddingValues(18.dp, 4.dp, 18.dp, 110.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item {
+                var bounds by remember { mutableStateOf(Rect.Zero) }
+                val density = LocalDensity.current.density
+                Glass(backdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }.clickable {
+                    dispatch("account", JSONObject().put("bounds", JSONArray(listOf(bounds.left / density,
+                        bounds.top / density, bounds.width / density, bounds.height / density))))
+                }) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Avatar(model.optString("nickname"), model.optString("avatar"))
+                        Column { Text(model.optString("nickname"), fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                            Text("UID ${model.optString("uid")}", fontSize = 12.sp) }
+                    }
+                }
+            }
+            itemsIndexed(listOf("账号" to "account", "外观" to "appearance", "搜索记录" to "history", "收藏" to "favorites", "存储清理" to "cleanup", "软件更新" to "update")) { index, (label, action) ->
+                var bounds by remember { mutableStateOf(Rect.Zero) }
+                val density = LocalDensity.current.density
+                Glass(backdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }.clickable {
+                    dispatch(action, JSONObject().put("bounds", JSONArray(listOf(bounds.left / density, bounds.top / density, bounds.width / density, bounds.height / density))))
+                }) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Glyph(if (index == 0) 2 else index + 4, Modifier.size(24.dp), MaterialTheme.colorScheme.primary)
+                        Text(label, modifier = Modifier.weight(1f), fontWeight = FontWeight.Medium)
+                        Text("›", fontSize = 24.sp)
+                    }
+                }
+            }
+            item {
+                Column(Modifier.fillMaxWidth().padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("JIMI", fontSize = 12.sp)
+                    Text(model.optString("version"), fontSize = 11.sp)
+                    TextButton(onClick = { dispatch("policies", null) }) { Text("用户协议与隐私政策", fontSize = 11.sp, color = Color(0xff2878cd)) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Glyph(kind: Int, modifier: Modifier = Modifier, tint: Color = MaterialTheme.colorScheme.onBackground) {
+    Canvas(modifier) {
+        val w = size.width; val h = size.height; val stroke = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round)
+        when (kind) {
+            0 -> { val path = Path().apply { moveTo(w*.15f,h*.15f); lineTo(w*.85f,h*.15f); lineTo(w*.85f,h*.7f); lineTo(w*.45f,h*.7f); lineTo(w*.25f,h*.88f); lineTo(w*.25f,h*.7f); lineTo(w*.15f,h*.7f); close() }; drawPath(path,tint,style=stroke) }
+            1 -> { drawCircle(tint,w*.27f,Offset(w*.42f,h*.4f),style=stroke); drawLine(tint,Offset(w*.63f,h*.63f),Offset(w*.88f,h*.88f),stroke.width,StrokeCap.Round) }
+            2 -> { drawCircle(tint,w*.17f,Offset(w*.5f,h*.28f),style=stroke); drawArc(tint,180f,180f,false,Offset(w*.18f,h*.55f),androidx.compose.ui.geometry.Size(w*.64f,h*.6f),style=stroke) }
+            3 -> { drawCircle(tint,w*.16f,Offset(w*.35f,h*.3f),style=stroke); drawArc(tint,180f,180f,false,Offset(w*.07f,h*.58f),androidx.compose.ui.geometry.Size(w*.55f,h*.5f),style=stroke); drawLine(tint,Offset(w*.72f,h*.45f),Offset(w*.72f,h*.8f),stroke.width); drawLine(tint,Offset(w*.55f,h*.62f),Offset(w*.9f,h*.62f),stroke.width) }
+            4 -> { drawCircle(tint,w*.15f,Offset(w*.34f,h*.3f),style=stroke); drawCircle(tint,w*.13f,Offset(w*.73f,h*.35f),style=stroke); drawArc(tint,180f,180f,false,Offset(w*.05f,h*.58f),androidx.compose.ui.geometry.Size(w*.59f,h*.5f),style=stroke); drawArc(tint,200f,160f,false,Offset(w*.51f,h*.62f),androidx.compose.ui.geometry.Size(w*.44f,h*.44f),style=stroke) }
+            5 -> { drawCircle(tint,w*.36f,center,style=stroke); listOf(Offset(.35f,.33f), Offset(.62f,.3f),Offset(.72f,.55f),Offset(.3f,.6f)).forEach { drawCircle(tint,w*.055f,Offset(it.x*w,it.y*h)) } }
+            6 -> { drawCircle(tint,w*.36f,center,style=stroke); drawLine(tint,center,Offset(w*.5f,h*.26f),stroke.width,StrokeCap.Round); drawLine(tint,center,Offset(w*.68f,h*.58f),stroke.width,StrokeCap.Round) }
+            7 -> { val star = Path(); repeat(10) { index -> val angle = -Math.PI/2 + index*Math.PI/5; val r = if (index%2==0) w*.4f else w*.19f; val x=w*.5f+r*kotlin.math.cos(angle).toFloat(); val y=h*.5f+r*kotlin.math.sin(angle).toFloat(); if (index==0) star.moveTo(x,y) else star.lineTo(x,y) }; star.close(); drawPath(star,tint,style=stroke) }
+            8 -> { drawLine(tint,Offset(w*.2f,h*.28f),Offset(w*.8f,h*.28f),stroke.width); drawLine(tint,Offset(w*.38f,h*.13f),Offset(w*.62f,h*.13f),stroke.width); val body=Path().apply { moveTo(w*.28f,h*.38f); lineTo(w*.32f,h*.85f); lineTo(w*.68f,h*.85f); lineTo(w*.72f,h*.38f) }; drawPath(body,tint,style=stroke) }
+            9 -> { drawLine(tint,Offset(w*.5f,h*.15f),Offset(w*.5f,h*.67f),stroke.width,StrokeCap.Round); val arrow=Path().apply { moveTo(w*.3f,h*.48f); lineTo(w*.5f,h*.68f); lineTo(w*.7f,h*.48f) }; drawPath(arrow,tint,style=stroke); drawLine(tint,Offset(w*.24f,h*.85f),Offset(w*.76f,h*.85f),stroke.width,StrokeCap.Round) }
+            else -> { drawRoundRect(tint,Offset(w*.15f,h*.15f),androidx.compose.ui.geometry.Size(w*.7f,h*.7f),androidx.compose.ui.geometry.CornerRadius(w*.15f),style=stroke); drawLine(tint,Offset(w*.32f,h*.5f),Offset(w*.68f,h*.5f),stroke.width,StrokeCap.Round) }
+        }
+    }
+}

@@ -1,5 +1,34 @@
 # JIMI native liquid glass
 
+## Original Android Compose path (2026-10-17)
+
+On Android 13+, newly packaged JIMI uses `JimiComposePrimary`: one native view
+owns the wallpaper, chat/search/mine pages and original Kyant `LiquidBottomTabs`.
+The glass reads native layer backdrops, not Flutter screenshots. Navigation and
+drag springs execute locally; only final selections and business actions cross
+the Flet bridge. `jimi_compose_ui.py` validates account/generation, bans, policy
+gates and result identities before calling existing MobileUI operations.
+
+This is a staged in-app migration, not a separate demo APK. Chat conversations,
+AI results, account/appearance and other secondary screens remain Flet for now.
+Their existing return animations stay mounted over the native primary view;
+`SceneStack.platform_primary` disables unsupported snapshot capture of that view.
+Hidden legacy primary controls retain existing callback references with tickers
+disabled; they do not paint. Older APKs, desktop preview and older Android devices
+retain the compatible renderer. The other three themes are unchanged.
+
+The new Kotlin code and upstream sources must ship inside the extension wheel.
+This change therefore needs one newly packaged APK before Python/UI hot updates
+can use the capability. It cannot be enabled by a Python-only hot update on an
+older APK. No APK was built or installed as part of source integration.
+
+Compile/widget/offline tests do not establish a device's frame rate. Verify
+navigation, keyboard, rotation, background/resume, return animations and rapid
+interruption on the target phone after the user builds it. OS refresh caps and
+platform-view composition still apply; 120 fps is not guaranteed.
+
+## Flutter compatibility path
+
 Project-local Flet 0.86.5 extension for Flutter 3.44.8 or later. It ports Kyant
 Backdrop's rounded-rectangle lens, seven-sample chromatic dispersion, vibrancy,
 directional clipped/blurred highlight and native press/drag spring parameters.

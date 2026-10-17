@@ -10,11 +10,14 @@ import 'liquid_page_frame.dart';
 import 'primary_motion_scope.dart';
 import 'scene_stack.dart';
 import 'primary_pages.dart';
+import 'compose_primary.dart';
 
 class Extension extends FletExtension {
   @override
   Widget? createWidget(Key? key, Control control) {
     switch (control.type) {
+      case 'JimiComposePrimary':
+        return ComposePrimaryControl(key: key, control: control);
       case 'JimiPrimaryPages':
         return PrimaryPagesControl(key: key, control: control);
       case 'JimiPrimaryMotionScope':

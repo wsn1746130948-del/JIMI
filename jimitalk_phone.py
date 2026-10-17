@@ -58,6 +58,7 @@ import jimi_modern_ui as modern_design
 import jimi_millennium_ui as millennium_design
 import jimi_ui_picker as ui_picker
 import jimi_liquid_ui as liquid_design
+import jimi_compose_ui as compose_design
 from jimi_ui_components import UIComponents
 from jimi_ui_tokens import ACCENT_CHOICES, ThemePalette, _mix_hex, _with_opacity
 from jimi_storage_cleanup import CACHE_GUARD, protect_cache_path
@@ -985,6 +986,8 @@ class MobileUI:
             self.ui_version = "new"
         self._requested_ui_version = self.ui_version
         self._liquid_ready = False
+        self._compose_primary_ready = False
+        self._compose_primary = None
         self._liquid_native_page_motion = False
         self._native_scene_motion = False
         self._native_primary_motion_scope = False
@@ -1138,7 +1141,7 @@ class MobileUI:
         # Motion efficiency is independent of the optional optical treatment.
         # The new capability prevents hot Python updates from assuming that an
         # older APK supports direct, non-adjacent page transitions.
-        return bool(self.liquid_ui and (self._native_direct_primary_motion
+        return bool(self.liquid_ui and not compose_design.enabled(self) and (self._native_direct_primary_motion
                     or self.advanced_material_active))
 
     def _motion_service(self) -> Any:
@@ -1178,6 +1181,8 @@ class MobileUI:
             self._motion_service()
             result = await asyncio.wait_for(
                 self._liquid_capability_service.capabilities(), timeout=4.0)
+            self._compose_primary_ready = bool(isinstance(result, dict)
+                and result.get("compose_primary") is True and result.get("compose_protocol") == 1)
             self._liquid_ready = (isinstance(result, dict)
                 and result.get("available") is True and result.get("shader_ready") is True)
             self._liquid_native_page_motion = bool(self._liquid_ready
@@ -1192,6 +1197,7 @@ class MobileUI:
                 and result.get("primary_motion_scope") is True
                 and liquid_design.supports_primary_motion_scope())
         except (Exception, asyncio.TimeoutError):
+            self._compose_primary_ready = False
             self._liquid_ready = False
             self._liquid_native_page_motion = False
             self._advanced_material_ready = False
@@ -1304,6 +1310,7 @@ class MobileUI:
         ])
 
     def _sync_global_wallpaper(self) -> None:
+        compose_design.sync(self)
         path = self._wallpaper_path()
         layer = getattr(self, "_global_wallpaper_layer", None)
         if layer is not None:
@@ -1461,6 +1468,8 @@ class MobileUI:
         try:
             async with self._media_download_slots:
                 await asyncio.to_thread(self.store.save_media, scope, url)
+            if scope == self._cache_scope():
+                compose_design.sync(self)
         except (OSError, ValueError):
             pass  # 媒体下载失败不影响文字记录，也不刷屏提示。
 
@@ -1481,6 +1490,7 @@ class MobileUI:
                 return
             status.controls[0].visible = busy
             status.controls[1].value = text
+            compose_design.sync(self)
             try:
                 status.update()
             except Exception:
@@ -3136,6 +3146,8 @@ class MobileUI:
         self._orb_flow = self._orb_drift = None
         self._liquid_navigation = None
         self._liquid_primary_target = None
+        if compose_design.enabled(self):
+            return ft.Container(visible=False)
         if self.liquid_ui:
             return self._build_liquid_navigation()
         if self.effective_navigation_style == "orb":
@@ -3790,6 +3802,7 @@ class MobileUI:
         scene_host = getattr(self, "_scene_host", None)
         if getattr(scene_host, "_c", "") == "JimiSceneStack":
             scene_host.advanced_material = advanced
+            scene_host.platform_primary = False
         key = (self._cache_scope(), self.dark, self.palette.accent,
                self.effective_navigation_style, scoped_motion, advanced, native_primary, self.ui_version)
         if self._primary_scene_key == key and self.screen_host.content is self._primary_stack:
@@ -3887,6 +3900,8 @@ class MobileUI:
             return
         if tab not in {"chat", "search", "mine"}:
             tab = "chat"
+        if compose_design.show_primary(self, tab, APP_VERSION):
+            return
         reset = self._ensure_primary_scenes()
         previous = self.active_tab
         old = self._primary_current
@@ -4034,6 +4049,7 @@ class MobileUI:
             self.page.update()
 
     def _after_secondary_pop(self, entry: dict[str, Any] | None) -> None:
+        compose_design.sync(self)
         if not entry:
             return
         kind = str(entry.get("kind") or "")
@@ -4925,6 +4941,7 @@ class MobileUI:
             count = len(self.pending_friend_requests())
             badge.visible = count > 0
             badge.content.value = str(count) if count <= 99 else "99+"
+        compose_design.sync(self)
 
     def build_chat_page(self) -> ft.Control:
         self._restore_contacts_cache()
@@ -5141,6 +5158,7 @@ class MobileUI:
             self._announcement_fetching = False
             self._announcement_checked = True
         announcement_text = getattr(self, "announcement_text", None)
+        compose_design.sync(self)
         display = self._announcement_display_text()
         if announcement_text is not None and announcement_text.value != display:
             announcement_text.value = display
@@ -5219,10 +5237,12 @@ class MobileUI:
             if not failed and scope == self._cache_scope():
                 self._set_sync_status(self._contacts_status, False)
             self._contacts_fetching.discard(scope)
+            compose_design.sync(self)
             if retry_stale and scope == self._cache_scope() and self.phone:
                 self.page.run_task(self.refresh_contacts, True)
 
     def render_contact_list(self, update: bool = False) -> None:
+        compose_design.sync(self)
         def content_for(mode: str, host: ft.Container) -> ft.Control:
             items = self.friends if mode == "friends" else self.groups
             is_group = mode == "groups"
@@ -8193,6 +8213,8 @@ class MobileUI:
 
     async def dismiss_search_input(self, _: Any = None, *, wait_for_focus: bool = True) -> None:
         """退出搜索输入状态，同时真正转移焦点以收起键盘和光标。"""
+        if compose_design.dismiss_focus(self):
+            return
         if self.aurora_input is not None:
             self.search_draft = str(self.aurora_input.value or "")
             self.aurora_input.show_cursor = False
@@ -8554,6 +8576,7 @@ class MobileUI:
             if history_id is not None and (self._is_connection_error(exc)
                     or exc.code in {"INVALID_RESPONSE", "HTTP_500", "HTTP_502", "HTTP_503", "HTTP_504"}):
                 return  # Keep usable local search results during a tunnel outage.
+            compose_design.search_error(self, str(exc))
             if self._defer_search_paint():
                 self._retained_search_result = (generation, scope, host, query, [], str(exc))
             else:
@@ -8565,6 +8588,7 @@ class MobileUI:
         finally:
             if not self._stopped and self._normal_search_pending is pending:
                 self._normal_search_pending = None
+                compose_design.sync(self)
 
     async def perform_normal_search(self, _: Any = None) -> None:
         query = self.search_query()
@@ -8619,6 +8643,7 @@ class MobileUI:
     def render_normal_search_results(
         self, query: str, results: list[dict[str, str]]
     ) -> None:
+        compose_design.search_results(self, query, results)
         if self.search_result_host is None:
             return
         if self._defer_search_paint():
@@ -9308,6 +9333,7 @@ class MobileUI:
         )
 
     def _refresh_mine_profile(self) -> None:
+        compose_design.sync(self)
         profile = getattr(self, "_mine_profile_card", None)
         if profile is None:
             return

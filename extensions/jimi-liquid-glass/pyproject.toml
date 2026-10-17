@@ -1,7 +1,7 @@
 [project]
 name = "jimi-liquid-glass"
 version = "0.1.0"
-description = "Native GPU liquid-glass controls for JIMI, ported from Kyant Backdrop"
+description = "JIMI native Compose Backdrop renderer with Flutter compatibility controls"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["flet==0.86.5"]
@@ -24,6 +24,9 @@ include = ["jimi_liquid_glass", "flutter.jimi_liquid_glass"]
     "android/build.gradle",
     "android/src/main/AndroidManifest.xml",
     "android/src/main/java/**/*.java",
+    "android/src/androidMain/kotlin/**/*.kt",
+    "android/upstream/**/*.kt",
+    "android/upstream/PROVENANCE.json",
     "test/**/*.dart",
     "test/java/*.java",
 ]

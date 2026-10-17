@@ -14,6 +14,7 @@ class SceneStackControl extends StatelessWidget {
       control: control,
       child: NativeSceneStack(
         advancedMaterial: control.getBool('advanced_material', false)!,
+        platformPrimary: control.getBool('platform_primary', false)!,
         ids: scenes.map((scene) => scene.id).toList(),
         children: [
           for (final scene in scenes)
@@ -35,10 +36,12 @@ class NativeSceneStack extends StatefulWidget {
     required this.ids,
     required this.children,
     this.advancedMaterial = false,
+    this.platformPrimary = false,
   });
   final List<int> ids;
   final List<Widget> children;
   final bool advancedMaterial;
+  final bool platformPrimary;
 
   @override
   State<NativeSceneStack> createState() => _NativeSceneStackState();
@@ -99,6 +102,7 @@ class _NativeSceneStackState extends State<NativeSceneStack> {
                     // At most one return-page texture, plus the moving page.
                     frozen:
                         !widget.advancedMaterial &&
+                        !(widget.platformPrimary && i == 0) &&
                         i == widget.children.length - 2,
                     child: widget.children[i],
                   ),

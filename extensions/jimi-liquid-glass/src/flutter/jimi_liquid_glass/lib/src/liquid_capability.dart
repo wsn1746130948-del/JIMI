@@ -3,6 +3,7 @@ import 'package:flet/flet.dart';
 import 'liquid_frame_metrics.dart';
 import 'liquid_surface.dart';
 import 'performance_mode.dart';
+import 'compose_primary.dart';
 
 class LiquidCapabilityService extends FletService {
   LiquidCapabilityService({required super.control});
@@ -31,6 +32,7 @@ class LiquidCapabilityService extends FletService {
       final result = await LiquidProgram.capabilities();
       return {
         ...result,
+        ...await originalComposeCapabilities(),
         'native_page_motion': true,
         'scene_snapshot_motion': true,
         'primary_motion_scope': true,
