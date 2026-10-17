@@ -174,7 +174,7 @@ class LiquidCapability(ft.Service):
         }, timeout=timeout)
         return result if isinstance(result, dict) else {"supported": False}
 
-    async def capabilities(self, timeout: float = 3.5) -> dict[str, Any]:
+    async def capabilities(self, timeout: float = 10.0) -> dict[str, Any]:
         result = await self._invoke_method("capabilities", timeout=timeout)
         if not isinstance(result, dict):
             return {

@@ -4,6 +4,7 @@ import 'liquid_frame_metrics.dart';
 import 'liquid_surface.dart';
 import 'performance_mode.dart';
 import 'compose_primary.dart';
+import 'liquid_capability_probe.dart';
 
 class LiquidCapabilityService extends FletService {
   LiquidCapabilityService({required super.control});
@@ -19,27 +20,14 @@ class LiquidCapabilityService extends FletService {
 
   Future<dynamic> _invoke(String method, dynamic arguments) async {
     if (method == 'motion_capabilities') {
-      return {
-        'native_page_motion': true,
-        'scene_snapshot_motion': true,
-        'primary_motion_scope': true,
-        'performance_mode': true,
-        'advanced_materials': true,
-        'direct_primary_motion': true,
-      };
+      return probeMotionCapabilities();
     }
     if (method == 'capabilities') {
-      final result = await LiquidProgram.capabilities();
-      return {
-        ...result,
-        ...await originalComposeCapabilities(),
-        'native_page_motion': true,
-        'scene_snapshot_motion': true,
-        'primary_motion_scope': true,
-        'performance_mode': true,
-        'advanced_materials': true,
-        'direct_primary_motion': true,
-      };
+      final result = await probeLiquidCapabilities(
+        shader: LiquidProgram.capabilities,
+        compose: originalComposeCapabilities,
+      );
+      return {...result, ...nativeMotionCapabilities};
     }
     if (arguments != null && arguments is! Map) {
       throw ArgumentError('Capability arguments must be a map');

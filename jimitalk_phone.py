@@ -1178,10 +1178,26 @@ class MobileUI:
         """Warm the native shader before committing a style or any glass node."""
         if self._liquid_ready:
             return True
+        self._liquid_unavailable_reason = ""
         try:
             self._motion_service()
-            result = await asyncio.wait_for(
-                self._liquid_capability_service.capabilities(), timeout=4.0)
+            for attempt in range(2):
+                try:
+                    result = await asyncio.wait_for(
+                        self._liquid_capability_service.capabilities(), timeout=12.0)
+                except TimeoutError:
+                    if attempt:
+                        raise
+                    # A cold GPU/service bind can outlive the first bridge call.
+                    # Reuse that initialization, rather than declaring unsupported.
+                    await asyncio.sleep(0)
+                    continue
+                if isinstance(result, dict) and result.get("retryable") is True and not attempt:
+                    await asyncio.sleep(0)
+                    continue
+                break
+            if not isinstance(result, dict):
+                raise ValueError("组件没有返回有效的渲染能力信息")
             self._compose_primary_ready = bool(isinstance(result, dict)
                 and result.get("compose_primary") is True and result.get("compose_protocol") == 1)
             self._compose_edge_to_edge_ready = bool(self._compose_primary_ready
@@ -1199,16 +1215,22 @@ class MobileUI:
             self._native_primary_motion_scope = bool(isinstance(result, dict)
                 and result.get("primary_motion_scope") is True
                 and liquid_design.supports_primary_motion_scope())
-        except (Exception, asyncio.TimeoutError):
+            if not self._liquid_ready:
+                self._liquid_unavailable_reason = str(result.get("reason") or
+                    "液态玻璃组件未能完成初始化，请重试或重新安装完整安装包")[:240]
+        except Exception as exc:
             self._compose_primary_ready = False
             self._compose_edge_to_edge_ready = False
             self._liquid_ready = False
             self._liquid_native_page_motion = False
             self._advanced_material_ready = False
             self._native_direct_primary_motion = False
-        if not self._liquid_ready:
-            self._liquid_unavailable_reason = (
-                "液态玻璃需要包含原生扩展且支持 Impeller 的客户端，当前预览不支持；原界面已保留")
+            if isinstance(exc, TimeoutError):
+                self._liquid_unavailable_reason = "液态玻璃组件初始化超时，请稍后重试"
+            else:
+                detail = " ".join(str(exc).split())[:180]
+                self._liquid_unavailable_reason = (
+                    "液态玻璃组件初始化失败，请重试" + (f"（{detail}）" if detail else ""))
         return self._liquid_ready
 
     async def prepare_saved_ui(self) -> None:

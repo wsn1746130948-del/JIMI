@@ -1,0 +1,110 @@
+import 'dart:async';
+
+const nativeMotionCapabilities = <String, dynamic>{
+  'native_page_motion': true,
+  'scene_snapshot_motion': true,
+  'primary_motion_scope': true,
+  'performance_mode': true,
+  'advanced_materials': true,
+  'direct_primary_motion': true,
+};
+
+/// Motion has a one-second bridge budget. Optional browser discovery must fit
+/// inside it even when the Android channel is not ready yet.
+Future<Map<String, dynamic>> probeMotionCapabilities({
+  Future<bool> Function()? browser,
+}) async {
+  var browserReady = false;
+  try {
+    if (browser != null) {
+      browserReady = await browser().timeout(const Duration(milliseconds: 500));
+    }
+  } catch (_) {
+    // Browser support is unrelated to page motion.
+  }
+  return {...nativeMotionCapabilities, 'embedded_browser': browserReady};
+}
+
+/// Share an in-flight GPU warm-up, retaining only a successful result. A
+/// temporary failure must not disable glass for the rest of the app session.
+class RecoverableCapabilityWarmup {
+  RecoverableCapabilityWarmup(this._warm);
+
+  final Future<Map<String, dynamic>> Function() _warm;
+  Future<Map<String, dynamic>>? _pending;
+
+  Future<Map<String, dynamic>> call() => _pending ??= _run();
+
+  Future<Map<String, dynamic>> _run() async {
+    // Enter another microtask so _pending has been assigned even when the
+    // injected/native warm-up fails synchronously.
+    await Future<void>.value();
+    try {
+      final result = await _warm();
+      if (result['available'] != true || result['shader_ready'] != true) {
+        _pending = null;
+      }
+      return result;
+    } catch (_) {
+      _pending = null;
+      rethrow;
+    }
+  }
+}
+
+/// Optional Android probes are independent of the shader gate. In particular,
+/// a WebView/activity channel must not hold up or reject a working renderer.
+Future<Map<String, dynamic>> probeLiquidCapabilities({
+  required Future<Map<String, dynamic>> Function() shader,
+  required Future<Map<String, dynamic>> Function() compose,
+  Future<bool> Function()? browser,
+  Duration shaderTimeout = const Duration(seconds: 8),
+  Duration optionalTimeout = const Duration(seconds: 2),
+}) async {
+  Future<Map<String, dynamic>> shaderResult() async {
+    try {
+      return await shader().timeout(shaderTimeout);
+    } on TimeoutException {
+      return {
+        'available': false,
+        'shader_ready': false,
+        'retryable': true,
+        'reason': '玻璃着色器仍在初始化，请重试',
+      };
+    } catch (error) {
+      return {
+        'available': false,
+        'shader_ready': false,
+        'retryable': true,
+        'reason': '玻璃着色器初始化失败：$error',
+      };
+    }
+  }
+
+  Future<Map<String, dynamic>> composeResult() async {
+    try {
+      return await compose().timeout(optionalTimeout);
+    } catch (error) {
+      return {'compose_primary': false, 'compose_reason': '$error'};
+    }
+  }
+
+  Future<Map<String, dynamic>> browserResult() async {
+    try {
+      return {
+        'embedded_browser': browser == null
+            ? false
+            : await browser().timeout(optionalTimeout),
+      };
+    } catch (error) {
+      return {'embedded_browser': false, 'embedded_browser_reason': '$error'};
+    }
+  }
+
+  final results = await Future.wait([
+    shaderResult(),
+    composeResult(),
+    browserResult(),
+  ]);
+  return {...results[0], ...results[1], ...results[2]};
+}

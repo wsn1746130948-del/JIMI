@@ -9,6 +9,7 @@ import 'package:flutter/widgets.dart';
 import 'liquid_motion_budget.dart';
 import 'scene_snapshot.dart';
 import 'liquid_refresh_budget.dart';
+import 'liquid_capability_probe.dart';
 
 /// A selector samples the composed glass underneath through a distinct input.
 /// Its own shell keeps local refraction without a second blur or opaque fill.
@@ -165,7 +166,7 @@ class LiquidProgram {
   static Future<ui.FragmentProgram>? _highlightLoading;
   static ui.FragmentProgram? readyProgram;
   static ui.FragmentProgram? readyHighlightProgram;
-  static Future<Map<String, dynamic>>? _warming;
+  static final _warming = RecoverableCapabilityWarmup(_warm);
 
   static Future<ui.FragmentProgram> load() {
     if (!ui.ImageFilter.isShaderFilterSupported) {
@@ -173,23 +174,37 @@ class LiquidProgram {
         UnsupportedError('液态玻璃需要支持 shader image filter 的 Impeller 客户端'),
       );
     }
-    return _loading ??= ui.FragmentProgram.fromAsset(
-      'packages/jimi_liquid_glass/shaders/liquid.frag',
-    ).then((program) => readyProgram = program);
+    return _loading ??=
+        ui.FragmentProgram.fromAsset(
+          'packages/jimi_liquid_glass/shaders/liquid.frag',
+        ).then(
+          (program) => readyProgram = program,
+          onError: (Object error, StackTrace stack) {
+            _loading = null;
+            Error.throwWithStackTrace(error, stack);
+          },
+        );
   }
 
-  static Future<Map<String, dynamic>> capabilities() => _warming ??= _warm();
+  static Future<Map<String, dynamic>> capabilities() => _warming();
 
-  static Future<ui.FragmentProgram> loadHighlight() =>
-      _highlightLoading ??= ui.FragmentProgram.fromAsset(
+  static Future<ui.FragmentProgram> loadHighlight() => _highlightLoading ??=
+      ui.FragmentProgram.fromAsset(
         'packages/jimi_liquid_glass/shaders/highlight.frag',
-      ).then((program) => readyHighlightProgram = program);
+      ).then(
+        (program) => readyHighlightProgram = program,
+        onError: (Object error, StackTrace stack) {
+          _highlightLoading = null;
+          Error.throwWithStackTrace(error, stack);
+        },
+      );
 
   static Future<Map<String, dynamic>> _warm() async {
     if (!ui.ImageFilter.isShaderFilterSupported) {
       return {
         'available': false,
         'shader_ready': false,
+        'retryable': false,
         'reason': '当前客户端没有启用 Impeller shader image filter',
       };
     }
@@ -267,6 +282,7 @@ class LiquidProgram {
       return {
         'available': true,
         'shader_ready': true,
+        'retryable': false,
         'reason': '',
         'renderer': 'impeller-backdrop-shader',
         'extension_version': '0.1.0',
@@ -275,6 +291,7 @@ class LiquidProgram {
       return {
         'available': false,
         'shader_ready': false,
+        'retryable': true,
         'reason': '原生玻璃着色器不可用：$error',
       };
     } finally {
