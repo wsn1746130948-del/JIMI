@@ -66,7 +66,7 @@ import jimi_performance
 
 APP_NAME = "基米Talk"
 APP_TASK_TITLE = "JIMI"
-APP_VERSION = "0.5.0-mobile"
+APP_VERSION = "0.6.2-mobile"
 UPDATE_CHANNEL = "mobile"
 DEFAULT_SERVER_URL = os.environ.get(
     "JIMITALK_SERVER_URL", "http://relay.example.invalid:5000"
@@ -6135,7 +6135,7 @@ class MobileUI:
                 self.empty_state(
                     ft.Icons.WAVING_HAND_OUTLINED,
                     "从一句问候开始吧",
-                    "长消息会自动换行，内容不会被裁掉",
+                    "",
                     expand=False,
                 )
             ]
