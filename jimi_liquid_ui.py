@@ -260,7 +260,8 @@ def contact_card(ui: Any, item: dict[str, Any], is_group: bool) -> ft.Container:
 
 
 def mine_menu(ui: Any, title: str, subtitle: str, icon: Any,
-              on_click: Callable[..., Any]) -> ft.Container:
+              on_click: Callable[..., Any], *,
+              backdrop_grouped: bool = False) -> ft.Container:
     p = ui.palette
     labels: list[ft.Control] = [ft.Text(title, size=15, color=p.text,
                                        weight=ft.FontWeight.W_500)]
@@ -272,7 +273,7 @@ def mine_menu(ui: Any, title: str, subtitle: str, icon: Any,
         ft.Column(expand=True, tight=True, spacing=3, controls=labels),
         ft.Icon(ft.Icons.CHEVRON_RIGHT_ROUNDED, size=19, color=p.subtext)]),
         height=66 if subtitle else 60, padding=ft.Padding(18, 10, 16, 10),
-        on_click=on_click)
+        on_click=on_click, backdrop_grouped=backdrop_grouped)
 
 
 def mine_page(ui: Any, version: str = "") -> ft.Control:
@@ -286,16 +287,24 @@ def mine_page(ui: Any, version: str = "") -> ft.Control:
                     weight=ft.FontWeight.W_600, color=p.text, max_lines=1,
                     overflow=ft.TextOverflow.ELLIPSIS),
             ft.Text(f"账号 {ui.phone}", size=12, color=p.subtext)]))]),
-        height=106, padding=20)
+        height=106, padding=20, backdrop_grouped=True)
     ui._mine_profile_card = profile
     menus = [
-        mine_menu(ui, "账号", "", ft.Icons.ACCOUNT_CIRCLE_OUTLINED, lambda _: ui.open_account_page()),
-        mine_menu(ui, "外观", "", ft.Icons.PALETTE_OUTLINED, lambda _: ui.open_appearance_page()),
-        mine_menu(ui, "搜索记录", "", ft.Icons.HISTORY_ROUNDED, lambda _: ui.open_history_page()),
-        mine_menu(ui, "收藏", "", ft.Icons.STAR_BORDER_ROUNDED, lambda _: ui.open_favorites_page()),
-        mine_menu(ui, "内存清理", "", ft.Icons.CLEANING_SERVICES_OUTLINED, ui.open_storage_cleanup),
+        # These seven spaced leaf cards sample the same primary-page input.
+        # Do not opt in generic cards/buttons or menus used inside other glass.
+        mine_menu(ui, "账号", "", ft.Icons.ACCOUNT_CIRCLE_OUTLINED,
+                  lambda _: ui.open_account_page(), backdrop_grouped=True),
+        mine_menu(ui, "外观", "", ft.Icons.PALETTE_OUTLINED,
+                  lambda _: ui.open_appearance_page(), backdrop_grouped=True),
+        mine_menu(ui, "搜索记录", "", ft.Icons.HISTORY_ROUNDED,
+                  lambda _: ui.open_history_page(), backdrop_grouped=True),
+        mine_menu(ui, "收藏", "", ft.Icons.STAR_BORDER_ROUNDED,
+                  lambda _: ui.open_favorites_page(), backdrop_grouped=True),
+        mine_menu(ui, "内存清理", "", ft.Icons.CLEANING_SERVICES_OUTLINED,
+                  ui.open_storage_cleanup, backdrop_grouped=True),
         mine_menu(ui, "软件更新", "", ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
-                  lambda _: ui.page.run_task(ui.check_mobile_update, False)),
+                  lambda _: ui.page.run_task(ui.check_mobile_update, False),
+                  backdrop_grouped=True),
     ]
     footer = ft.Container(alignment=ft.Alignment.CENTER, padding=ft.Padding(0, 8, 0, 0),
         content=ft.Text(f"JIMI · {version}" if version else "JIMI", size=11,

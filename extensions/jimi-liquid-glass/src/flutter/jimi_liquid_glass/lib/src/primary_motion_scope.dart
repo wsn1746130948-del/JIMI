@@ -41,6 +41,10 @@ class NativePrimaryMotionScope extends StatefulWidget {
 
 class _NativePrimaryMotionScopeState extends State<NativePrimaryMotionScope> {
   final _signal = _FrameSignal();
+  // Only explicitly grouped, non-overlapping leaf cards share this input.
+  // Each retained primary pane owns its key so incoming/outgoing pages cannot
+  // accidentally share a backdrop while their screen transforms differ.
+  final _backdropKey = BackdropKey();
   Listenable? _ancestor;
   bool _tracking = false;
   bool _forceFrames = false;
@@ -83,8 +87,10 @@ class _NativePrimaryMotionScopeState extends State<NativePrimaryMotionScope> {
   }
 
   @override
-  Widget build(BuildContext context) =>
-      LiquidMotionScope(motion: _signal, child: widget.child);
+  Widget build(BuildContext context) => LiquidMotionScope(
+    motion: _signal,
+    child: BackdropGroup(backdropKey: _backdropKey, child: widget.child),
+  );
 
   @override
   void dispose() {

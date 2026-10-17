@@ -238,7 +238,13 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         self.assertIn("const Color(0xfffafafa)", settings)
         self.assertRegex(self.tabs, r"Transform\.scale\(\s*scale:\s*1\s*\+\s*0\.2\s*\*\s*progress,\s*child:\s*glyphs\[index\]")
         self.assertIn("_LiquidGlyphScale(scale: paintScale, child: glyphs[index])", self.tabs)
-        self.assertRegex(blue, r"paintScale:\s*\(\)\s*=>\s*1\s*\+\s*0\.2\s*\*\s*_press\.value\.clamp\(0\.0,\s*1\.0\)")
+        self.assertRegex(blue, r"paintScale:\s*\(\)\s*=>\s*1\s*\+\s*0\.2\s*\*\s*_geometry\(width,\s*ltr\)\.press")
+        # The retained glyph layer uses the same live optical progress as the
+        # lens: a short tap contributes a bounded pulse; a held press still
+        # reaches the full reference optics instead of replacing them.
+        self.assertIn("press: debugOpticalProgress", function_body(self.tabs, "_geometry"))
+        self.assertRegex(self.tabs, r"double\s+get\s+debugOpticalProgress\s*=>\s*math\.max\(\s*_press\.value\.clamp\(0\.0,\s*1\.0\)")
+        self.assertRegex(self.tabs, r"_tapOptics\s*\*\s*math\.max\(debugTapProgress")
         glyphs = self.tabs[self.tabs.index("_glyphs(Color color)"):
                           self.tabs.index("Widget _icons(")]
         self.assertIn("Column(", glyphs)

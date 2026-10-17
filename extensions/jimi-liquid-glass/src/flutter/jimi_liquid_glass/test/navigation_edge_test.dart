@@ -202,8 +202,9 @@ void main() {
         }
         expect(
           sawPressedLens,
-          isFalse,
-          reason: 'A quick tap keeps the full hold-only optics inactive',
+          isTrue,
+          reason:
+              'A quick tap must paint its bounded live-liquid pulse after lift',
         );
         await tester.pumpAndSettle();
         expect(changes, [2]);
