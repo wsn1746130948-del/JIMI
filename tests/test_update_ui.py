@@ -189,6 +189,79 @@ class UpdateUITests(unittest.TestCase):
         self.assertFalse(self.ui._installing_mobile_update)
         self.updater.prepare_apk.assert_not_called()
 
+    def test_download_progress_bar_sizes_fallback_and_install_phase(self):
+        action = self.install_action()
+        snapshots = []
+        callbacks = []
+
+        async def run():
+            loop = asyncio.get_running_loop()
+
+            def prepare(_envelope, progress):
+                callbacks.append(progress)
+                for done, total in ((2_000_000, 8_000_000), (8_000_000, 8_000_000),
+                                    (3_000_000, 20_000_000), (20_000_000, 20_000_000)):
+                    progress(done, total)
+                    painted = threading.Event()
+
+                    def snapshot():
+                        content = shown.call_args.args[1]
+                        snapshots.append((content.controls[1].value, content.controls[2].value))
+                        painted.set()
+
+                    loop.call_soon_threadsafe(snapshot)
+                    self.assertTrue(painted.wait(2), "Progress did not reach the UI loop")
+                return Path(self.scratch.name) / "prepared.apk"
+
+            async def install(*_):
+                content = shown.call_args.args[1]
+                self.assertEqual(content.controls[1].value, 1.0)
+                self.assertEqual(content.controls[2].value, "20.00 MB / 20.00 MB")
+                # A stale callback cannot replace the native installation status.
+                status = content.controls[0].controls[1].value
+                callbacks[0](1, 8_000_000)
+                await asyncio.sleep(0)
+                self.assertEqual(content.controls[0].controls[1].value, status)
+                self.assertEqual(content.controls[1].value, 1.0)
+                return {"status": "submitted"}
+
+            self.updater.prepare_apk.side_effect = prepare
+            self.native.install_apk.side_effect = install
+            with patch.object(self.ui, "show_dialog", wraps=self.ui.show_dialog) as shown, \
+                    patch.object(app.time, "monotonic", return_value=100.0):
+                await action(None)
+
+        asyncio.run(run())
+        self.native.install_apk.assert_awaited_once()
+        self.assertEqual(snapshots, [
+            (0.25, "2.00 MB / 8.00 MB"), (1.0, "8.00 MB / 8.00 MB"),
+            (0.15, "3.00 MB / 20.00 MB"), (1.0, "20.00 MB / 20.00 MB")])
+
+    def test_cached_update_reports_cached_size_without_fake_download(self):
+        value = envelope()
+        value["payload"]["apk"]["size"] = 30_000_000
+        self.updater.fetch_manifest.return_value = value
+        action = self.install_action(value)
+
+        async def install(*_):
+            content = shown.call_args.args[1]
+            self.assertEqual(content.controls[1].value, 1.0)
+            self.assertEqual(content.controls[2].value, "已缓存 30.00 MB / 30.00 MB")
+            return {"status": "submitted"}
+
+        self.native.install_apk.side_effect = install
+        with patch.object(self.ui, "show_dialog", wraps=self.ui.show_dialog) as shown:
+            asyncio.run(action(None))
+        self.native.install_apk.assert_awaited_once()
+
+    def test_download_failure_closes_progress_and_does_not_install(self):
+        action = self.install_action()
+        self.updater.prepare_apk.side_effect = ValueError("连接中断")
+        asyncio.run(action(None))
+        self.native.install_apk.assert_not_awaited()
+        self.assertFalse(self.ui._installing_mobile_update)
+        self.assertIn("连接中断", self.ui.show_snack.call_args.args[0])
+
     def test_disconnect_during_manifest_fetch_never_shows_dialog_or_snackbar(self):
         def disconnect():
             self.ui.stop()

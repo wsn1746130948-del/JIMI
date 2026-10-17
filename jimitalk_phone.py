@@ -2558,28 +2558,46 @@ class MobileUI:
             if self._installing_mobile_update:
                 return
             self._installing_mobile_update = True
-            status = ft.Text("正在准备更新…", size=14)
+            status = ft.Text("正在准备更新…", size=14, expand=True)
             ring = ft.ProgressRing(width=26, height=26, stroke_width=3)
+            download_bar = ft.ProgressBar(value=None, height=6, color=self.palette.accent)
+            download_size = ft.Text("0.00 MB / -- MB", size=12, color=self.palette.subtext)
+            progress_content = ft.Column(
+                [ft.Row([ring, status], spacing=14), download_bar, download_size],
+                tight=True, spacing=12, horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            )
             try:
                 self.close_dialog()
-                progress_dialog = self.show_dialog("更新", ft.Row([ring, status], spacing=14), [])
+                progress_dialog = self.show_dialog("更新", progress_content, [])
             except Exception:
                 self._installing_mobile_update = False
                 return
             loop = asyncio.get_running_loop()
-            last = [0.0]
+            last = [0.0, None, None]
+            receiving_progress = True
+
+            def size_text(done: int, total: int) -> str:
+                return f"{done / 1_000_000:.2f} MB / {total / 1_000_000:.2f} MB"
 
             def paint_progress(done: int, total: int) -> None:
                 now = time.monotonic()
-                if now - last[0] < 0.15 and done != total:
+                # A different-sized fallback APK, a restarted transfer, and the
+                # final chunk must bypass throttling so the display stays true.
+                reset = last[1] != total or last[2] is None or done < last[2]
+                if not reset and now - last[0] < 0.15 and done != total:
                     return
-                last[0] = now
+                last[:] = [now, total, done]
                 def paint():
-                    if self._stopped or not self._installing_mobile_update:
+                    if (self._stopped or not self._installing_mobile_update
+                            or not receiving_progress or not progress_dialog.open):
                         return
-                    status.value = f"正在下载更新 {round(done / max(1, total) * 100)}%"
+                    fraction = min(1.0, max(0.0, done / total)) if total > 0 else 1.0
+                    download_bar.value = fraction
+                    download_size.value = size_text(done, total)
+                    status.value = ("下载完成，正在校验与准备安装…" if done == total
+                                    else f"正在下载更新 {round(fraction * 100)}%")
                     try:
-                        status.update()
+                        progress_content.update()
                     except Exception:
                         pass
                 loop.call_soon_threadsafe(paint)
@@ -2590,6 +2608,18 @@ class MobileUI:
                 if not newest or newest["payload"].get("release_id") != payload["release_id"] or not newest["payload"]["enabled"]:
                     raise ValueError("更新发布已改变，请重新检查")
                 path = await asyncio.to_thread(self._hybrid_updater.prepare_apk, newest, paint_progress)
+                receiving_progress = False
+                download_bar.value = 1.0
+                if last[1] is not None:
+                    download_size.value = size_text(last[2], last[1])
+                else:
+                    # A verified installer already exists locally: do not
+                    # present its size as newly downloaded network traffic.
+                    size = payload["apk"]["size"]
+                    download_size.value = "已缓存 " + size_text(size, size)
+                status.value = "更新包已就绪，正在确认发布状态…"
+                if not self._stopped and progress_dialog.open:
+                    progress_content.update()
                 latest = await asyncio.to_thread(self._hybrid_updater.fetch_manifest)
                 if not latest or not latest["payload"]["enabled"] or latest["payload"].get("release_id") != payload["release_id"]:
                     raise ValueError("下载期间更新发布已改变，请重新检查")
@@ -2609,6 +2639,7 @@ class MobileUI:
                 if not self._stopped:
                     self.show_snack(f"更新未完成：{exc}", True)
             finally:
+                receiving_progress = False
                 self._installing_mobile_update = False
                 self._close_removal_progress(progress_dialog)
 
