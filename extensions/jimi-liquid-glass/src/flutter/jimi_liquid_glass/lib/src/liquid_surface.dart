@@ -10,6 +10,10 @@ import 'liquid_motion_budget.dart';
 import 'scene_snapshot.dart';
 import 'liquid_refresh_budget.dart';
 
+/// A selector sitting on glass shares that glass's backdrop. Its own shell
+/// keeps local refraction without a second blur or opaque foundation.
+enum LiquidMaterialRole { regular, selector }
+
 @immutable
 class LiquidSettings {
   const LiquidSettings({
@@ -65,23 +69,55 @@ class LiquidSettings {
     bool reduceMotion = false,
   }) {
     final opaque = highContrast || reduceTransparency;
-    final foundation = dark ? const Color(0xff18212b) : const Color(0xfff5f8fc);
-    final tint = surfaceColor == null
-        ? foundation
-        : Color.alphaBlend(surfaceColor!.withValues(alpha: .20), foundation);
+    final foundation = dark ? const Color(0xff121212) : const Color(0xfffafafa);
+    final tint = opaque
+        ? Color.alphaBlend(
+            (surfaceColor ?? foundation).withValues(alpha: .20),
+            foundation,
+          )
+        : surfaceColor ?? foundation;
+    final opacity = (surfaceColor?.a ?? .40).clamp(0.0, dark ? .48 : .40);
     return LiquidSettings(
-      blurRadius: opaque ? 0 : blurRadius.clamp(10.0, 16.0),
+      // Respect a clear/light caller: advanced interaction must not silently
+      // turn every control, including zero-blur overlays, into a heavy panel.
+      blurRadius: opaque ? 0 : blurRadius.clamp(0.0, 16.0),
       saturation: opaque ? 1 : saturation.clamp(1.0, 1.25),
       lensHeight: opaque ? 0 : lensHeight.clamp(0.0, 20.0),
       lensAmount: opaque ? 0 : lensAmount.clamp(0.0, 16.0),
       dispersion: false,
       dark: dark,
-      highlight: opaque ? 0 : (dark ? .19 : .24),
+      highlight: opaque ? 0 : highlight.clamp(0.0, dark ? .16 : .18),
       highlightBlendMode: ui.BlendMode.srcOver,
       press: reduceMotion || opaque ? 0 : press.clamp(0.0, 1.0) * .30,
       pointer: pointer,
       innerShadow: false,
-      surfaceColor: tint.withValues(alpha: opaque ? 1 : (dark ? .68 : .58)),
+      surfaceColor: tint.withValues(alpha: opaque ? 1 : opacity),
+      surfaceOverlayColor: opaque ? null : surfaceOverlayColor,
+      softHighlight: true,
+    );
+  }
+
+  /// A clear selection shell over an already sampled navigation material.
+  /// Position and press feedback remain live; foreground glyphs are separate.
+  LiquidSettings advancedSelector({
+    bool highContrast = false,
+    bool reduceTransparency = false,
+    bool reduceMotion = false,
+  }) {
+    final opaque = highContrast || reduceTransparency;
+    return LiquidSettings(
+      blurRadius: 0,
+      saturation: 1,
+      lensHeight: opaque ? 0 : lensHeight.clamp(0.0, 12.0),
+      lensAmount: opaque ? 0 : lensAmount.clamp(0.0, 16.0),
+      dark: dark,
+      highlight: opaque ? 0 : highlight.clamp(0.0, .12),
+      highlightBlendMode: ui.BlendMode.srcOver,
+      press: reduceMotion || opaque ? 0 : press.clamp(0.0, 1.0) * .30,
+      pointer: pointer,
+      surfaceColor: opaque
+          ? (dark ? const Color(0xff353b44) : const Color(0xffdbe3ed))
+          : surfaceColor,
       surfaceOverlayColor: opaque ? null : surfaceOverlayColor,
       softHighlight: true,
     );
@@ -347,6 +383,7 @@ class LiquidSurface extends StatefulWidget {
     this.backdropGrouped = false,
     this.paintSettings,
     this.advancedMaterial = false,
+    this.materialRole = LiquidMaterialRole.regular,
     this.reduceTransparency = false,
   });
 
@@ -364,6 +401,7 @@ class LiquidSurface extends StatefulWidget {
   /// Its ancestor must repaint when the values change.
   final ValueGetter<LiquidSettings>? paintSettings;
   final bool advancedMaterial;
+  final LiquidMaterialRole materialRole;
 
   /// Explicit fallback for platforms exposing a reduced-transparency setting.
   /// Flutter currently supplies high contrast / reduce motion in MediaQuery;
@@ -479,22 +517,31 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
   @override
   Widget build(BuildContext context) {
     final media = MediaQuery.maybeOf(context);
-    LiquidSettings resolve(LiquidSettings settings) => widget.advancedMaterial
-        ? settings.advancedRegular(
-            highContrast: media?.highContrast ?? false,
-            reduceTransparency: widget.reduceTransparency,
-            reduceMotion: media?.disableAnimations ?? false,
-          )
-        : settings;
+    LiquidSettings resolve(LiquidSettings settings, {bool fallback = false}) {
+      if (!widget.advancedMaterial) return settings;
+      return widget.materialRole == LiquidMaterialRole.selector
+          ? settings.advancedSelector(
+              highContrast: media?.highContrast ?? false,
+              reduceTransparency: fallback || widget.reduceTransparency,
+              reduceMotion: media?.disableAnimations ?? false,
+            )
+          : settings.advancedRegular(
+              highContrast: media?.highContrast ?? false,
+              reduceTransparency: fallback || widget.reduceTransparency,
+              reduceMotion: media?.disableAnimations ?? false,
+            );
+    }
+
     if (_error != null || !ui.ImageFilter.isShaderFilterSupported) {
       if (widget.advancedMaterial) {
         // Keep controls usable if a device cannot supply real optical glass.
         return ClipRRect(
           borderRadius: widget.borderRadius,
           child: ColoredBox(
-            color: widget.settings
-                .advancedRegular(reduceTransparency: true)
-                .surfaceColor!,
+            color: resolve(
+              widget.paintSettings?.call() ?? widget.settings,
+              fallback: true,
+            ).surfaceColor!,
             child: widget.child,
           ),
         );
@@ -506,9 +553,10 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
         return ClipRRect(
           borderRadius: widget.borderRadius,
           child: ColoredBox(
-            color: widget.settings
-                .advancedRegular(reduceTransparency: true)
-                .surfaceColor!,
+            color: resolve(
+              widget.paintSettings?.call() ?? widget.settings,
+              fallback: true,
+            ).surfaceColor!,
             child: widget.child,
           ),
         );

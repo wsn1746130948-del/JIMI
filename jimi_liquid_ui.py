@@ -89,6 +89,16 @@ def color_scheme(p: Any) -> ft.ColorScheme:
     return ft.ColorScheme(**values)
 
 
+def _content_fill(ui: Any, color: Any) -> Any:
+    """Keep the original tint without another realtime background filter."""
+    value = str(color or ui.palette.card)
+    if value.startswith("#") and len(value) in (7, 9):
+        # A softly translucent content plane, not an opaque grey replacement
+        # for every card. Foreground contrast stays stable above the wallpaper.
+        return f"#{'DB' if ui.dark else 'D6'}{value[-6:]}"
+    return color or ui.palette.card
+
+
 def liquid_surface(ui: Any, content: ft.Control | None = None,
                    *, role: str = "card", **kwargs: Any) -> ft.Container:
     """A native surface with the complete Container/content contract."""
@@ -108,7 +118,7 @@ def liquid_surface(ui: Any, content: ft.Control | None = None,
         options["glass_enabled"] = role not in {"card", "message", "contact"}
         options["border"] = None
         if not options["glass_enabled"]:
-            options["bgcolor"] = "#252B35" if ui.dark else "#F6F8FB"
+            options["bgcolor"] = _content_fill(ui, options["bgcolor"])
     surface = glass(content=content, **options)
     surface._liquid_role = role
     surface._liquid_regular_paint = regular_paint
@@ -318,7 +328,7 @@ def mine_page(ui: Any, version: str = "") -> ft.Control:
                   lambda _: ui.open_history_page(), backdrop_grouped=True),
         mine_menu(ui, "收藏", "", ft.Icons.STAR_BORDER_ROUNDED,
                   lambda _: ui.open_favorites_page(), backdrop_grouped=True),
-        mine_menu(ui, "内存清理", "", ft.Icons.CLEANING_SERVICES_OUTLINED,
+        mine_menu(ui, "存储清理", "", ft.Icons.CLEANING_SERVICES_OUTLINED,
                   ui.open_storage_cleanup, backdrop_grouped=True),
         mine_menu(ui, "软件更新", "", ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
                   lambda _: ui.page.run_task(ui.check_mobile_update, False),
@@ -559,7 +569,7 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
             if advanced and not control.glass_enabled:
                 if not hasattr(control, "_liquid_regular_paint"):
                     control._liquid_regular_paint = (control.bgcolor, control.border)
-                control.bgcolor = "#252B35" if ui.dark else "#F6F8FB"
+                control.bgcolor = _content_fill(ui, control._liquid_regular_paint[0])
                 control.border = None
             elif not advanced and hasattr(control, "_liquid_regular_paint"):
                 control.bgcolor, control.border = control._liquid_regular_paint

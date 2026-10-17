@@ -54,7 +54,7 @@ Future<void> _prepare(WidgetTester tester) async {
 }
 
 List<RenderLiquidSurface> _surfaces(WidgetTester tester) => [
-  for (final name in ['base', 'blue-map', 'lens'])
+  for (final name in ['base', 'lens'])
     tester.renderObject<RenderLiquidSurface>(
       find.byKey(ValueKey('liquid-tabs-$name')),
     ),
@@ -69,7 +69,6 @@ void _expectLightTap(dynamic motion, List<RenderLiquidSurface> surfaces) {
   );
   expect(surfaces.first.debugLensShaderActive, isTrue);
   if (surfaces.last.debugSettings.press > 0) {
-    expect(surfaces[1].debugLensShaderActive, isTrue);
     expect(surfaces.last.debugLensShaderActive, isTrue);
     expect(surfaces.last.debugInnerShadowPath, isNotNull);
   }

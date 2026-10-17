@@ -988,6 +988,7 @@ class MobileUI:
         self._liquid_native_page_motion = False
         self._native_scene_motion = False
         self._native_primary_motion_scope = False
+        self._native_direct_primary_motion = False
         self._advanced_material_ready = False
         self._liquid_capability_service = None
         self._liquid_unavailable_reason = ""
@@ -1039,6 +1040,7 @@ class MobileUI:
         self.search_draft = ""
         self._normal_search_generation = 0
         self._normal_search_pending: tuple[int, str, ft.Container] | None = None
+        self._retained_search_result: tuple | None = None
         self._search_catalogs: dict[str, dict[str, Any]] = {}
         self._search_catalog_updated: dict[str, float] = {}
         self._search_catalog_requests: dict[str, asyncio.Task] = {}
@@ -1131,6 +1133,14 @@ class MobileUI:
         return bool(self.liquid_ui and self.performance_mode
                     and self._advanced_material_ready)
 
+    @property
+    def _uses_native_primary(self) -> bool:
+        # Motion efficiency is independent of the optional optical treatment.
+        # The new capability prevents hot Python updates from assuming that an
+        # older APK supports direct, non-adjacent page transitions.
+        return bool(self.liquid_ui and (self._native_direct_primary_motion
+                    or self.advanced_material_active))
+
     def _motion_service(self) -> Any:
         if self._liquid_capability_service is None:
             _, _, capability_type = liquid_design.native_controls()
@@ -1152,11 +1162,13 @@ class MobileUI:
             self._native_primary_motion_scope = (result.get("primary_motion_scope") is True
                 and liquid_design.supports_primary_motion_scope())
             self._advanced_material_ready = result.get("advanced_materials") is True
+            self._native_direct_primary_motion = result.get("direct_primary_motion") is True
         except Exception:
             # Stock previews and older APKs keep their compatible controls.
             self._native_scene_motion = False
             self._native_primary_motion_scope = False
             self._advanced_material_ready = False
+            self._native_direct_primary_motion = False
 
     async def _ensure_liquid_renderer(self) -> bool:
         """Warm the native shader before committing a style or any glass node."""
@@ -1172,6 +1184,8 @@ class MobileUI:
                 and result.get("native_page_motion") is True)
             self._advanced_material_ready = bool(self._liquid_ready
                 and result.get("advanced_materials") is True)
+            self._native_direct_primary_motion = bool(self._liquid_ready
+                and result.get("direct_primary_motion") is True)
             self._native_scene_motion = bool(isinstance(result, dict)
                 and result.get("scene_snapshot_motion") is True)
             self._native_primary_motion_scope = bool(isinstance(result, dict)
@@ -1181,6 +1195,7 @@ class MobileUI:
             self._liquid_ready = False
             self._liquid_native_page_motion = False
             self._advanced_material_ready = False
+            self._native_direct_primary_motion = False
         if not self._liquid_ready:
             self._liquid_unavailable_reason = (
                 "液态玻璃需要包含原生扩展且支持 Impeller 的客户端，当前预览不支持；原界面已保留")
@@ -3704,7 +3719,7 @@ class MobileUI:
             return
         self._primary_request += 1
         request = self._primary_request
-        if self.liquid_ui and self._navigation_transitioning and not self.advanced_material_active:
+        if self.liquid_ui and self._navigation_transitioning and not self._uses_native_primary:
             # Finish the current matched pair before starting the latest choice;
             # a third transparent canvas must never overlap the moving pair.
             self._liquid_primary_target = tab
@@ -3740,18 +3755,19 @@ class MobileUI:
     def _ensure_primary_scenes(self) -> bool:
         scoped_motion = self.liquid_ui and self._native_primary_motion_scope
         advanced = self.advanced_material_active
+        native_primary = self._uses_native_primary
         scene_host = getattr(self, "_scene_host", None)
         if getattr(scene_host, "_c", "") == "JimiSceneStack":
             scene_host.advanced_material = advanced
         key = (self._cache_scope(), self.dark, self.palette.accent,
-               self.effective_navigation_style, scoped_motion, advanced, self.ui_version)
+               self.effective_navigation_style, scoped_motion, advanced, native_primary, self.ui_version)
         if self._primary_scene_key == key and self.screen_host.content is self._primary_stack:
             return False
         self._navigation_generation += 1
         self._primary_scene_key = key
         self._primary_panes = {
             tab: ft.Container(
-                expand=True, opacity=1.0 if self.liquid_ui else 0.0, offset=ft.Offset(0 if advanced else 2, 0),
+                expand=True, opacity=1.0 if self.liquid_ui else 0.0, offset=ft.Offset(0 if native_primary else 2, 0),
                 animate_opacity=ft.Animation(0 if self.liquid_ui else 330, ft.AnimationCurve.EASE_OUT_QUART),
                 animate_offset=ft.Animation(330, ft.AnimationCurve.EASE_OUT_QUART),
                 content=ft.Semantics(hidden=True),
@@ -3773,14 +3789,14 @@ class MobileUI:
             controls=[*(self._primary_motion_scopes or self._primary_panes).values(),
                       self._primary_blocker],
         )
-        if advanced:
+        if native_primary:
             for pane in self._primary_panes.values():
                 pane.animate_offset = pane.animate_opacity = None
             self._primary_stack = liquid_design.primary_pages(
                 expand=True,
                 controls=list((self._primary_motion_scopes or self._primary_panes).values()),
                 selected_index=("chat", "search", "mine").index(self.active_tab),
-                advanced_material=True, animate=False,
+                advanced_material=advanced, animate=False,
                 on_settled=self._advanced_primary_settled,
             )
         self.screen_host.content = self._primary_stack
@@ -3790,12 +3806,33 @@ class MobileUI:
 
     def _advanced_primary_settled(self, event: Any) -> None:
         """Ignore stale completions; native physics owns the whole transition."""
-        if (not self.advanced_material_active or self._stopped
+        if (not self._uses_native_primary or self._stopped
                 or getattr(event, "control", None) is not self._primary_stack
                 or getattr(event, "index", -1) != ("chat", "search", "mine").index(self.active_tab)):
             return
         self._navigation_transitioning = False
+        self._flush_primary_content()
         self._performance.schedule()
+
+    def _flush_primary_content(self) -> None:
+        """Apply a coalesced list change after motion, never postpone its data."""
+        if self._stopped or self._secondary_stack or self._navigation_transitioning:
+            return
+        pending = self._retained_search_result
+        if pending is not None and self.active_tab == "search":
+            self._retained_search_result = None
+            generation, scope, host, query, results, error = pending
+            if self._normal_search_current(generation, scope, host):
+                if error is None:
+                    self.render_normal_search_results(query, results)
+                else:
+                    host.content = self.empty_state(ft.Icons.CLOUD_OFF_ROUNDED, "搜索失败", error)
+                    host.update()
+        if (getattr(self, "_contacts_render_pending", False)
+                and self.active_tab == "chat" and self.active_chat is None
+                and not self._secondary_stack and not self._stopped):
+            self._contacts_render_pending = False
+            self.render_contact_list(update=True)
 
     def _set_primary_motion(
         self, old: ft.Container | None, wrapper: ft.Container | None, moving: bool,
@@ -3831,9 +3868,9 @@ class MobileUI:
         mine_key = (self.phone, self.session.get("nickname"), self.session.get("avatar"))
         rebuild = wrapper.content.content is None
         rebuild |= tab == "mine" and self._primary_mine_key != mine_key
-        # Performance mode also retains the input/results and their native
-        # controls, so returning to search does not reconstruct its whole tree.
-        rebuild |= (tab == "search" and not self.advanced_material_active
+        # Retain liquid search input/results even with advanced optics off.
+        # Theme/identity changes already invalidate the entire scene key.
+        rebuild |= (tab == "search" and not self.liquid_ui
                     and (previous != tab or not animate))
         if rebuild:
             wrapper.content.content = self._primary_view(tab)
@@ -3842,13 +3879,14 @@ class MobileUI:
         elif tab == "chat":
             self.contacts_tabs.selected_index = 0 if self.contact_mode == "friends" else 1
             self.render_contact_list()
-        if self.advanced_material_active:
+            self._contacts_render_pending = False
+        if self._uses_native_primary:
             # The native track can cross an intermediate tab on a long jump.
             # Prepare only missing traversed panes before sending the target;
             # a first quick tap must not sweep an empty, not-yet-warmed page.
             tabs = ("chat", "search", "mine")
             start, end = sorted((tabs.index(previous), tabs.index(tab)))
-            if animate:
+            if animate and not self._native_direct_primary_motion:
                 for transit in tabs[start:end + 1]:
                     pane = self._primary_panes[transit]
                     if pane.content.content is None:
@@ -3870,6 +3908,7 @@ class MobileUI:
             self._set_navigation_selection(tab)
             self.bottom_nav.visible = True
             self.page.update()
+            self._flush_primary_content()
             if tab == "chat":
                 self.page.run_task(self.refresh_contacts, False)
             self._performance.schedule()
@@ -3903,6 +3942,7 @@ class MobileUI:
         self._set_navigation_selection(tab)
         self.bottom_nav.visible = True
         self.page.update()
+        self._flush_primary_content()
         if animate:
             self.page.run_task(self._animate_primary_in, wrapper, old, direction, generation)
         if tab == "chat":
@@ -3939,6 +3979,7 @@ class MobileUI:
         self._navigation_transitioning = False
         self._set_primary_motion(None, None, False)
         self.screen_host.update()
+        self._flush_primary_content()
 
         queued = getattr(self, "_liquid_primary_target", None)
         self._liquid_primary_target = None
@@ -4004,6 +4045,7 @@ class MobileUI:
                 self._settle_chat_transition(parent)
             parent["ready"].set()
         self._after_secondary_pop(entry)
+        self._flush_primary_content()
         if entry["kind"] == "image":
             # Only remove the photo overlay. Do not diff the whole page and
             # its retained conversation at the end of this animation.
@@ -5131,7 +5173,10 @@ class MobileUI:
             if changed:
                 self._queue_cache("contacts", {"friends": friends, "groups": groups})
             if changed and self.active_tab == "chat" and self.active_chat is None:
-                self.render_contact_list(update=True)
+                if self.liquid_ui and self._navigation_transitioning:
+                    self._contacts_render_pending = True
+                else:
+                    self.render_contact_list(update=True)
         except ApiError as exc:
             failed = True
             if scope == self._cache_scope():
@@ -5147,10 +5192,11 @@ class MobileUI:
                 self.page.run_task(self.refresh_contacts, True)
 
     def render_contact_list(self, update: bool = False) -> None:
-        def content_for(mode: str) -> ft.Control:
+        def content_for(mode: str, host: ft.Container) -> ft.Control:
             items = self.friends if mode == "friends" else self.groups
             is_group = mode == "groups"
             if not items:
+                host._contact_cards = {}
                 return self.empty_state(
                     ft.Icons.GROUPS_OUTLINED
                     if is_group
@@ -5160,11 +5206,29 @@ class MobileUI:
                     if is_group
                     else "点右上角添加一位好友",
                 )
+            previous_cards = getattr(host, "_contact_cards", {})
+            next_cards, controls, occurrences = {}, [], {}
+            for item in items:
+                identity = str(item.get("id") if is_group else item.get("phone") or "")
+                # Malformed/duplicate identifiers must never alias two controls.
+                occurrence = occurrences.get(identity, 0)
+                occurrences[identity] = occurrence + 1
+                key = (identity, occurrence)
+                signature = json.dumps(item, ensure_ascii=False, sort_keys=True)
+                retained = previous_cards.get(key)
+                card = (retained[1] if retained and retained[0] == signature
+                        else self.build_contact_card(item, is_group))
+                next_cards[key] = (signature, card)
+                controls.append(card)
+            host._contact_cards = next_cards
+            if isinstance(host.content, ft.ListView):
+                host.content.controls = controls
+                return host.content
             return ft.ListView(
                 expand=True,
                 spacing=9,
                 padding=ft.Padding(16, 0, 16, 16),
-                controls=[self.build_contact_card(item, is_group) for item in items],
+                controls=controls,
             )
 
         if self.friends_list_host is None or self.groups_list_host is None:
@@ -5177,7 +5241,7 @@ class MobileUI:
             if host.content is not None and host.data == signature:
                 continue
             host.data = signature
-            host.content = content_for(mode)
+            host.content = content_for(mode, host)
             if update:
                 try:
                     host.update()
@@ -8381,10 +8445,16 @@ class MobileUI:
         return results
 
     def _normal_search_current(self, generation: int, scope: str, host: ft.Container) -> bool:
+        pane = self._primary_panes.get("search") if self.liquid_ui else None
+        retained = bool(pane is not None and pane.content.content is not None)
         return (not self._stopped and generation == self._normal_search_generation
                 and scope == self._cache_scope() and host is self.search_result_host
                 and not self._full_account_ban and not self._policy_pending()
-                and self.active_tab == "search" and not self._secondary_stack)
+                and (retained or (self.active_tab == "search" and not self._secondary_stack)))
+
+    def _defer_search_paint(self) -> bool:
+        return bool(self.liquid_ui and (self.active_tab != "search"
+                    or self._secondary_stack or self._navigation_transitioning))
 
     async def _get_search_catalog(self, scope: str) -> dict[str, Any]:
         task = self._search_catalog_requests.get(scope)
@@ -8446,8 +8516,11 @@ class MobileUI:
             if history_id is not None and (self._is_connection_error(exc)
                     or exc.code in {"INVALID_RESPONSE", "HTTP_500", "HTTP_502", "HTTP_503", "HTTP_504"}):
                 return  # Keep usable local search results during a tunnel outage.
-            host.content = self.empty_state(ft.Icons.CLOUD_OFF_ROUNDED, "搜索失败", str(exc))
-            host.update()
+            if self._defer_search_paint():
+                self._retained_search_result = (generation, scope, host, query, [], str(exc))
+            else:
+                host.content = self.empty_state(ft.Icons.CLOUD_OFF_ROUNDED, "搜索失败", str(exc))
+                host.update()
         except asyncio.CancelledError:
             if self._normal_search_current(generation, scope, host):
                 raise
@@ -8510,6 +8583,12 @@ class MobileUI:
     ) -> None:
         if self.search_result_host is None:
             return
+        if self._defer_search_paint():
+            self._retained_search_result = (
+                self._normal_search_generation, self._cache_scope(),
+                self.search_result_host, query, results, None)
+            return
+        self._retained_search_result = None
         if not results:
             content = self.empty_state(
                 ft.Icons.SEARCH_OFF_ROUNDED,
@@ -8614,7 +8693,10 @@ class MobileUI:
             return
         if self.search_result_host is None:
             return
-        self._normal_search_generation += 1
+        # AI has its own secondary scene. A retained search below it must
+        # still receive its in-flight result instead of keeping a dead loader.
+        if not self.liquid_ui:
+            self._normal_search_generation += 1
         self.search_draft = query
         self.ai_request_generation += 1
         generation = self.ai_request_generation
@@ -9091,7 +9173,7 @@ class MobileUI:
                 ft.Icons.STAR_ROUNDED, lambda _: self.open_favorites_page(),
             ),
             self.mine_menu_card(
-                "内存清理", "", ft.Icons.CLEANING_SERVICES_OUTLINED,
+                "存储清理", "", ft.Icons.CLEANING_SERVICES_OUTLINED,
                 self.open_storage_cleanup,
             ),
             self.mine_menu_card(

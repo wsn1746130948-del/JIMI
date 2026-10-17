@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import sys
 import threading
 import time
 from urllib.parse import urlsplit
@@ -53,6 +54,7 @@ class _Candidate:
     stamp: tuple
     size: int
     referenced: bool = True
+    console_log: bool = False
 
 
 def protect_cache_path(path, seconds=300):
@@ -133,15 +135,20 @@ class StorageCleaner:
         self.server_url = server_url.rstrip("/")
         self.manual = manual
         self.native_installing = native_installing
-        raw_roots = cache_roots if cache_roots is not None else (
+        raw_roots = tuple(cache_roots) if cache_roots is not None else (
             os.environ.get("FLET_APP_STORAGE_CACHE"), os.environ.get("FLET_APP_STORAGE_TEMP"))
+        log_roots = raw_roots if cache_roots is not None else (
+            os.environ.get("FLET_APP_STORAGE_CACHE"),)
+        log_roots = {os.path.abspath(value) for value in log_roots if value}
         # Never traverse the OS-wide temp directory in desktop preview. Only
         # explicit Flet private cache roots, and only known plugin-owned names.
         self.cache_roots = []
+        self.log_roots = set()
         for value in raw_roots:
             if not value:
                 continue
             path = Path(os.path.abspath(value))
+            owns_console_log = str(path) in log_roots
             if path == Path(path.anchor) or path == self.root:
                 continue
             try:
@@ -154,6 +161,8 @@ class StorageCleaner:
                 continue
             if _safe_stat(path, path) and path not in self.cache_roots:
                 self.cache_roots.append(path)
+            if owns_console_log and path in self.cache_roots:
+                self.log_roots.add(path)
         self._metadata = [self.root / name for name in (
             "settings.json", "favorites.json", "search_history.json", "chat_cache.sqlite3",
             "chat_cache.sqlite3-wal", "chat_cache.sqlite3-journal")]
@@ -214,7 +223,10 @@ class StorageCleaner:
                         paths.update(_path_keys(raw))
 
         collect(settings)  # Includes disabled wallpapers and all accounts.
-        collect(self._read_json("search_history.json", []))
+        history = self._read_json("search_history.json", [])
+        if not isinstance(history, list):
+            raise ValueError("Invalid history references")
+        collect(history)
         favorites = self._read_json("favorites.json", {})
         if not isinstance(favorites, dict):
             raise ValueError("Invalid favorite references")
@@ -232,6 +244,26 @@ class StorageCleaner:
             finally:
                 db.close()
         return paths, hashes, keep_scopes
+
+    @staticmethod
+    def _console_log_in_use(path, info):
+        # The pinned Flet launcher produces exactly CACHE/console.log, exposes
+        # its active path in FLET_APP_CONSOLE, and tees stdout/stderr to it.
+        # Never unlink a live tee: POSIX would retain the space until exit and
+        # hide the diagnostic file, while Windows can reject the operation.
+        configured = os.environ.get("FLET_APP_CONSOLE")
+        if configured and str(path) in _path_keys(configured):
+            return True
+        for stream in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__):
+            if stream is None:
+                continue
+            try:
+                active = os.fstat(stream.fileno())
+            except (AttributeError, OSError, ValueError):
+                return True  # Unknown output wrappers: keep the log.
+            if (active.st_dev, active.st_ino) == (info.st_dev, info.st_ino):
+                return True
+        return False
 
     def _files(self, directory, boundary, depth=0):
         if depth > 4:
@@ -300,11 +332,18 @@ class StorageCleaner:
                               and relative.parts[1].isdigit())
                     image = len(relative.parts) == 1 and _PICKER_IMAGE.fullmatch(path.name)
                     apk = len(relative.parts) == 1 and _SNAPSHOT.fullmatch(path.name)
-                    if not (picker or image or (apk and not self.native_installing)):
+                    # No *.log glob, recursive log-directory cleanup, or
+                    # desktop temp fallback. Only this proven launcher output.
+                    log = (root in self.log_roots and len(relative.parts) == 1
+                           and path.name == "console.log")
+                    if not (picker or image or (apk and not self.native_installing) or log):
                         continue
                     if str(path) in paths or now - info.st_mtime < _DAY:
                         continue
-                    result.append(_Candidate(path, root, _stamp(info), info.st_size))
+                    if log and self._console_log_in_use(path, info):
+                        continue
+                    result.append(_Candidate(path, root, _stamp(info), info.st_size,
+                                             console_log=log))
         return result, before, valid
 
     def _updater(self):
@@ -339,7 +378,8 @@ class StorageCleaner:
                     info = _safe_stat(candidate.path, candidate.boundary)
                     leased = _leases.get(str(candidate.path), 0) > time.monotonic()
                     if (not info or not stat.S_ISREG(info.st_mode) or leased or
-                            _stamp(info) != candidate.stamp or self._metadata_stamp() != metadata):
+                            _stamp(info) != candidate.stamp or self._metadata_stamp() != metadata
+                            or (candidate.console_log and self._console_log_in_use(candidate.path, info))):
                         skipped += 1
                     else:
                         candidate.path.unlink()

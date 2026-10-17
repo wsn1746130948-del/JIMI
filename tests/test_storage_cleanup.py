@@ -113,13 +113,82 @@ class StorageCleanupTests(unittest.TestCase):
                   self.file("jimi-update-1234.apk", root=self.cache)]
         keep = [self.file("file_picker/unknown/photo.jpg", root=self.cache),
                 self.file("runtime/python.so", root=self.cache),
-                self.file("console.log", root=self.cache),
+                self.file("user.log", root=self.cache),
                 self.file("download.apk", root=self.cache),
                 self.file("IMAGE_20261016_160000_new.png", root=self.cache, age=5)]
         result = self.cleaner().clean()
         self.assertEqual(result.deleted_files, 3)
         self.assertTrue(all(not path.exists() for path in doomed))
         self.assertTrue(all(path.exists() for path in keep))
+
+    def test_only_stale_inactive_launcher_log_in_private_cache_is_removed(self):
+        old_log = self.file("console.log", b"old diagnostic output", root=self.cache)
+        keep = [self.file("console.log", root=self.root),
+                self.file("logs/console.log", root=self.cache),
+                self.file("console.log.1", root=self.cache),
+                self.file("jimitalk_runtime.log", root=self.cache),
+                self.file("user-export.log", root=self.cache)]
+        with patch.dict("os.environ", {"FLET_APP_CONSOLE": ""}):
+            result = self.cleaner().clean()
+        self.assertEqual(result.reclaimed_bytes, len(b"old diagnostic output"))
+        self.assertEqual(result.deleted_files, 1)
+        self.assertFalse(old_log.exists())
+        self.assertTrue(all(path.exists() for path in keep))
+
+    def test_active_recent_referenced_and_unknown_output_logs_are_retained(self):
+        log = self.file("console.log", root=self.cache)
+        with patch.dict("os.environ", {"FLET_APP_CONSOLE": str(log)}):
+            self.assertEqual(self.cleaner().clean().deleted_files, 0)
+        with patch.dict("os.environ", {"FLET_APP_CONSOLE": ""}), \
+                log.open("a", encoding="utf-8") as stream, \
+                patch("jimi_storage_cleanup.sys.stdout", stream):
+            self.assertEqual(self.cleaner().clean().deleted_files, 0)
+        with patch("jimi_storage_cleanup.os.fstat", side_effect=OSError("unknown stream")):
+            self.assertEqual(self.cleaner().clean().deleted_files, 0)
+        self.assertEqual(self.cleaner(protected_paths=[log]).clean().deleted_files, 0)
+        self.record({"attachment": str(log)})
+        self.assertEqual(self.cleaner().clean().deleted_files, 0)
+        (self.root / "chat_cache.sqlite3").unlink()
+        self.file("console.log", root=self.cache, age=5)
+        self.assertEqual(self.cleaner().clean().deleted_files, 0)
+        self.assertTrue(log.exists())
+
+    def test_shared_temp_console_log_is_never_included(self):
+        log = self.file("console.log", root=self.cache)
+        with patch.dict("os.environ", {"FLET_APP_STORAGE_CACHE": "",
+                        "FLET_APP_STORAGE_TEMP": str(self.cache), "FLET_APP_CONSOLE": ""}):
+            result = StorageCleaner(self.root).clean()
+        self.assertEqual(result.deleted_files, 0)
+        self.assertTrue(log.exists())
+
+    def test_log_activated_after_planning_is_rechecked_before_delete(self):
+        log = self.file("console.log", root=self.cache)
+        cleaner = self.cleaner()
+        original = cleaner._plan
+
+        def plan():
+            result = original()
+            os.environ["FLET_APP_CONSOLE"] = str(log)
+            return result
+
+        with patch.dict("os.environ", {"FLET_APP_CONSOLE": ""}), \
+                patch.object(cleaner, "_plan", side_effect=plan):
+            result = cleaner.clean()
+        self.assertEqual(result.reclaimed_bytes, 0)
+        self.assertEqual(result.skipped_files, 1)
+        self.assertTrue(log.exists())
+
+    def test_reference_errors_preserve_logs_and_cache(self):
+        log = self.file("console.log", root=self.cache)
+        orphan = self.media(self.base + "/old.jpg")
+        for value in ("broken", '{"invalid": "history shape"}'):
+            with self.subTest(value=value):
+                (self.root / "search_history.json").write_text(value, encoding="utf-8")
+                result = self.cleaner().clean()
+                self.assertGreater(result.skipped_files, 0)
+                self.assertEqual(result.reclaimed_bytes, 0)
+                self.assertTrue(log.exists())
+                self.assertTrue(orphan.exists())
 
     def test_active_install_and_pending_picker_path_preserved(self):
         snapshot = self.file("jimi-update-old.apk", root=self.cache)

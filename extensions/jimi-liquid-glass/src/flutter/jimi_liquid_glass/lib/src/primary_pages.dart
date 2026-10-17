@@ -33,9 +33,11 @@ class PrimaryPagesControl extends StatelessWidget {
   }
 }
 
-/// A single continuous track owns all primary-page positions. Adjacent pages
-/// share one boundary, so rapid retargets cannot cross-fade glass or queue a
-/// third canvas over the current two. Hidden pages keep their scroll state.
+/// The currently visible pages share one moving boundary. Page indices are
+/// identities, not track positions: a direct first-to-third selection puts
+/// those two pages next to each other without painting the intervening page.
+/// A third target preserves the visible pair and enters at its nearest edge.
+/// Only the newest target can settle; hidden pages retain their live state.
 class NativePrimaryPages extends StatefulWidget {
   const NativePrimaryPages({
     super.key,
@@ -63,6 +65,8 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
   final _budget = LiquidMotionBudget();
   bool _reduceMotion = false;
   int _generation = 0;
+  late Map<int, int> _slots = {_target: _target};
+  late int _targetSlot = _target;
   late Set<int> _visible = {_target};
   int get _target => widget.children.isEmpty
       ? 0
@@ -70,6 +74,25 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
   double get debugPosition => _position.value;
   double get debugVelocity => _position.velocity;
   bool get debugAnimating => _position.isAnimating;
+  int get debugTargetSlot => _targetSlot;
+  Set<int> get debugVisiblePages => Set.unmodifiable(_visible);
+
+  double get _boundedPosition {
+    if (_slots.isEmpty) return _position.value;
+    final slots = _slots.values.toList()..sort();
+    return _position.value.clamp(slots.first, slots.last).toDouble();
+  }
+
+  Set<int> get _paintedPages {
+    final at = _boundedPosition;
+    return {
+      for (final entry in _slots.entries)
+        if ((entry.value - at).abs() < 1 &&
+            entry.key >= 0 &&
+            entry.key < widget.children.length)
+          entry.key,
+    };
+  }
 
   @override
   void initState() {
@@ -78,14 +101,37 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
   }
 
   void _visibility() {
-    final low = _position.value.floor();
-    final high = _position.value.ceil();
-    final next = {
-      low,
-      high,
-    }.where((i) => i >= 0 && i < widget.children.length).toSet();
+    final next = _paintedPages;
     if (next.length == _visible.length && next.containsAll(_visible)) return;
     setState(() => _visible = next);
+  }
+
+  void _placeTarget(int target) {
+    final at = _boundedPosition;
+    final painted = _paintedPages;
+    // Never exchange pixels in an already visible slot. Unseen old targets
+    // can be dropped immediately, so repeated taps do not grow a route queue.
+    final retained = {for (final index in painted) index: _slots[index]!};
+    if (retained.isEmpty) {
+      _slots = {target: at.round()};
+    } else if (retained.containsKey(target)) {
+      _slots = retained;
+    } else {
+      final slots = retained.values.toList()..sort();
+      final left = slots.first;
+      final right = slots.last;
+      final leftDistance = at - left + 1;
+      final rightDistance = right - at + 1;
+      final nearest = retained.keys.reduce(
+        (a, b) => (_slots[a]! - at).abs() <= (_slots[b]! - at).abs() ? a : b,
+      );
+      final moveRight = (rightDistance - leftDistance).abs() < .000001
+          ? target > nearest
+          : rightDistance < leftDistance;
+      _slots = {...retained, target: moveRight ? right + 1 : left - 1};
+    }
+    _targetSlot = _slots[target]!;
+    _visible = _paintedPages;
   }
 
   @override
@@ -114,17 +160,19 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
     final serial = ++_generation;
     final target = _target;
     final velocity = _position.velocity;
+    _placeTarget(target);
+    final targetSlot = _targetSlot;
     _budget.setActive(true);
     try {
-      if (_reduceMotion || !widget.animate || !widget.advancedMaterial) {
-        _position.value = target.toDouble();
+      if (_reduceMotion || !widget.animate) {
+        _position.value = targetSlot.toDouble();
       } else {
         await _position
             .animateWith(
               SpringSimulation(
                 AdvancedMotion.restrained,
                 _position.value,
-                target.toDouble(),
+                targetSlot.toDouble(),
                 velocity,
                 tolerance: const Tolerance(distance: .0005, velocity: .01),
               ),
@@ -132,7 +180,11 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
             .orCancel;
       }
       if (!mounted || serial != _generation) return;
-      _position.value = target.toDouble();
+      _position.value = targetSlot.toDouble();
+      setState(() {
+        _slots = {target: targetSlot};
+        _visible = {target};
+      });
       _budget.setActive(false);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && serial == _generation) widget.onSettled(target);
@@ -149,9 +201,13 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
     child: _PrimaryTrack(
       position: _position,
       selectedIndex: _target,
+      slots: _slots,
       children: [
         for (var i = 0; i < widget.children.length; i++)
-          TickerMode(enabled: _visible.contains(i), child: widget.children[i]),
+          TickerMode(
+            enabled: _visible.contains(i),
+            child: RepaintBoundary(child: widget.children[i]),
+          ),
       ],
     ),
   );
@@ -172,18 +228,28 @@ class _PrimaryTrack extends MultiChildRenderObjectWidget {
   const _PrimaryTrack({
     required this.position,
     required this.selectedIndex,
+    required this.slots,
     required super.children,
   });
   final Animation<double> position;
   final int selectedIndex;
+  final Map<int, int> slots;
 
   @override
   RenderPrimaryTrack createRenderObject(BuildContext context) =>
-      RenderPrimaryTrack(position, selectedIndex);
+      RenderPrimaryTrack(
+        position,
+        selectedIndex,
+        slots,
+        View.of(context).devicePixelRatio,
+      );
 
   @override
   void updateRenderObject(BuildContext context, RenderPrimaryTrack render) {
     render.selectedIndex = selectedIndex;
+    render.slots = slots;
+    render.pixelRatio = View.of(context).devicePixelRatio;
+    render.markNeedsPaint();
     render.markNeedsSemanticsUpdate();
   }
 }
@@ -192,10 +258,33 @@ class RenderPrimaryTrack extends RenderBox
     with
         ContainerRenderObjectMixin<RenderBox, _PrimaryData>,
         RenderBoxContainerDefaultsMixin<RenderBox, _PrimaryData> {
-  RenderPrimaryTrack(this.position, this.selectedIndex);
+  RenderPrimaryTrack(
+    this.position,
+    this.selectedIndex,
+    Map<int, int> slots,
+    this.pixelRatio,
+  ) {
+    this.slots = slots;
+  }
   final Animation<double> position;
   int selectedIndex;
+  Map<int, int> _slots = const {};
+  int _firstSlot = 0;
+  int _lastSlot = 0;
+  Map<int, int> get slots => _slots;
+  set slots(Map<int, int> value) {
+    if (identical(value, _slots)) return;
+    _slots = value;
+    _firstSlot = _lastSlot = value.values.firstOrNull ?? 0;
+    for (final slot in value.values) {
+      if (slot < _firstSlot) _firstSlot = slot;
+      if (slot > _lastSlot) _lastSlot = slot;
+    }
+  }
+
+  double pixelRatio;
   int debugLayoutCount = 0;
+  final List<int> debugPaintedPages = [];
   final _clip = LayerHandle<ClipRectLayer>();
 
   @override
@@ -206,12 +295,17 @@ class RenderPrimaryTrack extends RenderBox
   @override
   void attach(PipelineOwner owner) {
     super.attach(owner);
-    position.addListener(markNeedsPaint);
+    position.addListener(_tick);
+  }
+
+  void _tick() {
+    markNeedsPaint();
+    markNeedsSemanticsUpdate();
   }
 
   @override
   void detach() {
-    position.removeListener(markNeedsPaint);
+    position.removeListener(_tick);
     super.detach();
   }
 
@@ -227,15 +321,23 @@ class RenderPrimaryTrack extends RenderBox
   }
 
   double get _boundedPosition =>
-      childCount == 0 ? 0 : position.value.clamp(0, childCount - 1).toDouble();
-  Offset _offset(int index) =>
-      Offset((index - _boundedPosition) * size.width, 0);
+      position.value.clamp(_firstSlot, _lastSlot).toDouble();
+
+  Offset _offset(int index) {
+    final dx =
+        ((slots[index] ?? _boundedPosition + 2) - _boundedPosition) *
+        size.width;
+    // Both panes share a physical pixel boundary. Fractional texture edges
+    // otherwise each contribute partial alpha and reveal a one-pixel seam.
+    return Offset((dx * pixelRatio).roundToDouble() / pixelRatio, 0);
+  }
 
   @override
   bool get alwaysNeedsCompositing => true;
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    debugPaintedPages.clear();
     _clip.layer = context.pushClipRect(true, offset, Offset.zero & size, (
       ctx,
       origin,
@@ -245,6 +347,7 @@ class RenderPrimaryTrack extends RenderBox
       while (child != null) {
         final delta = _offset(index);
         if (delta.dx < size.width && delta.dx + size.width > 0) {
+          debugPaintedPages.add(index);
           ctx.paintChild(child, origin + delta);
         }
         child = childAfter(child);

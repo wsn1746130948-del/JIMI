@@ -373,7 +373,7 @@ void main() {
             .whereType<RenderLiquidSurface>()
             .toSet()
             .toList();
-        expect(surfaces.length, 3);
+        expect(surfaces.length, 2);
         expect(surfaces.first.debugSettings.blurRadius, 8);
         expect(surfaces.first.debugSettings.saturation, 1.5);
         expect(surfaces.first.debugSettings.lensHeight, 24);
@@ -453,7 +453,7 @@ void main() {
         .whereType<RenderLiquidSurface>()
         .toSet()
         .toList();
-    expect(surfaces.length, 3);
+    expect(surfaces.length, 2);
     final int builds = motion.debugMotionBuildCount;
     final int trackLayouts = motion.debugTrackLayoutCount;
     final updates = surfaces
@@ -492,7 +492,7 @@ void main() {
       1,
       reason: 'Only the selected semantics/configuration may rebuild',
     );
-    expect(summary['surface_widget_updates'], 3);
+    expect(summary['surface_widget_updates'], 2);
     expect(
       summary['track_layouts'],
       0,
@@ -633,7 +633,7 @@ void main() {
     );
     await tester.pump();
     final glyphs = tester.widgetList<Text>(find.byType(Text)).toList();
-    expect(glyphs.length, 6);
+    expect(glyphs.length, 3);
     final lens = find.byKey(const ValueKey('liquid-tabs-lens'));
     final initialCenter = tester.getCenter(lens).dx;
     final gesture = await tester.startGesture(const Offset(45, 190));

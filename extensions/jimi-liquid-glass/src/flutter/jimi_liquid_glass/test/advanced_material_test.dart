@@ -4,7 +4,6 @@ import 'package:flet/flet.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:jimi_liquid_glass/jimi_liquid_glass.dart';
 import 'package:jimi_liquid_glass/src/liquid_surface.dart';
 import 'package:provider/provider.dart';
 
@@ -92,8 +91,7 @@ void main() {
       expect(glass.blurRadius, 16);
       expect(glass.saturation, 1.25);
       expect(glass.lensAmount, 16);
-      expect(glass.surfaceColor!.a, greaterThan(.5));
-      expect(glass.surfaceColor!.a, lessThan(.8));
+      expect(glass.surfaceColor!.a, closeTo(.4, .001));
       expect(glass.pointer, original.pointer);
       expect(glass.press, .3);
       expect(
@@ -110,6 +108,44 @@ void main() {
       expect(original.advancedRegular(reduceMotion: true).press, 0);
     }
   });
+
+  test(
+    'advanced materials preserve light callers and share selector optics',
+    () {
+      const light = LiquidSettings(
+        blurRadius: 2,
+        surfaceColor: Color(0x20e8f3ff),
+      );
+      final regular = light.advancedRegular();
+      expect(regular.blurRadius, 2);
+      expect(regular.surfaceColor, light.surfaceColor);
+      final clear = light.withInteraction(1, Offset.zero).advancedSelector();
+      expect(clear.blurRadius, 0);
+      expect(clear.saturation, 1);
+      expect(clear.lensHeight, 12);
+      expect(clear.lensAmount, 16);
+      expect(clear.surfaceColor, light.surfaceColor);
+      expect(clear.press, .3);
+      expect(
+        light.advancedSelector(reduceTransparency: true).surfaceColor!.a,
+        1,
+      );
+      expect(light.advancedSelector(highContrast: true).surfaceColor!.a, 1);
+      for (final dark in [false, true]) {
+        final accessible = LiquidSettings(
+          dark: dark,
+          surfaceColor: dark
+              ? const Color(0x00ffffff)
+              : const Color(0x00000000),
+        ).advancedRegular(highContrast: true).surfaceColor!;
+        expect(accessible.a, 1);
+        expect(
+          accessible.computeLuminance(),
+          dark ? lessThan(.1) : greaterThan(.5),
+        );
+      }
+    },
+  );
 
   testWidgets(
     'advanced shell keeps live backdrop and stable filter resources',

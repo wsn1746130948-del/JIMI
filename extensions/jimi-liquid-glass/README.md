@@ -52,21 +52,22 @@ callbacks, queued-frame cancellation, idle tickers and refresh request lifetime.
 The local inner-shadow path is retained while press, size and corner radii stay
 unchanged, including across drag translation and deformation.
 
-The tabs compose three live GPU layers: glass base and neutral labels, a blue
-icon/label glass map (vibrancy, blur8, lens24*p/24*p and tint0.4) clipped to the moving capsule, then a refractive capsule sampling
-their combined painted backdrop. This replaces Compose's hidden layerBackdrop
-with Flutter's painted/clipped layer composition while preserving real sampling.
-Optical formulas and spring parameters follow the pinned source; independent
-Compose layerBackdrop selection is represented by explicit Flutter paint order.
+The tabs compose a live glass base and a refractive selector sharing the same
+backdrop input, followed by one sharp foreground icon/label row. Selection color
+follows the committed target, so tapping across an intermediate tab cannot
+briefly activate its glyph. The moving capsule retains its continuous spring,
+tap pulse and held refraction, but it never samples foreground text. This is a
+Flutter adaptation of the pinned source's optics and spring parameters.
 Flutter and Compose rasterizers are not claimed to produce bit-identical pixels.
 
 The navigation alone uses a gentler, alpha-composited edge reflection, avoiding
 additive highlights saturating into a hard white stripe over bright photos.
-Other glass surfaces retain their original additive highlight. The blue-map
-clip is aligned with the lens in their shared translated local coordinates.
+Other ordinary glass surfaces retain their original additive highlight.
+Advanced material retains translucent caller tints and distinguishes a regular
+base from a clear, zero-blur selector with local press-driven refraction.
 Navigation spring repaints are isolated at the native track's repaint boundary,
 so a local tap or finger-chasing drag does not repaint the entire Flet page.
-The three GPU backdrop layers remain live; this boundary retains display lists,
+The two GPU backdrop layers remain live; this boundary retains display lists,
 not a screenshot, and changed background pixels still pass through the lenses.
 
 Root `pyproject.toml` must list `jimi-liquid-glass` as a dependency and map it in

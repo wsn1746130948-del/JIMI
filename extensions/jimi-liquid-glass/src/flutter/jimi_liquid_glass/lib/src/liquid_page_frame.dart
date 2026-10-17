@@ -391,7 +391,10 @@ class RenderLiquidPageFrame extends RenderProxyBox {
   // veil and handover use the same client clock; no delayed Python patches.
   double get returnVeil =>
       (closing || advancedMaterial) ? _smooth((.42 - progress) / .26) : 0;
-  double get returnBlur => returnVeil * 7;
+  // Advanced pages retain live controls and backdrop sampling. Blurring that
+  // whole subtree adds an offscreen filter and softens foreground text; the
+  // existing theme veil already provides the continuous source-card handover.
+  double get returnBlur => advancedMaterial ? 0 : returnVeil * 7;
   double get returnHandover =>
       (closing || advancedMaterial) ? _smooth((.20 - progress) / .20) : 0;
 

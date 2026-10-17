@@ -1,4 +1,4 @@
-"""Opt-in, bounded UI preparation. No network, busy loops or hidden animations."""
+"""Bounded UI preparation and opt-in optics. No hidden animation busy loops."""
 from __future__ import annotations
 
 import asyncio
@@ -54,6 +54,13 @@ class PerformanceMode:
         return bool(getattr(ui, "advanced_material_active", False)
                     and not self.background and not ui._stopped
                     and ui.phone and not ui._full_account_ban and not ui._policy_pending())
+
+    def preparation_allowed(self) -> bool:
+        ui = self.ui
+        return bool(self.allowed() or (
+            ui.liquid_ui and getattr(ui, "_native_direct_primary_motion", False)
+            and not self.background and not ui._stopped and ui.phone
+            and not ui._full_account_ban and not ui._policy_pending()))
 
     def cancel(self) -> None:
         self.generation += 1
@@ -116,7 +123,7 @@ class PerformanceMode:
     def schedule(self) -> None:
         self.sync_native()
         ui = self.ui
-        if not self.allowed() or ui._primary_stack is None:
+        if not self.preparation_allowed() or ui._primary_stack is None:
             self.cancel()
             return
         key = (id(ui._primary_stack), ui._primary_scene_key)
@@ -131,7 +138,7 @@ class PerformanceMode:
 
     def idle(self, token: tuple) -> bool:
         ui = self.ui
-        return (self.pending == token and self.allowed()
+        return (self.pending == token and self.preparation_allowed()
                 and token[1] == (id(ui._primary_stack), ui._primary_scene_key)
                 and not ui._navigation_transitioning and not ui._ui_switch_pending
                 and not ui._secondary_stack and not ui._secondary_closing

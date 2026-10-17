@@ -162,11 +162,6 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
       0;
 
   @visibleForTesting
-  Rect? get debugBlueMapClipBounds =>
-      (_trackKey.currentContext?.findRenderObject() as _RenderLiquidTabs?)
-          ?.debugBlueMapClipBounds;
-
-  @visibleForTesting
   Rect? get debugLensBounds =>
       (_trackKey.currentContext?.findRenderObject() as _RenderLiquidTabs?)
           ?.debugLensBounds;
@@ -305,7 +300,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
       _tapOpticalTail,
     ];
     _motion = Listenable.merge(_controllers);
-    // Only the neutral icon layer exposes semantics. Its bounds move on a
+    // Only the foreground icon row exposes semantics. Its bounds move on a
     // held press/panel drag, not when the excluded selection lens slides.
     _semanticsMotion = Listenable.merge([_press, _panel]);
     _value.addListener(_trackVelocityAndRelease);
@@ -661,9 +656,12 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     super.dispose();
   }
 
-  List<Widget> _glyphs(Color color) => List.generate(widget.labels.length, (
+  List<Widget> _glyphs(Color neutral) => List.generate(widget.labels.length, (
     index,
   ) {
+    // Selection is a committed semantic state, never the lens's transient
+    // position. A tap from 0 to 2 cannot activate 1 as the lens crosses it.
+    final color = index == _selected ? widget.accent : neutral;
     final icon = index == 0
         ? Icons.chat_bubble_outline_rounded
         : index == 1
@@ -692,29 +690,25 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     );
   });
 
-  Widget _icons(
-    List<Widget> glyphs,
-    double progress, {
-    bool interactive = true,
-    ValueGetter<double>? paintScale,
-  }) => Padding(
+  Widget _icons(List<Widget> glyphs) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 4),
     child: Row(
       children: List.generate(widget.labels.length, (index) {
-        final visual = paintScale == null
-            ? Transform.scale(scale: 1 + 0.2 * progress, child: glyphs[index])
-            : _LiquidGlyphScale(scale: paintScale, child: glyphs[index]);
+        final visual = _LiquidGlyphScale(
+          scale: () => widget.advancedMaterial || index != _selected
+              ? 1
+              : 1 + .2 * debugOpticalProgress,
+          child: glyphs[index],
+        );
         return Expanded(
-          child: !interactive
-              ? visual
-              : Semantics(
-                  label: widget.labels[index],
-                  selected: index == _selected,
-                  button: true,
-                  onTap: !_interactive ? null : () => _tapSelect(index),
-                  excludeSemantics: true,
-                  child: visual,
-                ),
+          child: Semantics(
+            label: widget.labels[index],
+            selected: index == _selected,
+            button: true,
+            onTap: !_interactive ? null : () => _tapSelect(index),
+            excludeSemantics: true,
+            child: visual,
+          ),
         );
       }),
     ),
@@ -779,18 +773,13 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     return LiquidSettings(
       blurRadius: 8,
       saturation: 1.5,
-      lensHeight: layer == 0 ? 24 : 24 * progress,
-      lensAmount: layer == 0 ? 24 : 24 * progress,
+      lensHeight: 24,
+      lensAmount: 24,
       dark: widget.dark,
-      highlight: layer == 0
-          ? _navigationEdgeHighlight
-          : _navigationEdgeHighlight * progress,
+      highlight: _navigationEdgeHighlight,
       highlightBlendMode: BlendMode.srcOver,
       press: progress,
-      pointer: Offset(
-        geometry.selectedLeft + _tabWidth / 2,
-        layer == 0 ? 32 : 28,
-      ),
+      pointer: Offset(geometry.selectedLeft + _tabWidth / 2, 32),
       surfaceColor:
           (widget.dark ? const Color(0xff121212) : const Color(0xfffafafa))
               .withValues(alpha: 0.4),
@@ -810,13 +799,11 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
         _tabWidth = (width - 8) / widget.labels.length;
         // These objects are created on configuration/selection changes only,
         // not by the native spring controllers on every display frame.
-        final neutralIcons = _icons(
+        final foregroundIcons = _icons(
           _glyphs(
             widget.dark ? const Color(0xffdddddd) : const Color(0xff333333),
           ),
-          0,
         );
-        final activeGlyphs = _glyphs(widget.accent);
         return IgnorePointer(
           ignoring: !_interactive,
           child: Listener(
@@ -884,8 +871,9 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
                 width: width,
                 count: widget.labels.length,
                 children: [
-                  // All three layers remain live GPU backdrop samples. Motion
-                  // changes their render geometry and optical uniforms in paint.
+                  // A shared live backdrop, one moving shell, and one sharp
+                  // foreground row. The renderer paints the row last so no
+                  // optical layer can blur/refract text or intermediate icons.
                   LiquidSurface(
                     key: const ValueKey('liquid-tabs-base'),
                     backdropKey: _sourceBackdrop,
@@ -894,32 +882,19 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
                     advancedMaterial: widget.advancedMaterial,
                     borderRadius: BorderRadius.circular(32),
                     paintSettings: () => _settings(0, width, ltr),
-                    child: neutralIcons,
+                    child: const SizedBox.expand(),
                   ),
-                  ExcludeSemantics(
-                    child: LiquidSurface(
-                      key: const ValueKey('liquid-tabs-blue-map'),
-                      backdropKey: _sourceBackdrop,
-                      transitionCopy: widget.transitionCopy,
-                      trackTransform: widget.trackTransform,
-                      advancedMaterial: widget.advancedMaterial,
-                      borderRadius: BorderRadius.circular(28),
-                      paintSettings: () => _settings(1, width, ltr),
-                      child: _icons(
-                        activeGlyphs,
-                        0,
-                        interactive: false,
-                        paintScale: () => widget.advancedMaterial
-                            ? 1
-                            : 1 + 0.2 * _geometry(width, ltr).press,
-                      ),
-                    ),
+                  KeyedSubtree(
+                    key: const ValueKey('liquid-tabs-foreground'),
+                    child: foregroundIcons,
                   ),
                   LiquidSurface(
                     key: const ValueKey('liquid-tabs-lens'),
+                    backdropKey: _sourceBackdrop,
                     transitionCopy: widget.transitionCopy,
                     trackTransform: widget.trackTransform,
                     advancedMaterial: widget.advancedMaterial,
+                    materialRole: LiquidMaterialRole.selector,
                     borderRadius: BorderRadius.circular(28),
                     paintSettings: () => _settings(2, width, ltr),
                     child: const SizedBox.expand(),
@@ -954,35 +929,16 @@ class _LiquidTabsGeometry {
       sx,
       sy;
 
-  RRect get blueClip {
-    final rect = Rect.fromCenter(
-      // The map's parent already translates it down by four pixels. Use the
-      // same local center as the 56-high lens, not the 64-high outer base.
-      center: Offset(selectedLeft + tabWidth / 2, 28),
-      width: tabWidth * sx,
-      height: 56 * sy,
-    );
-    // Preserve the lens's anisotropic corner deformation, not a second
-    // circular capsule whose arc would separate from the lens while dragging.
-    return RRect.fromRectAndRadius(rect, Radius.elliptical(28 * sx, 28 * sy));
-  }
-
   Matrix4 transform(int index) {
-    final matrix = Matrix4.translationValues(
-      panelOffset,
-      index == 0 ? 0 : 4,
-      0,
-    );
-    if (index == 1) return matrix;
-    final center = index == 0
-        ? Offset(width / 2, 32)
-        : Offset(tabWidth / 2, 28);
+    final isTrack = index != 2;
+    final matrix = Matrix4.translationValues(panelOffset, isTrack ? 0 : 4, 0);
+    final center = isTrack ? Offset(width / 2, 32) : Offset(tabWidth / 2, 28);
     if (index == 2) matrix.translateByDouble(selectedLeft, 0, 0, 1);
     matrix.translateByDouble(center.dx, center.dy, 0, 1);
     final baseScale = 1 + 16 / width * basePress;
     matrix.scaleByDouble(
-      index == 0 ? baseScale : sx,
-      index == 0 ? baseScale : sy,
+      isTrack ? baseScale : sx,
+      isTrack ? baseScale : sy,
       1,
       1,
     );
@@ -1039,18 +995,8 @@ class _RenderLiquidTabs extends RenderBox
   int _count;
   _LiquidTabsGeometry? _paintingGeometry;
   final _transforms = List.generate(3, (_) => LayerHandle<TransformLayer>());
-  final _blueClip = LayerHandle<ClipRRectLayer>();
   int debugLayoutCount = 0;
   int debugSemanticMotionCount = 0;
-
-  @visibleForTesting
-  Rect get debugBlueMapClipBounds {
-    final geometry = _geometry();
-    return MatrixUtils.transformRect(
-      geometry.transform(1),
-      geometry.blueClip.outerRect,
-    );
-  }
 
   @visibleForTesting
   Rect get debugLensBounds => MatrixUtils.transformRect(
@@ -1142,7 +1088,7 @@ class _RenderLiquidTabs extends RenderBox
         BoxConstraints.tight(
           Size(
             index == 2 ? (_width - 8) / _count : _width,
-            index == 0 ? 64 : 56,
+            index == 2 ? 56 : 64,
           ),
         ),
       );
@@ -1179,50 +1125,38 @@ class _RenderLiquidTabs extends RenderBox
   @override
   void paint(PaintingContext context, Offset offset) {
     final geometry = _paintingGeometry = _geometry();
-    var child = firstChild;
+    final base = firstChild!;
+    final foreground = childAfter(base)!;
+    final lens = childAfter(foreground)!;
     try {
-      while (child != null) {
-        final current = child;
-        final data = child.parentData! as _LiquidTabsParentData;
+      for (final current in [base, lens, foreground]) {
+        final data = current.parentData! as _LiquidTabsParentData;
         final index = data.index;
         _transforms[index].layer = context.pushTransform(
           true,
           offset,
           geometry.transform(index),
           (context, offset) {
-            if (index == 1) {
-              final clip = geometry.blueClip;
-              _blueClip.layer = context.pushClipRRect(
-                true,
-                offset,
-                clip.outerRect,
-                clip,
-                (context, offset) => context.paintChild(current, offset),
-                oldLayer: _blueClip.layer,
+            if (index == 2 && geometry.press > 0) {
+              final shadow = BoxShadow(
+                color: const Color(
+                  0xff000000,
+                ).withValues(alpha: 0.1 * geometry.press),
+                blurRadius: 24,
+                offset: const Offset(0, 4),
               );
-            } else {
-              if (index == 2 && geometry.press > 0) {
-                final shadow = BoxShadow(
-                  color: const Color(
-                    0xff000000,
-                  ).withValues(alpha: 0.1 * geometry.press),
-                  blurRadius: 24,
-                  offset: const Offset(0, 4),
-                );
-                context.canvas.drawRRect(
-                  RRect.fromRectAndRadius(
-                    (offset + shadow.offset) & current.size,
-                    const Radius.circular(28),
-                  ),
-                  shadow.toPaint(),
-                );
-              }
-              context.paintChild(current, offset);
+              context.canvas.drawRRect(
+                RRect.fromRectAndRadius(
+                  (offset + shadow.offset) & current.size,
+                  const Radius.circular(28),
+                ),
+                shadow.toPaint(),
+              );
             }
+            context.paintChild(current, offset);
           },
           oldLayer: _transforms[index].layer,
         );
-        child = data.nextSibling;
       }
     } finally {
       _paintingGeometry = null;
@@ -1234,7 +1168,6 @@ class _RenderLiquidTabs extends RenderBox
     for (final transform in _transforms) {
       transform.layer = null;
     }
-    _blueClip.layer = null;
     super.dispose();
   }
 }

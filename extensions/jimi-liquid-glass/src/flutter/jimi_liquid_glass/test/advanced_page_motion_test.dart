@@ -1,13 +1,13 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jimi_liquid_glass/src/liquid_page_frame.dart';
 import 'package:jimi_liquid_glass/src/primary_pages.dart';
 import 'package:jimi_liquid_glass/src/primary_motion_scope.dart';
 import 'package:jimi_liquid_glass/src/scene_stack.dart';
+import 'package:jimi_liquid_glass/src/scene_snapshot.dart';
 import 'package:jimi_liquid_glass/src/liquid_surface.dart'
     show LiquidMotionScope;
-import 'performance_test.dart' show sample;
+import 'performance_test.dart' show sample, pixels;
 
 void main() {
   testWidgets('anchored panel never retires its scene background at settle', (
@@ -207,14 +207,18 @@ void main() {
         expect(render.debugLayoutCount, layouts);
       }
       await tester.pumpAndSettle();
-      expect(key.currentState!.debugPosition, 0);
+      expect(
+        key.currentState!.debugPosition,
+        key.currentState!.debugTargetSlot,
+      );
+      expect(render.debugPaintedPages, [0]);
       expect(events, [0]);
       expect(tester.takeException(), isNull);
     },
   );
 
   testWidgets(
-    'primary track keeps scroll identities and paints adjacent panes without overlap',
+    'direct first-to-third motion skips search and retains scroll identities',
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(400, 800);
@@ -252,14 +256,13 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 95));
       final at = key.currentState!.debugPosition;
-      expect(at, inExclusiveRange(0.0, 2.0));
+      expect(at, inExclusiveRange(0.0, 1.0));
       for (final x in [40, 180, 320]) {
-        final page = (at + x / 400).floor().clamp(0, 2);
+        final page = (at + x / 400).floor().clamp(0, 1);
         expect(
           await sample(tester, capture, x, 350),
           [
             [224, 32, 32, 255],
-            [32, 224, 32, 255],
             [32, 32, 224, 255],
           ][page],
         );
@@ -294,13 +297,194 @@ void main() {
       await tester.pump(const Duration(milliseconds: 60));
       await tester.pumpWidget(scene(2, true));
       await tester.pumpAndSettle();
-      expect(key.currentState!.debugPosition, 2);
+      expect(
+        key.currentState!.debugPosition,
+        key.currentState!.debugTargetSlot,
+      );
+      expect(key.currentState!.debugVisiblePages, {2});
       expect(key.currentState!.debugAnimating, false);
       expect(events, [2]);
       await tester.pumpWidget(const SizedBox());
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final advanced in [false, true]) {
+    testWidgets(
+      'direct primary motion is live, gap-free and skips unrelated pages (advanced=$advanced)',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(120, 80);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        final key = GlobalKey<NativePrimaryPagesState>();
+        final capture = GlobalKey();
+        final events = <int>[];
+        var taps = 0;
+        Widget scene(int selected) => MaterialApp(
+          home: RepaintBoundary(
+            key: capture,
+            child: NativePrimaryPages(
+              key: key,
+              selectedIndex: selected,
+              advancedMaterial: advanced,
+              onSettled: events.add,
+              children: [
+                const ColoredBox(color: Colors.red),
+                const ColoredBox(color: Colors.green),
+                GestureDetector(
+                  onTap: () => taps++,
+                  child: const ColoredBox(color: Colors.blue),
+                ),
+              ],
+            ),
+          ),
+        );
+        await tester.pumpWidget(scene(0));
+        final render = tester.allRenderObjects
+            .whereType<RenderPrimaryTrack>()
+            .toSet()
+            .single;
+        final layouts = render.debugLayoutCount;
+        await tester.pumpWidget(scene(2));
+        await tester.pump();
+        expect(key.currentState!.debugAnimating, true);
+        for (var frame = 0; frame < 24; frame++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(render.debugPaintedPages, isNot(contains(1)));
+          expect(render.debugPaintedPages.length, lessThanOrEqualTo(2));
+          expect(render.debugLayoutCount, layouts);
+          final rgba = await pixels(tester, capture);
+          // Every horizontal pixel belongs to the source or destination. A
+          // seam can blend those colors, but cannot reveal green or a gap.
+          for (var x = 0; x < 120; x++) {
+            final at = (40 * 120 + x) * 4;
+            expect(rgba[at + 3], 255);
+            expect(rgba[at + 1], lessThan(160));
+          }
+        }
+        await tester.pumpAndSettle();
+        expect(render.debugPaintedPages, [2]);
+        expect(events, [2]);
+        await tester.tapAt(const Offset(60, 40));
+        expect(taps, 1);
+      },
+    );
+  }
+
+  testWidgets(
+    'third target preserves visible pixels and latest intent over 20 taps',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(120, 80);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final key = GlobalKey<NativePrimaryPagesState>();
+      final capture = GlobalKey();
+      final events = <int>[];
+      Widget scene(int selected) => MaterialApp(
+        home: RepaintBoundary(
+          key: capture,
+          child: NativePrimaryPages(
+            key: key,
+            selectedIndex: selected,
+            advancedMaterial: true,
+            onSettled: events.add,
+            children: const [
+              ColoredBox(color: Colors.red),
+              ColoredBox(color: Colors.green),
+              ColoredBox(color: Colors.blue),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpWidget(scene(0));
+      await tester.pumpWidget(scene(2));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+      final render = tester.allRenderObjects
+          .whereType<RenderPrimaryTrack>()
+          .toSet()
+          .single;
+      final layouts = render.debugLayoutCount;
+      for (var tap = 0; tap < 20; tap++) {
+        final before = await pixels(tester, capture);
+        final at = key.currentState!.debugPosition;
+        final velocity = key.currentState!.debugVelocity;
+        await tester.pumpWidget(scene([1, 0, 2][tap % 3]));
+        expect(key.currentState!.debugPosition, closeTo(at, 1e-8));
+        expect(key.currentState!.debugVelocity, closeTo(velocity, 1e-8));
+        expect(
+          await pixels(tester, capture),
+          before,
+          reason: 'retarget must not swap a visible page or teleport',
+        );
+        await tester.pump(const Duration(milliseconds: 24));
+        expect(render.debugLayoutCount, layouts);
+        expect(render.debugPaintedPages.length, inInclusiveRange(1, 2));
+        final rgba = await pixels(tester, capture);
+        for (var x = 0; x < 120; x++) {
+          final at = (40 * 120 + x) * 4;
+          expect(rgba[at + 3], 255);
+          expect(
+            rgba.sublist(at, at + 3),
+            isNot([0, 0, 0]),
+            reason: 'no uncovered viewport while the pair reverses',
+          );
+        }
+      }
+      await tester.pumpAndSettle();
+      expect(events, [0]);
+      expect(render.debugPaintedPages, [0]);
+      expect(key.currentState!.debugAnimating, false);
+    },
+  );
+
+  testWidgets('advanced secondary content stays live without whole-page blur', (
+    tester,
+  ) async {
+    final key = GlobalKey<NativeLiquidPageFrameState>();
+    final label = ValueNotifier('before');
+    addTearDown(label.dispose);
+    var taps = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: NativeLiquidPageFrame(
+          key: key,
+          advancedMaterial: true,
+          source: const EdgeInsets.fromLTRB(.1, .2, .1, .7),
+          color: Colors.white,
+          onSettled: (_) {},
+          child: Center(
+            child: ValueListenableBuilder<String>(
+              valueListenable: label,
+              builder: (_, value, _) =>
+                  TextButton(onPressed: () => taps++, child: Text(value)),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 45));
+    final render = tester.allRenderObjects
+        .whereType<RenderLiquidPageFrame>()
+        .toSet()
+        .single;
+    final snapshot = tester.state<SceneSnapshotState>(
+      find.byType(SceneSnapshot),
+    );
+    expect(render.returnVeil, inExclusiveRange(0.0, 1.0));
+    expect(render.returnBlur, 0);
+    expect(snapshot.debugFrozen, false);
+    label.value = 'current';
+    await tester.pump();
+    expect(find.text('current'), findsOneWidget);
+    expect(snapshot.debugCaptures, 0);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('current'));
+    expect(taps, 1);
+  });
 }
 
 class _MotionProbe extends StatefulWidget {

@@ -82,6 +82,7 @@ class StorageCleanupUI:
     """One worker, one progress mailbox and at most eight paints per second."""
 
     refresh_seconds = 0.125
+    minimum_feedback_seconds = 0.9
 
     def __init__(self, ui: Any) -> None:
         self.ui = ui
@@ -90,9 +91,10 @@ class StorageCleanupUI:
         self.detached = False
         self.fraction = 0.0
         self.reclaimed_bytes = 0
+        self.deleted_files = 0
         self.failed_files = 0
         self.skipped_files = 0
-        self.phase = "scanning"
+        self.phase = "idle"
         self.error: str | None = None
         self._completion_pending = False
         self.dialog: Any = None
@@ -101,6 +103,7 @@ class StorageCleanupUI:
         self._status: Any = None
         self._mailbox: Any = None
         self._mailbox_lock = threading.Lock()
+        self._start_lock = threading.Lock()
         self._maintenance_worker: asyncio.Task | None = None
         self._indicator_ring = ft.ProgressRing(
             value=None, width=24, height=24, stroke_width=2.8,
@@ -142,31 +145,75 @@ class StorageCleanupUI:
             return
         self.detached = False
         self.background = False
-        if not self.running:
-            # Claim synchronously: two taps before run_task starts cannot spawn
-            # duplicate directory scans or delete the same file twice.
-            self.running = True
-            self.phase, self.fraction = "scanning", 0.0
-            self.reclaimed_bytes = self.failed_files = self.skipped_files = 0
+        if not self.running and not (self.dialog is not None and self.dialog.open):
+            self.phase, self.fraction = "idle", 0.0
+            self.reclaimed_bytes = self.deleted_files = self.failed_files = self.skipped_files = 0
             self.error = None
             self._completion_pending = False
-            self._show_dialog()
-            try:
-                self.ui.page.run_task(self._run)
-            except Exception:
-                self.running = False
-                self.error = "清理未能开始，请稍后重试"
-                self._finish_dialog()
-        else:
-            self._show_dialog()
+        self._show_dialog()
         self.indicator.visible = False
         self._paint(self.indicator)
+
+    def start(self) -> None:
+        # Claim before scheduling, including concurrent Flet callback threads.
+        # Opening, cancelling or revisiting the dialog never starts disk work.
+        with self._start_lock:
+            if (self.running or self.detached or getattr(self.ui, "_stopped", False)
+                    or self.dialog is None or not self.dialog.open
+                    or self.phase not in {"idle", "failed"}):
+                return
+            self.running = True
+            self.background = False
+            self.phase, self.fraction = "scanning", 0.0
+            self.reclaimed_bytes = self.deleted_files = self.failed_files = self.skipped_files = 0
+            self.error = None
+            self._completion_pending = False
+        self.dialog.actions = self._actions()
+        self._refresh_progress()
+        try:
+            self.ui.page.run_task(self._run)
+        except Exception:
+            self.running = False
+            self.phase = "failed"
+            self.error = "清理未能开始，请稍后重试"
+            self._finish_dialog()
+
+    def _actions(self) -> list[Any]:
+        if self.running:
+            return [ft.TextButton("后台清理", on_click=lambda _: self.to_background())]
+        if self.phase == "complete":
+            return [ft.TextButton("完成", on_click=lambda _: self._hide_dialog())]
+        cancel = ft.TextButton("取消")
+        start = ft.FilledButton("开始清理")
+
+        def current(button: Any) -> bool:
+            return (self.dialog is not None and self.dialog.open and
+                    any(action is button for action in self.dialog.actions))
+
+        # Ignore queued events from buttons replaced after start or dismissal.
+        cancel.on_click = lambda _: self._hide_dialog() if current(cancel) and not self.running else None
+        start.on_click = lambda _: self.start() if current(start) else None
+        return [cancel, start]
+
+    def _progress_value(self) -> float | None:
+        return None if self.phase in {"scanning", "finishing"} else self.fraction
+
+    def _center_text(self) -> str:
+        return {"idle": "就绪", "scanning": "检测中", "finishing": "汇总中",
+                "failed": "未完成"}.get(self.phase, f"{int(self.fraction * 100)}%")
 
     def _status_text(self) -> str:
         if self.error:
             return self.error
+        if self.phase == "idle":
+            return "点击“开始清理”，检查并清理可安全移除的文件。"
         if self.phase == "complete":
-            text = f"已释放 {format_bytes(self.reclaimed_bytes)} 存储空间"
+            title = "清理结束" if self.failed_files else "清理完成"
+            text = f"{title} · 已释放 {format_bytes(self.reclaimed_bytes)} 存储空间"
+            if self.deleted_files:
+                text += f"，已清理 {self.deleted_files} 个文件"
+            elif not self.failed_files and not self.skipped_files:
+                text += "；当前无需清理"
             if self.failed_files:
                 text += f"，{self.failed_files} 个文件暂未能清理"
             if self.skipped_files:
@@ -174,6 +221,8 @@ class StorageCleanupUI:
             return text
         if self.phase == "scanning":
             return "正在查找可清理文件…"
+        if self.phase == "finishing":
+            return f"正在汇总清理结果 · 已释放 {format_bytes(self.reclaimed_bytes)}"
         return f"正在清理 · 已释放 {format_bytes(self.reclaimed_bytes)}"
 
     def _show_dialog(self) -> None:
@@ -181,13 +230,13 @@ class StorageCleanupUI:
             return
         palette = self.ui.palette
         self._ring = ft.ProgressRing(
-            value=None if self.phase == "scanning" else self.fraction,
+            value=self._progress_value(),
             width=126, height=126, stroke_width=7,
             color=palette.accent, bgcolor="#A8ADB5", track_gap=0,
             stroke_cap=ft.StrokeCap.ROUND, semantics_label="清理进度",
         )
         self._percent = ft.Text(
-            f"{int(self.fraction * 100)}%", size=28,
+            self._center_text(), size=24,
             weight=ft.FontWeight.W_600, color=palette.text,
         )
         self._status = ft.Text(self._status_text(), size=13,
@@ -197,16 +246,15 @@ class StorageCleanupUI:
                 ft.Container(width=138, height=138, content=ft.Stack(
                     alignment=ft.Alignment.CENTER, controls=[self._ring, self._percent])),
                 self._status,
-                ft.Text("清理旧更新文件和无用缓存，保留聊天记录、账号、收藏及已设置的背景。",
+                ft.Text("清理旧更新文件、无用缓存和闲置日志，保留聊天记录、账号、收藏及已设置的背景。",
                         size=12, color=palette.subtext, text_align=ft.TextAlign.CENTER),
             ])
-        self.dialog = self.ui.show_dialog("内存清理", content, [
-            ft.TextButton("后台清理", on_click=lambda _: self.to_background()),
-        ])
+        self.dialog = self.ui.show_dialog("存储清理", content, self._actions())
         dialog = self.dialog
         managed_dismiss = dialog.on_dismiss
 
         async def dismissed(event: Any) -> None:
+            dialog.open = False
             if managed_dismiss is not None:
                 result = managed_dismiss(event)
                 if inspect.isawaitable(result):
@@ -234,7 +282,7 @@ class StorageCleanupUI:
         self.background = True
         self._hide_dialog()
         self._indicator_ring.color = self.ui.palette.accent
-        self._indicator_ring.value = None if self.phase == "scanning" else self.fraction
+        self._indicator_ring.value = self._progress_value()
         self.indicator.visible = True
         self._mount_indicator()
         self._paint(self.indicator)
@@ -253,23 +301,29 @@ class StorageCleanupUI:
         fraction = float(progress.fraction)
         if math.isfinite(fraction):
             self.fraction = max(self.fraction, min(1.0, max(0.0, fraction)))
-        self.phase = str(progress.phase)
+        # A fast empty pass still gets visible, honest result summarization.
+        # Only _run marks completion after the feedback interval has elapsed.
+        self.phase = "finishing" if progress.phase == "complete" else str(progress.phase)
         self.reclaimed_bytes = max(0, int(progress.reclaimed_bytes))
         self.failed_files = max(0, int(progress.failed_files))
+        self._refresh_progress()
+
+    def _refresh_progress(self) -> None:
         if self.detached or getattr(self.ui, "_stopped", False):
             return
         if self.background:
-            self._indicator_ring.value = None if self.phase == "scanning" else self.fraction
+            self._indicator_ring.value = self._progress_value()
             self._indicator_ring.color = self.ui.palette.accent
             self._paint(self._indicator_ring)
         elif self.dialog is not None and self.dialog.open:
-            self._ring.value = None if self.phase == "scanning" else self.fraction
-            self._percent.value = f"{int(self.fraction * 100)}%"
+            self._ring.value = self._progress_value()
+            self._percent.value = self._center_text()
             self._status.value = self._status_text()
             # Paint just the dialog subtree, not the retained application scene.
             self._paint(self.dialog)
 
     async def _run(self) -> None:
+        started = asyncio.get_running_loop().time()
         try:
             from jimi_storage_cleanup import StorageCleaner
 
@@ -297,10 +351,19 @@ class StorageCleanupUI:
             result = await worker
             self._flush()
             self.reclaimed_bytes = int(result.reclaimed_bytes)
+            self.deleted_files = int(result.deleted_files)
             self.failed_files = int(result.failed_files)
             self.skipped_files = int(result.skipped_files)
+            remaining = self.minimum_feedback_seconds - (asyncio.get_running_loop().time() - started)
+            if remaining > 0:
+                self.phase = "finishing"
+                self._refresh_progress()
+                # Give the result time to be perceived without blocking taps,
+                # navigation or background progress; never fabricate bytes.
+                await asyncio.sleep(remaining)
             self.fraction, self.phase = 1.0, "complete"
         except Exception:
+            self.phase = "failed"
             self.error = "清理未完成，已保留未处理的文件，请稍后重试"
         finally:
             self.running = False
@@ -309,7 +372,8 @@ class StorageCleanupUI:
     async def automatic_once(self) -> None:
         """Allow the first screen to render; daily maintenance stays silent."""
         await asyncio.sleep(2)
-        if self.running or self.detached or getattr(self.ui, "_stopped", False):
+        if (self.running or self.detached or getattr(self.ui, "_stopped", False)
+                or (self.dialog is not None and self.dialog.open)):
             return
         from jimi_storage_cleanup import maintain_storage
 
@@ -339,9 +403,9 @@ class StorageCleanupUI:
             self.ui.show_snack(self._status_text(), error=bool(self.error or self.failed_files))
         elif self.dialog is not None and self.dialog.open:
             self._ring.value = self.fraction
-            self._percent.value = f"{int(self.fraction * 100)}%"
+            self._percent.value = self._center_text()
             self._status.value = self._status_text()
-            self.dialog.actions = [ft.TextButton("完成", on_click=lambda _: self._hide_dialog())]
+            self.dialog.actions = self._actions()
             self._paint(self.dialog)
 
     def detach(self) -> None:
