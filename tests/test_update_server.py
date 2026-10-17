@@ -345,7 +345,14 @@ class HybridServerTests(unittest.TestCase):
         changed = copy.deepcopy(envelope)
         changed["payload"]["notes"] = "attacker"
         path.write_bytes(canonical_json(changed))
-        self.assertEqual(self.client.get("/api/mobile_update/manifest").status_code, 204)
+        failed = self.client.get("/api/mobile_update/manifest")
+        self.assertEqual(failed.status_code, 503)
+        self.assertEqual(failed.headers["Cache-Control"], "no-store")
+        from jimi_update_client import UpdateError
+        engine, calls = self.phone_engine(self.directory / "one.apk")
+        with self.assertRaisesRegex(UpdateError, "503"):
+            engine.fetch_manifest()
+        self.assertEqual(calls, ["/api/mobile_update/manifest"])
         self.assertEqual(self.client.get(envelope["payload"]["apk"]["url"]).status_code, 404)
 
     def test_withdrawal_has_signed_new_sequence_and_revoked_files_404(self):

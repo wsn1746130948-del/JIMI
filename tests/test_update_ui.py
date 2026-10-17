@@ -122,6 +122,14 @@ class UpdateUITests(unittest.TestCase):
         self.ui.show_snack.assert_called_once()
         self.assertIn("签名", self.ui.show_snack.call_args.args[0])
 
+    def test_unavailable_signed_publication_is_not_treated_as_missing_old_server(self):
+        self.updater.fetch_manifest.side_effect = update_client.UpdateError("更新服务器返回 503")
+        self.run_check()
+        self.ui.call_api.assert_not_awaited()
+        self.native.install_apk.assert_not_awaited()
+        self.updater.prepare_apk.assert_not_called()
+        self.assertIn("503", self.ui.show_snack.call_args.args[0])
+
     def test_signed_cancellation_and_current_apk_do_not_open_legacy(self):
         self.updater.fetch_manifest.return_value = envelope(enabled=False)
         self.run_check()

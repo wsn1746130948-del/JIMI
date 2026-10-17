@@ -455,7 +455,10 @@ def install_update_routes(app, publisher):
             envelope = publisher.latest_manifest()
         except (OSError, ValueError, KeyError, TypeError):
             app.logger.warning("Mobile update descriptor unavailable or failed verification")
-            return Response(status=204, headers={"Cache-Control": "no-store"})
+            # This channel exists but is temporarily broken, not an old server
+            # without hybrid updates. A 204 would invite unsigned legacy/full
+            # fallback on phones instead of preserving the signed retry path.
+            return Response(status=503, headers={"Cache-Control": "no-store", "Retry-After": "30"})
         if envelope is None:
             return Response(status=204, headers={"Cache-Control": "no-store"})
         response = jsonify(envelope)
