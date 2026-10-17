@@ -30,6 +30,22 @@ MENU_ROW_HEIGHT = 60.0
 MENU_PADDING = 8.0
 
 
+def appearance_section(ui: Any, content: ft.Control, *,
+                       padding: int | ft.Padding = 18,
+                       height: float | None = None, **kwargs: Any) -> ft.Container:
+    """The style row's borderless surface, also for always-open settings."""
+    surface_type = ft.Container
+    if getattr(ui, "liquid_ui", False):
+        from jimi_liquid_ui import native_controls
+        surface_type = native_controls()[0]
+    options = dict(data="appearance-section", bgcolor=ui.palette.card,
+                   border_radius=18, border=None, padding=padding, height=height)
+    if getattr(ui, "liquid_ui", False):
+        options["dark"] = bool(ui.dark)
+    options.update(kwargs)
+    return surface_type(content=content, **options)
+
+
 class StylePicker:
     """One row's transient menu, with no storage or application imports."""
 
@@ -68,10 +84,6 @@ class StylePicker:
         self.context: Any = None
         self.original_version = "new"
         p = ui.palette
-        surface_type = ft.Container
-        if getattr(ui, "liquid_ui", False):
-            from jimi_liquid_ui import native_controls
-            surface_type = native_controls()[0]
         current = dict(self.choices).get(self.get_value(), self.choices[0][1])
         self.value_text = ft.Text(current, size=14, color=p.subtext)
         # An explicit box makes the morph origin independent of icon glyph
@@ -80,24 +92,19 @@ class StylePicker:
             width=ARROW_SIZE, height=ARROW_SIZE,
             content=ft.Icon(ft.Icons.UNFOLD_MORE_ROUNDED, size=ARROW_SIZE, color=p.subtext),
         )
-        self.row = surface_type(
+        self.row = appearance_section(ui, ft.Row(spacing=8, controls=[
+                ft.Text(title, size=14.5, color=p.text, expand=True),
+                self.value_text,
+                self.arrow,
+            ]),
             height=56,
             padding=ft.Padding(ROW_PADDING, 0, ROW_PADDING, 0),
-            bgcolor=p.card,
-            border_radius=18,
             animate=ft.Animation(90, ft.AnimationCurve.EASE_OUT_CUBIC),
             scale=ft.Scale(scale=1.0, alignment=ft.Alignment.CENTER),
             animate_scale=ft.Animation(100, ft.AnimationCurve.EASE_OUT_CUBIC),
             offset=ft.Offset(0, 0),
             animate_offset=ft.Animation(100, ft.AnimationCurve.EASE_OUT_CUBIC),
-            content=ft.Row(spacing=8, controls=[
-                ft.Text(title, size=14.5, color=p.text, expand=True),
-                self.value_text,
-                self.arrow,
-            ]),
         )
-        if getattr(ui, "liquid_ui", False):
-            self.row.dark = bool(ui.dark)
         self.detector = ft.GestureDetector(
             content=self.row,
             disabled=self.is_busy(),
@@ -552,4 +559,4 @@ def dispose_active_picker(ui: Any, *, update: bool = True) -> bool:
 
 
 __all__ = ["ui_version_selector", "dismiss_active_picker", "dispose_active_picker",
-           "StylePicker", "UI_VERSION_CHOICES"]
+           "StylePicker", "UI_VERSION_CHOICES", "appearance_section"]

@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import sys
 import unittest
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import flet as ft
 import jimi_liquid_ui as design
+import jimi_ui_picker as picker_module
 import test_liquid_contacts as contact_fixtures
 
 
@@ -285,6 +287,19 @@ class LiquidAppearanceNavigationTests(unittest.TestCase):
     setUp = contact_fixtures.LiquidContactsTests.setUp
     make_ui = contact_fixtures.LiquidContactsTests.make_ui
 
+    def open_navigation_picker(self, ui):
+        picker = ui._navigation_style_picker
+        picker.detector.on_size_change(SimpleNamespace(width=350, height=56))
+        event = SimpleNamespace(local_position=ft.Offset(170, 20),
+                                global_position=ft.Offset(190, 450))
+        picker.detector.on_tap_down(event)
+        picker.detector.on_tap(event)
+        handler, args, kwargs = ui.page.scheduled[-1]
+        with patch.object(picker_module.asyncio, "sleep", new=AsyncMock()):
+            asyncio.run(handler(*args, **kwargs))
+        self.assertIs(ui._active_ui_picker, picker)
+        return picker
+
     def test_liquid_appearance_omits_navigation_options_without_rewriting_preferences(self):
         for dark in (False, True):
             for saved_style in ("dock", "orb"):
@@ -328,24 +343,31 @@ class LiquidAppearanceNavigationTests(unittest.TestCase):
                 before = copy.deepcopy((ui.session, ui.store.settings))
                 persisted = ui.store.settings_path.read_bytes()
                 ui.open_appearance_page()
+                entry, depth = ui._secondary_stack[-1], len(ui._secondary_stack)
+                active_tab = ui.active_tab
                 root = ui._secondary_stack[-1]["body"]
-                controls = list(walk(root))
-                labels = [control.value for control in controls if isinstance(control, ft.Text)]
+                labels = [control.value for control in walk(root) if isinstance(control, ft.Text)]
                 self.assertIn("底部导航栏样式", labels)
-                choices = {}
-                for control in controls:
-                    if isinstance(control, ft.Container) and callable(control.on_click):
-                        titles = [child.value for child in walk(control) if isinstance(child, ft.Text)]
-                        for title in (selected_title, next_title):
-                            if titles == [title]:
-                                choices[title] = control
-                self.assertEqual(set(choices), {selected_title, next_title})
-                selected_icons = [control.icon for control in walk(choices[selected_title])
-                                  if isinstance(control, ft.Icon)]
-                self.assertIn(ft.Icons.CHECK_CIRCLE_ROUNDED, selected_icons)
+                self.assertIn(selected_title, labels)
+                self.assertNotIn(next_title, labels)
+                picker = self.open_navigation_picker(ui)
+                self.assertIs(type(picker), picker_module.StylePicker)
+                self.assertIs(type(picker), type(ui._app_icon_picker))
+                self.assertEqual(picker.choices, (("dock", "悬浮方块"), ("orb", "独立圆球")))
+                self.assertEqual(picker.panel.height, 136)
+                self.assertEqual(picker.arrow_center, (343.5, 458))
+                choices = {item.data: item for item in picker.items}
+                self.assertEqual(set(choices), {"dock", "orb"})
+                self.assertEqual([child.value for child in walk(choices[saved_style])
+                                  if isinstance(child, ft.Text)][::-1], [selected_title, "✓"])
                 self.assertEqual((ui.session, ui.store.settings), before)
                 self.assertEqual(ui.store.settings_path.read_bytes(), persisted)
-                choices[next_title].on_click(SimpleNamespace(control=choices[next_title]))
+                choices[next_style].on_click(SimpleNamespace(control=choices[next_style]))
+                # Selection commits only after the shared return animation.
+                self.assertEqual(ui.store.settings, before[1])
+                handler, args, kwargs = ui.page.scheduled[-1]
+                with patch.object(picker_module.asyncio, "sleep", new=AsyncMock()):
+                    asyncio.run(handler(*args, **kwargs))
                 expected = copy.deepcopy(before[1])
                 expected["navigation_style"] = next_style
                 self.assertEqual(ui.session, before[0])
@@ -353,8 +375,107 @@ class LiquidAppearanceNavigationTests(unittest.TestCase):
                 self.assertEqual(contact_fixtures.app.LocalStore().settings, expected)
                 self.assertEqual(ui.navigation_style, next_style)
                 self.assertEqual(ui.ui_version, "legacy")
+                self.assertEqual(ui.active_tab, active_tab)
+                self.assertEqual(len(ui._secondary_stack), depth)
+                self.assertIs(ui._secondary_stack[-1], entry)
+                self.assertEqual(ui._navigation_style_picker.value_text.value, next_title)
+                self.assertIsNone(ui._active_ui_picker)
+                self.assertFalse(any(control is picker.overlay for control in ui._scene_host.controls))
                 self.urlopen.assert_not_called()
                 self.connect.assert_not_called()
+
+    def test_cancel_navigation_picker_returns_to_arrow_without_leaving_appearance(self):
+        ui = self.make_ui("legacy")
+        ui.open_appearance_page()
+        entry, depth = ui._secondary_stack[-1], len(ui._secondary_stack)
+        before = copy.deepcopy((ui.session, ui.store.settings))
+        persisted = ui.store.settings_path.read_bytes()
+        picker = self.open_navigation_picker(ui)
+        with patch.object(picker_module.asyncio, "sleep", new=AsyncMock()):
+            asyncio.run(picker.close_menu())
+        self.assertIs(ui._secondary_stack[-1], entry)
+        self.assertEqual(len(ui._secondary_stack), depth)
+        self.assertEqual((ui.session, ui.store.settings), before)
+        self.assertEqual(ui.store.settings_path.read_bytes(), persisted)
+        self.assertIsNone(ui._active_ui_picker)
+        self.assertFalse(picker.is_open)
+        self.assertFalse(any(control is picker.overlay for control in ui._scene_host.controls))
+        # The compact painted endpoint must return to the row's actual arrow,
+        # not its lower-right corner or a zero-height white strip.
+        half = picker.panel.width * picker.panel.scale.scale / 2
+        center_x = (ui.page.width - picker.x_carrier.right
+                    + picker.x_carrier.offset.x * picker.x_carrier.width - half)
+        center_y = (picker.x_carrier.top
+                    + picker.y_carrier.offset.y * picker.y_carrier.height + half)
+        self.assertAlmostEqual(center_x, picker.arrow_center[0])
+        self.assertAlmostEqual(center_y, picker.arrow_center[1])
+        self.assertEqual(picker.row.bgcolor, ui.palette.card)
+
+    def test_inline_appearance_sections_remain_borderless_and_interactive(self):
+        for version in ("legacy", "new", "liquid"):
+            with self.subTest(version=version):
+                ui = self.make_ui(version)
+                ui.open_appearance_page()
+                root = ui._secondary_stack[-1]["body"]
+                sections = [control for control in walk(root)
+                            if isinstance(control, ft.Container)
+                            and control.data == "appearance-section"]
+                wanted = ["深色模式", "应用照片背景"]
+                if version != "new":
+                    wanted.append("主题颜色")
+                selected = {}
+                for title in wanted:
+                    section = next(control for control in sections if title in
+                                   [child.value for child in walk(control) if isinstance(child, ft.Text)])
+                    selected[title] = section
+                    self.assertIsNone(section.border)
+                    self.assertIsNone(section.gradient)
+                    self.assertIsNone(section.on_click)
+                    self.assertNotIsInstance(section.content, ft.GestureDetector)
+                switch = next(control for control in walk(selected["深色模式"])
+                              if isinstance(control, ft.Switch))
+                with patch.object(ui, "refresh_appearance_in_place") as refresh:
+                    switch.value = not ui.dark
+                    switch.on_change(SimpleNamespace(control=switch))
+                    self.assertEqual(ui.dark, switch.value)
+                    self.assertEqual(contact_fixtures.app.LocalStore().settings["dark"], switch.value)
+                    refresh.assert_called_once_with()
+                if version != "new":
+                    swatch = next(control for control in walk(selected["主题颜色"])
+                                  if isinstance(control, ft.Container) and callable(control.on_click)
+                                  and control.bgcolor != ui.palette.accent)
+                    with patch.object(ui, "refresh_appearance_in_place") as refresh:
+                        swatch.on_click(SimpleNamespace(control=swatch))
+                        self.assertEqual(contact_fixtures.app.LocalStore().settings["accent"], swatch.bgcolor)
+                        refresh.assert_called_once_with()
+                choose = next(control for control in walk(selected["应用照片背景"])
+                              if isinstance(control, ft.TextButton))
+                before = copy.deepcopy(ui.store.settings)
+                with patch.object(ft.FilePicker, "pick_files", new=AsyncMock(return_value=[])) as pick:
+                    asyncio.run(choose.on_click(SimpleNamespace(control=choose)))
+                    pick.assert_awaited_once()
+                self.assertEqual(ui.store.settings, before)
+                self.urlopen.assert_not_called()
+                self.connect.assert_not_called()
+
+    def test_appearance_surface_change_does_not_replace_friend_wallpaper_card(self):
+        for version in ("legacy", "new", "liquid"):
+            with self.subTest(version=version):
+                ui = self.make_ui(version)
+                with patch.object(ui, "card", wraps=ui.card) as card:
+                    global_wallpaper = ui.wallpaper_settings_card()
+                    card.assert_not_called()
+                    friend_wallpaper = ui.wallpaper_settings_card("13900000000")
+                    card.assert_called_once()
+                self.assertIsNone(global_wallpaper.border)
+                self.assertNotEqual(friend_wallpaper.data, "appearance-section")
+                self.assertEqual(card.call_args.kwargs, {"padding": 14})
+                labels = [control.value for control in walk(friend_wallpaper) if isinstance(control, ft.Text)]
+                self.assertIn("设置当前聊天背景", labels)
+                self.assertNotIn("应用照片背景", labels)
+                switch = next(control for control in walk(friend_wallpaper) if isinstance(control, ft.Switch))
+                self.assertTrue(callable(switch.on_change))
+                self.assertEqual(ui._wallpaper_spec("13900000000"), {})
 
     def test_new_and_millennium_keep_their_existing_appearance_and_preferences(self):
         for version in ("new", "millennium"):

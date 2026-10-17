@@ -470,6 +470,8 @@ def ui_version_selector(ui: Any) -> ft.Container:
 
 
 def new_appearance_page(ui: Any, *, replace: bool = False) -> None:
+    from jimi_ui_picker import appearance_section
+
     p = ui.palette
 
     def toggle_dark(event: Any) -> None:
@@ -498,7 +500,8 @@ def new_appearance_page(ui: Any, *, replace: bool = False) -> None:
                 content=ft.Column(expand=True, scroll=ft.ScrollMode.AUTO, spacing=18,
                     horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                     controls=[ui_version_selector(ui), ui.app_icon_settings_card(),
-                              _group(ui, [dark_row]), ui.wallpaper_settings_card()])),
+                              appearance_section(ui, dark_row, padding=0),
+                              ui.wallpaper_settings_card()])),
         ]),
     )
     ui.show_secondary(view, origin=ft.Alignment(-0.68, 0.04), kind="appearance",

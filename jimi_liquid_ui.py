@@ -437,10 +437,12 @@ def search_page(ui: Any) -> ft.Control:
 
 def appearance_page(ui: Any, *, replace: bool = False,
                      accent_choices: Mapping[str, str] | None = None) -> None:
+    from jimi_ui_picker import appearance_section
+
     p = ui.palette
     switch = ft.Switch(value=ui.dark, adaptive=True, active_color=p.accent,
         on_change=lambda event: ui.change_dark_mode(bool(event.control.value)))
-    dark_row = card(ui, ft.Row(spacing=12, controls=[
+    dark_row = appearance_section(ui, ft.Row(spacing=12, controls=[
         ft.Icon(ft.Icons.DARK_MODE_OUTLINED, color=p.accent),
         ft.Text("深色模式", size=15, color=p.text, expand=True), switch]), padding=16)
     swatches: list[ft.Control] = []
@@ -452,7 +454,7 @@ def appearance_page(ui: Any, *, replace: bool = False,
             on_click=lambda _, color=value: ui.change_accent(color),
             content=ft.Icon(ft.Icons.CHECK_ROUNDED, color="#FFFFFF", size=24,
                             opacity=1.0 if selected else 0.0)))
-    colors = card(ui, ft.Column(tight=True, spacing=13, controls=[
+    colors = appearance_section(ui, ft.Column(tight=True, spacing=13, controls=[
         ft.Text("主题颜色", size=16, weight=ft.FontWeight.W_600, color=p.text),
         ft.Row(wrap=True, spacing=10, run_spacing=10, controls=swatches)]), padding=16)
     # Liquid navigation has one native design. Keep the saved dock/orb

@@ -1366,12 +1366,15 @@ class MobileUI:
 
         switch.on_change = toggle
         choose.on_click = pick
-        return self.card(ft.Column(tight=True, spacing=6, controls=[
+        content = ft.Column(tight=True, spacing=6, controls=[
             ft.Row(controls=[ft.Icon(ft.Icons.IMAGE_OUTLINED, color=self.palette.accent),
                 ft.Text("设置当前聊天背景" if friend_id is not None else "应用照片背景",
                         expand=True, size=15, weight=ft.FontWeight.W_600, color=self.palette.text), switch]),
             choose,
-        ]), padding=14)
+        ])
+        if friend_id is None:
+            return ui_picker.appearance_section(self, content)
+        return self.card(content, padding=14)
 
     @staticmethod
     def _chat_cache_key(chat: dict[str, Any]) -> str:
@@ -9468,6 +9471,17 @@ class MobileUI:
             self.page.run_task(self._load_app_icon)
         return self._app_icon_picker.control
 
+    def navigation_style_settings_card(self) -> ft.Control:
+        """The same anchored picker and motion as UI style and launcher icon."""
+        self._navigation_style_picker = ui_picker.StylePicker(
+            self, title="底部导航栏样式",
+            choices=(("dock", "悬浮方块"), ("orb", "独立圆球")),
+            get_value=lambda: self.navigation_style,
+            on_select=self.change_navigation_style,
+            is_busy=lambda: self._ui_switch_pending or self._secondary_closing,
+        )
+        return self._navigation_style_picker.control
+
     def _app_icon_service(self) -> Any:
         if self._native_updater is None:
             try:
@@ -9559,27 +9573,6 @@ class MobileUI:
         if self.modern_ui:
             modern_design.new_appearance_page(self, replace=replace)
             return
-        navigation_choices: list[ft.Control] = []
-        for style, title, icon in (
-            ("dock", "悬浮方块", ft.Icons.VIEW_WEEK_ROUNDED),
-            ("orb", "独立圆球", ft.Icons.CIRCLE_OUTLINED),
-        ):
-            selected = style == self.navigation_style
-            navigation_choices.append(ft.Container(
-                padding=14, border_radius=18, ink=False,
-                bgcolor=_with_opacity(0.10, self.palette.accent) if selected else self.palette.input,
-                border=ft.Border.all(1.5 if selected else 1,
-                    self.palette.accent if selected else self.palette.border),
-                on_click=lambda _, value=style: self.change_navigation_style(value),
-                content=ft.Row(spacing=12, controls=[
-                    ft.Icon(icon, size=26, color=self.palette.accent if selected else self.palette.subtext),
-                    ft.Column(expand=True, tight=True, spacing=4, controls=[
-                        ft.Text(title, size=14, weight=ft.FontWeight.W_600, color=self.palette.text),
-                    ]),
-                    ft.Icon(ft.Icons.CHECK_CIRCLE_ROUNDED if selected else ft.Icons.RADIO_BUTTON_UNCHECKED,
-                            size=22, color=self.palette.accent if selected else self.palette.subtext),
-                ]),
-            ))
         dark_switch = ft.Switch(
             value=self.dark,
             adaptive=True,
@@ -9643,7 +9636,7 @@ class MobileUI:
                             controls=[
                                 self._ui_version_selector(),
                                 self.app_icon_settings_card(),
-                                self.card(
+                                ui_picker.appearance_section(self,
                                     ft.Row(
                                         controls=[
                                             ft.Container(
@@ -9681,9 +9674,9 @@ class MobileUI:
                                         ],
                                         spacing=11,
                                     ),
-                                    padding=14,
+                                    padding=18,
                                 ),
-                                self.card(
+                                ui_picker.appearance_section(self,
                                     ft.Column(
                                         tight=True,
                                         spacing=13,
@@ -9707,18 +9700,9 @@ class MobileUI:
                                             ),
                                         ],
                                     ),
-                                    padding=15,
+                                    padding=18,
                                 ),
-                                self.card(
-                                    ft.Column(tight=True, spacing=12, controls=[
-                                        ft.Text("底部导航栏样式", size=16,
-                                                weight=ft.FontWeight.W_700, color=self.palette.text),
-                                        *navigation_choices,
-                                        ft.Text("选择后立即生效，下次打开仍会保留。", size=11.5,
-                                                color=self.palette.subtext),
-                                    ]),
-                                    padding=15,
-                                ),
+                                self.navigation_style_settings_card(),
                                 self.wallpaper_settings_card(),
                             ],
                         ),
