@@ -42,6 +42,7 @@ def appearance_section(ui: Any, content: ft.Control, *,
                    border_radius=18, border=None, padding=padding, height=height)
     if getattr(ui, "liquid_ui", False):
         options["dark"] = bool(ui.dark)
+        options["advanced_material"] = bool(getattr(ui, "advanced_material_active", False))
     options.update(kwargs)
     return surface_type(content=content, **options)
 
@@ -83,6 +84,8 @@ class StylePicker:
         self._opened_generation = -1
         self.context: Any = None
         self.original_version = "new"
+        self._native_panel: Any = None
+        self._pending_choice: str | None = None
         p = ui.palette
         current = dict(self.choices).get(self.get_value(), self.choices[0][1])
         self.value_text = ft.Text(current, size=14, color=p.subtext)
@@ -116,6 +119,12 @@ class StylePicker:
             on_size_change=self._resized,
         )
         self.control = ft.Container(data="ui-version-selector", content=self.detector)
+        if self._advanced():
+            self.row.interactive = True
+            self.row.animate = self.row.animate_scale = self.row.animate_offset = None
+
+    def _advanced(self) -> bool:
+        return bool(getattr(self.ui, "advanced_material_active", False))
 
     def refresh_value(self) -> None:
         self.value_text.value = dict(self.choices).get(self.get_value(), self.choices[0][1])
@@ -205,6 +214,8 @@ class StylePicker:
                 or getattr(self.ui, "_stopped", False)):
             return
         self._capture_anchor(event)
+        if self._advanced():
+            return  # Native Listener owns the press spring, not a delayed patch.
         if getattr(self.ui, "liquid_ui", False):
             self.row.track_transform = True
         local = getattr(event, "local_position", None)
@@ -258,6 +269,14 @@ class StylePicker:
         return any(control is self.overlay for control in controls)
 
     def open(self, event: Any = None) -> None:
+        if self._native_panel is not None and self.closing and self._mounted():
+            if self.is_busy() or getattr(self.ui, "_stopped", False):
+                return
+            self.closing = False
+            self._pending_choice = None
+            self._native_panel.opened = True
+            self._update(self._native_panel)
+            return
         if (self.closing or self.is_busy()
                 or getattr(self.ui, "_stopped", False)):
             self._release_press(update=not getattr(self.ui, "_stopped", False))
@@ -301,6 +320,9 @@ class StylePicker:
                     if selected else ft.Container(width=18),
                 ]),
             ))
+        if self._advanced():
+            self._open_native(left, top, width, height)
+            return
         self.blur_layer = ft.Container(
             data="ui-version-picker-blur",
             left=0, top=0, right=0, bottom=0,
@@ -397,7 +419,61 @@ class StylePicker:
         self._update()
         self.page.run_task(self._animate_open, self.generation)
 
+    def _open_native(self, left: float, top: float, width: float, height: float) -> None:
+        """One retained morph surface, driven and retired by native spring events."""
+        from jimi_liquid_ui import liquid_surface, page_frame
+
+        for item in self.items:
+            item.opacity = 1.0
+            item.animate_opacity = None
+        content = ft.Column(spacing=0, scroll=ft.ScrollMode.AUTO, controls=self.items)
+        self.panel = liquid_surface(self.ui, content, role="picker", expand=True,
+            border_radius=20, padding=MENU_PADDING, data="ui-version-picker-panel")
+        ax, ay = self.arrow_center
+        half = COMPACT_DRAWN_SIZE / 2
+        frame = page_frame(content=self.panel, opened=True, advanced_material=True,
+            left=0, right=0, top=0, bottom=0, expand=True,
+            source_left=(ax-half)/width, source_right=(width-ax-half)/width,
+            source_top=(ay-half)/height, source_bottom=(height-ay-half)/height,
+            source_radius=8, target_left=left/width, target_top=top/height,
+            target_right=max(0, (width-left-self.menu_width)/width),
+            target_bottom=max(0, (height-top-self.menu_height)/height),
+            target_radius=20, bgcolor="#00000000", dark=bool(self.ui.dark))
+        self._native_panel = frame
+        self._pending_choice = None
+        frame.on_settled = lambda event: self._native_settled(frame, event)
+        barrier = ft.GestureDetector(data="ui-version-picker-barrier",
+            left=0, top=0, right=0, bottom=0,
+            content=ft.Container(bgcolor="#00000000"), on_tap=lambda _: self.close())
+        self.overlay = ft.Stack(data="ui-version-picker-overlay", left=0, top=0,
+            right=0, bottom=0, fit=ft.StackFit.EXPAND,
+            clip_behavior=ft.ClipBehavior.NONE, controls=[barrier, frame])
+        self.host = getattr(self.ui, "_scene_host", None)
+        controls = self.host.controls if self.host is not None else self.page.overlay
+        controls.append(self.overlay)
+        stack = getattr(self.ui, "_secondary_stack", ())
+        self.context = stack[-1] if stack else None
+        self.is_open, self.closing = True, False
+        self.generation += 1
+        self.ui._active_ui_picker = self
+        self._update()
+
+    def _native_settled(self, frame: Any, event: Any) -> None:
+        if frame is not self._native_panel or not self.is_open or not self._mounted():
+            return
+        if getattr(event, "opened", True) or frame.opened or not self.closing:
+            return  # Ignore a stale opening event after an interrupted reversal.
+        version = self._pending_choice
+        apply_choice = (version in dict(self.choices) and self._same_context()
+            and self.get_value() == self.original_version and not self.is_busy()
+            and not getattr(self.ui, "_stopped", False))
+        self.dispose()
+        if apply_choice:
+            self.on_select(version)
+
     async def _animate_open(self, generation: int) -> None:
+        if self._native_panel is not None:
+            return
         await asyncio.sleep(0.018)
         if generation != self.generation or self.closing or not self._mounted():
             return
@@ -447,6 +523,12 @@ class StylePicker:
             await self._animate_open(self.generation)
 
     def close(self, version: str | None = None) -> None:
+        if self._native_panel is not None and self.is_open:
+            self._pending_choice = version
+            self.closing = True
+            self._native_panel.opened = False
+            self._update(self._native_panel)
+            return
         if not self.is_open or self.closing:
             return
         self.closing = True
@@ -455,6 +537,9 @@ class StylePicker:
 
     async def close_menu(self, version: str | None = None) -> None:
         """Close directly without scheduling another coroutine."""
+        if self._native_panel is not None:
+            self.close(version)
+            return  # Client completion, never wall-clock delays, retires it.
         if not self.is_open or self.closing:
             return
         self.closing = True
@@ -528,6 +613,8 @@ class StylePicker:
                 controls.pop(index)
                 break
         self.is_open, self.closing = False, False
+        self._native_panel = None
+        self._pending_choice = None
         if getattr(self.ui, "_active_ui_picker", None) is self:
             self.ui._active_ui_picker = None
         self._release_press(update=False)

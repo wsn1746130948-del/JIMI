@@ -99,8 +99,19 @@ def liquid_surface(ui: Any, content: ft.Control | None = None,
                    saturation=1.5, lens_height=24.0, lens_amount=24.0,
                    dispersion=False, transition_copy=False, ink=False)
     options.update(kwargs)
+    regular_paint = (options.get("bgcolor"), options.get("border"))
+    advanced = bool(getattr(ui, "advanced_material_active", False))
+    options["advanced_material"] = advanced
+    if advanced:
+        # Optical layers belong to controls, not every row/message in a long
+        # scrolling document. Keep the same control identity and callbacks.
+        options["glass_enabled"] = role not in {"card", "message", "contact"}
+        options["border"] = None
+        if not options["glass_enabled"]:
+            options["bgcolor"] = "#252B35" if ui.dark else "#F6F8FB"
     surface = glass(content=content, **options)
     surface._liquid_role = role
+    surface._liquid_regular_paint = regular_paint
     return surface
 
 
@@ -123,6 +134,12 @@ def prepare_dialog(ui: Any, dialog: ft.AlertDialog) -> None:
         if not isinstance(control, ft.BaseControl) or id(control) in visited:
             return
         visited.add(id(control))
+        if (getattr(ui, "advanced_material_active", False)
+                and getattr(control, "_c", "") == "JimiLiquidGlass"):
+            # A single outer material owns this transient action group. Its
+            # inner actions stay clear/readable, not stacked backdrop lenses.
+            control.glass_enabled = False
+            control.bgcolor = _CLEAR
         if isinstance(control, ft.TextField):
             control.bgcolor = _CLEAR
         elif isinstance(control, ft.TextButton):
@@ -175,11 +192,12 @@ def primary_button(ui: Any, label: str, on_click: Callable[..., Any], *,
                    **kwargs: Any) -> ft.Container:
     p = ui.palette
     tint = p.danger if danger else p.accent
+    foreground = (p.danger if danger else p.text) if getattr(ui, "advanced_material_active", False) else p.on_accent
     controls: list[ft.Control] = []
     if icon is not None:
-        controls.append(ft.Icon(icon, size=19, color=p.on_accent))
+        controls.append(ft.Icon(icon, size=19, color=foreground))
     controls.append(ft.Text(label, size=14, weight=ft.FontWeight.W_600,
-                            color=p.on_accent))
+                            color=foreground))
     surface = liquid_surface(ui, ft.Row(controls=controls, spacing=7,
         alignment=ft.MainAxisAlignment.CENTER), role="button", width=width,
         expand=expand, height=height, border_radius=height / 2,
@@ -273,7 +291,7 @@ def mine_menu(ui: Any, title: str, subtitle: str, icon: Any,
         ft.Column(expand=True, tight=True, spacing=3, controls=labels),
         ft.Icon(ft.Icons.CHEVRON_RIGHT_ROUNDED, size=19, color=p.subtext)]),
         height=66 if subtitle else 60, padding=ft.Padding(18, 10, 16, 10),
-        on_click=on_click, backdrop_grouped=backdrop_grouped)
+        on_click=on_click, backdrop_grouped=backdrop_grouped, role="menu")
 
 
 def mine_page(ui: Any, version: str = "") -> ft.Control:
@@ -394,6 +412,19 @@ def set_search_focus(ui: Any, active: bool) -> None:
     if shell is None or glow is None:
         return
     shell.offset = ft.Offset(0, -0.052 if active else 0)
+    if getattr(ui, "advanced_material_active", False):
+        # The advanced language uses the material edge and a quiet focus ring,
+        # not a rainbow/continuous Python-driven light animation.
+        glow.gradient = None
+        glow.shadow = None
+        glow.border = ft.Border.all(1.2, ft.Colors.with_opacity(0.45, ui.palette.accent))
+        glow.opacity = 1.0 if active else 0.0
+        try:
+            shell.update()
+            glow.update()
+        except (AssertionError, RuntimeError):
+            pass
+        return
     glow.opacity = 1.0 if active else 0.0
     if active:
         glow.gradient = ui.aurora_gradient(ui._aurora_phase)
@@ -521,12 +552,23 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
                     setattr(control, name, tuple(walk(child) for child in value))
         if isinstance(control, glass):
             control.dark = bool(ui.dark)
-            control.glass_enabled = True
+            advanced = bool(getattr(ui, "advanced_material_active", False))
+            control.advanced_material = advanced
+            role = getattr(control, "_liquid_role", "card")
+            control.glass_enabled = not advanced or role not in {"card", "message", "contact"}
+            if advanced and not control.glass_enabled:
+                if not hasattr(control, "_liquid_regular_paint"):
+                    control._liquid_regular_paint = (control.bgcolor, control.border)
+                control.bgcolor = "#252B35" if ui.dark else "#F6F8FB"
+                control.border = None
+            elif not advanced and hasattr(control, "_liquid_regular_paint"):
+                control.bgcolor, control.border = control._liquid_regular_paint
             # Legacy card gradients/shadows must not paint a colored opaque
             # panel over the native live backdrop (search glow is protected).
             control.gradient = None
             control.shadow = None
-        elif (type(control) is ft.Container and id(control) not in protected
+        elif (not getattr(ui, "advanced_material_active", False)
+              and type(control) is ft.Container and id(control) not in protected
               and _message_surface(control)):
             options = {item.name: getattr(control, item.name) for item in fields(control)
                        if item.init and not item.name.startswith("_")}
@@ -611,6 +653,11 @@ def primary_motion_scope(**kwargs: Any) -> ft.Control:
 def scene_stack(**kwargs: Any) -> ft.Stack:
     native_controls()
     return importlib.import_module("jimi_liquid_glass").SceneStack(**kwargs)
+
+
+def primary_pages(**kwargs: Any) -> ft.Control:
+    native_controls()
+    return importlib.import_module("jimi_liquid_glass").PrimaryPages(**kwargs)
 
 
 def enable_glass(root: Any, enabled: bool) -> None:

@@ -12,14 +12,23 @@ from jimi_ui_picker import appearance_section
 def settings_card(ui: Any) -> ft.Control:
     p = ui.palette
     switch = ft.Switch(
-        value=bool(getattr(ui, "performance_mode", False)), adaptive=True,
+        value=bool(getattr(ui, "advanced_material_active", False)), adaptive=True,
         active_color=p.accent,
-        on_change=lambda event: ui.change_performance_mode(bool(event.control.value)),
+        on_change=lambda event: _change_mode(ui, event),
     )
     return appearance_section(ui, ft.Row(spacing=12, controls=[
         ft.Icon(ft.Icons.SPEED_ROUNDED, color=p.accent),
-        ft.Text("性能模式", size=15, color=p.text, expand=True), switch,
+        ft.Text("高级材质", size=15, color=p.text, expand=True), switch,
     ]), padding=16)
+
+
+def _change_mode(ui: Any, event: Any) -> None:
+    ui.change_performance_mode(bool(event.control.value))
+    event.control.value = bool(getattr(ui, "advanced_material_active", False))
+    try:
+        event.control.update()
+    except (AssertionError, RuntimeError):
+        pass  # The appearance refresh may already have replaced this switch.
 
 
 class PerformanceMode:
@@ -42,7 +51,8 @@ class PerformanceMode:
 
     def allowed(self) -> bool:
         ui = self.ui
-        return bool(ui.performance_mode and not self.background and not ui._stopped
+        return bool(getattr(ui, "advanced_material_active", False)
+                    and not self.background and not ui._stopped
                     and ui.phone and not ui._full_account_ban and not ui._policy_pending())
 
     def cancel(self) -> None:

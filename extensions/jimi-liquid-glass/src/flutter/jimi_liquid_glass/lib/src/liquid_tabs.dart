@@ -11,6 +11,7 @@ import 'package:flutter/scheduler.dart';
 
 import 'liquid_surface.dart';
 import 'liquid_motion_budget.dart';
+import 'advanced_motion.dart';
 
 // Layered navigation rims need a gentler reflection than a single glass card:
 // Alpha-composited highlights avoid an additive white band over bright photos.
@@ -76,6 +77,7 @@ class LiquidTabsControl extends StatelessWidget {
             const Color(0xff0088ff),
         transitionCopy: control.getBool('transition_copy', false)!,
         trackTransform: control.getBool('track_transform', false)!,
+        advancedMaterial: control.getBool('advanced_material', false)!,
         onChange: (index) {
           control.updateProperties({'selected_index': index}, python: false);
           control.triggerEvent('change', {'index': index});
@@ -96,10 +98,12 @@ class NativeLiquidTabs extends StatefulWidget {
     this.transitionCopy = false,
     this.trackTransform = false,
     this.enabled = true,
+    this.advancedMaterial = false,
   });
   final int selectedIndex;
   final List<String> labels;
   final bool dark, transitionCopy, trackTransform, enabled;
+  final bool advancedMaterial;
   final Color accent;
   final ValueChanged<int> onChange;
 
@@ -128,6 +132,8 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   bool _dragging = false;
   bool _pendingRelease = false;
   bool _strongPress = false;
+  bool _reduceMotion = false;
+  double _directDragPosition = 0;
   Timer? _holdTimer;
   int? _dragFrameCallback;
   double _pendingPanelDelta = 0;
@@ -179,6 +185,19 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
 
   @visibleForTesting
   double get debugTapProgress => _tapProgress(_tap.value);
+
+  @visibleForTesting
+  double get debugPosition => _value.value;
+
+  @visibleForTesting
+  double get debugPositionVelocity => _value.velocity;
+
+  @visibleForTesting
+  int get debugSelectedIndex => _selected;
+
+  @visibleForTesting
+  bool get debugHasActiveMotion =>
+      _controllers.any((value) => value.isAnimating);
 
   // Soft saturation has no hard stop/flat peak when rapid retaps carry enough
   // velocity to overshoot the raw pulse. A single tap reaches about 6.9% scale;
@@ -233,7 +252,18 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     _pendingPanelDelta = 0;
   }
 
-  void _endDrag() {
+  void _endDrag({double velocity = 0, bool canceled = false}) {
+    if (widget.advancedMaterial) {
+      if (!_dragging) return;
+      _dragging = false;
+      final release = AdvancedMotion.boundedVelocity(velocity);
+      final target = canceled
+          ? _selected
+          : AdvancedMotion.snap(_value.value, release, widget.labels.length);
+      _select(target, initialVelocity: canceled ? 0 : release);
+      _finishRelease();
+      return;
+    }
     _dragging = false;
     _cancelDragFrame(applyPanelDelta: true);
     // _target already includes every pointer sample, even the last samples
@@ -303,6 +333,25 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     }
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final reduce =
+        widget.advancedMaterial &&
+        (MediaQuery.maybeOf(context)?.disableAnimations ?? false);
+    if (reduce && !_reduceMotion) {
+      _cancelHold();
+      _cancelDragFrame();
+      for (final controller in _controllers) controller.stop();
+      _value.value = _target;
+      _press.value = _tap.value = _tapOpticalTail.value = _velocity.value =
+          _panel.value = 0;
+      _scaleX.value = _scaleY.value = 1;
+      _budget.setActive(false);
+    }
+    _reduceMotion = reduce;
+  }
+
   bool _spring(
     AnimationController controller,
     double target, {
@@ -310,6 +359,36 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     double dampingRatio = 1,
     double? initialVelocity,
   }) {
+    if (widget.advancedMaterial) {
+      if (identical(controller, _press)) _pressSpringTarget = target;
+      if (identical(controller, _value)) {
+        if (_valueSpringTarget == target &&
+            controller.isAnimating &&
+            initialVelocity == null)
+          return false;
+        _valueSpringTarget = target;
+      }
+      if (_reduceMotion) {
+        controller.value = target;
+        return false;
+      }
+      if (!controller.isAnimating &&
+          (controller.value - target).abs() < .001 &&
+          (initialVelocity ?? 0).abs() < .001)
+        return false;
+      controller.animateWith(
+        SpringSimulation(
+          identical(controller, _value)
+              ? AdvancedMotion.standard
+              : AdvancedMotion.restrained,
+          controller.value,
+          target,
+          initialVelocity ?? controller.velocity,
+          tolerance: const Tolerance(distance: .001, velocity: .001),
+        ),
+      );
+      return true;
+    }
     if (identical(controller, _press)) _pressSpringTarget = target;
     if (identical(controller, _value)) {
       if (_valueSpringTarget == target &&
@@ -348,6 +427,14 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     _cancelHold();
     _pendingRelease = false;
     _strongPress = false;
+    if (widget.advancedMaterial) {
+      if (!_reduceMotion) {
+        _spring(_press, .45);
+        _spring(_scaleX, AdvancedMotion.pressScale);
+        _spring(_scaleY, AdvancedMotion.pressScale);
+      }
+      return;
+    }
     // A confirmed tap gets a complete native pulse below. Do not start then
     // immediately reverse its spring when down/up arrive in the same frame.
     _spring(_press, 0);
@@ -369,6 +456,14 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     _cancelHold();
     _pendingRelease = false;
     _strongPress = true;
+    if (widget.advancedMaterial) {
+      if (!_reduceMotion) {
+        _spring(_press, 1);
+        _spring(_scaleX, 1.02);
+        _spring(_scaleY, .99);
+      }
+      return;
+    }
     // Move an interrupted tap's visual scale into the held spring before
     // removing the pulse; promoting to a drag must not suddenly shrink it.
     final tapScale = 1 + (_tapScale - 1) * debugTapProgress;
@@ -412,6 +507,10 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   void _release() {
     _cancelHold();
     if (!_interactive) return;
+    if (widget.advancedMaterial) {
+      _finishRelease();
+      return;
+    }
     final threshold = math.max(widget.labels.length - 1, 1) * 0.025;
     if (_strongPress && (_value.value - _target).abs() >= threshold) {
       _pendingRelease = true;
@@ -421,6 +520,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   }
 
   void _trackVelocityAndRelease() {
+    if (widget.advancedMaterial) return;
     if (_dragging) {
       final trackedVelocity =
           _value.velocity / math.max(widget.labels.length - 1, 1);
@@ -452,13 +552,13 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     _spring(_panel, 0, stiffness: 300);
   }
 
-  void _select(int index) {
+  void _select(int index, {double? initialVelocity}) {
     if (!_interactive) return;
     final selected = index
         .clamp(0, math.max(widget.labels.length - 1, 0))
         .toInt();
     _target = selected.toDouble();
-    _spring(_value, _target);
+    _spring(_value, _target, initialVelocity: initialVelocity);
     if (selected != _selected) {
       setState(() => _selected = selected);
       widget.onChange(selected);
@@ -468,7 +568,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   void _tapSelect(int index) {
     if (!_interactive) return;
     _select(index);
-    if (!_strongPress) {
+    if (!_strongPress && !_reduceMotion) {
       _tap.animateWith(_TapFeedbackSimulation(_tap.value, _tap.velocity));
     }
     _release();
@@ -477,6 +577,19 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   @override
   void didUpdateWidget(NativeLiquidTabs oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.advancedMaterial != oldWidget.advancedMaterial) {
+      _reduceMotion =
+          widget.advancedMaterial &&
+          (MediaQuery.maybeOf(context)?.disableAnimations ?? false);
+      _dragging = false;
+      _cancelHold();
+      _cancelDragFrame();
+      _tap.value = _tapOpticalTail.value = _press.value = _velocity.value =
+          _panel.value = 0;
+      _scaleX.value = _scaleY.value = 1;
+      _value.value = _selected.toDouble();
+      _target = _valueSpringTarget = _value.value;
+    }
     final wasInteractive =
         oldWidget.enabled &&
         !oldWidget.transitionCopy &&
@@ -556,6 +669,12 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
         : index == 1
         ? Icons.search_rounded
         : Icons.person_outline_rounded;
+    final label = Text(
+      widget.labels[index],
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.w600),
+    );
     // Only the glyph display lists are isolated, never the live glass backdrop.
     return RepaintBoundary(
       child: Column(
@@ -563,16 +682,11 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
         children: [
           Icon(icon, color: color, size: 23),
           const SizedBox(height: 2),
-          Text(
-            widget.labels[index],
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              color: color,
-              fontSize: 10,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
+          widget.advancedMaterial
+              ? Flexible(
+                  child: FittedBox(fit: BoxFit.scaleDown, child: label),
+                )
+              : label,
         ],
       ),
     );
@@ -609,25 +723,32 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   _LiquidTabsGeometry _geometry(double width, bool ltr) {
     final progress = _press.value.clamp(0.0, 1.0);
     final tapProgress = debugTapProgress;
-    final tapScale = 1 + (_tapScale - 1) * tapProgress;
+    final tapScale = widget.advancedMaterial
+        ? 1 - (1 - AdvancedMotion.pressScale) * tapProgress
+        : 1 + (_tapScale - 1) * tapProgress;
     final fraction = (_panel.value / width).clamp(-1.0, 1.0);
+    final selectedValue = widget.advancedMaterial
+        ? _value.value.clamp(0.0, (widget.labels.length - 1).toDouble())
+        : _value.value;
+    final sx =
+        tapScale *
+        _scaleX.value /
+        (1 - (_velocity.value / 10 * .75).clamp(-.2, .2));
+    final sy =
+        tapScale *
+        _scaleY.value *
+        (1 - (_velocity.value / 10 * .25).clamp(-.2, .2));
     return _LiquidTabsGeometry(
       width: width,
       tabWidth: _tabWidth,
       press: debugOpticalProgress,
-      basePress: progress,
+      basePress: widget.advancedMaterial ? 0 : progress,
       panelOffset: 4 * fraction.sign * Curves.easeOut.transform(fraction.abs()),
       selectedLeft: ltr
-          ? _value.value * _tabWidth + 4
-          : width - (_value.value + 1) * _tabWidth - 4,
-      sx:
-          tapScale *
-          _scaleX.value /
-          (1 - (_velocity.value / 10 * 0.75).clamp(-0.2, 0.2)),
-      sy:
-          tapScale *
-          _scaleY.value *
-          (1 - (_velocity.value / 10 * 0.25).clamp(-0.2, 0.2)),
+          ? selectedValue * _tabWidth + 4
+          : width - (selectedValue + 1) * _tabWidth - 4,
+      sx: widget.advancedMaterial ? sx.clamp(.97, 1.03) : sx,
+      sy: widget.advancedMaterial ? sy.clamp(.97, 1.03) : sy,
     );
   }
 
@@ -698,84 +819,113 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
         final activeGlyphs = _glyphs(widget.accent);
         return IgnorePointer(
           ignoring: !_interactive,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapDown: (_) => _pressDown(),
-            onTapUp: (details) {
-              final index = ((details.localPosition.dx - 4) / _tabWidth)
-                  .floor();
-              _tapSelect(
-                Directionality.of(context) == TextDirection.ltr
-                    ? index
-                    : widget.labels.length - 1 - index,
-              );
+          child: Listener(
+            onPointerCancel: (_) {
+              if (widget.advancedMaterial) {
+                if (_dragging) _endDrag(canceled: true);
+                _finishRelease();
+              }
             },
-            onTapCancel: () {
-              if (!_dragging) _release();
-            },
-            onHorizontalDragStart: (_) {
-              if (!_interactive) return;
-              _dragging = true;
-              _holdDown();
-            },
-            onHorizontalDragUpdate: (details) {
-              if (!_interactive || !_dragging) return;
-              final sign = Directionality.of(context) == TextDirection.ltr
-                  ? 1.0
-                  : -1.0;
-              _target = (_target + details.delta.dx / _tabWidth * sign).clamp(
-                0.0,
-                (widget.labels.length - 1).toDouble(),
-              );
-              _pendingPanelDelta += details.delta.dx;
-              _scheduleDragFrame();
-            },
-            onHorizontalDragEnd: (_) => _endDrag(),
-            onHorizontalDragCancel: _endDrag,
-            child: _LiquidTabsRenderWidget(
-              key: _trackKey,
-              motion: _motion,
-              semanticsMotion: _semanticsMotion,
-              geometry: () => _geometry(width, ltr),
-              width: width,
-              count: widget.labels.length,
-              children: [
-                // All three layers remain live GPU backdrop samples. Motion
-                // changes their render geometry and optical uniforms in paint.
-                LiquidSurface(
-                  key: const ValueKey('liquid-tabs-base'),
-                  backdropKey: _sourceBackdrop,
-                  transitionCopy: widget.transitionCopy,
-                  trackTransform: widget.trackTransform,
-                  borderRadius: BorderRadius.circular(32),
-                  paintSettings: () => _settings(0, width, ltr),
-                  child: neutralIcons,
-                ),
-                ExcludeSemantics(
-                  child: LiquidSurface(
-                    key: const ValueKey('liquid-tabs-blue-map'),
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapDown: (_) => _pressDown(),
+              onTapUp: (details) {
+                final index = ((details.localPosition.dx - 4) / _tabWidth)
+                    .floor();
+                _tapSelect(
+                  Directionality.of(context) == TextDirection.ltr
+                      ? index
+                      : widget.labels.length - 1 - index,
+                );
+              },
+              onTapCancel: () {
+                if (!_dragging) _release();
+              },
+              onHorizontalDragStart: (_) {
+                if (!_interactive) return;
+                _dragging = true;
+                if (widget.advancedMaterial) {
+                  _directDragPosition = _value.value;
+                  _value.stop();
+                }
+                _holdDown();
+              },
+              onHorizontalDragUpdate: (details) {
+                if (!_interactive || !_dragging) return;
+                final sign = Directionality.of(context) == TextDirection.ltr
+                    ? 1.0
+                    : -1.0;
+                if (widget.advancedMaterial) {
+                  _directDragPosition += details.delta.dx / _tabWidth * sign;
+                  _value.value = AdvancedMotion.rubberBand(
+                    _directDragPosition,
+                    0,
+                    (widget.labels.length - 1).toDouble(),
+                  );
+                  return;
+                }
+                _target = (_target + details.delta.dx / _tabWidth * sign).clamp(
+                  0.0,
+                  (widget.labels.length - 1).toDouble(),
+                );
+                _pendingPanelDelta += details.delta.dx;
+                _scheduleDragFrame();
+              },
+              onHorizontalDragEnd: (details) => _endDrag(
+                velocity:
+                    (details.primaryVelocity ?? 0) / _tabWidth * (ltr ? 1 : -1),
+              ),
+              onHorizontalDragCancel: () => _endDrag(canceled: true),
+              child: _LiquidTabsRenderWidget(
+                key: _trackKey,
+                motion: _motion,
+                semanticsMotion: _semanticsMotion,
+                geometry: () => _geometry(width, ltr),
+                width: width,
+                count: widget.labels.length,
+                children: [
+                  // All three layers remain live GPU backdrop samples. Motion
+                  // changes their render geometry and optical uniforms in paint.
+                  LiquidSurface(
+                    key: const ValueKey('liquid-tabs-base'),
                     backdropKey: _sourceBackdrop,
                     transitionCopy: widget.transitionCopy,
                     trackTransform: widget.trackTransform,
-                    borderRadius: BorderRadius.circular(28),
-                    paintSettings: () => _settings(1, width, ltr),
-                    child: _icons(
-                      activeGlyphs,
-                      0,
-                      interactive: false,
-                      paintScale: () => 1 + 0.2 * _geometry(width, ltr).press,
+                    advancedMaterial: widget.advancedMaterial,
+                    borderRadius: BorderRadius.circular(32),
+                    paintSettings: () => _settings(0, width, ltr),
+                    child: neutralIcons,
+                  ),
+                  ExcludeSemantics(
+                    child: LiquidSurface(
+                      key: const ValueKey('liquid-tabs-blue-map'),
+                      backdropKey: _sourceBackdrop,
+                      transitionCopy: widget.transitionCopy,
+                      trackTransform: widget.trackTransform,
+                      advancedMaterial: widget.advancedMaterial,
+                      borderRadius: BorderRadius.circular(28),
+                      paintSettings: () => _settings(1, width, ltr),
+                      child: _icons(
+                        activeGlyphs,
+                        0,
+                        interactive: false,
+                        paintScale: () => widget.advancedMaterial
+                            ? 1
+                            : 1 + 0.2 * _geometry(width, ltr).press,
+                      ),
                     ),
                   ),
-                ),
-                LiquidSurface(
-                  key: const ValueKey('liquid-tabs-lens'),
-                  transitionCopy: widget.transitionCopy,
-                  trackTransform: widget.trackTransform,
-                  borderRadius: BorderRadius.circular(28),
-                  paintSettings: () => _settings(2, width, ltr),
-                  child: const SizedBox.expand(),
-                ),
-              ],
+                  LiquidSurface(
+                    key: const ValueKey('liquid-tabs-lens'),
+                    transitionCopy: widget.transitionCopy,
+                    trackTransform: widget.trackTransform,
+                    advancedMaterial: widget.advancedMaterial,
+                    borderRadius: BorderRadius.circular(28),
+                    paintSettings: () => _settings(2, width, ltr),
+                    child: const SizedBox.expand(),
+                  ),
+                ],
+              ),
             ),
           ),
         );

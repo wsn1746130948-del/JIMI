@@ -803,14 +803,12 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
 
 def appearance_page(ui: Any, replace: bool = False) -> None:
     """The fixed style needs only the existing UI-version selector."""
-    from jimi_performance import settings_card
     view = ft.Container(
         expand=True, bgcolor=_CLEAR,
         content=ft.Column(expand=True, spacing=0, controls=[
             ui_header(ui, "外观", back=ui.go_back),
             ft.ListView(expand=True, spacing=12, padding=ft.Padding(16, 4, 16, 22),
-                        controls=[ui._ui_version_selector(), ui.app_icon_settings_card(),
-                                  settings_card(ui)]),
+                        controls=[ui._ui_version_selector(), ui.app_icon_settings_card()]),
         ]),
     )
     normalize_tree(ui, view)

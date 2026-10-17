@@ -26,6 +26,7 @@ class LiquidSettings {
     this.innerShadow = false,
     this.surfaceColor,
     this.surfaceOverlayColor,
+    this.softHighlight = false,
   });
 
   final double blurRadius, saturation, lensHeight, lensAmount;
@@ -35,6 +36,56 @@ class LiquidSettings {
   final Offset pointer;
   final bool innerShadow;
   final Color? surfaceColor, surfaceOverlayColor;
+  final bool softHighlight;
+
+  LiquidSettings withInteraction(double value, Offset location) =>
+      LiquidSettings(
+        blurRadius: blurRadius,
+        saturation: saturation,
+        lensHeight: lensHeight,
+        lensAmount: lensAmount,
+        dispersion: dispersion,
+        dark: dark,
+        highlight: highlight,
+        highlightBlendMode: highlightBlendMode,
+        press: value,
+        pointer: location,
+        innerShadow: innerShadow,
+        surfaceColor: surfaceColor,
+        surfaceOverlayColor: surfaceOverlayColor,
+        softHighlight: softHighlight,
+      );
+
+  /// Regular, readable control material. This is our cross-platform tuning,
+  /// not an Apple system material. It changes the optical shell only: the
+  /// foreground remains independently painted after the live backdrop.
+  LiquidSettings advancedRegular({
+    bool highContrast = false,
+    bool reduceTransparency = false,
+    bool reduceMotion = false,
+  }) {
+    final opaque = highContrast || reduceTransparency;
+    final foundation = dark ? const Color(0xff18212b) : const Color(0xfff5f8fc);
+    final tint = surfaceColor == null
+        ? foundation
+        : Color.alphaBlend(surfaceColor!.withValues(alpha: .20), foundation);
+    return LiquidSettings(
+      blurRadius: opaque ? 0 : blurRadius.clamp(10.0, 16.0),
+      saturation: opaque ? 1 : saturation.clamp(1.0, 1.25),
+      lensHeight: opaque ? 0 : lensHeight.clamp(0.0, 20.0),
+      lensAmount: opaque ? 0 : lensAmount.clamp(0.0, 16.0),
+      dispersion: false,
+      dark: dark,
+      highlight: opaque ? 0 : (dark ? .19 : .24),
+      highlightBlendMode: ui.BlendMode.srcOver,
+      press: reduceMotion || opaque ? 0 : press.clamp(0.0, 1.0) * .30,
+      pointer: pointer,
+      innerShadow: false,
+      surfaceColor: tint.withValues(alpha: opaque ? 1 : (dark ? .68 : .58)),
+      surfaceOverlayColor: opaque ? null : surfaceOverlayColor,
+      softHighlight: true,
+    );
+  }
 
   @override
   bool operator ==(Object other) =>
@@ -51,7 +102,8 @@ class LiquidSettings {
       pointer == other.pointer &&
       innerShadow == other.innerShadow &&
       surfaceColor == other.surfaceColor &&
-      surfaceOverlayColor == other.surfaceOverlayColor;
+      surfaceOverlayColor == other.surfaceOverlayColor &&
+      softHighlight == other.softHighlight;
 
   @override
   int get hashCode => Object.hash(
@@ -68,6 +120,7 @@ class LiquidSettings {
     innerShadow,
     surfaceColor,
     surfaceOverlayColor,
+    softHighlight,
   );
 }
 
@@ -293,6 +346,8 @@ class LiquidSurface extends StatefulWidget {
     this.backdropKey,
     this.backdropGrouped = false,
     this.paintSettings,
+    this.advancedMaterial = false,
+    this.reduceTransparency = false,
   });
 
   final Widget child;
@@ -308,6 +363,12 @@ class LiquidSurface extends StatefulWidget {
   /// Optional paint-time optics for a retained, ancestor-driven animation.
   /// Its ancestor must repaint when the values change.
   final ValueGetter<LiquidSettings>? paintSettings;
+  final bool advancedMaterial;
+
+  /// Explicit fallback for platforms exposing a reduced-transparency setting.
+  /// Flutter currently supplies high contrast / reduce motion in MediaQuery;
+  /// it does not supply a universal reduced-transparency OS flag.
+  final bool reduceTransparency;
 
   @override
   State<LiquidSurface> createState() => _LiquidSurfaceState();
@@ -417,10 +478,41 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
 
   @override
   Widget build(BuildContext context) {
+    final media = MediaQuery.maybeOf(context);
+    LiquidSettings resolve(LiquidSettings settings) => widget.advancedMaterial
+        ? settings.advancedRegular(
+            highContrast: media?.highContrast ?? false,
+            reduceTransparency: widget.reduceTransparency,
+            reduceMotion: media?.disableAnimations ?? false,
+          )
+        : settings;
     if (_error != null || !ui.ImageFilter.isShaderFilterSupported) {
+      if (widget.advancedMaterial) {
+        // Keep controls usable if a device cannot supply real optical glass.
+        return ClipRRect(
+          borderRadius: widget.borderRadius,
+          child: ColoredBox(
+            color: widget.settings
+                .advancedRegular(reduceTransparency: true)
+                .surfaceColor!,
+            child: widget.child,
+          ),
+        );
+      }
       return ErrorWidget('真实液态玻璃不可用：${_error ?? 'Impeller 未启用'}');
     }
     if (_shader == null) {
+      if (widget.advancedMaterial) {
+        return ClipRRect(
+          borderRadius: widget.borderRadius,
+          child: ColoredBox(
+            color: widget.settings
+                .advancedRegular(reduceTransparency: true)
+                .surfaceColor!,
+            child: widget.child,
+          ),
+        );
+      }
       return Opacity(opacity: 0, child: widget.child);
     }
     return _LiquidRenderWidget(
@@ -428,7 +520,7 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
       shader: _shader!,
       highlightShader: _highlightShader!,
       interactiveShader: _interactiveShader!,
-      settings: widget.settings,
+      settings: resolve(widget.settings),
       borderRadius: widget.borderRadius,
       dpr: MediaQuery.maybeDevicePixelRatioOf(context) ?? 1,
       backdropKey:
@@ -436,7 +528,9 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
           (widget.backdropGrouped
               ? BackdropGroup.of(context)?.backdropKey
               : null),
-      paintSettings: widget.paintSettings,
+      paintSettings: widget.paintSettings == null
+          ? null
+          : () => resolve(widget.paintSettings!.call()),
       snapshotOrigin: SnapshotSpace.of(context),
       child: widget.child,
     );
@@ -824,10 +918,12 @@ class RenderLiquidSurface extends RenderProxyBox {
       Paint()
         ..shader = _highlightShader
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 2 * (0.5 * _dpr).ceil() / _dpr
+        ..strokeWidth = _settings.softHighlight
+            ? 2.25
+            : 2 * (0.5 * _dpr).ceil() / _dpr
         ..maskFilter = ui.MaskFilter.blur(
           ui.BlurStyle.normal,
-          0.25 * 0.57735 + 0.5 / _dpr,
+          (_settings.softHighlight ? 1.20 : 0.25) * 0.57735 + 0.5 / _dpr,
         )
         ..blendMode = _settings.highlightBlendMode,
     );

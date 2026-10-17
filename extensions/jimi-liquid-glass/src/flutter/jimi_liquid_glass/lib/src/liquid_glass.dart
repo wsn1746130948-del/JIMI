@@ -7,6 +7,7 @@ import 'package:flutter/widgets.dart';
 
 import 'liquid_surface.dart';
 import 'liquid_motion_budget.dart';
+import 'advanced_motion.dart';
 
 class LiquidGlassControl extends StatefulWidget {
   const LiquidGlassControl({super.key, required this.control});
@@ -16,7 +17,7 @@ class LiquidGlassControl extends StatefulWidget {
 }
 
 class _LiquidGlassControlState extends State<LiquidGlassControl>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _press = AnimationController.unbounded(
     vsync: this,
   );
@@ -24,10 +25,14 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
   int? _pressedPointer;
   final _budget = LiquidMotionBudget();
   late final Listenable _motion = Listenable.merge([_press, _pointer]);
+  final _advancedHitKey = GlobalKey();
+  bool _reduceMotion = false;
+  bool get _advanced => widget.control.getBool('advanced_material', false)!;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _press.addStatusListener((_) {
       _budget.setActive(_press.isAnimating);
       if (!_press.isAnimating && _pressedPointer == null) {
@@ -40,9 +45,21 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
   }
 
   void _spring(double target) {
+    if (_advanced && _reduceMotion) {
+      _press.stop();
+      _press.value = 0;
+      _budget.setActive(false);
+      return;
+    }
     _press.animateWith(
       SpringSimulation(
-        SpringDescription.withDampingRatio(mass: 1, stiffness: 1000, ratio: 1),
+        _advanced
+            ? AdvancedMotion.standard
+            : SpringDescription.withDampingRatio(
+                mass: 1,
+                stiffness: 1000,
+                ratio: 1,
+              ),
         _press.value,
         target,
         _press.velocity,
@@ -52,7 +69,7 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
 
   bool get _acceptsPress {
     final control = widget.control;
-    return control.getBool('glass_enabled', true)! &&
+    return (control.getBool('glass_enabled', true)! || _advanced) &&
         !control.getBool('transition_copy', false)! &&
         !control.disabled &&
         !control.getBool('ignore_interactions', false)! &&
@@ -63,6 +80,7 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
 
   void _resetPress() {
     _pressedPointer = null;
+    _advancedPressTarget = 0;
     _press.stop();
     if (_press.value != 0) _press.value = 0;
     if (_pointer.value != Offset.zero) _pointer.value = Offset.zero;
@@ -76,7 +94,13 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (_advanced && state != AppLifecycleState.resumed) _resetPress();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _budget.dispose();
     _pointer.dispose();
     _press.dispose();
@@ -90,8 +114,32 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
     final enabled = control.getBool('glass_enabled', true)!;
     final acceptsPress = _acceptsPress;
     if (!acceptsPress) _resetPress();
+    if (_advanced) {
+      _reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+      if (_reduceMotion && _press.isAnimating) _resetPress();
+    }
     final projection = _containerProjection(control, nativeGlass: enabled);
     if (!enabled) {
+      if (_advanced && acceptsPress) {
+        return LayoutControl(
+          control: control,
+          child: _advancedInteraction(
+            AnimatedBuilder(
+              animation: _press,
+              child: RepaintBoundary(
+                child: ContainerControl(control: projection),
+              ),
+              builder: (context, child) => Transform.scale(
+                scale: _reduceMotion
+                    ? 1
+                    : 1 - .02 * _press.value.clamp(-.15, 1.0),
+                child: child,
+              ),
+            ),
+            true,
+          ),
+        );
+      }
       return LayoutControl(
         control: control,
         child: ContainerControl(control: projection),
@@ -99,6 +147,18 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
     }
     final radius =
         control.getBorderRadius('border_radius') ?? BorderRadius.circular(28);
+    if (_advanced) {
+      return LayoutControl(
+        control: control,
+        child: _advancedSurface(
+          control,
+          projection,
+          radius,
+          copy,
+          acceptsPress,
+        ),
+      );
+    }
     return LayoutControl(
       control: control,
       child: AnimatedBuilder(
@@ -157,6 +217,104 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
       ),
     );
   }
+
+  /// Only the lens compresses; text, icons and their hit areas stay undistorted.
+  /// One retained foreground subtree and paint-time optics avoid rebuilding a
+  /// Flet form on each native pointer frame. Springs take over current velocity.
+  Widget _advancedSurface(
+    Control control,
+    Control projection,
+    BorderRadius radius,
+    bool copy,
+    bool acceptsPress,
+  ) {
+    final settings = LiquidSettings(
+      blurRadius: control.getDouble('blur_radius', 8)!,
+      saturation: control.getDouble('saturation', 1.5)!,
+      lensHeight: control.getDouble('lens_height', 24)!,
+      lensAmount: control.getDouble('lens_amount', 24)!,
+      dark: control.getBool('dark', false)!,
+      surfaceColor: control.getColor('bgcolor', context),
+    );
+    final shell = LiquidMotionScope(
+      motion: _motion,
+      child: AnimatedBuilder(
+        animation: _press,
+        child: LiquidSurface(
+          advancedMaterial: true,
+          reduceTransparency: control.getBool('reduce_transparency', false)!,
+          transitionCopy: copy,
+          trackTransform: control.getBool('track_transform', false)!,
+          backdropGrouped: control.getBool('backdrop_grouped', false)!,
+          borderRadius: radius,
+          settings: settings,
+          paintSettings: () => settings.withInteraction(
+            _reduceMotion ? 0 : _press.value.clamp(0.0, 1.0),
+            _pointer.value,
+          ),
+          child: const SizedBox.expand(),
+        ),
+        builder: (context, child) => Transform.scale(
+          scale: _reduceMotion ? 1 : 1 - .02 * _press.value.clamp(-.15, 1.0),
+          child: child,
+        ),
+      ),
+    );
+    final visual = Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Positioned.fill(child: IgnorePointer(child: shell)),
+        IgnorePointer(
+          ignoring: copy,
+          child: RepaintBoundary(child: ContainerControl(control: projection)),
+        ),
+      ],
+    );
+    return _advancedInteraction(visual, acceptsPress);
+  }
+
+  Widget _advancedInteraction(Widget visual, bool acceptsPress) {
+    if (!acceptsPress) return visual;
+    return Listener(
+      key: _advancedHitKey,
+      behavior: HitTestBehavior.translucent,
+      onPointerDown: (event) {
+        if (_pressedPointer != null) return;
+        _pressedPointer = event.pointer;
+        _advancedPressTarget = 1;
+        _pointer.value = event.localPosition;
+        _spring(1);
+      },
+      onPointerMove: (event) {
+        if (_pressedPointer != event.pointer) return;
+        _pointer.value = event.localPosition;
+        final size = _advancedHitKey.currentContext?.size;
+        final inside =
+            size != null && (Offset.zero & size).contains(event.localPosition);
+        final target = inside ? 1.0 : 0.0;
+        // Do not restart the spring on each move; its current target is enough.
+        if (target != _advancedPressTarget) {
+          _advancedPressTarget = target;
+          _spring(target);
+        }
+      },
+      onPointerUp: (event) {
+        if (_pressedPointer != event.pointer) return;
+        _pressedPointer = null;
+        _advancedPressTarget = 0;
+        _spring(0);
+      },
+      onPointerCancel: (event) {
+        if (_pressedPointer != event.pointer) return;
+        _pressedPointer = null;
+        _advancedPressTarget = 0;
+        _spring(0);
+      },
+      child: visual,
+    );
+  }
+
+  double _advancedPressTarget = 0;
 }
 
 Control _containerProjection(Control original, {bool nativeGlass = true}) {

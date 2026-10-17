@@ -988,6 +988,7 @@ class MobileUI:
         self._liquid_native_page_motion = False
         self._native_scene_motion = False
         self._native_primary_motion_scope = False
+        self._advanced_material_ready = False
         self._liquid_capability_service = None
         self._liquid_unavailable_reason = ""
         # Never send an unknown visual control to the stock Flet preview. A
@@ -1123,6 +1124,13 @@ class MobileUI:
     def liquid_ui(self) -> bool:
         return self.ui_version == "liquid"
 
+    @property
+    def advanced_material_active(self) -> bool:
+        # A saved preference must never opt other styles or older APKs into
+        # unknown native controls. Internal setting name stays migration-safe.
+        return bool(self.liquid_ui and self.performance_mode
+                    and self._advanced_material_ready)
+
     def _motion_service(self) -> Any:
         if self._liquid_capability_service is None:
             _, _, capability_type = liquid_design.native_controls()
@@ -1143,10 +1151,12 @@ class MobileUI:
             self._native_scene_motion = result.get("scene_snapshot_motion") is True
             self._native_primary_motion_scope = (result.get("primary_motion_scope") is True
                 and liquid_design.supports_primary_motion_scope())
+            self._advanced_material_ready = result.get("advanced_materials") is True
         except Exception:
             # Stock previews and older APKs keep their compatible controls.
             self._native_scene_motion = False
             self._native_primary_motion_scope = False
+            self._advanced_material_ready = False
 
     async def _ensure_liquid_renderer(self) -> bool:
         """Warm the native shader before committing a style or any glass node."""
@@ -1160,6 +1170,8 @@ class MobileUI:
                 and result.get("available") is True and result.get("shader_ready") is True)
             self._liquid_native_page_motion = bool(self._liquid_ready
                 and result.get("native_page_motion") is True)
+            self._advanced_material_ready = bool(self._liquid_ready
+                and result.get("advanced_materials") is True)
             self._native_scene_motion = bool(isinstance(result, dict)
                 and result.get("scene_snapshot_motion") is True)
             self._native_primary_motion_scope = bool(isinstance(result, dict)
@@ -1168,6 +1180,7 @@ class MobileUI:
         except (Exception, asyncio.TimeoutError):
             self._liquid_ready = False
             self._liquid_native_page_motion = False
+            self._advanced_material_ready = False
         if not self._liquid_ready:
             self._liquid_unavailable_reason = (
                 "液态玻璃需要包含原生扩展且支持 Impeller 的客户端，当前预览不支持；原界面已保留")
@@ -1860,6 +1873,8 @@ class MobileUI:
             expand=True, clip_behavior=ft.ClipBehavior.HARD_EDGE,
             controls=[self._root_scene],
         )
+        if self._native_scene_motion:
+            self._scene_host.advanced_material = self.advanced_material_active
         self.page.add(self._scene_host)
 
     async def _allow_system_orientation(self) -> None:
@@ -1908,6 +1923,7 @@ class MobileUI:
         )
         if self.liquid_ui:
             dialog.dark = bool(self.dark)
+            dialog.advanced_material = self.advanced_material_active
             liquid_design.prepare_dialog(self, dialog)
         elif self.modern_ui:
             modern_design.normalize_tree(self, dialog)
@@ -2023,6 +2039,8 @@ class MobileUI:
         ]
 
     def open_policies_page(self, _: Any = None) -> None:
+        if self._reopen_advanced_secondary("policies"):
+            return
         document = dict(self.policy_document)
         content = ft.Column(scroll=ft.ScrollMode.AUTO, spacing=14, controls=self._policy_contents(document))
         if self._policy_pending() or not self.phone or self._full_account_ban:
@@ -3089,6 +3107,7 @@ class MobileUI:
         token = self._nav_gesture_token
         navigation = tabs_type(selected_index=self._nav_tabs.index(self.active_tab),
             dark=self.dark, accent=self.palette.accent,
+            advanced_material=self.advanced_material_active,
             labels=["聊天", "搜索", "我的"], height=64)
         self._liquid_navigation = navigation
 
@@ -3685,7 +3704,7 @@ class MobileUI:
             return
         self._primary_request += 1
         request = self._primary_request
-        if self.liquid_ui and self._navigation_transitioning:
+        if self.liquid_ui and self._navigation_transitioning and not self.advanced_material_active:
             # Finish the current matched pair before starting the latest choice;
             # a third transparent canvas must never overlap the moving pair.
             self._liquid_primary_target = tab
@@ -3720,15 +3739,19 @@ class MobileUI:
 
     def _ensure_primary_scenes(self) -> bool:
         scoped_motion = self.liquid_ui and self._native_primary_motion_scope
+        advanced = self.advanced_material_active
+        scene_host = getattr(self, "_scene_host", None)
+        if getattr(scene_host, "_c", "") == "JimiSceneStack":
+            scene_host.advanced_material = advanced
         key = (self._cache_scope(), self.dark, self.palette.accent,
-               self.effective_navigation_style, scoped_motion, self.ui_version)
+               self.effective_navigation_style, scoped_motion, advanced, self.ui_version)
         if self._primary_scene_key == key and self.screen_host.content is self._primary_stack:
             return False
         self._navigation_generation += 1
         self._primary_scene_key = key
         self._primary_panes = {
             tab: ft.Container(
-                expand=True, opacity=1.0 if self.liquid_ui else 0.0, offset=ft.Offset(2, 0),
+                expand=True, opacity=1.0 if self.liquid_ui else 0.0, offset=ft.Offset(0 if advanced else 2, 0),
                 animate_opacity=ft.Animation(0 if self.liquid_ui else 330, ft.AnimationCurve.EASE_OUT_QUART),
                 animate_offset=ft.Animation(330, ft.AnimationCurve.EASE_OUT_QUART),
                 content=ft.Semantics(hidden=True),
@@ -3750,10 +3773,29 @@ class MobileUI:
             controls=[*(self._primary_motion_scopes or self._primary_panes).values(),
                       self._primary_blocker],
         )
+        if advanced:
+            for pane in self._primary_panes.values():
+                pane.animate_offset = pane.animate_opacity = None
+            self._primary_stack = liquid_design.primary_pages(
+                expand=True,
+                controls=list((self._primary_motion_scopes or self._primary_panes).values()),
+                selected_index=("chat", "search", "mine").index(self.active_tab),
+                advanced_material=True, animate=False,
+                on_settled=self._advanced_primary_settled,
+            )
         self.screen_host.content = self._primary_stack
         self._primary_current = None
         self._primary_mine_key = None
         return True
+
+    def _advanced_primary_settled(self, event: Any) -> None:
+        """Ignore stale completions; native physics owns the whole transition."""
+        if (not self.advanced_material_active or self._stopped
+                or getattr(event, "control", None) is not self._primary_stack
+                or getattr(event, "index", -1) != ("chat", "search", "mine").index(self.active_tab)):
+            return
+        self._navigation_transitioning = False
+        self._performance.schedule()
 
     def _set_primary_motion(
         self, old: ft.Container | None, wrapper: ft.Container | None, moving: bool,
@@ -3791,7 +3833,7 @@ class MobileUI:
         rebuild |= tab == "mine" and self._primary_mine_key != mine_key
         # Performance mode also retains the input/results and their native
         # controls, so returning to search does not reconstruct its whole tree.
-        rebuild |= (tab == "search" and not self.performance_mode
+        rebuild |= (tab == "search" and not self.advanced_material_active
                     and (previous != tab or not animate))
         if rebuild:
             wrapper.content.content = self._primary_view(tab)
@@ -3800,6 +3842,38 @@ class MobileUI:
         elif tab == "chat":
             self.contacts_tabs.selected_index = 0 if self.contact_mode == "friends" else 1
             self.render_contact_list()
+        if self.advanced_material_active:
+            # The native track can cross an intermediate tab on a long jump.
+            # Prepare only missing traversed panes before sending the target;
+            # a first quick tap must not sweep an empty, not-yet-warmed page.
+            tabs = ("chat", "search", "mine")
+            start, end = sorted((tabs.index(previous), tabs.index(tab)))
+            if animate:
+                for transit in tabs[start:end + 1]:
+                    pane = self._primary_panes[transit]
+                    if pane.content.content is None:
+                        pane.content.content = self._primary_view(transit)
+                        if transit == "mine":
+                            self._primary_mine_key = mine_key
+            self._primary_current = wrapper
+            self._primary_parked.discard(tab)
+            self._liquid_primary_target = None
+            self._primary_stack.animate = bool(animate and not reset and old is not None)
+            self._primary_stack.selected_index = ("chat", "search", "mine").index(tab)
+            self._navigation_transitioning = bool(self._primary_stack.animate and previous != tab)
+            for name, pane in self._primary_panes.items():
+                pane.content.hidden = name != tab
+            self._sync_global_wallpaper()
+            if getattr(self, "_nav_palette_key", None) != (self.dark, self.palette.accent, self.effective_navigation_style, self.ui_version):
+                self.bottom_nav = self.build_bottom_navigation()
+                self.root_stack.controls[1] = self.bottom_nav
+            self._set_navigation_selection(tab)
+            self.bottom_nav.visible = True
+            self.page.update()
+            if tab == "chat":
+                self.page.run_task(self.refresh_contacts, False)
+            self._performance.schedule()
+            return
         direction = 1 if ("chat", "search", "mine").index(tab) >= ("chat", "search", "mine").index(previous) else -1
         animate = animate and not reset and old is not None and old is not wrapper
         if animate and tab in self._primary_parked:
@@ -3968,7 +4042,49 @@ class MobileUI:
                 self._secondary_stack[-1]["closing"] = True
                 if self.liquid_ui and not self._secondary_stack[-1].get("native_frame"):
                     liquid_design.track_motion(self._secondary_stack[-1]["wrapper"], True)
-            self.page.run_task(self._animate_secondary_out)
+            entry = self._secondary_stack[-1]
+            if self.advanced_material_active and entry.get("native_frame"):
+                generation = int(entry.get("close_generation", 0)) + 1
+                entry["close_generation"] = generation
+                self.page.run_task(self._animate_advanced_secondary_out, entry, generation)
+            else:
+                self.page.run_task(self._animate_secondary_out)
+
+    async def _animate_advanced_secondary_out(self, entry: dict[str, Any], generation: int) -> None:
+        """A queued return cannot override a newer open of the same route."""
+        if (not self._secondary_stack or self._secondary_stack[-1] is not entry
+                or entry.get("close_generation") != generation or not entry["closing"]):
+            return
+        done = entry["native_done"]
+        entry["surface"].opened = False
+        self._update_transition_layer(entry["surface"])
+        try:
+            await done.wait()
+        finally:
+            if entry.get("close_generation") == generation:
+                self._restore_secondary_source(entry)
+                self._secondary_closing = False
+
+    def _reopen_advanced_secondary(self, kind: str) -> bool:
+        """Retarget an existing singleton before its caller builds new controls."""
+        if (kind not in {"account", "appearance", "history", "favorites", "policies"}
+                or not self.advanced_material_active or not self._secondary_closing
+                or not self._secondary_stack or self._full_account_ban
+                or (self._policy_pending() and kind != "policies")):
+            return False
+        entry = self._secondary_stack[-1]
+        if not entry.get("native_frame") or entry.get("kind") != kind:
+            return False
+        entry["close_generation"] = int(entry.get("close_generation", 0)) + 1
+        entry["closing"] = False
+        entry["native_done"].set()
+        entry["native_done"] = asyncio.Event()
+        entry["ready"].clear()
+        entry["surface"].opened = True
+        self._secondary_closing = False
+        self._last_press_source = None
+        self._update_transition_layer(entry["surface"])
+        return True
 
     def _restore_secondary_source(self, entry: dict[str, Any]) -> None:
         state = entry.pop("source_fade", None)
@@ -4454,9 +4570,11 @@ class MobileUI:
             entry["surface"].bgcolor = self.palette.bg
             if entry.get("native_frame"):
                 entry["surface"].dark = self.dark
+                entry["surface"].advanced_material = self.advanced_material_active
             self._update_transition_layer(entry["wrapper"])
             return
         if self._secondary_closing:
+            self._reopen_advanced_secondary(kind)
             return
         if (self._native_scene_motion or (self.liquid_ui and self._liquid_native_page_motion)) and kind != "image":
             self._show_native_liquid_secondary(wrapped, origin=origin, kind=kind,
@@ -4618,6 +4736,7 @@ class MobileUI:
             source_right=bounds[2] / width, source_bottom=bounds[3] / height,
             source_radius=radius, bgcolor=self.palette.bg, dark=self.dark,
             animate_entry=animate, on_settled=settled,
+            advanced_material=self.advanced_material_active,
         )
         entry.update(kind=kind, origin=origin, wrapper=frame, surface=frame, body=body,
                      fullscreen=fullscreen, underlay=self._scene_host.controls[-1],
@@ -4764,6 +4883,7 @@ class MobileUI:
                 expand=True, friend_content=self.friends_list_host,
                 group_content=self.groups_list_host,
                 selected_index=0 if self.contact_mode == "friends" else 1,
+                advanced_material=self.advanced_material_active,
                 dark=self.dark, accent=self.palette.accent)
 
             def changed(event: Any) -> None:
@@ -9078,6 +9198,8 @@ class MobileUI:
         profile.update()
 
     def open_account_page(self) -> None:
+        if self._reopen_advanced_secondary("account"):
+            return
         uid_label = ft.Text(
             f"UID：{self.session.get('uid') or '待同步'}",
             size=13, color=self.palette.subtext, selectable=True,
@@ -9476,12 +9598,24 @@ class MobileUI:
         self.refresh_appearance_in_place()
 
     def change_performance_mode(self, enabled: bool) -> None:
+        if not self.liquid_ui:
+            return
+        if enabled and not self._advanced_material_ready:
+            self.show_snack("高级材质需要安装包含新版原生组件的客户端", True)
+            return
         if bool(enabled) == self.performance_mode:
             return
+        if self.aurora_input is not None:
+            self.search_draft = str(self.aurora_input.value or "")
         self.performance_mode = bool(enabled)
         self.store.settings["performance_mode"] = self.performance_mode
         self.store.save_settings()
         self._performance.cancel()
+        self._nav_palette_key = None
+        if self._secondary_stack and self._secondary_stack[-1].get("kind") == "appearance":
+            self.refresh_appearance_in_place()
+        else:
+            self.show_primary(self.active_tab, animate=False)
         self._performance.schedule()
 
     def app_icon_settings_card(self) -> ft.Control:
@@ -9591,6 +9725,8 @@ class MobileUI:
             pass  # The Android component choice survives independently.
 
     def open_appearance_page(self, *, replace: bool = False) -> None:
+        if not replace and self._reopen_advanced_secondary("appearance"):
+            return
         if self.liquid_ui:
             liquid_design.appearance_page(self, replace=replace, accent_choices=ACCENT_CHOICES)
             return
@@ -9704,7 +9840,6 @@ class MobileUI:
                                     ),
                                     padding=18,
                                 ),
-                                jimi_performance.settings_card(self),
                                 ui_picker.appearance_section(self,
                                     ft.Column(
                                         tight=True,
@@ -9872,6 +10007,8 @@ class MobileUI:
         return str(payload.get("query") or payload.get("title") or payload.get("content") or payload.get("url") or "收藏内容")
 
     def open_favorites_page(self, *, replace: bool = False) -> None:
+        if not replace and self._reopen_advanced_secondary("favorites"):
+            return
         self._favorites_dirty = False
         records = self.store.favorite_records(self._cache_scope())
         labels = {"message": "聊天消息", "history": "搜索记录", "result": "搜索结果", "ai": "AI 回答"}
@@ -9939,6 +10076,8 @@ class MobileUI:
             ])), kind="favorite_detail")
 
     def open_history_page(self, *, replace: bool = False) -> None:
+        if not replace and self._reopen_advanced_secondary("history"):
+            return
         records = list(self.store.history)
         if not records:
             body: ft.Control = self.empty_state(

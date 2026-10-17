@@ -16,3 +16,4 @@ class LiquidDialog(ft.AlertDialog):
     lens_height: float = 28.0
     lens_amount: float = 28.0
     dispersion: bool = False
+    advanced_material: bool = False

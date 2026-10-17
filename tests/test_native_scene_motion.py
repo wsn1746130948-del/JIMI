@@ -69,6 +69,137 @@ class NativeSceneMotionTests(unittest.TestCase):
         ui.open_account_page()
         self.assertFalse(ui._secondary_stack[-1].get("native_frame", False))
 
+    def test_advanced_primary_latest_choice_bypasses_python_animation_queue(self):
+        ui = self.make_ui("liquid")
+        ui._advanced_material_ready = True
+        ui.performance_mode = True
+        ui._native_scene_motion = True
+        ui._native_primary_motion_scope = True
+        ui._mount_scene_host()
+        ui.show_primary("chat", animate=False)
+        stack = ui._primary_stack
+        panes = dict(ui._primary_panes)
+        self.assertEqual(stack._c, "JimiPrimaryPages")
+        self.assertTrue(ui._scene_host.advanced_material)
+        self.assertTrue(all(control._c == "JimiPrimaryMotionScope" for control in stack.controls))
+        self.assertIsNone(ui._primary_panes["search"].content.content)
+        with patch.object(ui, "_animate_primary_in", new=AsyncMock()) as legacy:
+            for tab in ("mine", "chat", "search", "mine") * 5:
+                asyncio.run(ui.navigate_primary(tab))
+                self.assertEqual(ui.active_tab, tab)
+                self.assertEqual(stack.selected_index, ("chat", "search", "mine").index(tab))
+                self.assertIs(ui._primary_stack, stack)
+                self.assertIsNone(ui._liquid_primary_target)
+                if tab == "mine":
+                    self.assertIsNotNone(ui._primary_panes["search"].content.content)
+            legacy.assert_not_called()
+        self.assertEqual(ui._primary_panes, panes)
+        # A late acknowledgement from an earlier target cannot retire motion.
+        ui._advanced_primary_settled(SimpleNamespace(control=stack, index=0))
+        self.assertTrue(ui._navigation_transitioning)
+        ui._advanced_primary_settled(SimpleNamespace(control=stack, index=2))
+        self.assertFalse(ui._navigation_transitioning)
+
+    def test_advanced_secondary_return_waits_for_native_endpoint_without_entry_wait(self):
+        ui = self.make_ui("liquid")
+        ui._advanced_material_ready = True
+        ui.performance_mode = True
+        ui._native_scene_motion = True
+        ui._mount_scene_host()
+        ui.open_account_page()
+        entry = ui._secondary_stack[-1]
+        frame = entry["surface"]
+        self.assertTrue(frame.advanced_material)
+        self.assertFalse(entry["ready"].is_set())
+
+        async def reverse():
+            task = asyncio.create_task(ui._animate_secondary_out())
+            await asyncio.sleep(0)
+            self.assertFalse(frame.opened)
+            self.assertFalse(task.done())
+            await frame.on_settled(SimpleNamespace(opened=False))
+            await asyncio.wait_for(task, 1)
+
+        asyncio.run(reverse())
+        self.assertEqual(ui._secondary_stack, [])
+        self.assertFalse(ui._secondary_closing)
+
+    def test_advanced_reopen_invalidates_a_return_that_has_not_started(self):
+        ui = self.make_ui("liquid")
+        ui._advanced_material_ready = True
+        ui.performance_mode = True
+        ui._native_scene_motion = True
+        ui._mount_scene_host()
+        ui.open_account_page()
+        entry = ui._secondary_stack[-1]
+        frame, body = entry["surface"], entry["body"].content
+        avatar = ui.account_avatar_holder
+        ui.go_back()
+        queued, args, kwargs = ui.page.scheduled[-1]
+        scheduled_count = len(ui.page.scheduled)
+        self.assertTrue(entry["closing"])
+        ui.open_account_page()
+        asyncio.run(queued(*args, **kwargs))
+        self.assertIs(ui._secondary_stack[-1], entry)
+        self.assertIs(entry["body"].content, body)
+        self.assertIs(ui.account_avatar_holder, avatar)
+        self.assertEqual(len(ui.page.scheduled), scheduled_count,
+                         "reopening must not schedule another UID request")
+        self.assertTrue(frame.opened)
+        self.assertFalse(entry["closing"])
+        self.assertFalse(ui._secondary_closing)
+
+    def test_advanced_appearance_reopen_preserves_picker_references(self):
+        ui = self.make_ui("liquid")
+        ui._advanced_material_ready = True
+        ui.performance_mode = True
+        ui._native_scene_motion = True
+        ui._mount_scene_host()
+        ui.open_appearance_page()
+        entry = ui._secondary_stack[-1]
+        body, icon_picker = entry["body"].content, ui._app_icon_picker
+        ui.go_back()
+        with patch.object(ui, "_ui_version_selector", side_effect=AssertionError("rebuild")):
+            ui.open_appearance_page()
+        self.assertIs(ui._secondary_stack[-1], entry)
+        self.assertIs(entry["body"].content, body)
+        self.assertIs(ui._app_icon_picker, icon_picker)
+
+    def test_advanced_reopen_retargets_active_native_return_without_stale_pop(self):
+        ui = self.make_ui("liquid")
+        ui._advanced_material_ready = True
+        ui.performance_mode = True
+        ui._native_scene_motion = True
+        ui._mount_scene_host()
+        ui.open_account_page()
+        entry = ui._secondary_stack[-1]
+        frame, body = entry["surface"], entry["body"].content
+
+        async def reverse_twice():
+            ui.go_back()
+            callback, args, kwargs = ui.page.scheduled[-1]
+            old_close = asyncio.create_task(callback(*args, **kwargs))
+            await asyncio.sleep(0)
+            self.assertFalse(frame.opened)
+            ui.open_account_page()
+            await asyncio.wait_for(old_close, 1)
+            self.assertTrue(frame.opened)
+            await frame.on_settled(SimpleNamespace(opened=False))
+            self.assertIs(ui._secondary_stack[-1], entry)
+            self.assertIs(entry["body"].content, body)
+            await frame.on_settled(SimpleNamespace(opened=True))
+            self.assertTrue(entry["ready"].is_set())
+            ui.go_back()
+            callback, args, kwargs = ui.page.scheduled[-1]
+            new_close = asyncio.create_task(callback(*args, **kwargs))
+            await asyncio.sleep(0)
+            self.assertFalse(new_close.done())
+            await frame.on_settled(SimpleNamespace(opened=False))
+            await asyncio.wait_for(new_close, 1)
+
+        asyncio.run(reverse_twice())
+        self.assertEqual(ui._secondary_stack, [])
+
 
 if __name__ == "__main__":
     unittest.main()

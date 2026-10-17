@@ -238,7 +238,7 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         self.assertIn("const Color(0xfffafafa)", settings)
         self.assertRegex(self.tabs, r"Transform\.scale\(\s*scale:\s*1\s*\+\s*0\.2\s*\*\s*progress,\s*child:\s*glyphs\[index\]")
         self.assertIn("_LiquidGlyphScale(scale: paintScale, child: glyphs[index])", self.tabs)
-        self.assertRegex(blue, r"paintScale:\s*\(\)\s*=>\s*1\s*\+\s*0\.2\s*\*\s*_geometry\(width,\s*ltr\)\.press")
+        self.assertRegex(blue, r"paintScale:\s*\(\)\s*=>\s*widget\.advancedMaterial\s*\?\s*1\s*:\s*1\s*\+\s*0\.2\s*\*\s*_geometry\(width,\s*ltr\)\.press")
         # The retained glyph layer uses the same live optical progress as the
         # lens: a short tap contributes a bounded pulse; a held press still
         # reaches the full reference optics instead of replacing them.

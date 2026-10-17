@@ -23,6 +23,7 @@ class LiquidCapabilityService extends FletService {
         'scene_snapshot_motion': true,
         'primary_motion_scope': true,
         'performance_mode': true,
+        'advanced_materials': true,
       };
     }
     if (method == 'capabilities') {
@@ -33,6 +34,7 @@ class LiquidCapabilityService extends FletService {
         'scene_snapshot_motion': true,
         'primary_motion_scope': true,
         'performance_mode': true,
+        'advanced_materials': true,
       };
     }
     if (arguments != null && arguments is! Map) {

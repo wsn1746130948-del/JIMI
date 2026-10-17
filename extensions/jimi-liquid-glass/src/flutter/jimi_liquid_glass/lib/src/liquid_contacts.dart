@@ -3,8 +3,10 @@ import 'package:flet/flet.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/scheduler.dart';
 import 'liquid_surface.dart';
 import 'liquid_motion_budget.dart';
+import 'advanced_motion.dart';
 
 class LiquidContactsControl extends StatefulWidget {
   const LiquidContactsControl({super.key, required this.control});
@@ -75,6 +77,7 @@ class _LiquidContactsControlState extends State<LiquidContactsControl> {
       enabled: !widget.control.disabled,
       transitionCopy: widget.control.getBool('transition_copy', false)!,
       trackTransform: widget.control.getBool('track_transform', false)!,
+      advancedMaterial: widget.control.getBool('advanced_material', false)!,
       duration: widget.control.getDuration(
         'animation_duration',
         const Duration(milliseconds: 330),
@@ -101,12 +104,14 @@ class NativeLiquidContacts extends StatefulWidget {
     this.enabled = true,
     this.transitionCopy = false,
     this.trackTransform = false,
+    this.advancedMaterial = false,
     this.duration = const Duration(milliseconds: 330),
   });
   final Widget friend, group;
   final ValueChanged<int> onChange;
   final int selectedIndex;
   final bool dark, enabled, transitionCopy, trackTransform;
+  final bool advancedMaterial;
   final Color accent;
   final Duration duration;
   @override
@@ -123,6 +128,12 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
   bool _segmentDragging = false;
   ScrollHoldController? _hold;
   int _generation = 0;
+  int? _advancedTarget;
+  double _pixelVelocity = 0, _previousPixels = 0;
+  Duration? _previousFrame;
+  bool get _reducedMotion =>
+      widget.advancedMaterial &&
+      (MediaQuery.maybeOf(context)?.disableAnimations ?? false);
   bool get _interactive => widget.enabled && !widget.transitionCopy;
   double get _page => _pages.hasClients && _pages.position.hasContentDimensions
       ? (_pages.page ?? _selected.toDouble()).clamp(0.0, 1.0)
@@ -155,6 +166,17 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
           ? _pages
           : Listenable.merge([_pages, ancestor]);
     }
+    if (_reducedMotion && _pages.hasClients && !_segmentDragging) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted ||
+            !_reducedMotion ||
+            !_pages.hasClients ||
+            _segmentDragging)
+          return;
+        _pages.jumpToPage(_advancedTarget ?? _selected);
+        _finalSelection();
+      });
+    }
   }
 
   void _scrollStateChanged() {
@@ -165,6 +187,22 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
   }
 
   void _updatePage() {
+    if (widget.advancedMaterial && _pages.hasClients) {
+      final scheduler = SchedulerBinding.instance;
+      final now = scheduler.schedulerPhase == SchedulerPhase.idle
+          ? _previousFrame ?? Duration.zero
+          : scheduler.currentFrameTimeStamp;
+      final previous = _previousFrame;
+      if (previous != null && now > previous) {
+        final seconds = (now - previous).inMicroseconds / 1000000;
+        _pixelVelocity = ((_pages.offset - _previousPixels) / seconds).clamp(
+          -AdvancedMotion.velocityLimit * _pages.position.viewportDimension,
+          AdvancedMotion.velocityLimit * _pages.position.viewportDimension,
+        );
+      }
+      _previousPixels = _pages.offset;
+      _previousFrame = now;
+    }
     _progress.value = _page;
     _budget.setActive(
       _interactive &&
@@ -196,6 +234,19 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
   }) async {
     if (!_interactive || !_pages.hasClients || index < 0 || index > 1) return;
     final token = ++_generation;
+    if (widget.advancedMaterial) {
+      _advancedTarget = index;
+      if (_reducedMotion) {
+        _pages.jumpToPage(index);
+        _finalSelection();
+      } else {
+        _budget.setActive(true);
+        (_pages.position as ScrollPositionWithSingleContext).goBallistic(
+          _pixelVelocity,
+        );
+      }
+      return;
+    }
     _budget.setActive(true);
     await _pages.animateToPage(
       index,
@@ -208,6 +259,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
   void _startSegmentDrag() {
     if (!_interactive || !_pages.hasClients) return;
     _generation++;
+    _advancedTarget = null;
     _segmentDragging = true;
     _pages.jumpTo(
       _pages.offset,
@@ -230,6 +282,26 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
     _hold?.cancel();
     _hold = null;
     moveTo(_page.round());
+  }
+
+  void _releaseAdvancedSegment(double velocity) {
+    if (!_segmentDragging) return;
+    _segmentDragging = false;
+    _hold?.cancel();
+    _hold = null;
+    _pixelVelocity =
+        AdvancedMotion.boundedVelocity(velocity) *
+        _pages.position.viewportDimension;
+    moveTo(AdvancedMotion.snap(_page, velocity, 2));
+  }
+
+  void _cancelAdvancedSegment() {
+    if (!_segmentDragging) return;
+    _segmentDragging = false;
+    _hold?.cancel();
+    _hold = null;
+    _pixelVelocity = 0;
+    moveTo(_selected);
   }
 
   @override
@@ -288,15 +360,27 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
           enabled: _interactive,
           trackTransform: widget.trackTransform,
           transitionCopy: widget.transitionCopy,
+          advancedMaterial: widget.advancedMaterial,
           onSelect: moveTo,
           onDragStart: _startSegmentDrag,
           onDragProgress: _dragSegment,
           onDragEnd: _endSegmentDrag,
+          onDragRelease: widget.advancedMaterial
+              ? _releaseAdvancedSegment
+              : null,
+          onDragCancel: widget.advancedMaterial ? _cancelAdvancedSegment : null,
         ),
       ),
       Expanded(
         child: NotificationListener<ScrollNotification>(
           onNotification: (notice) {
+            if (widget.advancedMaterial &&
+                notice.depth == 0 &&
+                notice is ScrollStartNotification &&
+                notice.dragDetails != null) {
+              _advancedTarget = null;
+              _generation++;
+            }
             // Vertical child list scrolls must never select a different contact page.
             if (notice.depth == 0 && notice is ScrollEndNotification)
               _finalSelection();
@@ -304,8 +388,14 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
           },
           child: PageView(
             controller: _pages,
+            pageSnapping: !widget.advancedMaterial,
             physics: _interactive
-                ? const PageScrollPhysics()
+                ? widget.advancedMaterial
+                      ? _AdvancedContactPhysics(
+                          target: () => _advancedTarget,
+                          reducedMotion: () => _reducedMotion,
+                        )
+                      : const PageScrollPhysics()
                 : const NeverScrollableScrollPhysics(),
             clipBehavior: Clip.hardEdge,
             children: [widget.friend, widget.group]
@@ -321,6 +411,62 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
       ),
     ],
   );
+}
+
+/// Native ballistic activity owns one interruptible spring. Direct drags use
+/// PageView's own gesture arena; no catch-up animation is queued per sample.
+class _AdvancedContactPhysics extends ScrollPhysics {
+  const _AdvancedContactPhysics({
+    required this.target,
+    required this.reducedMotion,
+    super.parent,
+  });
+  final ValueGetter<int?> target;
+  final ValueGetter<bool> reducedMotion;
+  @override
+  _AdvancedContactPhysics applyTo(ScrollPhysics? ancestor) =>
+      _AdvancedContactPhysics(
+        target: target,
+        reducedMotion: reducedMotion,
+        parent: buildParent(ancestor),
+      );
+  @override
+  Simulation? createBallisticSimulation(
+    ScrollMetrics position,
+    double velocity,
+  ) {
+    final width = position.viewportDimension;
+    if (width <= 0) return null;
+    final logicalVelocity = AdvancedMotion.boundedVelocity(velocity / width);
+    final targetPage =
+        target() ??
+        AdvancedMotion.snap(position.pixels / width, logicalVelocity, 2);
+    final end = (targetPage * width).clamp(
+      position.minScrollExtent,
+      position.maxScrollExtent,
+    );
+    if ((position.pixels - end).abs() < .01 && velocity.abs() < .01)
+      return null;
+    if (reducedMotion()) return _ImmediateContactSnap(end);
+    return ScrollSpringSimulation(
+      AdvancedMotion.restrained,
+      position.pixels,
+      end,
+      logicalVelocity * width,
+      tolerance: toleranceFor(position),
+    );
+  }
+}
+
+class _ImmediateContactSnap extends Simulation {
+  _ImmediateContactSnap(this.target);
+  final double target;
+  @override
+  double x(double time) => target;
+  @override
+  double dx(double time) => 0;
+  @override
+  bool isDone(double time) => true;
 }
 
 class _ContactPage extends StatefulWidget {
@@ -358,12 +504,18 @@ class NativeLiquidContactSegment extends StatefulWidget {
     this.enabled = true,
     this.transitionCopy = false,
     this.trackTransform = false,
+    this.advancedMaterial = false,
+    this.onDragRelease,
+    this.onDragCancel,
   });
   final ValueListenable<double> progress;
   final ValueChanged<int> onSelect;
   final VoidCallback onDragStart, onDragEnd;
   final ValueChanged<double> onDragProgress;
+  final ValueChanged<double>? onDragRelease;
+  final VoidCallback? onDragCancel;
   final bool dark, enabled, transitionCopy, trackTransform;
+  final bool advancedMaterial;
   final Color accent;
   @override
   State<NativeLiquidContactSegment> createState() =>
@@ -383,10 +535,16 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
     vsync: this,
     value: 1,
   );
+  late final AnimationController _edge = AnimationController.unbounded(
+    vsync: this,
+  );
   final _budget = LiquidMotionBudget();
   double _dragStart = 0, _dragValue = 0, _slot = 1;
   bool _dragging = false;
-  List<AnimationController> get _controllers => [_press, _sx, _sy];
+  bool get _reducedMotion =>
+      widget.advancedMaterial &&
+      (MediaQuery.maybeOf(context)?.disableAnimations ?? false);
+  List<AnimationController> get _controllers => [_press, _sx, _sy, _edge];
   void _sync([AnimationStatus? _]) => _budget.setActive(
     widget.enabled && _controllers.any((controller) => controller.isAnimating),
   );
@@ -398,27 +556,53 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
     }
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_reducedMotion) {
+      for (final controller in _controllers) controller.stop();
+      _press.value = _edge.value = 0;
+      _sx.value = _sy.value = 1;
+      _budget.setActive(false);
+    }
+  }
+
   void _spring(
     AnimationController controller,
     double target, {
     double stiffness = 1000,
     double damping = 1,
-  }) => controller.animateWith(
-    SpringSimulation(
-      SpringDescription.withDampingRatio(
-        mass: 1,
-        stiffness: stiffness,
-        ratio: damping,
+  }) {
+    if (_reducedMotion) {
+      controller.value = target;
+      return;
+    }
+    controller.animateWith(
+      SpringSimulation(
+        widget.advancedMaterial
+            ? AdvancedMotion.restrained
+            : SpringDescription.withDampingRatio(
+                mass: 1,
+                stiffness: stiffness,
+                ratio: damping,
+              ),
+        controller.value,
+        target,
+        controller.velocity,
+        tolerance: const Tolerance(distance: 0.001, velocity: 0.001),
       ),
-      controller.value,
-      target,
-      controller.velocity,
-      tolerance: const Tolerance(distance: 0.001, velocity: 0.001),
-    ),
-  );
+    );
+  }
+
   void _down() {
     if (!widget.enabled) return;
+    if (_reducedMotion) return;
     _spring(_press, 1);
+    if (widget.advancedMaterial) {
+      _spring(_sx, AdvancedMotion.pressScale);
+      _spring(_sy, AdvancedMotion.pressScale);
+      return;
+    }
     _spring(_sx, 1.04, stiffness: 250, damping: 0.6);
     _spring(_sy, 1.075, stiffness: 250, damping: 0.7);
   }
@@ -427,6 +611,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
     _spring(_press, 0);
     _spring(_sx, 1, stiffness: 250, damping: 0.6);
     _spring(_sy, 1, stiffness: 250, damping: 0.7);
+    if (widget.advancedMaterial) _spring(_edge, 0);
   }
 
   void _start(double x) {
@@ -440,15 +625,26 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
 
   void _move(double x, bool ltr) {
     if (!_dragging || !widget.enabled) return;
-    widget.onDragProgress(
-      (_dragValue + (x - _dragStart) / _slot * (ltr ? 1 : -1)).clamp(0.0, 1.0),
-    );
+    final raw = _dragValue + (x - _dragStart) / _slot * (ltr ? 1 : -1);
+    if (widget.advancedMaterial) {
+      final bounded = AdvancedMotion.rubberBand(raw, 0, 1);
+      _edge.value = _reducedMotion ? 0 : bounded - bounded.clamp(0.0, 1.0);
+      widget.onDragProgress(bounded.clamp(0.0, 1.0));
+    } else {
+      widget.onDragProgress(raw.clamp(0.0, 1.0));
+    }
   }
 
-  void _end() {
+  void _end({double velocity = 0, bool canceled = false}) {
     if (!_dragging) return;
     _dragging = false;
-    widget.onDragEnd();
+    if (widget.advancedMaterial && canceled && widget.onDragCancel != null) {
+      widget.onDragCancel!();
+    } else if (widget.advancedMaterial && widget.onDragRelease != null) {
+      widget.onDragRelease!(velocity);
+    } else {
+      widget.onDragEnd();
+    }
     _up();
   }
 
@@ -461,6 +657,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
         controller.stop();
       }
       _press.value = 0;
+      _edge.value = 0;
       _sx.value = 1;
       _sy.value = 1;
       _budget.setActive(false);
@@ -492,14 +689,29 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                   color: color,
                 ),
                 const SizedBox(width: 6),
-                Text(
-                  i == 0 ? '好友' : '群聊',
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    color: color,
-                    fontWeight: FontWeight.w600,
+                if (!widget.advancedMaterial)
+                  Text(
+                    i == 0 ? '好友' : '群聊',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: color,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                ),
+                if (widget.advancedMaterial)
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        i == 0 ? '好友' : '群聊',
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: color,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -523,131 +735,151 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
           _slot = math.max((width - 6) / 2, 1);
           return IgnorePointer(
             ignoring: !widget.enabled,
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTapDown: (_) => _down(),
-              onTapUp: (e) {
-                widget.onSelect(
-                  (e.localPosition.dx < width / 2 ? 0 : 1) ^ (ltr ? 0 : 1),
-                );
-                _up();
+            child: Listener(
+              onPointerCancel: (_) {
+                if (widget.advancedMaterial) {
+                  _end(canceled: true);
+                  _up();
+                }
               },
-              onTapCancel: () {
-                if (!_dragging) _up();
-              },
-              onHorizontalDragStart: (e) => _start(e.localPosition.dx),
-              onHorizontalDragUpdate: (e) => _move(e.localPosition.dx, ltr),
-              onHorizontalDragEnd: (_) => _end(),
-              onHorizontalDragCancel: _end,
-              onLongPressStart: (e) => _start(e.localPosition.dx),
-              onLongPressMoveUpdate: (e) => _move(e.localPosition.dx, ltr),
-              onLongPressEnd: (_) => _end(),
-              onLongPressCancel: _end,
-              child: AnimatedBuilder(
-                animation: motion,
-                builder: (context, _) {
-                  final progress = _press.value.clamp(0.0, 1.0);
-                  final value = widget.progress.value.clamp(0.0, 1.0);
-                  final sx = _sx.value.clamp(0.96, 1.09);
-                  final sy = _sy.value.clamp(0.96, 1.12);
-                  final visualWidth = math.min(_slot * sx, width - 6);
-                  final centerX =
-                      (3 + _slot / 2 + (ltr ? value : 1 - value) * _slot).clamp(
-                        3 + visualWidth / 2,
-                        width - 3 - visualWidth / 2,
-                      );
-                  final rect = Rect.fromCenter(
-                    center: Offset(centerX, 23),
-                    width: visualWidth,
-                    height: 40 * sy,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapDown: (_) => _down(),
+                onTapUp: (e) {
+                  widget.onSelect(
+                    (e.localPosition.dx < width / 2 ? 0 : 1) ^ (ltr ? 0 : 1),
                   );
-                  return ClipRRect(
-                    borderRadius: BorderRadius.circular(16),
-                    child: Stack(
-                      children: [
-                        // Frosted base: vibrancy and Gaussian blur only, never a liquid lens.
-                        Positioned.fill(
-                          child: LiquidSurface(
-                            key: const ValueKey('contacts-frosted-base'),
-                            trackTransform: widget.trackTransform,
-                            transitionCopy: widget.transitionCopy,
-                            borderRadius: BorderRadius.circular(16),
-                            settings: LiquidSettings(
-                              blurRadius: 16,
-                              saturation: 1.15,
-                              lensHeight: 0,
-                              lensAmount: 0,
-                              highlight: 0.18,
-                              surfaceColor:
-                                  (widget.dark
-                                          ? const Color(0xff212730)
-                                          : const Color(0xfff4f8fd))
-                                      .withValues(alpha: 0.4),
-                            ),
-                            child: ExcludeSemantics(child: neutral),
-                          ),
-                        ),
-                        Positioned.fill(
-                          child: ExcludeSemantics(
-                            child: ClipPath(
-                              clipper: _SegmentClipper(rect),
-                              child: active,
-                            ),
-                          ),
-                        ),
-                        Positioned(
-                          left: centerX - _slot / 2,
-                          top: 3,
-                          width: _slot,
-                          height: 40,
-                          child: Transform(
-                            transform: Matrix4.diagonal3Values(sx, sy, 1),
-                            alignment: Alignment.center,
+                  _up();
+                },
+                onTapCancel: () {
+                  if (!_dragging) _up();
+                },
+                onHorizontalDragStart: (e) => _start(e.localPosition.dx),
+                onHorizontalDragUpdate: (e) => _move(e.localPosition.dx, ltr),
+                onHorizontalDragEnd: (e) => _end(
+                  velocity: (e.primaryVelocity ?? 0) / _slot * (ltr ? 1 : -1),
+                ),
+                onHorizontalDragCancel: () => _end(canceled: true),
+                onLongPressStart: (e) => _start(e.localPosition.dx),
+                onLongPressMoveUpdate: (e) => _move(e.localPosition.dx, ltr),
+                onLongPressEnd: (e) => _end(
+                  velocity:
+                      e.velocity.pixelsPerSecond.dx / _slot * (ltr ? 1 : -1),
+                ),
+                onLongPressCancel: () => _end(canceled: true),
+                child: AnimatedBuilder(
+                  animation: motion,
+                  builder: (context, _) {
+                    final progress = _press.value.clamp(0.0, 1.0);
+                    final value = widget.progress.value.clamp(0.0, 1.0);
+                    final sx = widget.advancedMaterial
+                        ? (_sx.value + _edge.value.abs() * .1).clamp(.97, 1.03)
+                        : _sx.value.clamp(0.96, 1.09);
+                    final sy = widget.advancedMaterial
+                        ? (_sy.value - _edge.value.abs() * .1).clamp(.97, 1.03)
+                        : _sy.value.clamp(0.96, 1.12);
+                    final visualWidth = math.min(_slot * sx, width - 6);
+                    final centerX =
+                        (3 + _slot / 2 + (ltr ? value : 1 - value) * _slot)
+                            .clamp(
+                              3 + visualWidth / 2,
+                              width - 3 - visualWidth / 2,
+                            );
+                    final rect = Rect.fromCenter(
+                      center: Offset(centerX, 23),
+                      width: visualWidth,
+                      height: 40 * sy,
+                    );
+                    return ClipRRect(
+                      borderRadius: BorderRadius.circular(16),
+                      child: Stack(
+                        children: [
+                          // Frosted base: vibrancy and Gaussian blur only, never a liquid lens.
+                          Positioned.fill(
                             child: LiquidSurface(
-                              key: const ValueKey('contacts-liquid-selector'),
+                              key: const ValueKey('contacts-frosted-base'),
                               trackTransform: widget.trackTransform,
                               transitionCopy: widget.transitionCopy,
-                              borderRadius: BorderRadius.circular(13),
+                              advancedMaterial: widget.advancedMaterial,
+                              borderRadius: BorderRadius.circular(16),
                               settings: LiquidSettings(
-                                blurRadius: 0,
-                                saturation: 1,
-                                lensHeight: 8 + 2 * progress,
-                                lensAmount: 12 + 2 * progress,
-                                dispersion: true,
-                                highlight: 0.45,
-                                press: progress,
-                                pointer: Offset(_slot / 2, 20),
-                                innerShadow: true,
-                                surfaceColor: Colors.white.withValues(
-                                  alpha: widget.dark ? 0.06 : 0.12,
-                                ),
+                                blurRadius: 16,
+                                saturation: 1.15,
+                                lensHeight: 0,
+                                lensAmount: 0,
+                                highlight: 0.18,
+                                surfaceColor:
+                                    (widget.dark
+                                            ? const Color(0xff212730)
+                                            : const Color(0xfff4f8fd))
+                                        .withValues(alpha: 0.4),
                               ),
-                              child: const SizedBox.expand(),
+                              child: ExcludeSemantics(child: neutral),
                             ),
                           ),
-                        ),
-                        Positioned.fill(
-                          child: Row(
-                            children: List.generate(
-                              2,
-                              (i) => Expanded(
-                                child: Semantics(
-                                  label: i == 0 ? '好友' : '群聊',
-                                  button: true,
-                                  selected: i == value.round(),
-                                  onTap: widget.enabled
-                                      ? () => widget.onSelect(i)
-                                      : null,
-                                  child: const SizedBox.expand(),
-                                ),
+                          Positioned.fill(
+                            child: ExcludeSemantics(
+                              child: ClipPath(
+                                clipper: _SegmentClipper(rect),
+                                child: active,
                               ),
                             ),
                           ),
-                        ),
-                      ],
-                    ),
-                  );
-                },
+                          Positioned(
+                            left: centerX - _slot / 2,
+                            top: 3,
+                            width: _slot,
+                            height: 40,
+                            child: Transform(
+                              transform: Matrix4.diagonal3Values(sx, sy, 1),
+                              alignment: Alignment.center,
+                              child: LiquidSurface(
+                                key: const ValueKey('contacts-liquid-selector'),
+                                trackTransform: widget.trackTransform,
+                                transitionCopy: widget.transitionCopy,
+                                advancedMaterial: widget.advancedMaterial,
+                                borderRadius: BorderRadius.circular(13),
+                                settings: LiquidSettings(
+                                  blurRadius: 0,
+                                  saturation: 1,
+                                  lensHeight: 8 + 2 * progress,
+                                  lensAmount: 12 + 2 * progress,
+                                  dispersion: true,
+                                  highlight: 0.45,
+                                  press: progress,
+                                  pointer: Offset(_slot / 2, 20),
+                                  innerShadow: true,
+                                  surfaceColor: Colors.white.withValues(
+                                    alpha: widget.dark ? 0.06 : 0.12,
+                                  ),
+                                ),
+                                child: const SizedBox.expand(),
+                              ),
+                            ),
+                          ),
+                          Positioned.fill(
+                            child: Row(
+                              children: List.generate(
+                                2,
+                                (i) => Expanded(
+                                  child: Semantics(
+                                    label: i == 0 ? '好友' : '群聊',
+                                    button: true,
+                                    selected: i == value.round(),
+                                    onTap: widget.enabled
+                                        ? () => widget.onSelect(i)
+                                        : null,
+                                    child: const SizedBox.expand(),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
               ),
             ),
           );

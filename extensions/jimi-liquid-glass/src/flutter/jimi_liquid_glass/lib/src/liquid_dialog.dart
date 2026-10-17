@@ -3,8 +3,72 @@ import 'dart:ui' show SemanticsRole;
 import 'package:flet/flet.dart';
 import 'package:flet/src/widgets/control_inherited_notifier.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
 
 import 'liquid_surface.dart';
+import 'advanced_motion.dart';
+
+/// The route owns the one animation value. A dismissal during entry starts
+/// from that value and velocity instead of replaying a reversed keyframe.
+class _AdvancedLiquidDialogRoute extends RawDialogRoute<void> {
+  _AdvancedLiquidDialogRoute({
+    required super.pageBuilder,
+    required super.barrierDismissible,
+    required super.barrierLabel,
+    required this.reduceMotion,
+  }) : super(
+         barrierColor: Colors.transparent,
+         transitionDuration: AdvancedMotion.panel,
+         traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
+         transitionBuilder: (context, animation, secondary, child) => child,
+       );
+
+  final bool reduceMotion;
+  int _intent = 0;
+
+  /// Keep the live route until the latest close reaches its endpoint. Opening
+  /// again during that motion takes over the same shell and form state.
+  Future<void> retarget(bool open, VoidCallback onClosed) async {
+    final intent = ++_intent;
+    final animation = controller;
+    if (animation == null || !isActive) return;
+    try {
+      final simulation = createSimulation(forward: open);
+      if (simulation == null) {
+        await (open ? animation.forward() : animation.reverse()).orCancel;
+      } else {
+        await (open
+                ? animation.animateWith(simulation)
+                : animation.animateBackWith(simulation))
+            .orCancel;
+      }
+      if (!open && intent == _intent && isActive) onClosed();
+    } on TickerCanceled {
+      // A newer intent or disposal owns the route now.
+    }
+  }
+
+  @override
+  void dispose() {
+    _intent++;
+    super.dispose();
+  }
+
+  @override
+  Duration get transitionDuration =>
+      reduceMotion ? const Duration(milliseconds: 90) : AdvancedMotion.panel;
+
+  @override
+  Simulation? createSimulation({required bool forward}) => reduceMotion
+      ? null
+      : SpringSimulation(
+          AdvancedMotion.restrained,
+          controller!.value,
+          forward ? 1 : 0,
+          controller!.velocity,
+          tolerance: const Tolerance(distance: .001, velocity: .003),
+        );
+}
 
 /// Flet's AlertDialog lifecycle with one native optical shell. The route never
 /// fades the backdrop filter: only the independently painted scrim fades.
@@ -26,6 +90,9 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
       child: Builder(
         builder: (context) {
           ControlInheritedNotifier.of(context);
+          final advanced = control.getBool('advanced_material', false)!;
+          final reduceMotion =
+              advanced && MediaQuery.disableAnimationsOf(context);
           return Stack(
             fit: StackFit.expand,
             children: [
@@ -48,9 +115,15 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
                     child: ScaleTransition(
                       scale: animation.drive(
                         Tween(
-                          begin: 0.96,
+                          begin: reduceMotion ? 1.0 : (advanced ? .98 : .96),
                           end: 1.0,
-                        ).chain(CurveTween(curve: Curves.easeOutCubic)),
+                        ).chain(
+                          CurveTween(
+                            curve: advanced
+                                ? Curves.linear
+                                : Curves.easeOutCubic,
+                          ),
+                        ),
                       ),
                       child: _shell(context),
                     ),
@@ -103,6 +176,8 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
         // the intrinsic sizing queries used by a stock AlertDialog.
         constraints: const BoxConstraints(minWidth: 560, maxWidth: 560),
         child: LiquidSurface(
+          advancedMaterial: control.getBool('advanced_material', false)!,
+          reduceTransparency: control.getBool('reduce_transparency', false)!,
           borderRadius: radii.resolve(Directionality.of(context)),
           settings: LiquidSettings(
             dark: control.getBool('dark', false)!,
@@ -273,19 +348,36 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
 
   void _open() {
     if (!mounted || !control.getBool('open', false)!) return;
+    final existing = _dialogRoute;
+    if (existing is _AdvancedLiquidDialogRoute && existing.isActive) {
+      existing.retarget(true, () {});
+      return;
+    }
     final navigator = Navigator.of(context);
     final themes = InheritedTheme.capture(from: context, to: navigator.context);
-    final route = RawDialogRoute<void>(
-      pageBuilder: (context, animation, secondaryAnimation) =>
-          themes.wrap(_dialog(context, animation)),
-      barrierDismissible: !control.getBool('modal', false)!,
-      barrierColor: Colors.transparent,
-      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
-      transitionDuration: const Duration(milliseconds: 180),
-      traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
-      transitionBuilder: (context, animation, secondaryAnimation, child) =>
-          child,
-    );
+    final route = control.getBool('advanced_material', false)!
+        ? _AdvancedLiquidDialogRoute(
+            pageBuilder: (context, animation, secondaryAnimation) =>
+                themes.wrap(_dialog(context, animation)),
+            barrierDismissible: !control.getBool('modal', false)!,
+            barrierLabel: MaterialLocalizations.of(
+              context,
+            ).modalBarrierDismissLabel,
+            reduceMotion: MediaQuery.disableAnimationsOf(context),
+          )
+        : RawDialogRoute<void>(
+            pageBuilder: (context, animation, secondaryAnimation) =>
+                themes.wrap(_dialog(context, animation)),
+            barrierDismissible: !control.getBool('modal', false)!,
+            barrierColor: Colors.transparent,
+            barrierLabel: MaterialLocalizations.of(
+              context,
+            ).modalBarrierDismissLabel,
+            transitionDuration: const Duration(milliseconds: 180),
+            traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
+            transitionBuilder:
+                (context, animation, secondaryAnimation, child) => child,
+          );
     _dialogRoute = route;
     navigator.push(route).then((_) async {
       await route.completed;
@@ -315,9 +407,19 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
       control.updateProperties({'_open': false}, python: false);
       final route = _dialogRoute;
       if (route != null) {
-        WidgetsBinding.instance.addPostFrameCallback(
-          (_) => closeModalRoute(route),
-        );
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (route is _AdvancedLiquidDialogRoute) {
+            if (!mounted || control.getBool('open', false)!) return;
+            route.retarget(false, () {
+              if (mounted &&
+                  identical(_dialogRoute, route) &&
+                  !control.getBool('open', false)!)
+                closeModalRoute(route);
+            });
+          } else {
+            closeModalRoute(route);
+          }
+        });
       }
     }
     return const SizedBox.shrink();

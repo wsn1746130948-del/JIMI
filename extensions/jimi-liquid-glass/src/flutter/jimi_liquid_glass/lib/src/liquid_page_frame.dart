@@ -8,6 +8,7 @@ import 'liquid_motion_budget.dart';
 import 'liquid_refresh_budget.dart';
 import 'liquid_surface.dart';
 import 'scene_snapshot.dart';
+import 'advanced_motion.dart';
 
 class LiquidPageFrameControl extends StatelessWidget {
   const LiquidPageFrameControl({super.key, required this.control});
@@ -19,6 +20,14 @@ class LiquidPageFrameControl extends StatelessWidget {
     child: NativeLiquidPageFrame(
       opened: control.getBool('opened', true)!,
       animateEntry: control.getBool('animate_entry', true)!,
+      advancedMaterial: control.getBool('advanced_material', false)!,
+      target: EdgeInsets.fromLTRB(
+        control.getDouble('target_left', 0)!,
+        control.getDouble('target_top', 0)!,
+        control.getDouble('target_right', 0)!,
+        control.getDouble('target_bottom', 0)!,
+      ),
+      targetRadius: control.getDouble('target_radius', 0)!,
       source: EdgeInsets.fromLTRB(
         control.getDouble('source_left', 0)!,
         control.getDouble('source_top', 0)!,
@@ -50,6 +59,9 @@ class NativeLiquidPageFrame extends StatefulWidget {
     this.animateEntry = true,
     this.radius = 24,
     this.dark = false,
+    this.advancedMaterial = false,
+    this.target = EdgeInsets.zero,
+    this.targetRadius = 0,
   });
   final Widget child;
   final EdgeInsets source;
@@ -57,6 +69,9 @@ class NativeLiquidPageFrame extends StatefulWidget {
   final ValueChanged<bool> onSettled;
   final bool opened, animateEntry, dark;
   final double radius;
+  final bool advancedMaterial;
+  final EdgeInsets target;
+  final double targetRadius;
 
   @override
   State<NativeLiquidPageFrame> createState() => NativeLiquidPageFrameState();
@@ -75,6 +90,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   late bool _snapshotting = widget.animateEntry || !widget.opened;
 
   double get debugProgress => _motion.value;
+  double get debugVelocity => _motion.velocity;
   bool get debugAnimating => _motion.isAnimating;
   bool get debugSnapshotting => _snapshotting;
 
@@ -90,7 +106,13 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _reduceMotion = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduced = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    if (reduced && !_reduceMotion && _motion.isAnimating) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _retarget();
+      });
+    }
+    _reduceMotion = reduced;
   }
 
   @override
@@ -108,12 +130,12 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
       _snapshotting = true;
       _retired = false;
     });
-    const SceneMotionNotification(covered: false).dispatch(context);
+    _notifyCoverage(false);
     _budget.setActive(true);
     try {
       if (_reduceMotion || (_motion.value - target).abs() < 0.00001) {
         _motion.value = target;
-      } else if (!opened) {
+      } else if (!opened && !widget.advancedMaterial) {
         // Match 0.5.5's bounded return: no long spring tail hanging in the card.
         // The client still paints the full-size cached page through the morph.
         await _motion
@@ -127,11 +149,13 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
         await _motion
             .animateWith(
               SpringSimulation(
-                SpringDescription.withDampingRatio(
-                  mass: 1,
-                  stiffness: 900,
-                  ratio: 1,
-                ),
+                widget.advancedMaterial
+                    ? AdvancedMotion.restrained
+                    : SpringDescription.withDampingRatio(
+                        mass: 1,
+                        stiffness: 900,
+                        ratio: 1,
+                      ),
                 _motion.value,
                 target,
                 velocity,
@@ -149,7 +173,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
         _snapshotting = false;
         _retired = !opened;
       });
-      SceneMotionNotification(covered: opened).dispatch(context);
+      _notifyCoverage(opened);
       // Hand over only after the live page has painted at its final size.
       // Background results may now update without competing with the spring.
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -158,6 +182,14 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
       WidgetsBinding.instance.ensureVisualUpdate();
     } on TickerCanceled {
       // The new target owns the same clock and its performance lease.
+    }
+  }
+
+  void _notifyCoverage(bool covered) {
+    // An anchored menu never covers its whole ancestor scene. In particular,
+    // it must neither hide that background nor uncover an unrelated route.
+    if (widget.target == EdgeInsets.zero) {
+      SceneMotionNotification(covered: covered).dispatch(context);
     }
   }
 
@@ -174,15 +206,20 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   Widget build(BuildContext context) => _PagePaint(
     motion: _motion,
     source: widget.source,
+    target: widget.target,
+    targetRadius: widget.targetRadius,
+    advancedMaterial: widget.advancedMaterial,
     radius: widget.radius,
     color: widget.color,
     dark: widget.dark,
     retired: _retired,
     closing: !widget.opened,
     child: SceneSnapshot(
-      frozen: _snapshotting,
+      frozen: _snapshotting && !widget.advancedMaterial,
       child: LiquidMotionScope(
-        motion: const AlwaysStoppedAnimation<double>(1),
+        motion: widget.advancedMaterial
+            ? _motion
+            : const AlwaysStoppedAnimation<double>(1),
         child: ColoredBox(color: widget.color, child: widget.child),
       ),
     ),
@@ -198,6 +235,9 @@ class _PagePaint extends SingleChildRenderObjectWidget {
     required this.dark,
     required this.retired,
     required this.closing,
+    required this.target,
+    required this.targetRadius,
+    required this.advancedMaterial,
     required super.child,
   });
   final Animation<double> motion;
@@ -207,6 +247,9 @@ class _PagePaint extends SingleChildRenderObjectWidget {
   final bool dark;
   final bool retired;
   final bool closing;
+  final EdgeInsets target;
+  final double targetRadius;
+  final bool advancedMaterial;
 
   @override
   RenderLiquidPageFrame createRenderObject(BuildContext context) =>
@@ -218,11 +261,24 @@ class _PagePaint extends SingleChildRenderObjectWidget {
         dark,
         retired,
         closing,
+        target,
+        targetRadius,
+        advancedMaterial,
       );
 
   @override
   void updateRenderObject(BuildContext context, RenderLiquidPageFrame render) {
-    render.update(source, radius, color, dark, retired, closing);
+    render.update(
+      source,
+      radius,
+      color,
+      dark,
+      retired,
+      closing,
+      target,
+      targetRadius,
+      advancedMaterial,
+    );
   }
 }
 
@@ -235,6 +291,9 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     this.dark,
     this.retired,
     this.closing,
+    this.target,
+    this.targetRadius,
+    this.advancedMaterial,
   );
   final Animation<double> motion;
   EdgeInsets source;
@@ -243,6 +302,9 @@ class RenderLiquidPageFrame extends RenderProxyBox {
   bool dark;
   bool retired;
   bool closing;
+  EdgeInsets target;
+  double targetRadius;
+  bool advancedMaterial;
   int debugLayoutCount = 0;
   final _clip = LayerHandle<ClipRRectLayer>();
   final _transform = LayerHandle<TransformLayer>();
@@ -256,13 +318,19 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     bool nextDark,
     bool nextRetired,
     bool nextClosing,
+    EdgeInsets nextTarget,
+    double nextTargetRadius,
+    bool nextAdvanced,
   ) {
     if (source == next &&
         radius == nextRadius &&
         color == nextColor &&
         dark == nextDark &&
         retired == nextRetired &&
-        closing == nextClosing)
+        closing == nextClosing &&
+        target == nextTarget &&
+        targetRadius == nextTargetRadius &&
+        advancedMaterial == nextAdvanced)
       return;
     source = next;
     radius = nextRadius;
@@ -270,6 +338,11 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     dark = nextDark;
     retired = nextRetired;
     closing = nextClosing;
+    final layoutChanged = target != nextTarget;
+    target = nextTarget;
+    targetRadius = nextTargetRadius;
+    advancedMaterial = nextAdvanced;
+    if (layoutChanged) markNeedsLayout();
     markNeedsPaint();
     markNeedsSemanticsUpdate();
   }
@@ -304,7 +377,7 @@ class RenderLiquidPageFrame extends RenderProxyBox {
   void performLayout() {
     debugLayoutCount++;
     size = constraints.biggest;
-    child?.layout(BoxConstraints.tight(size));
+    child?.layout(BoxConstraints.tight(targetRect.size));
   }
 
   double get progress => motion.value.clamp(0.0, 1.0);
@@ -316,16 +389,18 @@ class RenderLiquidPageFrame extends RenderProxyBox {
 
   // Only the return's final approach changes the contents. Geometry, blur,
   // veil and handover use the same client clock; no delayed Python patches.
-  double get returnVeil => closing ? _smooth((.42 - progress) / .26) : 0;
+  double get returnVeil =>
+      (closing || advancedMaterial) ? _smooth((.42 - progress) / .26) : 0;
   double get returnBlur => returnVeil * 7;
-  double get returnHandover => closing ? _smooth((.20 - progress) / .20) : 0;
+  double get returnHandover =>
+      (closing || advancedMaterial) ? _smooth((.20 - progress) / .20) : 0;
 
-  Rect get sourceRect {
-    final left = (size.width * source.left).clamp(
+  Rect _normalizedRect(EdgeInsets insets) {
+    final left = (size.width * insets.left).clamp(
       0.0,
       math.max(0.0, size.width - 1),
     );
-    final top = (size.height * source.top).clamp(
+    final top = (size.height * insets.top).clamp(
       0.0,
       math.max(0.0, size.height - 1),
     );
@@ -333,27 +408,29 @@ class RenderLiquidPageFrame extends RenderProxyBox {
       left.toDouble(),
       top.toDouble(),
       math
-          .max(left + 1, size.width * (1 - source.right))
+          .max(left + 1, size.width * (1 - insets.right))
           .clamp(left, size.width)
           .toDouble(),
       math
-          .max(top + 1, size.height * (1 - source.bottom))
+          .max(top + 1, size.height * (1 - insets.bottom))
           .clamp(top, size.height)
           .toDouble(),
     );
   }
 
-  Rect get frame => Rect.lerp(sourceRect, Offset.zero & size, progress)!;
+  Rect get sourceRect => _normalizedRect(source);
+  Rect get targetRect => _normalizedRect(target);
+  Rect get frame => Rect.lerp(sourceRect, targetRect, progress)!;
   Matrix4 get pageTransform {
     final start = math.min(
-      sourceRect.width / math.max(1, size.width),
-      sourceRect.height / math.max(1, size.height),
+      sourceRect.width / math.max(1, targetRect.width),
+      sourceRect.height / math.max(1, targetRect.height),
     );
     final scale = start + (1 - start) * progress;
     return Matrix4.identity()
       ..translateByDouble(
-        frame.center.dx - size.width * scale / 2,
-        frame.center.dy - size.height * scale / 2,
+        frame.center.dx - targetRect.width * scale / 2,
+        frame.center.dy - targetRect.height * scale / 2,
         0,
         1,
       )
@@ -375,7 +452,7 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     );
     final bounds = RRect.fromRectAndRadius(
       frame,
-      Radius.circular(radius * (1 - progress)),
+      Radius.circular(radius * (1 - progress) + targetRadius * progress),
     );
     _clip.layer = context.pushClipRRect(true, offset, frame, bounds, (
       ctx,
@@ -427,9 +504,12 @@ class RenderLiquidPageFrame extends RenderProxyBox {
         // A gradually denser theme-colored veil covers outgoing text before
         // the actual retained source card becomes visible through the frame.
         if (returnVeil > 0) {
+          final veilColor = color.a == 0
+              ? (dark ? const Color(0xff121212) : const Color(0xfffafafa))
+              : color;
           frameContext.canvas.drawRect(
             frame.shift(frameOffset),
-            Paint()..color = color.withValues(alpha: returnVeil),
+            Paint()..color = veilColor.withValues(alpha: returnVeil),
           );
         }
       }
@@ -452,6 +532,9 @@ class RenderLiquidPageFrame extends RenderProxyBox {
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
     // Block taps into the underlying page even while the new frame is tiny.
     if (retired || !size.contains(position)) return false;
+    // Anchored menus share the overlay with an outside-dismiss barrier. Only
+    // their real moving footprint owns hits; full-screen pages keep blocking.
+    if (target != EdgeInsets.zero && !frame.contains(position)) return false;
     if (progress > 0.999 && child != null) {
       result.addWithPaintTransform(
         transform: pageTransform,

@@ -26,6 +26,7 @@ class LiquidGlass(ft.Container):
     # Only opt in for non-overlapping leaf cards inside a native BackdropGroup.
     # Nested dialogs/messages/buttons must sample their own painted backdrop.
     backdrop_grouped: bool = False
+    advanced_material: bool = False
 
 
 @dataclass
@@ -52,12 +53,31 @@ class LiquidPageFrame(ft.LayoutControl):
     source_radius: float = 24.0
     bgcolor: str = "#FAFAFA"
     dark: bool = False
+    advanced_material: bool = False
+    target_left: float = 0.0
+    target_top: float = 0.0
+    target_right: float = 0.0
+    target_bottom: float = 0.0
+    target_radius: float = 0.0
     on_settled: Optional[ft.EventHandler[LiquidPageSettledEvent]] = None
 
 
 @ft.control("JimiSceneStack")
 class SceneStack(ft.Stack):
     """Retain hidden pages, freezing only the immediate return destination."""
+
+    advanced_material: bool = False
+
+
+@ft.control("JimiPrimaryPages")
+class PrimaryPages(ft.LayoutControl):
+    """Retained primary pages; interrupted motion is resolved on the client."""
+
+    controls: list[ft.Control] = field(default_factory=list)
+    selected_index: int = 0
+    animate: bool = True
+    advanced_material: bool = False
+    on_settled: Optional[ft.EventHandler[LiquidTabChangeEvent]] = None
 
 
 @ft.control("JimiPrimaryMotionScope")
@@ -78,6 +98,7 @@ class LiquidTabs(ft.LayoutControl):
     labels: list[str] = field(default_factory=lambda: ["聊天", "搜索", "我的"])
     transition_copy: bool = False
     track_transform: bool = False
+    advanced_material: bool = False
     on_change: Optional[ft.EventHandler[LiquidTabChangeEvent]] = None
 
 
@@ -94,6 +115,7 @@ class LiquidContacts(ft.LayoutControl):
         default_factory=lambda: ft.Duration(milliseconds=330))
     transition_copy: bool = False
     track_transform: bool = False
+    advanced_material: bool = False
     on_change: Optional[ft.EventHandler[ft.Event["LiquidContacts"]]] = None
 
     async def move_to(self, index: int,
