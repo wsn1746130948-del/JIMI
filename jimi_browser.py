@@ -134,9 +134,23 @@ class BrowserPage:
                               bgcolor=ui.palette.bg, on_state=self.state)
         self.input = ui.input_field("搜索网页", value=query, on_submit=self.submit)
         self.input.expand = True
-        self.location = ft.Text("www.baidu.com · 搜索内容会发送给百度", size=11,
-                                max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
-                                color=ui.palette.subtext)
+        self.input.height = 50
+        self.input.content_padding = ft.Padding(14, 10, 4, 10)
+        self.input.on_focus = lambda _: ui.page.run_task(self.show_toolbar)
+        clear_button = ft.ButtonStyle(bgcolor="#00000000", padding=0)
+        self.input.suffix_icon = ft.IconButton(icon=ft.Icons.REFRESH_ROUNDED,
+            icon_color=ui.palette.text, icon_size=21, width=40, height=40,
+            style=clear_button, tooltip="刷新网页", on_click=self.reload)
+        self.toolbar_hidden = False
+        self.toolbar = ft.Container(height=64, opacity=1,
+            animate=ft.Animation(320, ft.AnimationCurve.EASE_OUT_CUBIC),
+            animate_opacity=ft.Animation(220, ft.AnimationCurve.EASE_OUT_CUBIC),
+            clip_behavior=ft.ClipBehavior.HARD_EDGE, padding=ft.Padding(10, 6, 14, 8),
+            content=ft.Row(spacing=8, controls=[
+                ft.IconButton(icon=ft.Icons.ARROW_BACK_IOS_NEW_ROUNDED,
+                    icon_color=ui.palette.text, icon_size=20, width=38, height=40,
+                    style=clear_button, tooltip="返回", on_click=lambda _: ui.go_back()),
+                self.input]))
         self.progress = ft.ProgressBar(value=0, height=3, color=ui.palette.accent)
         self.error_text = ft.Text("", color=ui.palette.subtext, text_align=ft.TextAlign.CENTER)
         self.error = ft.Container(visible=False, expand=True, bgcolor=ui.palette.bg,
@@ -146,15 +160,7 @@ class BrowserPage:
                     self.error_text, ui.primary_button("重试", self.reload, height=44)]))
         self.root = ft.Container(expand=True, bgcolor=ui.palette.bg, content=ft.Column(
             expand=True, spacing=0, controls=[
-                ui.page_header("", back=lambda _: ui.go_back(), actions=[
-                    ui.round_icon_button(ft.Icons.REFRESH_ROUNDED, self.reload,
-                                         tooltip="刷新网页", size=40),
-                    ui.round_icon_button(ft.Icons.CLOSE_ROUNDED, self.close,
-                                         tooltip="关闭网页并返回搜索", size=40)]),
-                ft.Container(padding=ft.Padding(16, 0, 16, 8), content=ft.Row(spacing=8,
-                    controls=[self.input, ui.round_icon_button(ft.Icons.SEARCH_ROUNDED,
-                        self.submit, tooltip="搜索网页", size=46)])),
-                ft.Container(padding=ft.Padding(16, 0, 16, 8), content=self.location),
+                self.toolbar,
                 self.progress,
                 ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[self.browser, self.error]),
             ]))
@@ -186,10 +192,9 @@ class BrowserPage:
             return
         if not isinstance(data, dict):
             return
-        url = safe_web_url(data.get("url"))
-        if url:
-            parsed = urlsplit(url)
-            self.location.value = ("未加密连接 · " if parsed.scheme == "http" else "") + parsed.netloc
+        hidden = data.get("toolbar_hidden")
+        if type(hidden) is bool:
+            self._set_toolbar_hidden(hidden)
         progress = data.get("progress")
         if type(progress) in (int, float) and math.isfinite(progress):
             self.progress.value = max(0.0, min(1.0, progress))
@@ -202,6 +207,22 @@ class BrowserPage:
                 self.progress.visible = False
         self.update()
 
+    def _set_toolbar_hidden(self, hidden: bool) -> None:
+        if self.toolbar_hidden == hidden:
+            return
+        self.toolbar_hidden = hidden
+        self.toolbar.height, self.toolbar.opacity = (0, 0) if hidden else (64, 1)
+
+    async def show_toolbar(self) -> None:
+        if not self.current():
+            return
+        self._set_toolbar_hidden(False)
+        self.update()
+        try:
+            await asyncio.wait_for(self.browser.show_toolbar(), 2)
+        except Exception:
+            pass  # Older APKs have no scroll-driven toolbar and stay visible.
+
     async def submit(self, _: Any = None) -> None:
         if not self.current():
             return
@@ -210,6 +231,7 @@ class BrowserPage:
         except ValueError as exc:
             self.ui.show_snack(str(exc), True)
             return
+        self._set_toolbar_hidden(False)
         self.error.visible = False
         self.progress.value, self.progress.visible = 0, True
         self.update()
@@ -223,6 +245,7 @@ class BrowserPage:
     async def reload(self, _: Any = None) -> None:
         if not self.current():
             return
+        self._set_toolbar_hidden(False)
         self.error.visible = False
         self.progress.value, self.progress.visible = 0, True
         self.update()

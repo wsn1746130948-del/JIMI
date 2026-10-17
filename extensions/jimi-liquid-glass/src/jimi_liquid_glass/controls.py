@@ -133,7 +133,8 @@ class EmbeddedBrowser(ft.LayoutControl):
 
     The URL is a navigation command: do not copy state URLs back into this field.
     No browser chrome, downloads, external-app handoffs or JavaScript bridge are
-    exposed. State includes url/title/progress/can_go_back/error.
+    exposed. State includes url/title/progress/can_go_back/error; newer native
+    builds add the optional toolbar_hidden flag on scroll-direction changes.
     """
 
     url: str = ""
@@ -153,6 +154,10 @@ class EmbeddedBrowser(ft.LayoutControl):
 
     async def stop(self) -> None:
         await self._invoke_method("stop")
+
+    async def show_toolbar(self) -> None:
+        """Reveal browser chrome without navigating or resetting web history."""
+        await self._invoke_method("show_toolbar")
 
 
 @ft.control("JimiLiquidContacts")

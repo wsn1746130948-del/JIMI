@@ -66,6 +66,31 @@ void main() {
       );
       expect(fixture.backend.events, ['930:state']);
       expect(jsonDecode(fixture.backend.data.single['payload'])['title'], '搜索');
+      await fixture.incoming(
+        jsonEncode({
+          'url': fixture.url,
+          'title': '搜索',
+          'progress': 1.0,
+          'can_go_back': false,
+          'error': '',
+          'toolbar_hidden': true,
+        }),
+      );
+      expect(
+        jsonDecode(fixture.backend.data.last['payload'])['toolbar_hidden'],
+        true,
+      );
+      await fixture.incoming(
+        jsonEncode({
+          'url': fixture.url,
+          'title': '搜索',
+          'progress': 1.0,
+          'can_go_back': false,
+          'error': '',
+          'toolbar_hidden': 'unsafe',
+        }),
+      );
+      expect(fixture.backend.events.length, 2);
       await fixture.dispose();
       expect(tester.takeException(), isNull);
     },
@@ -108,12 +133,18 @@ void main() {
         {},
         const Duration(seconds: 6),
       );
+      await fixture.control.invokeMethod(
+        'show_toolbar',
+        {},
+        const Duration(seconds: 6),
+      );
       expect(fixture.calls.map((call) => call.method), [
         'configure',
         'go_back',
         'navigate',
         'reload',
         'stop',
+        'show_toolbar',
       ]);
       await fixture.dispose();
     },

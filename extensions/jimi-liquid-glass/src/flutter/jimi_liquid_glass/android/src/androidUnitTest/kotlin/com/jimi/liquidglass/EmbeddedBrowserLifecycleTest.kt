@@ -3,6 +3,9 @@ package com.jimi.liquidglass
 import android.app.Activity
 import android.net.Uri
 import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -28,6 +31,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.LooperMode
+import org.robolectric.util.ReflectionHelpers
 
 /** Real WebView factory/channel lifecycle in a shadow runtime: never contacts a website. */
 @RunWith(RobolectricTestRunner::class)
@@ -276,6 +280,124 @@ class EmbeddedBrowserLifecycleTest {
         assertEquals("", messenger.states.last().getString("error"))
         assertEquals(1.0, messenger.states.last().getDouble("progress"), 0.0)
         assertEquals("https://www.baidu.com/s?wd=JIMI#results", messenger.states.last().getString("url"))
+    }
+
+    @Test fun automaticAppIntentsNeverCoverOrReloadAnAlreadyLoadedPage() {
+        configure()
+        val state = shadowOf(web)
+        val document = "https://www.baidu.com/s?wd=JIMI"
+        state.webViewClient.onPageStarted(web, document, null)
+        state.webViewClient.onPageFinished(web, document)
+        val before = messenger.states.size
+        for (url in listOf("baiduboxapp://v1/search?query=JIMI",
+            "intent://search/#Intent;scheme=baidu;end", "javascript:alert(1)")) {
+            assertTrue(state.webViewClient.shouldOverrideUrlLoading(web,
+                request(url, true, gesture = false)))
+            @Suppress("DEPRECATION")
+            val blocked = state.webViewClient.shouldOverrideUrlLoading(web, url)
+            assertTrue(blocked)
+        }
+        advanceSeconds(25)
+        assertEquals(before, messenger.states.size)
+        assertEquals(document, state.lastLoadedUrl)
+        assertEquals(0, state.reloadInvocations)
+        assertEquals("", messenger.states.last().getString("error"))
+    }
+
+    @Test fun visibleCommittedDocumentAndFullProgressCancelTheWatchdogWithoutPageFinish() {
+        configure()
+        val state = shadowOf(web)
+        val initial = "https://www.baidu.com/s?wd=JIMI"
+        state.webViewClient.onPageStarted(web, initial, null)
+        val rewritten = "https://www.baidu.com/s?wd=JIMI&spa=1"
+        state.webViewClient.doUpdateVisitedHistory(web, rewritten, false)
+        state.webViewClient.onPageCommitVisible(web, rewritten)
+        advanceSeconds(25)
+        assertEquals("", messenger.states.last().getString("error"))
+        assertEquals(1.0, messenger.states.last().getDouble("progress"), 0.0)
+        messenger.call("navigate", mapOf("url" to "https://example.com/other"))
+        state.webViewClient.onPageStarted(web, "https://example.com/other", null)
+        state.webChromeClient.onProgressChanged(web, 100)
+        val before = messenger.states.last().toString()
+        state.webChromeClient.onProgressChanged(web, 30)
+        advanceSeconds(25)
+        assertEquals(before, messenger.states.last().toString())
+        assertEquals("", messenger.states.last().getString("error"))
+    }
+
+    @Test fun scrollChromeUsesAThresholdAndDoesNotBridgeEveryScrollFrame() {
+        configure()
+        completePage()
+        val before = messenger.states.size
+        // Programmatic scrolls, without a real vertical touch, do not count.
+        scroll(100, 0)
+        assertEquals(before, messenger.states.size)
+        touch(MotionEvent.ACTION_DOWN, 200f)
+        touch(MotionEvent.ACTION_MOVE, 160f)
+        scroll(6, 0); scroll(12, 6)
+        assertEquals(before, messenger.states.size)
+        scroll(18, 12)
+        assertTrue(messenger.states.last().getBoolean("toolbar_hidden"))
+        for (y in 19..100) scroll(y, y - 1)
+        assertEquals(before + 1, messenger.states.size)
+        scroll(94, 100); scroll(88, 94)
+        assertEquals(before + 1, messenger.states.size)
+        scroll(82, 88)
+        assertFalse(messenger.states.last().getBoolean("toolbar_hidden"))
+        assertEquals(before + 2, messenger.states.size)
+        touch(MotionEvent.ACTION_UP, 160f)
+    }
+
+    @Test fun zoomAndViewportResizeCannotToggleChromeAndExplicitFocusCanRevealIt() {
+        configure()
+        completePage()
+        touch(MotionEvent.ACTION_DOWN, 200f)
+        touch(MotionEvent.ACTION_MOVE, 140f)
+        scroll(30, 0)
+        assertTrue(messenger.states.last().getBoolean("toolbar_hidden"))
+        messenger.call("show_toolbar")
+        assertFalse(messenger.states.last().getBoolean("toolbar_hidden"))
+        val before = messenger.states.size
+        shadowOf(web).webViewClient.onScaleChanged(web, 1f, 1.5f)
+        scroll(100, 30)
+        assertEquals(before, messenger.states.size)
+        touch(MotionEvent.ACTION_UP, 140f)
+        touch(MotionEvent.ACTION_DOWN, 220f)
+        touch(MotionEvent.ACTION_MOVE, 160f)
+        shadowOf(web).onLayoutChangeListeners.forEach {
+            it.onLayoutChange(web, 0, 0, 390, 600, 0, 0, 390, 700)
+        }
+        scroll(160, 100)
+        assertEquals(before, messenger.states.size)
+        // A short layout clamp filter, not another full animation's delay.
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(60))
+        scroll(180, 160)
+        assertTrue(messenger.states.last().getBoolean("toolbar_hidden"))
+        messenger.call("navigate", mapOf("url" to "https://example.com/new-query"))
+        assertFalse(messenger.states.last().getBoolean("toolbar_hidden"))
+    }
+
+    private fun completePage() {
+        val document = "https://www.baidu.com/s?wd=JIMI"
+        shadowOf(web).webViewClient.onPageStarted(web, document, null)
+        shadowOf(web).webViewClient.onPageFinished(web, document)
+    }
+
+    private fun touch(action: Int, y: Float) {
+        val now = SystemClock.uptimeMillis()
+        val density = activity.get().resources.displayMetrics.density
+        val event = MotionEvent.obtain(now, now, action, 30f * density, y * density, 0)
+        try { assertFalse(shadowOf(web).onTouchListener.onTouch(web, event)) }
+        finally { event.recycle() }
+    }
+
+    private fun scroll(y: Int, oldY: Int) {
+        // Exercise the actual registered native listener without asking an
+        // empty shadow WebView to lay out or download an HTML document.
+        val info = ReflectionHelpers.callInstanceMethod<Any>(web, "getListenerInfo")
+        val listener = ReflectionHelpers.getField<View.OnScrollChangeListener>(info, "mOnScrollChangeListener")
+        val density = activity.get().resources.displayMetrics.density
+        listener.onScrollChange(web, 0, (y * density).toInt(), 0, (oldY * density).toInt())
     }
 
     private fun advanceSeconds(seconds: Long) =

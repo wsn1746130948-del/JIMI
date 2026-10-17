@@ -145,18 +145,55 @@ class EmbeddedBrowserTests(unittest.TestCase):
         with patch.object(controller.root, "update"):
             controller.state(SimpleNamespace(payload=json.dumps({"url": "http://example.invalid/x",
                 "progress": 0.6, "error": ""})))
-            self.assertIn("未加密", controller.location.value)
             self.assertEqual(controller.progress.value, 0.6)
             for payload in ("[1]", "broken", '{"progress":NaN,"url":"file:///private"}'):
                 controller.state(SimpleNamespace(payload=payload))
             self.assertEqual(controller.progress.value, 0.6)
-            self.assertIn("example.invalid", controller.location.value)
+            self.assertFalse(any("example.invalid" in str(text) for text in labels(controller.root)))
             controller.state(SimpleNamespace(payload='{"error":"暂时离线"}'))
             self.assertTrue(controller.error.visible)
             self.assertFalse(controller.progress.visible)
             browser.detach(ui)
             controller.state(SimpleNamespace(payload='{"error":"changed"}'))
             self.assertEqual(controller.error_text.value, "暂时离线")
+
+    def test_browser_chrome_is_one_compact_row_with_inline_plain_refresh(self):
+        ui = self.make_ui()
+        controller = self.open_browser(ui)
+        self.assertEqual(len(controller.root.content.controls), 3)
+        self.assertIs(controller.root.content.controls[0], controller.toolbar)
+        controls = controller.toolbar.content.controls
+        self.assertEqual(len(controls), 2)
+        self.assertEqual(controls[0].icon, ft.Icons.ARROW_BACK_IOS_NEW_ROUNDED)
+        self.assertIs(controls[1], controller.input)
+        self.assertEqual(controller.input.suffix_icon.icon, ft.Icons.REFRESH_ROUNDED)
+        self.assertEqual(controller.input.suffix_icon.style.bgcolor, "#00000000")
+        self.assertEqual(controller.input.on_submit, controller.submit)
+        for text in labels(controller.root):
+            self.assertNotIn("baidu.com", str(text))
+            self.assertNotEqual(text, "联网搜索")
+        self.assertFalse(any(isinstance(node, ft.IconButton) and node.icon == ft.Icons.CLOSE_ROUNDED
+                             for node in walk(controller.root)))
+
+    def test_scroll_toolbar_state_is_optional_and_focus_reveals_without_navigation(self):
+        ui = self.make_ui()
+        controller = self.open_browser(ui)
+        with patch.object(controller.root, "update"), \
+             patch.object(controller.browser, "show_toolbar", new_callable=AsyncMock) as reveal, \
+             patch.object(controller.browser, "navigate", new_callable=AsyncMock) as navigate:
+            controller.state(SimpleNamespace(payload='{"toolbar_hidden":true}'))
+            self.assertEqual((controller.toolbar.height, controller.toolbar.opacity), (0, 0))
+            controller.state(SimpleNamespace(payload='{"url":"https://example.invalid","error":""}'))
+            self.assertTrue(controller.toolbar_hidden)
+            controller.state(SimpleNamespace(payload='{"toolbar_hidden":"not-a-bool"}'))
+            self.assertTrue(controller.toolbar_hidden)
+            asyncio.run(controller.show_toolbar())
+            self.assertEqual((controller.toolbar.height, controller.toolbar.opacity), (64, 1))
+            reveal.assert_awaited_once()
+            navigate.assert_not_awaited()
+            reveal.side_effect = RuntimeError("Older APK has no toolbar command")
+            asyncio.run(controller.show_toolbar())
+            self.assertFalse(controller.toolbar_hidden)
 
     def test_navigation_uses_explicit_commands_not_model_url_resets(self):
         ui = self.make_ui()

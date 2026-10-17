@@ -14,6 +14,8 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.view.MotionEvent
+import android.view.ViewConfiguration
 import android.webkit.ClientCertRequest
 import android.webkit.GeolocationPermissions
 import android.webkit.HttpAuthHandler
@@ -36,6 +38,7 @@ import io.flutter.plugin.common.StandardMessageCodec
 import io.flutter.plugin.platform.PlatformView
 import io.flutter.plugin.platform.PlatformViewFactory
 import java.io.ByteArrayInputStream
+import kotlin.math.abs
 import org.json.JSONObject
 
 class EmbeddedBrowserFactory(
@@ -75,6 +78,18 @@ private class EmbeddedBrowserView(
     private var navigationUrl = ""
     private var navigationInFlight = false
     private var callbacksBlocked = false
+    private var toolbarHidden = false
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var touching = false
+    private var touchScrolling = false
+    private var pinchGesture = false
+    private var flingUntil = 0L
+    private var scrollIgnoreUntil = 0L
+    private var scrollDirection = 0
+    private var scrollDistance = 0f
+    private val scrollThreshold = 15f * context.resources.displayMetrics.density
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private val navigationWatchdog = Runnable {
         if (!disposed && navigationInFlight) {
             // A redirect shares the original deadline, rather than buying
@@ -135,6 +150,42 @@ private class EmbeddedBrowserView(
                 }
                 view.webViewClient = BrowserClient()
                 view.webChromeClient = ChromeClient()
+                view.setOnTouchListener { _, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            touchDownX = event.x; touchDownY = event.y
+                            touching = true; touchScrolling = false; pinchGesture = false
+                            flingUntil = 0L
+                            resetScrollDirection()
+                        }
+                        MotionEvent.ACTION_POINTER_DOWN -> {
+                            pinchGesture = true; touchScrolling = false; flingUntil = 0L
+                            resetScrollDirection()
+                        }
+                        MotionEvent.ACTION_MOVE -> if (!pinchGesture && event.pointerCount == 1) {
+                            val dy = abs(event.y - touchDownY)
+                            if (dy > touchSlop && dy > abs(event.x - touchDownX)) touchScrolling = true
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            touching = false
+                            flingUntil = if (touchScrolling && !pinchGesture &&
+                                event.actionMasked == MotionEvent.ACTION_UP) SystemClock.uptimeMillis() + 1500L else 0L
+                            touchScrolling = false
+                        }
+                    }
+                    false // WebView still owns all page gestures and pinch zoom.
+                }
+                view.setOnScrollChangeListener { _, _, y, _, oldY ->
+                    userScrolled(view, y, oldY)
+                }
+                view.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+                    if (r - l != oldR - oldL || b - t != oldB - oldT) {
+                        // Toolbar/IME resize can clamp scrollY programmatically.
+                        // It must not immediately reverse the hide/show gesture.
+                        scrollIgnoreUntil = SystemClock.uptimeMillis() + 48L
+                        resetScrollDirection()
+                    }
+                }
                 view.setDownloadListener { _, _, _, _, _ ->
                     fail("暂不支持网页文件下载，请在系统浏览器中下载")
                 }
@@ -170,6 +221,7 @@ private class EmbeddedBrowserView(
             .put("progress", progress.coerceIn(0, 100) / 100.0)
             .put("can_go_back", web?.canGoBack() == true)
             .put("error", error)
+            .put("toolbar_hidden", toolbarHidden)
             .toString()
         if (state != lastState) {
             lastState = state
@@ -194,8 +246,39 @@ private class EmbeddedBrowserView(
         error = ""
         title = ""
         progress = 0
+        toolbarHidden = false
+        touching = false; touchScrolling = false; flingUntil = 0L
+        resetScrollDirection()
         if (BrowserUrlPolicy.allowed(url)) { currentUrl = url; navigationUrl = url }
         emit()
+    }
+
+    private fun resetScrollDirection() {
+        scrollDirection = 0
+        scrollDistance = 0f
+    }
+
+    private fun setToolbarHidden(hidden: Boolean) {
+        if (toolbarHidden == hidden) return
+        toolbarHidden = hidden
+        resetScrollDirection()
+        emit() // One bridge event per threshold crossing, never per scroll frame.
+    }
+
+    private fun userScrolled(view: WebView, y: Int, oldY: Int) {
+        val now = SystemClock.uptimeMillis()
+        if (!isCurrent(view) || navigationInFlight || callbacksBlocked || pinchGesture ||
+            now < scrollIgnoreUntil || !(touching && touchScrolling || now < flingUntil)) return
+        val delta = y - oldY
+        if (delta == 0) return
+        if (y <= 0) { setToolbarHidden(false); return }
+        val direction = if (delta > 0) 1 else -1
+        if (scrollDirection != direction) {
+            scrollDirection = direction
+            scrollDistance = 0f
+        }
+        scrollDistance += abs(delta).toFloat()
+        if (scrollDistance >= scrollThreshold) setToolbarHidden(direction > 0)
     }
 
     private fun finishNavigation() {
@@ -260,6 +343,11 @@ private class EmbeddedBrowserView(
                     emit()
                     result.success(null)
                 }
+                "show_toolbar" -> {
+                    setToolbarHidden(false)
+                    resetScrollDirection()
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         } catch (_: RuntimeException) {
@@ -282,7 +370,9 @@ private class EmbeddedBrowserView(
                 // Late renderer redirects must not restart a failed request.
                 return request.isForMainFrame && callbacksBlocked
             }
-            if (request.isForMainFrame) fail("已阻止外部应用跳转或不安全的网页链接")
+            // Search sites often try their own app scheme automatically. Block
+            // the handoff, but never turn a healthy web page into a full-screen
+            // failure or restart the original search to handle that attempt.
             return true
         }
 
@@ -290,7 +380,6 @@ private class EmbeddedBrowserView(
         override fun shouldOverrideUrlLoading(view: WebView, url: String): Boolean {
             if (!isCurrent(view)) return true
             if (BrowserUrlPolicy.allowed(url)) return callbacksBlocked
-            fail("已阻止外部应用跳转或不安全的网页链接")
             return true
         }
 
@@ -322,6 +411,23 @@ private class EmbeddedBrowserView(
             emit()
         }
 
+        override fun onPageCommitVisible(view: WebView, url: String) {
+            if (!acceptCallbacks(view) || !BrowserUrlPolicy.allowed(url)) return
+            // A committed, visible main document is a usable page even when
+            // trackers never finish or SPA history rewrites its display URL.
+            if (url == navigationUrl || url == view.url || url == currentUrl) {
+                finishNavigation()
+                progress = 100
+                emit()
+            }
+        }
+
+        override fun onScaleChanged(view: WebView, oldScale: Float, newScale: Float) {
+            if (!isCurrent(view)) return
+            pinchGesture = true; touchScrolling = false; flingUntil = 0L
+            resetScrollDirection()
+        }
+
         override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
             if (!acceptCallbacks(view)) return
             if (BrowserUrlPolicy.allowed(url)) currentUrl = url
@@ -330,7 +436,8 @@ private class EmbeddedBrowserView(
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
             if (!acceptCallbacks(view)) return
-            if (request.isForMainFrame) fail("网页加载失败，请检查网络后重试")
+            if (request.isForMainFrame && BrowserUrlPolicy.allowed(request.url.toString()))
+                fail("网页加载失败，请检查网络后重试")
         }
 
         override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
@@ -362,9 +469,11 @@ private class EmbeddedBrowserView(
     private inner class ChromeClient : WebChromeClient() {
         override fun onProgressChanged(view: WebView, newProgress: Int) {
             if (!acceptCallbacks(view)) return
+            if (!navigationInFlight && newProgress < 100) return
             // Bound bridge traffic; the native browser still renders every frame.
             if (newProgress == 100 || kotlin.math.abs(newProgress - progress) >= 3) {
                 progress = newProgress
+                if (newProgress == 100) finishNavigation()
                 emit(throttleProgress = newProgress != 100)
             }
         }

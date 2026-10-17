@@ -57,7 +57,13 @@ class _EmbeddedBrowserControlState extends State<EmbeddedBrowserControl>
   }
 
   Future<dynamic> _invoke(String method, dynamic arguments) async {
-    if (!const {'go_back', 'reload', 'stop', 'navigate'}.contains(method)) {
+    if (!const {
+      'go_back',
+      'reload',
+      'stop',
+      'navigate',
+      'show_toolbar',
+    }.contains(method)) {
       throw StateError('Unknown embedded browser method: $method');
     }
     await _ready.future.timeout(const Duration(seconds: 5));
@@ -129,7 +135,9 @@ class _EmbeddedBrowserControlState extends State<EmbeddedBrowserControl>
             data['title'] is! String ||
             data['progress'] is! num ||
             data['can_go_back'] is! bool ||
-            data['error'] is! String)
+            data['error'] is! String ||
+            (data.containsKey('toolbar_hidden') &&
+                data['toolbar_hidden'] is! bool))
           return;
         widget.control.triggerEvent('state', {'payload': call.arguments});
       } on FormatException {
