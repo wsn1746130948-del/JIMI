@@ -1,0 +1,33 @@
+package com.jimi.liquidglass
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ContactSelectorGeometryTest {
+    @Test fun horizontalLensNeverCrossesRailAtEitherEndOrDuringDrag() {
+        for (slot in listOf(120f, 180f, 480f)) {
+            for (ltr in listOf(true, false)) {
+                for (expansion in listOf(0f, .18f, .5f, 1f)) {
+                    val width = slot * (1f + .045f * expansion)
+                    for (step in 0..100) {
+                        val offset = contactSelectorOffset(slot, step / 100f, expansion, ltr)
+                        val left = offset + (slot - width) / 2f
+                        assertTrue(left >= -.001f)
+                        assertTrue(left + width <= 2f * slot + .001f)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun stationaryAndMidpointPositionsKeepTheirOriginalGeometry() {
+        assertEquals(0f, contactSelectorOffset(180f, 0f, 0f, true), .001f)
+        assertEquals(180f, contactSelectorOffset(180f, 1f, 0f, true), .001f)
+        assertEquals(0f, contactSelectorOffset(180f, 1f, 0f, false), .001f)
+        for (expansion in listOf(0f, .18f, 1f)) {
+            assertEquals(90f, contactSelectorOffset(180f, .5f, expansion, true), .001f)
+            assertEquals(90f, contactSelectorOffset(180f, .5f, expansion, false), .001f)
+        }
+    }
+}

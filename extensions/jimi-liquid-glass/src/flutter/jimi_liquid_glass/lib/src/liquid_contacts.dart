@@ -531,10 +531,6 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
     vsync: this,
     value: 1,
   );
-  late final AnimationController _sy = AnimationController.unbounded(
-    vsync: this,
-    value: 1,
-  );
   late final AnimationController _edge = AnimationController.unbounded(
     vsync: this,
   );
@@ -544,7 +540,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
   bool get _reducedMotion =>
       widget.advancedMaterial &&
       (MediaQuery.maybeOf(context)?.disableAnimations ?? false);
-  List<AnimationController> get _controllers => [_press, _sx, _sy, _edge];
+  List<AnimationController> get _controllers => [_press, _sx, _edge];
   void _sync([AnimationStatus? _]) => _budget.setActive(
     widget.enabled && _controllers.any((controller) => controller.isAnimating),
   );
@@ -562,7 +558,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
     if (_reducedMotion) {
       for (final controller in _controllers) controller.stop();
       _press.value = _edge.value = 0;
-      _sx.value = _sy.value = 1;
+      _sx.value = 1;
       _budget.setActive(false);
     }
   }
@@ -601,13 +597,11 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
     // A tap stays quiet; holding or dragging visibly expands only the shell.
     // Keep this direction the same in normal and advanced material modes.
     _spring(_sx, held ? 1.045 : 1.012, stiffness: 350, damping: 0.85);
-    _spring(_sy, held ? 1.075 : 1.018, stiffness: 350, damping: 0.9);
   }
 
   void _up() {
     _spring(_press, 0);
     _spring(_sx, 1, stiffness: 250, damping: 0.6);
-    _spring(_sy, 1, stiffness: 250, damping: 0.7);
     if (widget.advancedMaterial) _spring(_edge, 0);
   }
 
@@ -656,7 +650,6 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
       _press.value = 0;
       _edge.value = 0;
       _sx.value = 1;
-      _sy.value = 1;
       _budget.setActive(false);
     }
   }
@@ -767,14 +760,21 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                 child: AnimatedBuilder(
                   animation: motion,
                   builder: (context, _) {
-                    final progress = _press.value.clamp(0.0, 1.0);
                     final value = widget.progress.value.clamp(0.0, 1.0);
+                    // Swiping the list activates the same lens, without
+                    // scheduling another controller or sending frame events.
+                    final progress = math.max(
+                      _press.value.clamp(0.0, 1.0),
+                      widget.enabled &&
+                              !widget.transitionCopy &&
+                              value > 0 &&
+                              value < 1
+                          ? math.sin(math.pi * value)
+                          : 0.0,
+                    );
                     final sx = widget.advancedMaterial
                         ? (_sx.value + _edge.value.abs() * .1).clamp(.97, 1.07)
                         : _sx.value.clamp(0.96, 1.09);
-                    final sy = widget.advancedMaterial
-                        ? (_sy.value - _edge.value.abs() * .1).clamp(.97, 1.1)
-                        : _sy.value.clamp(0.96, 1.12);
                     final visualWidth = math.min(_slot * sx, width - 6);
                     final centerX =
                         (3 + _slot / 2 + (ltr ? value : 1 - value) * _slot)
@@ -785,7 +785,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                     final rect = Rect.fromCenter(
                       center: Offset(centerX, 23),
                       width: visualWidth,
-                      height: 40 * sy,
+                      height: 40,
                     );
                     return ClipRRect(
                       borderRadius: BorderRadius.circular(16),
@@ -824,7 +824,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                             width: _slot,
                             height: 40,
                             child: Transform(
-                              transform: Matrix4.diagonal3Values(sx, sy, 1),
+                              transform: Matrix4.diagonal3Values(sx, 1, 1),
                               alignment: Alignment.center,
                               child: LiquidSurface(
                                 key: const ValueKey('contacts-liquid-selector'),
@@ -838,17 +838,24 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                                   // small lens too instead of exposing raw text.
                                   blurRadius: 8,
                                   saturation: 1.15,
-                                  lensHeight: 10 + 2 * progress,
-                                  lensAmount: 14 + 2 * progress,
+                                  lensHeight: 10 * progress,
+                                  lensAmount: 14 * progress,
                                   dispersion: true,
                                   dark: widget.dark,
-                                  highlight: 0.72 + .12 * progress,
+                                  highlight: 0.72 * progress,
                                   softHighlight: true,
                                   press: progress,
                                   pointer: Offset(_slot / 2, 20),
                                   innerShadow: true,
-                                  surfaceColor: Colors.white.withValues(
-                                    alpha: widget.dark ? .035 : .055,
+                                  surfaceColor:
+                                      (widget.dark
+                                              ? Colors.white
+                                              : Colors.black)
+                                          .withValues(
+                                            alpha: .1 * (1 - progress),
+                                          ),
+                                  surfaceOverlayColor: Colors.black.withValues(
+                                    alpha: .03 * progress,
                                   ),
                                 ),
                                 child: const SizedBox.expand(),

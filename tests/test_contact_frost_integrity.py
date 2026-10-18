@@ -57,8 +57,19 @@ class ContactFrostIntegrityTests(unittest.TestCase):
         self.assertIn("layerBlock = {", lens)
         self.assertIn("translationX =", lens)
         self.assertIn("scaleX =", lens)
-        self.assertIn("scaleY =", lens)
+        self.assertIn("scaleY = 1f", lens)
+        self.assertIn("contactSelectorOffset(slot, progress(), stretch, ltr)", lens)
         self.assertNotIn(".graphicsLayer", source)
+
+    def test_selector_uses_bottom_navigation_lens_recipe_without_vertical_growth(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        lens = source[source.index(".drawBackdrop(backdrop = frostedRail"):]
+        self.assertIn("lens(10.dp.toPx() * active, 14.dp.toPx() * active", lens)
+        self.assertIn("chromaticAberration = true", lens)
+        self.assertNotIn("depthEffect = true", lens)
+        self.assertIn(".1f * (1f - active)", lens)
+        self.assertIn(".03f * active", lens)
+        self.assertEqual(re.findall(r"scaleY\s*=\s*([^\n]+)", lens), ["1f"])
 
 
 class ContactStatusRowTests(unittest.TestCase):

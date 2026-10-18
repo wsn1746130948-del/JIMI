@@ -84,26 +84,35 @@ Future<void> clean(WidgetTester tester) async {
 }
 
 void main() {
-  testWidgets('frosted base has no lens; selector is a live dispersive lens', (
-    tester,
-  ) async {
-    addTearDown(tester.view.resetDevicePixelRatio);
-    addTearDown(tester.view.resetPhysicalSize);
-    await mount(tester, []);
-    final base = tester.widget<LiquidSurface>(
-      find.byKey(const ValueKey('contacts-frosted-base')),
-    );
-    final lens = tester.widget<LiquidSurface>(
-      find.byKey(const ValueKey('contacts-liquid-selector')),
-    );
-    expect(base.settings.blurRadius, inInclusiveRange(8, 12));
-    expect(base.settings.lensHeight, 0);
-    expect(base.settings.lensAmount, 0);
-    expect(lens.settings.blurRadius, base.settings.blurRadius);
-    expect(lens.settings.lensAmount, greaterThan(0));
-    expect(lens.settings.dispersion, isTrue);
-    await clean(tester);
-  });
+  testWidgets(
+    'frosted base stays intact; holding activates the bottom-bar lens',
+    (tester) async {
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      await mount(tester, []);
+      final base = tester.widget<LiquidSurface>(
+        find.byKey(const ValueKey('contacts-frosted-base')),
+      );
+      final shell = find.byKey(const ValueKey('contacts-liquid-selector'));
+      var lens = tester.widget<LiquidSurface>(shell);
+      expect(base.settings.blurRadius, inInclusiveRange(8, 12));
+      expect(base.settings.lensHeight, 0);
+      expect(base.settings.lensAmount, 0);
+      expect(lens.settings.blurRadius, base.settings.blurRadius);
+      expect(lens.settings.lensAmount, 0);
+      expect(lens.settings.dispersion, isTrue);
+      final gesture = await tester.startGesture(tester.getCenter(shell));
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 300));
+      lens = tester.widget<LiquidSurface>(shell);
+      expect(lens.settings.lensHeight, closeTo(10, .05));
+      expect(lens.settings.lensAmount, closeTo(14, .05));
+      expect(lens.settings.blurRadius, base.settings.blurRadius);
+      await gesture.up();
+      await tester.pumpAndSettle();
+      await clean(tester);
+    },
+  );
 
   testWidgets('tap animates pager and emits one final integer only', (
     tester,
@@ -126,7 +135,7 @@ void main() {
 
   for (final advanced in [false, true]) {
     testWidgets(
-      'hold grows only the contact shell and keeps foreground fixed advanced=$advanced',
+      'hold grows only shell width; height, corners and glyphs stay fixed advanced=$advanced',
       (tester) async {
         addTearDown(tester.view.resetDevicePixelRatio);
         addTearDown(tester.view.resetPhysicalSize);
@@ -146,10 +155,21 @@ void main() {
         }).toList();
         final gesture = await tester.startGesture(baseline.center);
         await tester.pump(const Duration(milliseconds: 600));
-        await tester.pump(const Duration(milliseconds: 180));
+        for (var frame = 0; frame < 20; frame++) {
+          await tester.pump(const Duration(microseconds: 8333));
+          expect(tester.getRect(shell).height, closeTo(baseline.height, .01));
+          expect(
+            tester.getRect(shell).center.dy,
+            closeTo(baseline.center.dy, .01),
+          );
+        }
         final held = tester.getRect(shell);
         expect(held.width, greaterThan(baseline.width * 1.03));
-        expect(held.height, greaterThan(baseline.height * 1.06));
+        expect(held.height, closeTo(baseline.height, .01));
+        expect(
+          tester.widget<LiquidSurface>(shell).borderRadius,
+          BorderRadius.circular(13),
+        );
         final now = foreground.evaluate().map((element) {
           final box = element.renderObject! as RenderBox;
           return box.localToGlobal(Offset.zero) & box.size;
@@ -259,6 +279,11 @@ void main() {
       final selector = tester.getRect(
         find.byKey(const ValueKey('contacts-liquid-selector')),
       );
+      final lens = tester.widget<LiquidSurface>(
+        find.byKey(const ValueKey('contacts-liquid-selector')),
+      );
+      expect(lens.settings.lensAmount, greaterThan(5));
+      expect(selector.height, closeTo(40, .01));
       expect(
         selector.center.dx,
         closeTo(rect.left + 3 + slot / 2 + progress * slot, .01),
@@ -267,6 +292,15 @@ void main() {
       await gesture.up();
       await tester.pumpAndSettle();
       expect(changes, [1]);
+      expect(
+        tester
+            .widget<LiquidSurface>(
+              find.byKey(const ValueKey('contacts-liquid-selector')),
+            )
+            .settings
+            .lensAmount,
+        0,
+      );
       await tester.drag(find.byType(PageView), const Offset(300, 0));
       await tester.pumpAndSettle();
       expect(changes, [1, 0]);

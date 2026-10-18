@@ -43,6 +43,13 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+/** Keep the growing lens inside the rail, with no vertical geometry changes. */
+internal fun contactSelectorOffset(slot: Float, progress: Float, expansion: Float, ltr: Boolean): Float {
+    val edge = slot * .045f * expansion.coerceIn(0f, 1f) / 2f
+    return ((if (ltr) progress else 1f - progress).coerceIn(0f, 1f) * slot)
+        .coerceIn(edge, slot - edge)
+}
+
 /** Same 46/40dp, 16/13dp geometry as NativeLiquidContactSegment, not a second bottom bar. */
 @Composable
 internal fun FlatContactTabs(
@@ -71,7 +78,7 @@ internal fun FlatContactTabs(
     }
     val progress = { (pager.currentPage + pager.currentPageOffsetFraction).coerceIn(0f, 1f) }
     val amount = animateFloatAsState(
-        if (held || dragging || pager.isScrollInProgress) 1f else if (pressed) .18f else 0f,
+        if (pressed || dragging || pager.isScrollInProgress) 1f else 0f,
         spring(dampingRatio = 1f, stiffness = 700f), label = "contactGlass")
     val expansion = animateFloatAsState(
         if (held || dragging) 1f else if (pressed) .18f else 0f,
@@ -130,19 +137,27 @@ internal fun FlatContactTabs(
                     // Let Backdrop compensate the moving/scaling sampling
                     // coordinates itself, as in the upstream native tabs.
                     layerBlock = {
-                        translationX = (if (ltr) progress() else 1f - progress()) * slot
-                        scaleX = 1f + .045f * expansion.value
-                        scaleY = 1f + .12f * expansion.value
+                        val stretch = expansion.value.coerceIn(0f, 1f)
+                        translationX = contactSelectorOffset(slot, progress(), stretch, ltr)
+                        scaleX = 1f + .045f * stretch
+                        scaleY = 1f
                     },
-                    effects = { lens((10.dp + 2.dp * amount.value).toPx(),
-                        (14.dp + 2.dp * amount.value).toPx(),
-                        depthEffect = true, chromaticAberration = true) },
+                    // Same native lens/dispersion recipe as LiquidBottomTabs,
+                    // but sample the finished frost and never the foreground.
+                    effects = { val active = amount.value.coerceIn(0f, 1f)
+                        lens(10.dp.toPx() * active, 14.dp.toPx() * active,
+                            chromaticAberration = true) },
                     highlight = { Highlight.Default.copy(width = 1.dp, blurRadius = .7.dp,
-                        alpha = .72f + .12f * amount.value) },
+                        alpha = .72f * amount.value.coerceIn(0f, 1f)) },
                     shadow = null,
-                    innerShadow = { InnerShadow(radius = 3.dp, offset = DpOffset(0.dp, 1.dp),
-                        color = Color.Black.copy(alpha = if (dark) .12f else .06f)) },
-                    onDrawSurface = { drawRect(Color.White.copy(alpha = if (dark) .035f else .055f)) }))
+                    innerShadow = { val active = amount.value.coerceIn(0f, 1f)
+                        InnerShadow(radius = 8.dp * active, offset = DpOffset(0.dp, 1.dp),
+                            color = Color.Black.copy(alpha = (if (dark) .12f else .06f) * active)) },
+                    onDrawSurface = {
+                        val active = amount.value.coerceIn(0f, 1f)
+                        drawRect((if (dark) Color.White else Color.Black).copy(alpha = .1f * (1f - active)))
+                        drawRect(Color.Black.copy(alpha = .03f * active))
+                    }))
             // Foreground is drawn once, above the optical shell. A moving or
             // growing lens must never magnify, warp, or duplicate these labels.
             FlatContactLabels(pager, press, foreground, accent, choose, icon)
