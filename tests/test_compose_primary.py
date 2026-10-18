@@ -37,6 +37,7 @@ class ComposePrimaryTests(unittest.TestCase):
         self.assertTrue(ui._scene_host.platform_primary)
         self.assertFalse(ui._uses_native_primary)
         model = json.loads(ui.screen_host.content.model)
+        self.assertEqual(model["phone"], ui.phone)
         self.assertEqual(model["friends"][0]["name"], "Offline friend")
         self.assertNotIn("13900000000", model["friends"][0]["subtitle"])
         self.assertEqual(model["groups"][0]["name"], "Offline group")

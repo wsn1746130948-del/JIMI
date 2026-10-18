@@ -195,6 +195,7 @@ class Controller:
             "dark": ui.dark, "accent": ui.palette.accent, "advanced": ui.advanced_material_active,
             "wallpaper": ui._wallpaper_path() or "", "version": self.version,
             "nickname": ui.session.get("nickname") or "用户",
+            "phone": ui.phone,
             "avatar": self.media(ui.session.get("avatar")),
             "friends": self.rows(False), "groups": self.rows(True),
             "contact_tab": int(ui.contact_mode == "groups"), "requests": len(ui.pending_friend_requests()),

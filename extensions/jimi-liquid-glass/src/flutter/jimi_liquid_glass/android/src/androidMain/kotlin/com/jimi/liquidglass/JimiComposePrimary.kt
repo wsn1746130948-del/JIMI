@@ -333,8 +333,8 @@ private fun ContactActionGlyph(group: Boolean, modifier: Modifier, tint: Color) 
 }
 
 @Composable
-private fun Avatar(name: String, url: String) {
-    Box(Modifier.size(48.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary.copy(alpha = .12f)), contentAlignment = Alignment.Center) {
+private fun Avatar(name: String, url: String, diameter: Dp = 48.dp) {
+    Box(Modifier.size(diameter).clip(CircleShape).background(MaterialTheme.colorScheme.primary.copy(alpha = .12f)), contentAlignment = Alignment.Center) {
         Text(name.take(1), color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
         if (url.isNotBlank()) AsyncImage(model = imageRequest(url), contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
     }
@@ -488,9 +488,18 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                     dispatch("account", JSONObject().put("bounds", JSONArray(listOf(bounds.left / density,
                         bounds.top / density, bounds.width / density, bounds.height / density))))
                 }) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Avatar(model.optString("nickname"), model.optString("avatar"))
-                        Text(model.optString("nickname"), fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                        Avatar(model.optString("nickname"), model.optString("avatar"), diameter = 64.dp)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(model.optString("nickname"), fontWeight = FontWeight.Bold, fontSize = 20.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            val phone = model.optString("phone")
+                            if (phone.isNotBlank()) Text("账号 $phone", fontSize = 13.sp, lineHeight = 18.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }

@@ -315,15 +315,16 @@ def mine_menu(ui: Any, title: str, subtitle: str, icon: Any,
 def mine_page(ui: Any, version: str = "") -> ft.Control:
     p = ui.palette
     # Keep this exact Row/avatar/name path for _refresh_mine_profile().
-    profile = card(ui, ft.Row(spacing=14, controls=[
+    profile = card(ui, ft.Row(spacing=16, controls=[
         ui.avatar(ui.session.get("nickname") or ui.phone,
                   ui.session.get("avatar") or "", radius=32),
         ft.Container(expand=True, content=ft.Column(tight=True, spacing=5, controls=[
-            ft.Text(ui.session.get("nickname") or ui.phone, size=18,
-                    weight=ft.FontWeight.W_600, color=p.text, max_lines=1,
+            ft.Text(ui.session.get("nickname") or ui.phone, size=20,
+                    weight=ft.FontWeight.W_700, color=p.text, max_lines=1,
                     overflow=ft.TextOverflow.ELLIPSIS),
-            ft.Text(f"账号 {ui.phone}", size=12, color=p.subtext)]))]),
-        height=106, padding=20, backdrop_grouped=True)
+            ft.Text(f"账号 {ui.phone}", size=13, color=p.subtext,
+                    max_lines=1, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS)]))]),
+        height=112, padding=20, backdrop_grouped=True)
     ui._mine_profile_card = profile
     menus = [
         # These seven spaced leaf cards sample the same primary-page input.
