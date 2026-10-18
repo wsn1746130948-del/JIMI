@@ -23,36 +23,46 @@ class DialogOfflineBackend extends FletBackend {
     eventData.add(data);
   }
 
-  Control dialog({bool modal = false, bool scrollable = false}) =>
-      Control.fromMap({
-        '_c': 'JimiLiquidDialog',
-        '_i': 100,
-        'open': true,
-        'modal': modal,
-        'scrollable': scrollable,
-        'bgcolor': '#24FFFFFF',
-        'barrier_color': '#66000000',
-        'on_dismiss': true,
-        'title': {'_c': 'Text', '_i': 101, 'value': '添加好友'},
-        'content': {
-          '_c': 'Column',
-          '_i': 102,
-          'tight': true,
-          'controls': [
-            {
-              '_c': 'TextField',
-              '_i': 103,
-              'value': '',
-              'label': '好友 ID',
-              'on_change': true,
-            },
-            {'_c': 'Text', '_i': 104, 'value': '输入好友 ID'},
-          ],
+  Control dialog({
+    bool modal = false,
+    bool scrollable = false,
+    bool backdrop = false,
+  }) => Control.fromMap({
+    '_c': 'JimiLiquidDialog',
+    '_i': 100,
+    'open': true,
+    'modal': modal,
+    'scrollable': scrollable,
+    'bgcolor': '#24FFFFFF',
+    'barrier_color': '#66000000',
+    'on_dismiss': true,
+    if (backdrop)
+      'backdrop': {
+        '_c': 'Container',
+        '_i': 106,
+        'bgcolor': '#418FDA',
+        'on_click': true,
+      },
+    'title': {'_c': 'Text', '_i': 101, 'value': '添加好友'},
+    'content': {
+      '_c': 'Column',
+      '_i': 102,
+      'tight': true,
+      'controls': [
+        {
+          '_c': 'TextField',
+          '_i': 103,
+          'value': '',
+          'label': '好友 ID',
+          'on_change': true,
         },
-        'actions': [
-          {'_c': 'TextButton', '_i': 105, 'content': '搜索', 'on_click': true},
-        ],
-      }, this);
+        {'_c': 'Text', '_i': 104, 'value': '输入好友 ID'},
+      ],
+    },
+    'actions': [
+      {'_c': 'TextButton', '_i': 105, 'content': '搜索', 'on_click': true},
+    ],
+  }, this);
 }
 
 Future<void> mountDialog(
@@ -85,6 +95,74 @@ Future<void> mountDialog(
 }
 
 void main() {
+  testWidgets(
+    'hybrid primary dialog has a clipped live screen-aligned optical source',
+    (tester) async {
+      await tester.runAsync(LiquidProgram.capabilities);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 720);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final backend = DialogOfflineBackend();
+      final control = backend.dialog(modal: true, backdrop: true);
+      await mountDialog(tester, backend, control);
+      final source = find.byWidgetPredicate(
+        (widget) => widget is ControlWidget && widget.control.id == 106,
+      );
+      final surface = find.byType(LiquidSurface);
+      final flow = find.descendant(
+        of: find.byType(Dialog),
+        matching: find.byType(Flow),
+      );
+      expect(flow, findsOneWidget);
+      expect(tester.getRect(source), const Rect.fromLTWH(0, 0, 390, 720));
+      expect(tester.getRect(flow), tester.getRect(surface));
+      final clip = find
+          .ancestor(of: flow, matching: find.byType(ClipRRect))
+          .first;
+      expect(
+        tester.widget<ClipRRect>(clip).borderRadius,
+        tester.widget<LiquidSurface>(surface).borderRadius,
+      );
+      expect(
+        tester.renderObject<RenderLiquidSurface>(surface).debugLensFilter,
+        isNotNull,
+      );
+      await tester.enterText(find.byType(TextField), 'kept-draft');
+      final fieldState = tester.state(find.byType(TextField));
+      backend.controlsIndex
+          .get(106)!
+          .updateProperties(
+            {'bgcolor': '#123456'},
+            python: false,
+            notify: true,
+          );
+      await tester.pump();
+      expect(
+        identical(tester.state(find.byType(TextField)), fieldState),
+        isTrue,
+      );
+      await tester.tap(find.text('搜索'));
+      await tester.pump();
+      expect(backend.events, contains('105:click'));
+      expect(backend.events, isNot(contains('106:click')));
+      control.updateProperties({'open': false}, python: false, notify: true);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 90));
+      // The panel scales during its route animation; the photograph must not
+      // stretch with it or restart its gradient at the panel's top-left corner.
+      final rect = tester.getRect(source);
+      expect(rect.left, closeTo(0, .01));
+      expect(rect.top, closeTo(0, .01));
+      expect(rect.width, closeTo(390, .01));
+      expect(rect.height, closeTo(720, .01));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      backend.dispose();
+    },
+  );
+
   testWidgets(
     'live Flet form, results and actions share one refractive shell',
     (tester) async {

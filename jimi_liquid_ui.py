@@ -170,6 +170,14 @@ def prepare_dialog(ui: Any, dialog: ft.AlertDialog) -> None:
                         visit(value)
 
     visit(dialog)
+    primary = getattr(ui, "_compose_primary", None)
+    if (getattr(dialog, "_c", "") == "JimiLiquidDialog"
+            and primary is not None and primary.current()
+            and not getattr(ui, "_secondary_stack", None)):
+        # Android's direct-composed primary is outside Flutter's filter tree.
+        # Supply only the matching wallpaper inside this panel; secondary
+        # Flutter pages retain their existing live backdrop sampling.
+        dialog.backdrop = wallpaper_art(ui, ui._wallpaper_path())
 
 
 def card(ui: Any, content: ft.Control, *, padding: int | ft.Padding = 16,

@@ -78,6 +78,38 @@ void main() {
   );
 
   test(
+    'launch errors cross Flet as fixed codes without native private data',
+    () async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      for (final code in [
+        'native_browser_activity_missing',
+        'unknown_private_reason',
+      ]) {
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call);
+          if (call.method == 'nativeBrowserSupported') return true;
+          throw PlatformException(
+            code: code,
+            message: 'private query',
+            details: 'private URL',
+          );
+        });
+        final bridge = NativeBrowserBridge();
+        expect(await bridge.open(arguments), {
+          'opened': false,
+          'error_code': code == 'native_browser_activity_missing'
+              ? code
+              : 'native_browser_launch_failed',
+        });
+        final before = calls.length;
+        bridge.dispose();
+        expect(calls.length, before);
+      }
+    },
+  );
+
+  test(
     'new logical launch forwards a validated client request token',
     () async {
       final bridge = NativeBrowserBridge();

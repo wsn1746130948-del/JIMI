@@ -1,7 +1,9 @@
 package com.jimi.liquidglass
 
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import java.lang.ref.WeakReference
 import java.util.UUID
@@ -20,8 +22,20 @@ object NativeBrowserSessions {
     private var activeId: String? = null
     private var listener: NativeBrowserClosedListener? = null
 
-    @JvmStatic fun supported(activity: Activity?): Boolean =
-        Build.VERSION.SDK_INT >= 24 && activity != null && !activity.isFinishing && !activity.isDestroyed
+    @JvmStatic fun supported(activity: Activity?): Boolean {
+        if (Build.VERSION.SDK_INT < 24 || activity == null || activity.isFinishing || activity.isDestroyed) return false
+        return try {
+            // A capability must describe the installed package, not merely the
+            // presence of a Kotlin class. Missing merged declarations otherwise
+            // turn every successful probe into ActivityNotFoundException.
+            @Suppress("DEPRECATION")
+            val info = activity.packageManager.getActivityInfo(
+                ComponentName(activity, NativeBrowserActivity::class.java), 0)
+            info.enabled && !info.exported && info.applicationInfo.enabled
+        } catch (_: PackageManager.NameNotFoundException) { false }
+        catch (_: RuntimeException) { false }
+        catch (_: LinkageError) { false }
+    }
 
     @JvmStatic @Synchronized fun setClosedListener(value: NativeBrowserClosedListener?) { listener = value }
 

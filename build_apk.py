@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -18,7 +19,7 @@ import sys
 import tomllib
 import zipfile
 
-from jimi_update_protocol import MAX_FILE_SIZE, apk_inventory
+from jimi_update_protocol import MAX_FILE_SIZE, android_manifest_fingerprint, apk_inventory
 
 ROOT = Path(__file__).resolve().parent
 EXCLUDE_PATTERNS = (
@@ -75,10 +76,69 @@ def verify_apk(path: Path) -> dict:
             for name in REQUIRED_APP_FILES:
                 if name not in names:
                     raise ValueError(f"Required app file missing from APK: {name}")
+        verify_native_browser_manifest(apk.read("AndroidManifest.xml"))
     result = apk_inventory(path)
     if not result["files"]:
         raise ValueError("APK is missing files required for automatic hot updates")
     return result
+
+
+def verify_native_browser_manifest(data: bytes) -> None:
+    """Inspect the final compiled manifest, not the plugin's source manifest.
+
+    KMP can compile the browser class while omitting an incorrectly mapped
+    Android manifest. Source-file checks and Python inventory cannot detect it.
+    The existing bounded AXML parser preserves activity/attribute semantics.
+    """
+    prefix = b"JIMI-AXML-SEMANTICS-1\0"
+    canonical = android_manifest_fingerprint(data)
+    if canonical == data or not canonical.startswith(prefix):
+        raise ValueError("Cannot verify native browser: invalid compiled Android manifest")
+    events = json.loads(canonical[len(prefix):])
+    android = "http://schemas.android.com/apk/res/android"
+    attribute_ids = {"name": 0x01010003, "enabled": 0x0101000E,
+                     "exported": 0x01010010, "theme": 0x01010000}
+
+    def android_value(attrs: list, name: str):
+        return next((attr[4] for attr in attrs
+                     if attr[:3] == [android, name, attribute_ids[name]]), None)
+
+    def enabled(attrs: list) -> bool:
+        value = android_value(attrs, "enabled")
+        return value is None or (value[0] == 0x12 and value[1] != 0)
+
+    package = ""
+    path = []
+    application_enabled = False
+    found = 0
+    for event in events:
+        if event[0] == 0x102:
+            _, namespace, name, attrs, _ = event
+            if not path:
+                package = next((attr[4][1] for attr in attrs
+                                if attr[:2] == [None, "package"] and attr[4][0] == 3), "")
+            if namespace is None and path == [(None, "manifest")] and name == "application":
+                application_enabled = enabled(attrs)
+            if (namespace is None and name == "activity"
+                    and path == [(None, "manifest"), (None, "application")]):
+                value = android_value(attrs, "name")
+                activity = value[1] if value is not None and value[0] == 3 else ""
+                if activity.startswith("."):
+                    activity = package + activity
+                elif activity and "." not in activity:
+                    activity = package + "." + activity
+                if activity == "com.jimi.liquidglass.NativeBrowserActivity":
+                    found += 1
+                    theme = android_value(attrs, "theme")
+                    if (not application_enabled or not enabled(attrs)
+                            or android_value(attrs, "exported") != [0x12, 0]
+                            or theme is None or theme[0] != 1 or theme[1] == 0):
+                        raise ValueError("NativeBrowserActivity must be enabled, non-exported and have a compiled theme")
+            path.append((namespace, name))
+        elif event[0] == 0x103:
+            path.pop()
+    if found != 1:
+        raise ValueError("APK is missing a unique NativeBrowserActivity application/activity declaration; check Android source-set mapping")
 
 
 def build_command(version: str, build_number: int, excluded: list[str]) -> list[str]:

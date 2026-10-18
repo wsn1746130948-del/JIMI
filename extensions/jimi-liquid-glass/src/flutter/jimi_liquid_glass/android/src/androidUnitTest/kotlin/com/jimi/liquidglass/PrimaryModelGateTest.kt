@@ -37,11 +37,27 @@ class PrimaryModelGateTest {
         val gate = PrimaryModelGate(model(1, 1))
         gate.motionChanged(true)
         for (revision in 2L..8L) {
-            gate.accept(model(revision, revision, "data-$revision"))
+            assertNull(gate.accept(model(revision, revision, "data-$revision")))
             assertEquals("old", gate.current.getString("friends"))
         }
         assertEquals("data-8", requireNotNull(gate.motionChanged(false)).getString("friends"))
         assertEquals(8, gate.current.getInt("content_revision"))
+    }
+
+    @Test fun heartbeatAndQueuedContentDoNotRecomposeTheVisibleShellDuringMotion() {
+        val initial = model(1, 1)
+        val gate = PrimaryModelGate(initial)
+        gate.motionChanged(true)
+        assertNull(gate.accept(model(2, 1)))
+        assertSame(initial, gate.current)
+        assertNull(gate.accept(model(3, 2, "queued")))
+        assertSame(initial, gate.current)
+        // Only the actual focus command wakes the native composition, while
+        // retaining the older list graph until the transition settles.
+        val focus = requireNotNull(gate.accept(model(4, 2, "queued").put("dismiss_focus", 1)))
+        assertEquals("old", focus.getString("friends"))
+        assertEquals(1, focus.getInt("dismiss_focus"))
+        assertEquals("queued", requireNotNull(gate.motionChanged(false)).getString("friends"))
     }
 
     @Test fun olderRevisionCannotReplaceEitherTheQueuedOrProjectedModel() {

@@ -103,6 +103,20 @@ class NativeBrowserBridge {
         'openNativeBrowser',
         forwarded,
       );
+    } on PlatformException catch (error) {
+      // Flet's generic method error otherwise loses the launch stage. Only
+      // forward a fixed code, never an Android exception containing a URL.
+      return {
+        'opened': false,
+        'error_code':
+            const {
+              'native_browser_activity_missing',
+              'native_browser_unavailable',
+              'native_browser_launch_failed',
+            }.contains(error.code)
+            ? error.code
+            : 'native_browser_launch_failed',
+      };
     } finally {
       if (request is String) _pendingRequests.remove(request);
     }

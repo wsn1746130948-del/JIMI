@@ -43,6 +43,16 @@ kotlin {
 android {
     namespace = "com.jimi.liquidglass"
     compileSdk = flutter.compileSdkVersion
+    // KMP's Android layout defaults to src/androidMain. This plugin keeps the
+    // Flutter manifest/resources in src/main, so wire them explicitly: Kotlin
+    // classes alone compile successfully even when their Activity declaration
+    // (and theme) never reaches the installed application's merged manifest.
+    sourceSets {
+        main {
+            manifest.srcFile("src/main/AndroidManifest.xml")
+            res.srcDirs("src/main/res")
+        }
+    }
     defaultConfig { minSdk = 24 }
     buildFeatures { compose = true }
     testOptions {

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import logging
 import math
 import time
 from typing import Any
@@ -17,6 +18,18 @@ from uuid import uuid4
 import flet as ft
 
 MAX_QUERY = 4096
+_logger = logging.getLogger(__name__)
+
+
+class NativeBrowserLaunchError(RuntimeError):
+    """Bounded diagnostic code; search text and native exception data stay local."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code if code in {
+            "native_browser_activity_missing", "native_browser_unavailable",
+            "native_browser_launch_failed",
+        } else "native_browser_launch_failed"
+        super().__init__(self.code)
 
 
 def search_url(query: str) -> str:
@@ -108,10 +121,16 @@ async def open_search(ui: Any, query: str) -> None:
                 except (Exception, asyncio.CancelledError):
                     pass  # stop() itself has a bounded native invoke timeout.
                 raise
-            except Exception:
+            except Exception as exc:
+                reason = exc.code if isinstance(exc, NativeBrowserLaunchError) else type(exc).__name__
+                _logger.warning("Native browser launch failed: %s", reason)
                 await controller.stop()
                 if controller.current():
-                    ui.show_snack("浏览器暂时无法打开，请重试；若仍失败请安装新版 APK", True)
+                    message = {
+                        "native_browser_activity_missing": "安装包中的浏览器组件不完整，请安装修复版 APK",
+                        "native_browser_unavailable": "浏览器尚未就绪，请回到搜索页后重试",
+                    }.get(reason, "浏览器暂时无法打开，请重试")
+                    ui.show_snack(message, True)
                 controller.release()
             return
         if not getattr(ui, "_embedded_browser_ready", False):
@@ -192,6 +211,8 @@ class NativeBrowserPage:
             accent=self.ui.palette.accent, text_color=self.ui.palette.text,
             client_request_id=self.client_request_id, timeout=3.5)
         session = reply.get("session_id") if isinstance(reply, dict) else None
+        if isinstance(reply, dict) and reply.get("opened") is False:
+            raise NativeBrowserLaunchError(reply.get("error_code"))
         if (not isinstance(reply, dict) or reply.get("opened") is not True
                 or not isinstance(session, str) or not session or len(session) > 200):
             raise RuntimeError("Native browser returned an invalid session")

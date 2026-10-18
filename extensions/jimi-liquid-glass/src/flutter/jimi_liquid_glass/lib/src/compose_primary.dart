@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'package:flet/flet.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'liquid_refresh_budget.dart';
@@ -135,12 +137,37 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
         fit: StackFit.expand,
         children: [
           if (legacy != null) RetainedPrimaryProjection(child: legacy),
-          AndroidView(
+          PlatformViewLink(
             viewType: 'jimi/compose_primary',
-            layoutDirection: Directionality.of(context),
-            creationParams: {'model': _model},
-            creationParamsCodec: const StandardMessageCodec(),
-            onPlatformViewCreated: _created,
+            surfaceFactory: (context, controller) => AndroidViewSurface(
+              controller: controller as AndroidViewController,
+              hitTestBehavior: PlatformViewHitTestBehavior.opaque,
+              gestureRecognizers:
+                  const <Factory<OneSequenceGestureRecognizer>>{},
+            ),
+            onCreatePlatformView: (params) {
+              // This is a complete native scene, including its moving pages
+              // and glass sampling. AndroidView's default TLHC route renders
+              // that scene into a texture which Flutter must composite again.
+              // Keep it in the Android hierarchy instead, so a Compose frame
+              // does not wait for a second texture producer/consumer cycle.
+              // Flutter's platform-view layers still put dialogs/detail routes
+              // above it, and this capability is already gated to Android 13+.
+              final controller = PlatformViewsService.initExpensiveAndroidView(
+                id: params.id,
+                viewType: 'jimi/compose_primary',
+                layoutDirection: Directionality.of(context),
+                creationParams: {'model': _model},
+                creationParamsCodec: const StandardMessageCodec(),
+                onFocus: () => params.onFocusChanged(true),
+              );
+              controller.addOnPlatformViewCreatedListener(
+                params.onPlatformViewCreated,
+              );
+              controller.addOnPlatformViewCreatedListener(_created);
+              controller.create();
+              return controller;
+            },
           ),
         ],
       ),

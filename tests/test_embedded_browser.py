@@ -441,6 +441,40 @@ class NativeBrowserTests(unittest.TestCase):
         service.close_native_browser.assert_not_awaited()
         self.assertFalse(ui._browser_opening)
 
+    def test_launch_error_code_is_actionable_without_logging_query_or_exception_text(self):
+        ui = self.make_ui()
+        service = self.service()
+        service.open_native_browser.return_value = {
+            "opened": False, "error_code": "native_browser_activity_missing",
+            "details": "private search text must not be logged",
+        }
+        with patch.object(ui, "show_snack") as snack, self.assertLogs("jimi_browser") as logs:
+            controller, _ = self.open_native(ui, service)
+        self.assertIsNone(controller)
+        self.assertIn("组件不完整", snack.call_args.args[0])
+        self.assertIn("native_browser_activity_missing", logs.output[0])
+        self.assertNotIn("private", logs.output[0])
+        self.assertNotIn("中文搜索", logs.output[0])
+        self.assertEqual(ui._secondary_stack, [])
+        service.cancel_native_browser_request.assert_awaited_once()
+
+    def test_real_service_validates_theme_payload_for_every_style(self):
+        # Mock only the transport. Mocking open_native_browser itself misses
+        # payload validation failures before the Android Activity is launched.
+        for style in ("legacy", "new", "millennium", "liquid"):
+            for dark in (False, True):
+                with self.subTest(style=style, dark=dark):
+                    ui = self.make_ui(style, dark=dark)
+                    ui._native_browser_ready = True
+                    service = app.liquid_design.native_controls()[2]()
+                    with patch.object(service, "_invoke_method", new_callable=AsyncMock,
+                                      return_value={"opened": True, "session_id": "native-1"}) as invoke:
+                        controller, _ = self.open_native(ui, service)
+                        self.assertIsInstance(controller, browser.NativeBrowserPage)
+                        self.assertEqual(invoke.await_args.args[0], "open_native_browser")
+                        self.assertEqual(invoke.await_args.args[1]["dark"], dark)
+                        controller.release()
+
     def test_cancelling_launch_releases_owner_and_shields_cleanup_from_second_cancel(self):
         ui = self.make_ui()
         ui.show_primary("search", animate=False)

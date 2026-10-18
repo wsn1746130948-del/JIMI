@@ -68,6 +68,9 @@ void main() {
     addTearDown(() => debugDefaultTargetPlatformOverride = null);
     final backend = OfflineBackend();
     final sent = <String>[];
+    var creations = 0;
+    var disposals = 0;
+    int? nativeId;
     MethodChannel? bridge;
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(SystemChannels.platform_views, (
@@ -75,7 +78,14 @@ void main() {
     ) async {
       if (call.method == 'create') {
         final args = call.arguments as Map;
+        creations++;
+        nativeId = args['id'] as int;
         expect(args['viewType'], 'jimi/compose_primary');
+        // A full native scene must not become a texture that Flutter queues
+        // behind its own raster frames during each native spring / IME frame.
+        expect(args['hybrid'], isTrue);
+        expect(args.containsKey('width'), isFalse);
+        expect(args.containsKey('height'), isFalse);
         bridge = MethodChannel('jimi/compose_primary/${args['id']}');
         messenger.setMockMethodCallHandler(bridge!, (call) async {
           if (call.method == 'model') sent.add(call.arguments as String);
@@ -83,6 +93,7 @@ void main() {
         });
         return 1;
       }
+      if (call.method == 'dispose') disposals++;
       if (call.method == 'resize') return {'width': 390.0, 'height': 700.0};
       return null;
     });
@@ -119,6 +130,21 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(sent.last, contains('"revision":2'));
+    expect(creations, 1);
+    expect(find.byType(AndroidView), findsNothing);
+    expect(find.byType(AndroidViewSurface), findsOneWidget);
+    await messenger.handlePlatformMessage(
+      SystemChannels.platform_views.name,
+      const StandardMethodCodec().encodeMethodCall(
+        MethodCall('viewFocused', nativeId),
+      ),
+      (_) {},
+    );
+    await tester.pump();
+    expect(
+      FocusManager.instance.primaryFocus?.debugLabel,
+      startsWith('PlatformView(id:'),
+    );
     await messenger.handlePlatformMessage(
       bridge!.name,
       const StandardMethodCodec().encodeMethodCall(
@@ -136,7 +162,102 @@ void main() {
     expect(backend.events, ['700:action']);
     expect(jsonDecode(backend.data.single['payload'])['payload']['index'], 2);
     await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+    expect(disposals, 1);
     expect(tester.takeException(), isNull);
     debugDefaultTargetPlatformOverride = null;
   });
+
+  testWidgets(
+    'native primary keeps Flutter overlays interactive and survives IME resize',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final backend = OfflineBackend();
+      var creations = 0;
+      var nativeTouches = 0;
+      var overlayTaps = 0;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      MethodChannel? bridge;
+      messenger.setMockMethodCallHandler(SystemChannels.platform_views, (
+        call,
+      ) async {
+        if (call.method == 'create') {
+          creations++;
+          final args = call.arguments as Map;
+          expect(args['hybrid'], isTrue);
+          bridge = MethodChannel('jimi/compose_primary/${args['id']}');
+          messenger.setMockMethodCallHandler(bridge!, (_) async => null);
+        }
+        if (call.method == 'touch') nativeTouches++;
+        // HC never requests the serial texture-resize round trips used by TLHC.
+        expect(call.method, isNot('resize'));
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(SystemChannels.platform_views, null);
+        if (bridge != null) messenger.setMockMethodCallHandler(bridge!, null);
+        backend.dispose();
+      });
+      final control = Control(
+        id: 701,
+        type: 'JimiComposePrimary',
+        backend: backend,
+        properties: {'model': '{"generation":"g","revision":1}'},
+      );
+      backend.controlsIndex.set(control.id, control);
+      Widget host(double height, {required bool overlay}) =>
+          ChangeNotifierProvider<FletBackend>.value(
+            value: backend,
+            child: MaterialApp(
+              home: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: 390,
+                  height: height,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      ControlWidget(control: control),
+                      if (overlay)
+                        Positioned(
+                          left: 20,
+                          top: 40,
+                          width: 120,
+                          height: 60,
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: () => overlayTaps++,
+                            child: const Text('detail action'),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+      await tester.pumpWidget(host(700, overlay: true));
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.text('detail action'));
+      expect(overlayTaps, 1);
+      expect(nativeTouches, 0);
+      // Keyboard/Flutter overlays may alter constraints, but must neither create
+      // a second native tree nor send asynchronous texture resizes every frame.
+      for (final height in [670.0, 620.0, 570.0, 500.0, 700.0]) {
+        await tester.pumpWidget(host(height, overlay: false));
+        await tester.pump();
+      }
+      expect(creations, 1);
+      expect(find.byType(AndroidViewSurface), findsOneWidget);
+      await tester.tapAt(const Offset(200, 200));
+      await tester.pump();
+      expect(nativeTouches, greaterThan(0));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      debugDefaultTargetPlatformOverride = null;
+    },
+  );
 }

@@ -36,7 +36,7 @@ class PerformanceModeTests(unittest.TestCase):
                 ui.open_appearance_page()
                 view = ui._secondary_stack[-1]["body"].content
                 rows = [node for node in walk(view) if isinstance(node, ft.Row)
-                        and any(isinstance(c, ft.Text) and c.value == "高级材质"
+                        and any(isinstance(c, ft.Text) and c.value == "性能模式"
                                 for c in node.controls)]
                 if style != "liquid":
                     self.assertEqual(rows, [])

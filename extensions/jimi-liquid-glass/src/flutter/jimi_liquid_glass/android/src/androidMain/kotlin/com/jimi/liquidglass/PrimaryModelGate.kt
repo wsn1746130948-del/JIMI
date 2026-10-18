@@ -29,9 +29,15 @@ internal class PrimaryModelGate(initial: JSONObject) {
         }
         if (next.optLong("content_revision") == current.optLong("content_revision")) {
             pending = null
+            if (!immediateChanged(next)) return null
             return publish(next)
         }
         pending = next
+        // A revision/heartbeat is bookkeeping, not a visible shell change.
+        // Publishing a new JSONObject here invalidates the whole Compose root
+        // even though the content graph is deliberately held until settle.
+        // Keep that work off the native animation's UI thread entirely.
+        if (!immediateChanged(next)) return null
         val immediate = copy(current)
         for (name in IMMEDIATE_FIELDS) {
             if (next.has(name)) immediate.put(name, next.get(name)) else immediate.remove(name)
@@ -53,6 +59,10 @@ internal class PrimaryModelGate(initial: JSONObject) {
 
     private fun themeChanged(next: JSONObject): Boolean = THEME_FIELDS.any {
         current.opt(it)?.toString() != next.opt(it)?.toString()
+    }
+
+    private fun immediateChanged(next: JSONObject): Boolean = IMMEDIATE_FIELDS.any {
+        it != "revision" && current.opt(it)?.toString() != next.opt(it)?.toString()
     }
 
     private fun publish(value: JSONObject): JSONObject? {

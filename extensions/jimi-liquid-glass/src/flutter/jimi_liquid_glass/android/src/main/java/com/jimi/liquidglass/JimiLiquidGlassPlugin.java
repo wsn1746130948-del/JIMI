@@ -1,6 +1,8 @@
 package com.jimi.liquidglass;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.util.Log;
 import android.view.Display;
 import android.view.Window;
 import android.view.WindowManager;
@@ -46,7 +48,7 @@ public final class JimiLiquidGlassPlugin
         }
         if ("openNativeBrowser".equals(call.method)) {
             try {
-                if (activity == null || !(call.arguments instanceof java.util.Map)) {
+                if (!NativeBrowserSessions.supported(activity) || !(call.arguments instanceof java.util.Map)) {
                     result.error("native_browser_unavailable", "Native browser is unavailable", null);
                 } else {
                     java.util.Map<String, Object> opened = NativeBrowserSessions.open(activity, (java.util.Map<?, ?>) call.arguments);
@@ -54,8 +56,9 @@ public final class JimiLiquidGlassPlugin
                     result.success(opened);
                 }
             } catch (RuntimeException failure) {
-                // Do not put a raw search URL/query into bridge diagnostics.
-                result.error("native_browser_open", "Unable to open native browser", null);
+                reportBrowserLaunchFailure(result, failure);
+            } catch (LinkageError failure) {
+                reportBrowserLaunchFailure(result, failure);
             }
             return;
         }
@@ -98,6 +101,23 @@ public final class JimiLiquidGlassPlugin
         } catch (RuntimeException error) {
             result.error("refresh_preference", error.getMessage(), null);
         }
+    }
+
+    private static void reportBrowserLaunchFailure(MethodChannel.Result result, Throwable failure) {
+        // Exception messages/stack traces can contain an Intent or search URL.
+        // Keep local diagnostics useful without logging private query content.
+        String reason = failure instanceof ActivityNotFoundException ? "activity_not_found"
+                : failure instanceof SecurityException ? "security"
+                : failure instanceof IllegalArgumentException ? "invalid_request"
+                : failure instanceof LinkageError ? "linkage" : "launch_failed";
+        java.util.Map<String, Object> details = new java.util.HashMap<>();
+        details.put("stage", "open_activity");
+        details.put("reason", reason);
+        details.put("exception", failure.getClass().getSimpleName());
+        Log.w("JimiBrowser", "open_activity:" + reason + ":" + failure.getClass().getSimpleName());
+        result.error(failure instanceof ActivityNotFoundException
+                ? "native_browser_activity_missing" : "native_browser_launch_failed",
+                "Unable to open native browser", details);
     }
 
     @SuppressWarnings("deprecation")

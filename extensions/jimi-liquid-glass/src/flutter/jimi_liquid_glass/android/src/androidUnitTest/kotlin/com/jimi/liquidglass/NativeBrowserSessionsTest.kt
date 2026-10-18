@@ -1,6 +1,7 @@
 package com.jimi.liquidglass
 
 import android.app.Activity
+import android.content.ComponentName
 import android.content.Intent
 import org.junit.After
 import org.junit.Assert.*
@@ -16,7 +17,7 @@ import org.robolectric.annotation.LooperMode
 
 /** Registry only: starting an Intent in a shadow does not load a real website. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [33], manifest = Config.NONE)
+@Config(sdk = [33])
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeBrowserSessionsTest {
     private lateinit var owner: ActivityController<Activity>
@@ -34,6 +35,18 @@ class NativeBrowserSessionsTest {
     }
     private fun open(): String = (NativeBrowserSessions.open(owner.get(), args)["session_id"] as String)
         .also { ids.add(it) }
+
+    @Test fun installedManifestDeclaresThePrivateBrowserAndItsNativeTheme() {
+        val activity = owner.get()
+        @Suppress("DEPRECATION")
+        val info = activity.packageManager.getActivityInfo(
+            ComponentName(activity, NativeBrowserActivity::class.java), 0)
+        assertTrue(info.enabled)
+        assertFalse(info.exported)
+        assertNotEquals(0, info.theme)
+        assertEquals("JimiNativeBrowserTheme", activity.resources.getResourceEntryName(info.theme))
+        assertTrue(NativeBrowserSessions.supported(activity))
+    }
 
     @Test fun doubleOpenCoalescesAndWrongSessionCannotCloseTheCurrentBrowser() {
         val id = open()

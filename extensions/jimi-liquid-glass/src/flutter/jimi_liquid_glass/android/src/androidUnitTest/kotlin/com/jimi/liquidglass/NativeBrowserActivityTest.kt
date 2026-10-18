@@ -4,11 +4,14 @@ import android.app.Activity
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Looper
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.webkit.WebView
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.TextView
 import java.time.Duration
 import org.json.JSONObject
 import org.junit.After
@@ -25,7 +28,7 @@ import org.robolectric.annotation.LooperMode
 
 /** Native UI tests only: Robolectric's WebView never contacts a search site. */
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [33], manifest = Config.NONE)
+@Config(sdk = [33])
 @LooperMode(LooperMode.Mode.PAUSED)
 class NativeBrowserActivityTest {
     private lateinit var owner: ActivityController<Activity>
@@ -110,6 +113,25 @@ class NativeBrowserActivityTest {
         assertEquals(View.GONE, stage.findViewWithTag<View>("browser_error").visibility)
         assertEquals(0, shadowOf(web).reloadInvocations)
         assertEquals(initial, shadowOf(web).lastLoadedUrl)
+    }
+
+    @Test fun loadingProgressDoesNotRepeatedlyReassignTheUnchangedErrorText() {
+        val field = page.javaClass.getDeclaredField("errorText").apply { isAccessible = true }
+        val errorText = field.get(page) as TextView
+        var changes = 0
+        errorText.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { changes++ }
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
+        for (value in listOf(0.1, 0.3, 0.6, 0.9, 1.0)) {
+            show(JSONObject().put("progress", value).put("has_document", true))
+        }
+        assertEquals(0, changes)
+        val failed = JSONObject().put("progress", 1.0).put("error", "请重试")
+        show(failed); show(failed)
+        assertEquals(1, changes)
+        assertEquals(0, shadowOf(web).reloadInvocations)
     }
 
     @Test fun nativeBackReturnsThroughWebHistoryBeforeClosingTheSearchSession() {

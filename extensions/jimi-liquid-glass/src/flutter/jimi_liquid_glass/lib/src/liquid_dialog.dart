@@ -1,9 +1,8 @@
-import 'dart:ui' show SemanticsRole;
-
 import 'package:flet/flet.dart';
 import 'package:flet/src/widgets/control_inherited_notifier.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
+import 'package:flutter/rendering.dart';
 
 import 'liquid_surface.dart';
 import 'advanced_motion.dart';
@@ -152,6 +151,24 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
       BeveledRectangleBorder(:final borderRadius) => borderRadius,
       _ => BorderRadius.zero,
     };
+    final borderRadius = radii.resolve(Directionality.of(context));
+    final backdrop = control.buildWidget('backdrop');
+    final surface = LiquidSurface(
+      key: const ValueKey('dialog-optical-shell'),
+      advancedMaterial: control.getBool('advanced_material', false)!,
+      reduceTransparency: control.getBool('reduce_transparency', false)!,
+      borderRadius: borderRadius,
+      settings: LiquidSettings(
+        dark: control.getBool('dark', false)!,
+        blurRadius: control.getDouble('blur_radius', 8)!,
+        saturation: control.getDouble('saturation', 1.5)!,
+        lensHeight: control.getDouble('lens_height', 28)!,
+        lensAmount: control.getDouble('lens_amount', 28)!,
+        dispersion: control.getBool('dispersion', false)!,
+        surfaceColor: control.getColor('bgcolor', context),
+      ),
+      child: _body(context),
+    );
     // Dialog provides safe keyboard insets, alignment, focus and semantics.
     // Its Material is transparent; the native surface owns all panel paint.
     return Dialog(
@@ -175,21 +192,21 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
         // whose Flet Container has no explicit width. Viewports cannot answer
         // the intrinsic sizing queries used by a stock AlertDialog.
         constraints: const BoxConstraints(minWidth: 560, maxWidth: 560),
-        child: LiquidSurface(
-          advancedMaterial: control.getBool('advanced_material', false)!,
-          reduceTransparency: control.getBool('reduce_transparency', false)!,
-          borderRadius: radii.resolve(Directionality.of(context)),
-          settings: LiquidSettings(
-            dark: control.getBool('dark', false)!,
-            blurRadius: control.getDouble('blur_radius', 8)!,
-            saturation: control.getDouble('saturation', 1.5)!,
-            lensHeight: control.getDouble('lens_height', 28)!,
-            lensAmount: control.getDouble('lens_amount', 28)!,
-            dispersion: control.getBool('dispersion', false)!,
-            surfaceColor: control.getColor('bgcolor', context),
-          ),
-          child: _body(context),
-        ),
+        child: backdrop == null
+            ? surface
+            : Stack(
+                children: [
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: ClipRRect(
+                        borderRadius: borderRadius,
+                        child: _ScreenAlignedDialogBackdrop(child: backdrop),
+                      ),
+                    ),
+                  ),
+                  surface,
+                ],
+              ),
       ),
     );
   }
@@ -437,4 +454,63 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
     }
     super.dispose();
   }
+}
+
+/// Flutter filters cannot read an Android hybrid-composition view's pixels.
+/// Only dialogs above that view receive this explicit, live theme/wallpaper
+/// source. It is painted inside the panel, at the same screen-space scale as
+/// the background, before the existing optical shader samples it. It is not
+/// a screenshot of native content; text/cards behind the dialog aren't copied.
+class _ScreenAlignedDialogBackdrop extends StatefulWidget {
+  const _ScreenAlignedDialogBackdrop({required this.child});
+  final Widget child;
+
+  @override
+  State<_ScreenAlignedDialogBackdrop> createState() =>
+      _ScreenAlignedDialogBackdropState();
+}
+
+class _ScreenAlignedDialogBackdropState
+    extends State<_ScreenAlignedDialogBackdrop> {
+  final _flowKey = GlobalKey();
+
+  @override
+  Widget build(BuildContext context) => Flow(
+    key: _flowKey,
+    delegate: _DialogBackdropPosition(
+      viewport: MediaQuery.sizeOf(context),
+      host: () => _flowKey.currentContext?.findRenderObject(),
+      motion: LiquidMotionScope.maybeOf(context),
+    ),
+    children: [widget.child],
+  );
+}
+
+class _DialogBackdropPosition extends FlowDelegate {
+  _DialogBackdropPosition({
+    required this.viewport,
+    required this.host,
+    Listenable? motion,
+  }) : super(repaint: motion);
+  final Size viewport;
+  final RenderObject? Function() host;
+
+  @override
+  BoxConstraints getConstraintsForChild(int i, BoxConstraints constraints) =>
+      BoxConstraints.tight(viewport);
+
+  @override
+  void paintChildren(FlowPaintingContext context) {
+    final render = host();
+    if (render == null || !render.attached || context.childCount == 0) return;
+    final inverse = Matrix4.tryInvert(render.getTransformTo(null));
+    if (inverse != null) context.paintChild(0, transform: inverse);
+  }
+
+  @override
+  bool shouldRelayout(_DialogBackdropPosition oldDelegate) =>
+      viewport != oldDelegate.viewport;
+
+  @override
+  bool shouldRepaint(_DialogBackdropPosition oldDelegate) => true;
 }

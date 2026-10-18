@@ -39,6 +39,42 @@ class LiquidMaterialMotionTests(unittest.TestCase):
             dialog = ui.show_dialog("原有弹窗", ft.Text("内容"))
             self.assertIs(type(dialog), ft.AlertDialog)
 
+    def test_native_primary_dialog_uses_matching_live_wallpaper_only(self):
+        for dark in (False, True):
+            ui = self.make_ui(dark=dark)
+            ui._compose_primary = SimpleNamespace(current=lambda: True)
+            field = ui.input_field("保留输入")
+            field.value = "草稿"
+            action = ft.TextButton("继续", on_click=lambda _: None)
+            with patch.object(ui, "_wallpaper_path", return_value=""):
+                dialog = ui.show_dialog("弹窗", field, [action])
+            self.assertEqual(dialog.backdrop._liquid_role, "wallpaper")
+            self.assertEqual(dialog.backdrop.content.gradient.colors,
+                             app.liquid_design.wallpaper_colors(ui))
+            self.assertIs(dialog.content, field)
+            self.assertIs(dialog.actions[0], action)
+            self.assertEqual(field.value, "草稿")
+            ui.close_dialog()
+            with patch.object(ui, "_wallpaper_path", return_value="offline-wallpaper.jpg"):
+                dialog = ui.show_dialog("自定义背景", ft.Text("内容"))
+            image = next(c for c in walk(dialog.backdrop) if isinstance(c, ft.Image))
+            self.assertEqual(image.src, "offline-wallpaper.jpg")
+            self.assertTrue(dialog.backdrop.ignore_interactions)
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_flutter_dialog_keeps_its_existing_live_backdrop(self):
+        ui = self.make_ui()
+        self.assertIsNone(ui.show_dialog("原有路径", ft.Text("内容")).backdrop)
+        ui.close_dialog()
+        ui._compose_primary = SimpleNamespace(current=lambda: False)
+        self.assertIsNone(ui.show_dialog("旧主界面", ft.Text("内容")).backdrop)
+        ui.close_dialog()
+        ui._compose_primary = SimpleNamespace(current=lambda: True)
+        ui._secondary_stack = [{"surface": ft.Container()}]
+        self.assertIsNone(ui.show_dialog("二级页面", ft.Text("内容")).backdrop)
+        ui._secondary_stack = []
+
     def test_passive_glass_does_not_receive_parent_press_lighting(self):
         ui = self.make_ui()
         passive = app.liquid_design.card(ui, ft.Text("容器"))

@@ -9877,7 +9877,7 @@ class MobileUI:
         if not self.liquid_ui:
             return
         if enabled and not self._advanced_material_ready:
-            self.show_snack("高级材质需要安装包含新版原生组件的客户端", True)
+            self.show_snack("性能模式需要安装包含新版原生组件的客户端", True)
             return
         if bool(enabled) == self.performance_mode:
             return

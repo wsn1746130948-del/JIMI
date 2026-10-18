@@ -184,11 +184,16 @@ class NativeBrowserActivity : Activity() {
     private fun onBrowserState(state: JSONObject) {
         if (destroyed || isFinishing) return
         val value = (state.optDouble("progress", 0.0) * 100).toInt().coerceIn(0, 100)
-        progress.progress = value
-        progress.visibility = if (value in 0..99 && state.optString("error").isEmpty()) View.VISIBLE else View.INVISIBLE
         val error = state.optString("error")
-        errorText.text = error
-        errorPane.visibility = if (error.isNotEmpty() && !state.optBoolean("has_document")) View.VISIBLE else View.GONE
+        if (progress.progress != value) progress.progress = value
+        val progressVisibility = if (value in 0..99 && error.isEmpty()) View.VISIBLE else View.INVISIBLE
+        if (progress.visibility != progressVisibility) progress.visibility = progressVisibility
+        // Loading callbacks are independent of chrome motion. Reassigning a
+        // TextView's unchanged text still schedules measure/layout and can
+        // interrupt the toolbar animation with a whole native-tree traversal.
+        if (errorText.text.toString() != error) errorText.text = error
+        val errorVisibility = if (error.isNotEmpty() && !state.optBoolean("has_document")) View.VISIBLE else View.GONE
+        if (errorPane.visibility != errorVisibility) errorPane.visibility = errorVisibility
         val warning = state.optString("warning")
         val sequence = state.optInt("warning_sequence")
         if (warning.isNotEmpty() && sequence > warningSequence) {
@@ -211,7 +216,10 @@ class NativeBrowserActivity : Activity() {
         toolbar.animate().withEndAction(null).cancel(); browser?.view?.animate()?.cancel()
         if (animate) {
             val easing = PathInterpolator(0.25f, 1f, 0.5f, 1f)
-            toolbar.animate().translationY(chromeY).alpha(if (hidden) 0f else 1f).setDuration(320).setInterpolator(easing)
+            // Only cache the small chrome while it moves. Keep the WebView
+            // live; a full document hardware layer would consume substantial
+            // memory and fight the provider's own compositor.
+            toolbar.animate().translationY(chromeY).alpha(if (hidden) 0f else 1f).setDuration(320).setInterpolator(easing).withLayer()
                 .withEndAction { if (!destroyed && chromeAnimation == animation) commitViewport(hidden) }.start()
             browser?.view?.animate()?.translationY(documentY)?.setDuration(320)?.setInterpolator(easing)?.start()
         } else {
@@ -248,6 +256,7 @@ class NativeBrowserActivity : Activity() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        requestSmoothRefresh()
         root.requestApplyInsets() // Rotation changes safe bounds, not the document/session.
     }
     override fun onSaveInstanceState(outState: Bundle) {
@@ -256,7 +265,7 @@ class NativeBrowserActivity : Activity() {
         outState.putBoolean("browser_chrome_hidden", toolbarHidden)
         super.onSaveInstanceState(outState)
     }
-    override fun onResume() { super.onResume(); browser?.setPageActive(true) }
+    override fun onResume() { super.onResume(); requestSmoothRefresh(); browser?.setPageActive(true) }
     override fun onPause() { browser?.setPageActive(false); super.onPause() }
     override fun onDestroy() {
         destroyed = true
@@ -272,6 +281,30 @@ class NativeBrowserActivity : Activity() {
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
     private fun color(value: Any?, fallback: Int): Int = try { Color.parseColor(value as? String ?: "") }
         catch (_: IllegalArgumentException) { fallback }
+
+    @Suppress("DEPRECATION")
+    private fun requestSmoothRefresh() {
+        // A separate Activity has its own window: the Flutter host's refresh
+        // hint is not inherited. Ask for an actually supported rate at the
+        // current resolution, leaving thermal/battery decisions to Android.
+        try {
+            val screen = windowManager.defaultDisplay
+            val current = screen.mode
+            val modes = screen.supportedModes
+            val rate = RefreshPreference.highestAtResolution(
+                current.physicalWidth, current.physicalHeight, current.refreshRate,
+                modes.map { it.physicalWidth }.toIntArray(),
+                modes.map { it.physicalHeight }.toIntArray(),
+                modes.map { it.refreshRate }.toFloatArray())
+            val params = window.attributes
+            if (params.preferredDisplayModeId != 0 || params.preferredRefreshRate != rate) {
+                params.preferredDisplayModeId = 0
+                params.preferredRefreshRate = rate
+                window.attributes = params
+            }
+        } catch (_: RuntimeException) { /* A vendor display policy is optional. */ }
+        catch (_: LinkageError) { /* Keep browser usable on older vendor builds. */ }
+    }
 
     /** Stroke-matched native icons; no icon font/Flutter texture to warm up. */
     private inner class BrowserIcon(private val refresh: Boolean) : View(this) {

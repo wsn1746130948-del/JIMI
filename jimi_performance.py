@@ -18,7 +18,7 @@ def settings_card(ui: Any) -> ft.Control:
     )
     return appearance_section(ui, ft.Row(spacing=12, controls=[
         ft.Icon(ft.Icons.SPEED_ROUNDED, color=p.accent),
-        ft.Text("高级材质", size=15, color=p.text, expand=True), switch,
+        ft.Text("性能模式", size=15, color=p.text, expand=True), switch,
     ]), padding=16)
 
 
