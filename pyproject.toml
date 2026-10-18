@@ -4,10 +4,15 @@ version = "0.5.1"
 requires-python = ">=3.12"
 dependencies = [
     "flet==0.86.5",
-    "Pillow>=11,<13",
     "jimi-liquid-glass==0.1.0",
     "jimi-update-native==0.1.0",
 ]
+
+[tool.flet.android]
+# A phone needs one runtime architecture, not three copies of Flutter/Python.
+# Applies to direct `flet build apk` commands too. For older devices use
+# build_apk.py --arch armeabi-v7a; --universal restores all three architectures.
+target_arch = ["arm64-v8a"]
 
 [tool.flet.app]
 path = "."

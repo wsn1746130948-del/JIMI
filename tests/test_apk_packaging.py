@@ -3,6 +3,7 @@ import io
 from pathlib import Path
 import struct
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 import zipfile
@@ -116,6 +117,113 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(command[command.index("--build-number") + 1], "23")
         self.assertEqual(command[command.index("--exclude") + 1:],
                          ["extensions", "previews", "serve plus.spec"])
+
+    def test_default_targets_are_arm64_for_wrapper_and_direct_flet_builds(self):
+        root = Path(__file__).resolve().parents[1]
+        config = tomllib.loads((root / "pyproject.toml").read_text("utf-8"))
+        self.assertEqual(config["tool"]["flet"]["android"]["target_arch"], ["arm64-v8a"])
+        self.assertEqual(build_apk.target_architectures(root), ("arm64-v8a",))
+        command = build_apk.build_command("0.6.5", 41, ["tests"])
+        self.assertEqual(command[command.index("--arch") + 1:command.index("--exclude")],
+                         ["arm64-v8a"])
+
+    def test_mobile_dependency_list_keeps_required_renderers_without_unused_pillow(self):
+        config = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text("utf-8"))
+        self.assertEqual(set(config["project"]["dependencies"]), {
+            "flet==0.86.5", "jimi-liquid-glass==0.1.0", "jimi-update-native==0.1.0",
+        })
+
+    def test_target_override_preserves_old_device_and_universal_choices(self):
+        self.assertEqual(build_apk.target_architectures(self.root, ["armeabi-v7a"]),
+                         ("armeabi-v7a",))
+        self.assertEqual(build_apk.target_architectures(self.root, ["arm64-v8a", "arm64-v8a"]),
+                         ("arm64-v8a",))
+        command = build_apk.build_command("0.6.5", 41, ["tests"],
+                                         build_apk.ANDROID_ARCHITECTURES)
+        self.assertEqual(command[command.index("--arch") + 1:command.index("--exclude")],
+                         list(build_apk.ANDROID_ARCHITECTURES))
+
+    def test_invalid_project_architectures_fail_before_build(self):
+        for value in ('[]', '["arm64"]', 'false', '["arm64-v8a", 32]'):
+            with self.subTest(value=value):
+                (self.root / "pyproject.toml").write_text(
+                    f'[tool.flet.app]\nexclude = []\n[tool.flet.android]\ntarget_arch = {value}\n',
+                    encoding="utf-8",
+                )
+                with mock.patch.object(build_apk, "ROOT", self.root), \
+                     mock.patch.object(build_apk.subprocess, "run") as run, \
+                     contextlib.redirect_stdout(io.StringIO()), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(build_apk.main(["--check-only"]), 1)
+                    run.assert_not_called()
+
+    def test_check_only_allows_every_target_without_building(self):
+        for args, expected in (([], ["arm64-v8a"]),
+                               (["--arch", "armeabi-v7a"], ["armeabi-v7a"]),
+                               (["--universal"], list(build_apk.ANDROID_ARCHITECTURES))):
+            output = io.StringIO()
+            with self.subTest(args=args), \
+                 mock.patch.object(build_apk, "ROOT", self.root), \
+                 mock.patch.object(build_apk.subprocess, "run") as run, \
+                 contextlib.redirect_stdout(output):
+                self.assertEqual(build_apk.main(["--check-only", *args]), 0)
+                self.assertIn("Android architectures: " + ", ".join(expected), output.getvalue())
+                run.assert_not_called()
+
+    def test_cli_passes_selected_architectures_to_flet_and_post_build_check(self):
+        for args, expected in (([], ("arm64-v8a",)),
+                               (["--arch", "armeabi-v7a"], ("armeabi-v7a",)),
+                               (["--universal"], build_apk.ANDROID_ARCHITECTURES)):
+            with self.subTest(args=args), \
+                 mock.patch.object(build_apk, "ROOT", self.root), \
+                 mock.patch.object(build_apk.subprocess, "run", return_value=mock.Mock(returncode=0)) as run, \
+                 mock.patch.object(build_apk, "verify_apk", return_value={"size": 1024}) as verify, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(build_apk.main(["--version", "0.6.5", "--build-number", "41", *args]), 0)
+                command = run.call_args.args[0]
+                self.assertEqual(command[command.index("--arch") + 1:command.index("--exclude")],
+                                 list(expected))
+                env = run.call_args.kwargs["env"]
+                self.assertEqual(env["HTTP_PROXY"], "http://127.0.0.1:7897")
+                self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:7897")
+                self.assertIn("-Dhttps.proxyPort=7897", env["GRADLE_OPTS"])
+                verify.assert_called_once_with(self.root / "build" / "apk" / "JIMI.apk",
+                                               architectures=expected)
+
+    def test_cli_rejects_conflicting_or_unknown_targets_before_build(self):
+        for args in (["--universal", "--arch", "arm64-v8a"], ["--arch", "arm64"]):
+            with self.subTest(args=args), \
+                 mock.patch.object(build_apk.subprocess, "run") as run, \
+                 contextlib.redirect_stderr(io.StringIO()), \
+                 self.assertRaises(SystemExit):
+                build_apk.main(["--check-only", *args])
+            run.assert_not_called()
+
+    def test_architecture_validation_rejects_stale_or_incomplete_native_payload(self):
+        for found, expected, passes in (
+            (["arm64-v8a"], ("arm64-v8a",), True),
+            (list(build_apk.ANDROID_ARCHITECTURES), build_apk.ANDROID_ARCHITECTURES, True),
+            (list(build_apk.ANDROID_ARCHITECTURES), ("arm64-v8a",), False),
+            (["arm64-v8a"], build_apk.ANDROID_ARCHITECTURES, False),
+            ([], ("arm64-v8a",), False),
+        ):
+            data = io.BytesIO()
+            with zipfile.ZipFile(data, "w") as archive:
+                for arch in found:
+                    archive.writestr(f"lib/{arch}/libflutter.so", b"fixture")
+            with self.subTest(found=found, expected=expected), zipfile.ZipFile(data) as archive:
+                if passes:
+                    build_apk.verify_apk_architectures(archive, expected)
+                else:
+                    with self.assertRaisesRegex(ValueError, "architectures differ"):
+                        build_apk.verify_apk_architectures(archive, expected)
+
+    def test_architecture_validation_requires_flutter_not_just_a_plugin(self):
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("lib/arm64-v8a/libplugin.so", b"fixture")
+        with zipfile.ZipFile(data) as archive, self.assertRaisesRegex(ValueError, "Flutter runtime"):
+            build_apk.verify_apk_architectures(archive, ("arm64-v8a",))
 
     def test_post_build_validation_explains_leaked_cache(self):
         inner = io.BytesIO()

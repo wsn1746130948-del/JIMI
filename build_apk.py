@@ -1,7 +1,9 @@
 """Build JIMI with exact exclusions, then validate it for update publishing.
 
 python build_apk.py --version 0.5.7 --build-number 23
+python build_apk.py --version 0.5.7 --build-number 23 --universal
 python build_apk.py --check-only
+ARM64 phone builds are the default; --universal keeps older-device support.
 No APK is built in check-only mode. No signing keys are generated or changed.
 """
 
@@ -22,6 +24,8 @@ import zipfile
 from jimi_update_protocol import MAX_FILE_SIZE, android_manifest_fingerprint, apk_inventory
 
 ROOT = Path(__file__).resolve().parent
+ANDROID_ARCHITECTURES = ("arm64-v8a", "armeabi-v7a", "x86_64")
+DEFAULT_ARCHITECTURES = ("arm64-v8a",)
 EXCLUDE_PATTERNS = (
     "*.md", "*.spec", "*before*", "jimitalk(refresh)*", "*.log",
     "*.pem", "*.key", "*.jks", "*.keystore", ".env*",
@@ -59,7 +63,38 @@ def packaging_exclusions(root: Path) -> list[str]:
     return sorted(excluded)
 
 
-def verify_apk(path: Path) -> dict:
+def target_architectures(root: Path, requested: list[str] | None = None) -> tuple[str, ...]:
+    if requested is None:
+        config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        requested = config.get("tool", {}).get("flet", {}).get("android", {}).get(
+            "target_arch", list(DEFAULT_ARCHITECTURES)
+        )
+    if isinstance(requested, str):
+        requested = [requested]
+    if (not isinstance(requested, (list, tuple)) or not requested
+            or any(arch not in ANDROID_ARCHITECTURES for arch in requested)):
+        raise ValueError("Android architectures must contain only: "
+                         + ", ".join(ANDROID_ARCHITECTURES))
+    return tuple(dict.fromkeys(requested))
+
+
+def verify_apk_architectures(apk: zipfile.ZipFile, expected: tuple[str, ...]) -> None:
+    # Catch a stale universal build rather than silently publishing a large APK.
+    found = {parts[1] for name in apk.namelist()
+             if len(parts := name.split("/")) == 3
+             and parts[0] == "lib" and parts[2].endswith(".so")}
+    if found != set(expected):
+        raise ValueError(
+            f"APK architectures differ from requested targets: expected {', '.join(expected)}; "
+            f"found {', '.join(sorted(found)) or 'none'}"
+        )
+    names = set(apk.namelist())
+    for arch in expected:
+        if f"lib/{arch}/libflutter.so" not in names:
+            raise ValueError(f"APK is missing the Flutter runtime for {arch}")
+
+
+def verify_apk(path: Path, *, architectures: tuple[str, ...] | None = None) -> dict:
     # Explain leaked build files before the publisher's size-limit exception.
     with zipfile.ZipFile(path) as apk:
         data = apk.read("assets/app.zip")
@@ -77,6 +112,8 @@ def verify_apk(path: Path) -> dict:
                 if name not in names:
                     raise ValueError(f"Required app file missing from APK: {name}")
         verify_native_browser_manifest(apk.read("AndroidManifest.xml"))
+        if architectures is not None:
+            verify_apk_architectures(apk, architectures)
     result = apk_inventory(path)
     if not result["files"]:
         raise ValueError("APK is missing files required for automatic hot updates")
@@ -141,7 +178,8 @@ def verify_native_browser_manifest(data: bytes) -> None:
         raise ValueError("APK is missing a unique NativeBrowserActivity application/activity declaration; check Android source-set mapping")
 
 
-def build_command(version: str, build_number: int, excluded: list[str]) -> list[str]:
+def build_command(version: str, build_number: int, excluded: list[str],
+                  architectures: tuple[str, ...] = DEFAULT_ARCHITECTURES) -> list[str]:
     # Use the CLI belonging to this Python environment, not a different PATH flet.
     return [
         sys.executable, "-m", "flet.cli", "build", "apk", "-v",
@@ -149,6 +187,7 @@ def build_command(version: str, build_number: int, excluded: list[str]) -> list[
         "--module-name", "jimitalk_phone.py", "--project", "jimi",
         "--org", "com.flet", "--product", "JIMI", "--artifact", "JIMI",
         "--build-version", version, "--build-number", str(build_number),
+        "--arch", *architectures,
         "--exclude", *excluded,
     ]
 
@@ -159,6 +198,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--build-number", type=int)
     parser.add_argument("--proxy-port", type=int, default=7897)
     parser.add_argument("--check-only", action="store_true")
+    targets = parser.add_mutually_exclusive_group()
+    targets.add_argument("--arch", nargs="+", choices=ANDROID_ARCHITECTURES,
+                         help="Android CPU targets; default: project ARM64 phone configuration")
+    targets.add_argument("--universal", action="store_true",
+                         help="Include ARM64, 32-bit ARM and x86_64 compatibility runtimes")
     args = parser.parse_args(argv)
     if not 1 <= args.proxy_port <= 65535:
         parser.error("--proxy-port must be between 1 and 65535")
@@ -169,6 +213,10 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--build-number must be a positive integer")
     try:
         excluded = packaging_exclusions(ROOT)
+        architectures = target_architectures(
+            ROOT, list(ANDROID_ARCHITECTURES) if args.universal else args.arch
+        )
+        print("Android architectures:", ", ".join(architectures), flush=True)
         print("Exact packaging exclusions:", ", ".join(excluded), flush=True)
         if args.check_only:
             print("Packaging configuration checked. No build was started.")
@@ -181,13 +229,13 @@ def main(argv: list[str] | None = None) -> int:
             f"-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort={args.proxy_port} "
             f"-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort={args.proxy_port}"
         )
-        command = build_command(args.version, args.build_number, excluded)
+        command = build_command(args.version, args.build_number, excluded, architectures)
         print(subprocess.list2cmdline(command), flush=True)
         completed = subprocess.run(command, cwd=ROOT, env=env, check=False)
         if completed.returncode:
             return completed.returncode
         apk = ROOT / "build" / "apk" / "JIMI.apk"
-        result = verify_apk(apk)
+        result = verify_apk(apk, architectures=architectures)
         print(f"Update inventory passed: {apk} ({result['size'] / 1024 / 1024:.1f} MiB)")
         print("APK is ready for the existing update publisher. Nothing has been published.")
         return 0
