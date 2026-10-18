@@ -3,6 +3,7 @@ package com.jimi.liquidglass
 import android.app.Activity
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Canvas
 import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
@@ -13,6 +14,8 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.TextView
 import java.time.Duration
+import kotlin.math.cos
+import kotlin.math.sin
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
@@ -85,6 +88,33 @@ class NativeBrowserActivityTest {
         assertEquals(1, shadowOf(web).reloadInvocations)
         show(JSONObject().put("progress", 1.0).put("has_document", true))
         assertEquals(1, shadowOf(web).reloadInvocations)
+    }
+
+    @Test fun refreshArrowMeetsTheClockwiseArcAndPointsAlongItsTangentAfterResize() {
+        val refresh = stage.findViewWithTag<View>("browser_refresh")
+        for (size in listOf(48, 64)) {
+            val pixels = (size * page.resources.displayMetrics.density).toInt()
+            refresh.layout(0, 0, pixels, pixels)
+            val canvas = Canvas()
+            refresh.draw(canvas)
+            val drawing = shadowOf(canvas)
+            assertEquals(1, drawing.arcPaintHistoryCount)
+            assertEquals(1, drawing.pathPaintHistoryCount)
+            val arc = drawing.getDrawnArc(0)
+            val arrow = shadowOf(drawing.getDrawnPath(0)).points
+            assertEquals(3, arrow.size)
+            assertTrue(arc.sweepAngle > 0f)
+            val endAngle = Math.toRadians((arc.startAngle + arc.sweepAngle).toDouble())
+            val radius = arc.oval.width() / 2f
+            val tip = arrow[1]
+            assertEquals(arc.oval.centerX() + radius * cos(endAngle).toFloat(), tip.x, 0.001f)
+            assertEquals(arc.oval.centerY() + radius * sin(endAngle).toFloat(), tip.y, 0.001f)
+            val headX = tip.x - (arrow.first().x + arrow.last().x) / 2f
+            val headY = tip.y - (arrow.first().y + arrow.last().y) / 2f
+            val tangentX = -sin(endAngle).toFloat(); val tangentY = cos(endAngle).toFloat()
+            assertEquals(0f, headX * tangentY - headY * tangentX, 0.001f)
+            assertTrue(headX * tangentX + headY * tangentY > 0f)
+        }
     }
 
     @Test fun toolbarUsesTransformsUntilTheEndpointAndThenReleasesTheWholeViewport() {

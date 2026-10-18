@@ -31,6 +31,8 @@ import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import org.json.JSONObject
+import kotlin.math.cos
+import kotlin.math.sin
 
 /** Browser chrome and the document share one native tree. There are no Flutter
  * platform-view frames, Python progress updates, or implicit retry timers here. */
@@ -312,13 +314,33 @@ class NativeBrowserActivity : Activity() {
             color = ink; strokeWidth = dp(2).toFloat(); style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
         }
+        private val refreshArc = RectF()
+        private val refreshArrow = Path()
+        override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+            super.onSizeChanged(w, h, oldw, oldh)
+            if (!refresh) return
+            val s = resources.displayMetrics.density
+            val cx = w / 2f; val cy = h / 2f
+            refreshArc.set(cx - 8 * s, cy - 8 * s, cx + 8 * s, cy + 8 * s)
+            // Android arcs advance clockwise. Attach the arrow to the 345°
+            // endpoint, pointing along the same tangent rather than away from it.
+            val endAngle = Math.toRadians(345.0)
+            val radialX = cos(endAngle).toFloat(); val radialY = sin(endAngle).toFloat()
+            val tipX = cx + 8 * s * radialX; val tipY = cy + 8 * s * radialY
+            val tangentX = -radialY; val tangentY = radialX
+            val baseX = tipX - 5 * s * tangentX; val baseY = tipY - 5 * s * tangentY
+            refreshArrow.rewind()
+            refreshArrow.moveTo(baseX + 3 * s * tangentY, baseY - 3 * s * tangentX)
+            refreshArrow.lineTo(tipX, tipY)
+            refreshArrow.lineTo(baseX - 3 * s * tangentY, baseY + 3 * s * tangentX)
+        }
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val s = resources.displayMetrics.density
             val cx = width / 2f; val cy = height / 2f
             if (refresh) {
-                canvas.drawArc(RectF(cx - 8 * s, cy - 8 * s, cx + 8 * s, cy + 8 * s), -50f, 295f, false, paint)
-                canvas.drawPath(Path().apply { moveTo(cx + 8 * s, cy - 9 * s); lineTo(cx + 8 * s, cy - 3 * s); lineTo(cx + 2 * s, cy - 3 * s) }, paint)
+                canvas.drawArc(refreshArc, 45f, 300f, false, paint)
+                canvas.drawPath(refreshArrow, paint)
             } else canvas.drawPath(Path().apply {
                 moveTo(cx + 3 * s, cy - 9 * s); lineTo(cx - 6 * s, cy); lineTo(cx + 3 * s, cy + 9 * s)
             }, paint)

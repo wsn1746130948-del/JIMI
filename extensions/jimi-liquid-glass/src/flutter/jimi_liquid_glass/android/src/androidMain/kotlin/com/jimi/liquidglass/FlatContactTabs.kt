@@ -127,9 +127,13 @@ internal fun FlatContactTabs(
                     scaleY = 1f + .12f * expansion.value
                 }.width(tabWidth).height(40.dp)
                 .drawBackdrop(backdrop = frostedRail, shape = { RoundedCornerShape(13.dp) },
-                    effects = { lens(10.dp.toPx() * amount.value, 14.dp.toPx() * amount.value,
+                    // Match the fallback selector's resting optics. A zero-height
+                    // lens is skipped by Backdrop, making the selected shell flat
+                    // again as soon as a tap/swipe settles.
+                    effects = { lens((8.dp + 2.dp * amount.value).toPx(),
+                        (12.dp + 2.dp * amount.value).toPx(),
                         chromaticAberration = true) },
-                    highlight = { Highlight.Default.copy(alpha = .18f + .27f * amount.value) },
+                    highlight = { Highlight.Default.copy(alpha = .45f) },
                     shadow = null,
                     onDrawSurface = { drawRect(Color.White.copy(alpha = if (dark) .06f else .12f)) }))
             // Foreground is drawn once, above the optical shell. A moving or
