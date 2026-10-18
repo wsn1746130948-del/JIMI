@@ -4172,6 +4172,7 @@ class MobileUI:
         if entry.get("native_done") is not None:
             entry["native_done"].set()
         self._scene_host.controls.remove(entry["wrapper"])
+        self._secondary_closing = False
         if (self._secondary_stack and not self._secondary_stack[-1]["ready"].is_set()
                 and not self._secondary_stack[-1].get("native_frame")):
             # 在父页面展开途中进入更深一层时，恢复父页面的弹性布局。
@@ -4233,7 +4234,7 @@ class MobileUI:
                 entry["close_generation"] = generation
                 self.page.run_task(self._animate_advanced_secondary_out, entry, generation)
             else:
-                self.page.run_task(self._animate_secondary_out)
+                self.page.run_task(self._animate_secondary_out, entry)
 
     async def _animate_advanced_secondary_out(self, entry: dict[str, Any], generation: int) -> None:
         """A queued return cannot override a newer open of the same route."""
@@ -4247,8 +4248,7 @@ class MobileUI:
             await done.wait()
         finally:
             if entry.get("close_generation") == generation:
-                self._restore_secondary_source(entry)
-                self._secondary_closing = False
+                self._finish_secondary_close(entry)
 
     def _reopen_advanced_secondary(self, kind: str) -> bool:
         """Retarget an existing singleton before its caller builds new controls."""
@@ -4277,6 +4277,14 @@ class MobileUI:
             control, opacity, animation = state
             control.opacity = opacity
             control.animate_opacity = animation
+
+    def _finish_secondary_close(self, entry: dict[str, Any]) -> None:
+        self._restore_secondary_source(entry)
+        entry.pop("exit_started", None)
+        # A late waiter from an already removed route cannot unlock a newer
+        # route's return and allow a second animation to start on that page.
+        if not self._secondary_stack or self._secondary_stack[-1] is entry:
+            self._secondary_closing = False
 
     def _update_transition_layer(self, control: ft.Control) -> None:
         # Diff only the moving layer, not unrelated contacts, navigation or photos.
@@ -4534,39 +4542,40 @@ class MobileUI:
         if self._secondary_stack and self._secondary_stack[-1] is entry and not self._stopped:
             self._pop_secondary_now()
 
-    async def _animate_secondary_out(self) -> None:
-        if not self._secondary_stack:
-            self._secondary_closing = False
+    async def _animate_secondary_out(self, entry: dict[str, Any] | None = None) -> None:
+        if entry is None:
+            if not self._secondary_stack:
+                self._secondary_closing = False
+                return
+            entry = self._secondary_stack[-1]
+        if (not self._secondary_stack or self._secondary_stack[-1] is not entry
+                or entry.get("exit_started") or self._stopped):
             return
-        entry = self._secondary_stack[-1]
+        entry["exit_started"] = True
         entry["closing"] = True
         if entry["kind"] == "image":
             try:
                 await self._animate_photo_out(entry)
             finally:
-                self._restore_secondary_source(entry)
-                self._secondary_closing = False
+                self._finish_secondary_close(entry)
             return
         if self.liquid_ui or entry.get("native_frame"):
             try:
                 await self._animate_liquid_secondary_out(entry)
             finally:
-                self._restore_secondary_source(entry)
-                self._secondary_closing = False
+                self._finish_secondary_close(entry)
             return
         if entry.get("miniature_entry") and not entry["ready"].is_set():
             try:
                 await self._cancel_secondary_miniature(entry)
             finally:
-                self._restore_secondary_source(entry)
-                self._secondary_closing = False
+                self._finish_secondary_close(entry)
             return
         if entry["kind"] == "chat":
             try:
                 await self._animate_chat_out(entry)
             finally:
-                self._restore_secondary_source(entry)
-                self._secondary_closing = False
+                self._finish_secondary_close(entry)
             return
         surface, body = entry["surface"], entry["body"]
 
@@ -4662,8 +4671,7 @@ class MobileUI:
             if current():
                 self._pop_secondary_now()
         finally:
-            self._restore_secondary_source(entry)
-            self._secondary_closing = False
+            self._finish_secondary_close(entry)
 
     async def _animate_photo_out(self, entry: dict[str, Any]) -> None:
         def current() -> bool:
@@ -4732,6 +4740,11 @@ class MobileUI:
         """完整二级画布从入口缩略展开；保留已有页面与返回动画。"""
         self._last_exit_back_at = None
         if self._full_account_ban or (self._policy_pending() and kind != "policies"):
+            return
+        if replace and self._secondary_stack and (
+                self._secondary_closing or self._secondary_stack[-1].get("closing")):
+            # Keep the return's content/texture stable. A late background result
+            # must not replace the shrinking page or revive a retiring frame.
             return
         if source_geometry is None and not replace and not self._secondary_closing:
             # Validate/consume the press before traversing a heavy settings tree.

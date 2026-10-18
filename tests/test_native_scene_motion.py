@@ -56,6 +56,95 @@ class NativeSceneMotionTests(unittest.TestCase):
         self.assertFalse(ui._liquid_ready)
         self.assertEqual(ui.ui_version, "legacy")
 
+    def test_late_content_refresh_cannot_replace_a_returning_page(self):
+        for style in ("legacy", "liquid"):
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                ui._native_scene_motion = True
+                ui._mount_scene_host()
+                ui.open_account_page()
+                entry = ui._secondary_stack[-1]
+                body = entry["body"].content
+                ui.go_back()
+                with patch.object(ui, "_update_transition_layer") as update:
+                    ui.show_secondary(ft.Container(content=ft.Text("late refresh")),
+                                      kind="account", replace=True)
+                self.assertTrue(entry["body"].content is body, "Returning content must stay mounted")
+                update.assert_not_called()
+
+    def test_queued_return_cannot_close_a_newer_route_or_release_its_guard(self):
+        ui = self.make_ui("liquid")
+        ui._native_scene_motion = True
+        ui._mount_scene_host()
+        ui.open_account_page()
+        ui.go_back()
+        old_callback, old_args, old_kwargs = ui.page.scheduled[-1]
+        ui._pop_secondary_now()
+        ui.open_history_page()
+        entry = ui._secondary_stack[-1]
+        ui.go_back()
+        callback, args, kwargs = ui.page.scheduled[-1]
+
+        async def reverse():
+            await asyncio.wait_for(old_callback(*old_args, **old_kwargs), 1)
+            self.assertTrue(entry["surface"].opened)
+            self.assertTrue(ui._secondary_closing)
+            task = asyncio.create_task(callback(*args, **kwargs))
+            await asyncio.sleep(0)
+            await entry["surface"].on_settled(SimpleNamespace(opened=False))
+            await asyncio.wait_for(task, 1)
+
+        asyncio.run(reverse())
+        self.assertFalse(ui._secondary_stack)
+
+    def test_duplicate_return_task_does_not_restart_the_same_native_frame(self):
+        ui = self.make_ui("liquid")
+        ui._native_scene_motion = True
+        ui._mount_scene_host()
+        ui.open_account_page()
+        entry = ui._secondary_stack[-1]
+
+        async def reverse():
+            with patch.object(ui, "_update_transition_layer", wraps=ui._update_transition_layer) as update:
+                task = asyncio.create_task(ui._animate_secondary_out())
+                await asyncio.sleep(0)
+                writes = update.call_count
+                await asyncio.wait_for(ui._animate_secondary_out(), 1)
+                self.assertEqual(update.call_count, writes)
+                self.assertFalse(task.done())
+                await entry["surface"].on_settled(SimpleNamespace(opened=False))
+                await asyncio.wait_for(task, 1)
+
+        asyncio.run(reverse())
+        self.assertFalse(ui._secondary_closing)
+
+    def test_finished_return_waiter_cannot_unlock_a_newer_return(self):
+        ui = self.make_ui("liquid")
+        ui._native_scene_motion = True
+        ui._mount_scene_host()
+        ui.open_account_page()
+        old_entry = ui._secondary_stack[-1]
+
+        async def reverse():
+            ui.go_back()
+            callback, args, kwargs = ui.page.scheduled[-1]
+            old_task = asyncio.create_task(callback(*args, **kwargs))
+            await asyncio.sleep(0)
+            await old_entry["surface"].on_settled(SimpleNamespace(opened=False))
+            ui.open_history_page()
+            entry = ui._secondary_stack[-1]
+            ui.go_back()
+            callback, args, kwargs = ui.page.scheduled[-1]
+            await asyncio.wait_for(old_task, 1)
+            self.assertTrue(ui._secondary_closing)
+            task = asyncio.create_task(callback(*args, **kwargs))
+            await asyncio.sleep(0)
+            await entry["surface"].on_settled(SimpleNamespace(opened=False))
+            await asyncio.wait_for(task, 1)
+
+        asyncio.run(reverse())
+        self.assertFalse(ui._secondary_closing)
+
     def test_old_preview_keeps_original_stack_and_compatible_routes(self):
         ui = self.make_ui("new")
         ui.page.attach(ui.page._services)

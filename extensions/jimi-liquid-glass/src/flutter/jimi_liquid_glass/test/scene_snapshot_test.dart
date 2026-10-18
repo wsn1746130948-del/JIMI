@@ -312,4 +312,66 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final advanced in [false, true]) {
+    testWidgets(
+      'parent refresh during return never replays the route (advanced=$advanced)',
+      (tester) async {
+        final page = GlobalKey<NativeLiquidPageFrameState>();
+        final events = <bool>[];
+        Widget scene(bool opened, int revision) => MaterialApp(
+          home: NativeSceneStack(
+            ids: const [1, 2],
+            advancedMaterial: advanced,
+            children: [
+              ColoredBox(
+                color: revision.isEven ? Colors.blue : Colors.green,
+                child: Text('Account card $revision'),
+              ),
+              NativeLiquidPageFrame(
+                key: page,
+                advancedMaterial: advanced,
+                opened: opened,
+                source: const EdgeInsets.fromLTRB(.08, .25, .08, .6),
+                color: Colors.white,
+                onSettled: events.add,
+                child: Text('Secondary result $revision'),
+              ),
+            ],
+          ),
+        );
+        await tester.pumpWidget(scene(true, 0));
+        await tester.pumpAndSettle();
+        final state = page.currentState!;
+        final render = tester.allRenderObjects
+            .whereType<RenderLiquidPageFrame>()
+            .toSet()
+            .single;
+        await tester.pumpWidget(scene(false, 1));
+        await tester.pump(const Duration(milliseconds: 120));
+        final layouts = render.debugLayoutCount;
+        var previous = state.debugProgress;
+        expect(previous, inExclusiveRange(0.0, 1.0));
+        for (var revision = 2; revision < 62; revision++) {
+          // Background account/list results may rebuild both retained scenes
+          // throughout the return and while Python is still removing it.
+          await tester.pumpWidget(scene(false, revision));
+          expect(page.currentState, same(state));
+          expect(state.debugProgress, closeTo(previous, 1e-8));
+          await tester.pump(const Duration(microseconds: 8333));
+          expect(state.debugProgress, lessThanOrEqualTo(previous + 1e-8));
+          expect(render.debugLayoutCount, layouts);
+          previous = state.debugProgress;
+        }
+        await tester.pumpAndSettle();
+        expect(events, [true, false]);
+        expect(render.retired, true);
+        await tester.pumpWidget(scene(false, 99));
+        await tester.pump(const Duration(seconds: 1));
+        expect(events, [true, false]);
+        expect(render.retired, true);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 }
