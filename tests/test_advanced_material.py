@@ -120,6 +120,26 @@ class AdvancedMaterialTests(unittest.TestCase):
         self.assertTrue(ui.page.scheduled)
         picker.dispose()
 
+    def test_native_picker_ignores_previous_close_epoch_after_reopen(self):
+        ui = self.advanced_ui()
+        ui.open_appearance_page()
+        picked = []
+        picker = StylePicker(ui, title="应用图标", choices=(("one", "一"), ("two", "二")),
+            get_value=lambda: "one", on_select=picked.append)
+        picker.open()
+        frame = picker._native_panel
+        picker.close("two")
+        first = frame.motion_epoch
+        picker.open()
+        picker.close("two")
+        self.assertGreater(frame.motion_epoch, first)
+        frame.on_settled(SimpleNamespace(opened=False, motion_epoch=first))
+        self.assertTrue(picker._mounted())
+        self.assertEqual(picked, [])
+        frame.on_settled(SimpleNamespace(opened=False, motion_epoch=frame.motion_epoch))
+        self.assertEqual(picked, ["two"])
+        self.assertFalse(picker._mounted())
+
     def test_toggling_material_updates_existing_appearance_frame_without_reentry(self):
         ui = self.make_ui()
         ui._advanced_material_ready = True

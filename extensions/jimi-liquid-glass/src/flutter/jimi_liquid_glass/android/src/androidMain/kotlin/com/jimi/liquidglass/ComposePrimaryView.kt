@@ -3,8 +3,11 @@ package com.jimi.liquidglass
 import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.content.ComponentCallbacks2
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.view.View
 import android.widget.FrameLayout
 import androidx.compose.runtime.Recomposer
@@ -49,7 +52,7 @@ private class ComposePrimaryView(
     args: Map<*, *>?,
     private val activity: Activity?,
 ) : PlatformView, SavedStateRegistryOwner, ViewModelStoreOwner,
-    Application.ActivityLifecycleCallbacks {
+    Application.ActivityLifecycleCallbacks, ComponentCallbacks2 {
     private val registry = LifecycleRegistry(this)
     override val lifecycle: Lifecycle get() = registry
     override val viewModelStore = ViewModelStore()
@@ -57,6 +60,10 @@ private class ComposePrimaryView(
     override val savedStateRegistry: SavedStateRegistry get() = saved.savedStateRegistry
     private val channel = MethodChannel(messenger, "jimi/compose_primary/$viewId")
     private var disposed = false
+    private val applicationContext = context.applicationContext
+    private val powerManager = context.getSystemService(PowerManager::class.java)
+    private val preparationBudget = PrimaryPreparationBudget()
+    private var preparationActive by mutableStateOf(false)
     private var model by mutableStateOf(parse(args?.get("model") as? String))
     private val modelGate = PrimaryModelGate(model)
     private val view = ComposeView(context)
@@ -96,13 +103,15 @@ private class ComposePrimaryView(
         ensureCompositionContext()
         view.setContent {
             val generation = model.optString("generation")
-            JimiComposePrimary(model, onPrimaryMotionChanged = { moving ->
+            JimiComposePrimary(model, preparationActive = preparationActive,
+                canPrepare = ::canPrepare, onPrimaryMotionChanged = { moving ->
                 if (!disposed) modelGate.motionChanged(moving, generation)?.let { model = it }
             }) { action ->
                 if (!disposed) channel.invokeMethod("action", action.toString())
             }
         }
         activity?.application?.registerActivityLifecycleCallbacks(this)
+        applicationContext.registerComponentCallbacks(this)
         channel.setMethodCallHandler { call, result ->
             if (disposed) result.error("disposed", "Compose view disposed", null)
             else if (call.method == "model") {
@@ -137,17 +146,40 @@ private class ComposePrimaryView(
     }
 
     private fun syncLifecycle(attached: Boolean = host.isAttachedToWindow) {
-        if (!disposed) registry.currentState =
-            if (attached) activityState else Lifecycle.State.CREATED
+        if (!disposed) {
+            registry.currentState = if (attached) activityState else Lifecycle.State.CREATED
+            preparationBudget.setForeground(registry.currentState == Lifecycle.State.RESUMED)
+            preparationActive = preparationBudget.allowed()
+        }
     }
+
+    private fun canPrepare(): Boolean = !disposed && preparationActive && try {
+        preparationBudget.allowed(powerManager?.isPowerSaveMode == true,
+            powerManager?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE)
+    } catch (_: RuntimeException) { false }
+
+    override fun onTrimMemory(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            preparationBudget.memoryPressure()
+            preparationActive = false
+        }
+    }
+    override fun onLowMemory() {
+        preparationBudget.memoryPressure()
+        preparationActive = false
+    }
+    override fun onConfigurationChanged(configuration: Configuration) { }
 
     override fun getView(): View = host
     override fun dispose() {
         if (disposed) return
         modelGate.motionChanged(false)?.let { model = it }
         disposed = true
+        preparationActive = false
+        preparationBudget.setForeground(false)
         channel.setMethodCallHandler(null)
         activity?.application?.unregisterActivityLifecycleCallbacks(this)
+        applicationContext.unregisterComponentCallbacks(this)
         registry.currentState = Lifecycle.State.DESTROYED
         releaseComposition()
         host.removeAllViews() // Flutter can still measure the host while removing it.
@@ -183,4 +215,20 @@ private class ComposePrimaryView(
 
     private fun parse(value: String?): JSONObject = try { JSONObject(value ?: "{}") }
         catch (_: Exception) { JSONObject() }
+}
+
+/** Warmup may use spare foreground time, never compete with system pressure. */
+internal class PrimaryPreparationBudget {
+    private var foreground = false
+    private var memoryLimited = false
+
+    fun setForeground(value: Boolean) {
+        if (value && !foreground) memoryLimited = false
+        foreground = value
+    }
+
+    fun memoryPressure() { memoryLimited = true }
+
+    fun allowed(powerSaving: Boolean = false, thermalStatus: Int = PowerManager.THERMAL_STATUS_NONE) =
+        foreground && !memoryLimited && !powerSaving && thermalStatus < PowerManager.THERMAL_STATUS_MODERATE
 }

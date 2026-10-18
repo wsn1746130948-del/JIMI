@@ -90,6 +90,8 @@ internal val PrimaryCardShadow = Shadow(radius = 8.dp,
 @Composable
 internal fun JimiComposePrimary(model: JSONObject,
                                onPrimaryMotionChanged: (Boolean) -> Unit = {},
+                               preparationActive: Boolean = true,
+                               canPrepare: () -> Boolean = { true },
                                send: (JSONObject) -> Unit) {
     val generation = model.optString("generation")
     val dark = model.optBoolean("dark")
@@ -149,7 +151,15 @@ internal fun JimiComposePrimary(model: JSONObject,
                     LiveGlassBackdropPreparation(cardMaterial, Modifier.fillMaxSize())
                     RetainedPrimaryPages(selected, modifier = Modifier.fillMaxSize().padding(
                         top = safeTop, start = safeLeft, end = safeRight),
-                        onMotionChanged = onPrimaryMotionChanged, requestSerial = serial) { tab ->
+                        onMotionChanged = { active ->
+                            onPrimaryMotionChanged(active)
+                            dispatch("navigation_motion", JSONObject()
+                                .put("active", active).put("serial", serial))
+                        }, requestSerial = serial,
+                        performanceMode = model.optBoolean("advanced"),
+                        preparationKey = "$dark|$accent|${model.optString("wallpaper")}|" +
+                            "${originalConfiguration.screenWidthDp}x${originalConfiguration.screenHeightDp}",
+                        preparationActive = preparationActive, canPrepare = canPrepare) { tab ->
                         when (tab) {
                             0 -> Contacts(contentModel, wallpaper, cardMaterial.prepared, scrollTail, dispatch)
                             1 -> Search(contentModel, cardMaterial.prepared, scrollTail, selected == 1, dispatch)

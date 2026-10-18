@@ -27,6 +27,7 @@ import datetime as _dt
 import hashlib
 import hmac
 import json
+import marshal
 import math
 import mimetypes
 import os
@@ -351,17 +352,23 @@ class LocalStore:
         self.root = self.root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.settings_path = self.root / "settings.json"
+        # Keep the legacy file intact; its contents had no account ownership.
         self.history_path = self.root / "search_history.json"
+        self.history_root = self.root / "search_history"
         self.favorites_path = self.root / "favorites.json"
         self.settings = self._read(self.settings_path, {})
-        self.history = self._read(self.history_path, [])
         self.favorites = self._read(self.favorites_path, {})
         if not isinstance(self.favorites, dict):
             self.favorites = {}
         if not isinstance(self.settings, dict):
             self.settings = {}
-        if not isinstance(self.history, list):
-            self.history = []
+        self._history_scope: str | None = None
+        self._history: list[dict[str, Any]] = []
+        try:
+            self._preserve_legacy_history()
+        except OSError:
+            pass  # Keep the source and retry safely when storage is writable.
+        self._load_history_scope()
 
     @staticmethod
     def _read(path: Path, fallback: Any) -> Any:
@@ -372,7 +379,48 @@ class LocalStore:
             return fallback
 
     def save_settings(self) -> None:
+        # Login/logout already persist settings. Switch history at that same
+        # boundary, including clearing the in-memory view when logged out.
+        self._load_history_scope()
         _atomic_json_write(self.settings_path, self.settings)
+
+    def _settings_history_scope(self) -> str | None:
+        phone = str(self.settings.get("phone") or "").strip()
+        server = self.settings.get("server_url")
+        if not phone:
+            return None
+        try:
+            server = _clean_server_url(str(server or DEFAULT_SERVER_URL))
+        except ApiError:
+            return None
+        return hashlib.sha256(f"{server}\n{phone}".encode("utf-8")).hexdigest()
+
+    def _preserve_legacy_history(self) -> None:
+        marker_path = self.history_root / "legacy_migration.json"
+        if marker_path.exists():
+            return
+        # Old history was global and may contain several accounts' records.
+        # The latest saved login cannot establish ownership. Preserve the
+        # source untouched and never import it into any account automatically.
+        _atomic_json_write(marker_path, {"version": 1, "scope": None, "complete": True})
+
+    def _load_history_scope(self) -> None:
+        scope = self._settings_history_scope()
+        if scope == self._history_scope:
+            return
+        self._history_scope = scope
+        records = self._read(self.history_root / f"{scope}.json", []) if scope else []
+        self._history = [record for record in records if isinstance(record, dict)] if isinstance(records, list) else []
+
+    @property
+    def history(self) -> list[dict[str, Any]]:
+        self._load_history_scope()
+        return self._history
+
+    @history.setter
+    def history(self, records: list[dict[str, Any]]) -> None:
+        self._load_history_scope()
+        self._history = list(records) if self._history_scope else []
 
     def announcement_path(self, server_url: str) -> Path:
         key = hashlib.sha256(server_url.rstrip("/").encode("utf-8")).hexdigest()
@@ -436,10 +484,16 @@ class LocalStore:
         return str(path)
 
     def save_history(self) -> None:
-        self.history = self.history[:200]
-        _atomic_json_write(self.history_path, self.history)
+        self._load_history_scope()
+        if self._history_scope is None:
+            return
+        self._history = self._history[:200]
+        _atomic_json_write(self.history_root / f"{self._history_scope}.json", self._history)
 
     def add_history(self, record: dict[str, Any]) -> None:
+        self._load_history_scope()
+        if self._history_scope is None:
+            return
         record = dict(record)
         record.setdefault("id", secrets.token_hex(8))
         record.setdefault(
@@ -475,17 +529,27 @@ class LocalStore:
                    "PRIMARY KEY(scope, name))")
         return db
 
-    def read_cache(self, scope: str, name: str) -> dict[str, Any]:
+    def read_cache(self, scope: str, name: str, *, max_bytes: int | None = None,
+                   raise_errors: bool = False) -> dict[str, Any]:
         try:
             db = self._cache_db()
             try:
-                row = db.execute("SELECT payload FROM cache WHERE scope=? AND name=?",
-                                 (scope, name)).fetchone()
+                query = "SELECT payload FROM cache WHERE scope=? AND name=?"
+                args: tuple = (scope, name)
+                if max_bytes is not None:
+                    # Speculative prefetch must not parse an unbounded history.
+                    query += " AND length(CAST(payload AS BLOB)) <= ?"
+                    args += (max_bytes,)
+                row = db.execute(query, args).fetchone()
                 value = json.loads(row[0]) if row else {}
+                if raise_errors and not isinstance(value, dict):
+                    raise ValueError("Invalid local cache record")
                 return value if isinstance(value, dict) else {}
             finally:
                 db.close()
         except (OSError, sqlite3.Error, ValueError, TypeError):
+            if raise_errors:
+                raise
             return {}
 
     def write_cache(self, scope: str, name: str, payload: str, revision: int) -> None:
@@ -1026,6 +1090,8 @@ class MobileUI:
         self._contacts_fetching: set[str] = set()
         self._contacts_local_revision: dict[str, int] = {}
         self._chat_fetching: set[int] = set()
+        self._chat_cache_loading: dict[str, Any] | None = None
+        self._chat_cache_pending: dict[tuple[str, str], dict[str, Any]] = {}
         self._sync_connection: dict[str, bool | None] = {}
         self._api_workers: dict[str, ThreadPoolExecutor] = {}
         self._contacts_spinner_scopes: set[str] = set()
@@ -1071,6 +1137,7 @@ class MobileUI:
         self._contacts_poll_started = False
         self._outgoing_records: dict[tuple[str, str, str], dict[str, dict[str, Any]]] = {}
         self._sending_ids: set[tuple[str, str, str, str]] = set()
+        self._confirmed_sending_ids: set[tuple[str, str, str, str]] = set()
         self._chat_image_picker_busy = False
         self._poll_generation = 0
         self._heartbeat_started = False
@@ -1480,16 +1547,61 @@ class MobileUI:
 
     def _queue_cache(self, name: str, value: dict[str, Any]) -> None:
         # 在调度前冻结账号和数据，退出会话/切换账号不影响已确认消息的落盘。
-        self.page.run_task(self._write_local_cache, self._cache_scope(), name,
-                           json.dumps(value, ensure_ascii=False), time.time_ns())
-
-    async def _write_local_cache(self, scope: str, name: str, payload: str, revision: int) -> None:
+        scope = self._cache_scope()
+        # Freeze only our own in-memory JSON data using the fast builtin codec.
+        # JSON encoding and disk work happen on the worker, never in a tap's
+        # event handler. These bytes are never read from a file or the network.
+        payload = marshal.dumps(value)
+        loading = getattr(self, "_chat_cache_loading", None)
+        if loading and loading["scope"] == scope and loading["name"] == name:
+            loading["dirty"], loading["value"] = True, payload
+            self._chat_cache_pending[(scope, name)] = loading
+            return  # A cold load must merge history before persisting its tail.
+        pending = getattr(self, "_chat_cache_pending", {}).get((scope, name))
+        if pending is not None:
+            pending["dirty"], pending["value"] = True, payload
+        token = self._performance.begin_cache_write(scope, name)
         try:
-            await asyncio.to_thread(self.store.write_cache, scope, name, payload, revision)
-        except (OSError, sqlite3.Error):
+            self.page.run_task(self._write_local_cache, scope, name, payload, time.time_ns(), token,
+                               self._outgoing_cache_snapshot(scope, name))
+        except Exception:
+            self._performance.finish_cache_write(token)
+            raise
+
+    def _persist_cache_snapshot(self, scope: str, name: str, payload: str | bytes, revision: int) -> None:
+        if isinstance(payload, bytes):
+            payload = json.dumps(marshal.loads(payload), ensure_ascii=False)
+        self.store.write_cache(scope, name, payload, revision)
+
+    def _local_cache_lock(self, scope: str, name: str) -> asyncio.Lock:
+        locks = getattr(self, "_local_cache_locks", None)
+        if locks is None:
+            locks = self._local_cache_locks = weakref.WeakValueDictionary()
+        key = (scope, name)
+        lock = locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[key] = lock
+        return lock
+
+    async def _write_local_cache(self, scope: str, name: str, payload: str | bytes, revision: int,
+                                 performance_token: tuple | None = None,
+                                 outgoing_snapshot: tuple = ()) -> None:
+        token = performance_token or self._performance.begin_cache_write(scope, name)
+        pending = getattr(self, "_chat_cache_pending", {}).get((scope, name))
+        try:
+            async with self._local_cache_lock(scope, name):
+                await asyncio.to_thread(self._persist_cache_snapshot, scope, name, payload, revision)
+                self._retire_cached_outgoing(scope, name, outgoing_snapshot)
+                if (pending is not None and self._chat_cache_pending.get((scope, name)) is pending
+                        and pending.get("value") is payload):
+                    self._chat_cache_pending.pop((scope, name), None)
+        except (OSError, sqlite3.Error, ValueError, TypeError, EOFError):
             if not self._cache_warning_shown:
                 self._cache_warning_shown = True
                 self.show_snack("本地记录保存失败，请检查存储空间", True)
+        finally:
+            self._performance.finish_cache_write(token)
 
     def _save_current_chat(self) -> None:
         if self.active_chat:
@@ -4148,6 +4260,10 @@ class MobileUI:
         if kind == "web_search":
             browser_design.detach(self)
         elif kind == "chat":
+            loading = self._chat_cache_loading
+            if loading is not None:
+                loading["host"] = None
+                self._chat_cache_loading = None
             self.chat_epoch += 1
             self.active_chat = None
             self.chat_messages = []
@@ -4229,6 +4345,10 @@ class MobileUI:
                 if self.liquid_ui and not self._secondary_stack[-1].get("native_frame"):
                     liquid_design.track_motion(self._secondary_stack[-1]["wrapper"], True)
             entry = self._secondary_stack[-1]
+            if entry.get("native_frame"):
+                # Claim the close before its queued coroutine can yield to an
+                # old native acknowledgement from an earlier close/reopen.
+                self._set_secondary_motion_target(entry, False)
             if self.advanced_material_active and entry.get("native_frame"):
                 generation = int(entry.get("close_generation", 0)) + 1
                 entry["close_generation"] = generation
@@ -4242,7 +4362,7 @@ class MobileUI:
                 or entry.get("close_generation") != generation or not entry["closing"]):
             return
         done = entry["native_done"]
-        entry["surface"].opened = False
+        self._set_secondary_motion_target(entry, False)
         self._update_transition_layer(entry["surface"])
         try:
             await done.wait()
@@ -4265,11 +4385,19 @@ class MobileUI:
         entry["native_done"].set()
         entry["native_done"] = asyncio.Event()
         entry["ready"].clear()
-        entry["surface"].opened = True
+        self._set_secondary_motion_target(entry, True)
         self._secondary_closing = False
         self._last_press_source = None
         self._update_transition_layer(entry["surface"])
         return True
+
+    @staticmethod
+    def _set_secondary_motion_target(entry: dict[str, Any], opened: bool) -> None:
+        surface = entry["surface"]
+        if surface.opened != opened:
+            entry["motion_epoch"] = int(entry.get("motion_epoch", 0)) + 1
+            surface.motion_epoch = entry["motion_epoch"]
+            surface.opened = opened
 
     def _restore_secondary_source(self, entry: dict[str, Any]) -> None:
         state = entry.pop("source_fade", None)
@@ -4504,7 +4632,7 @@ class MobileUI:
     async def _animate_liquid_secondary_out(self, entry: dict[str, Any]) -> None:
         """Reverse the full-page miniature without a frosted/opacity buffer."""
         if entry.get("native_frame"):
-            entry["surface"].opened = False
+            self._set_secondary_motion_target(entry, False)
             self._update_transition_layer(entry["surface"])
             await entry["native_done"].wait()
             return
@@ -4930,6 +5058,11 @@ class MobileUI:
         async def settled(event: Any) -> None:
             if not any(item is entry for item in self._secondary_stack) or self._stopped:
                 return
+            epoch = getattr(event, "motion_epoch", -1)
+            if epoch != -1 and epoch != entry.get("motion_epoch", 0):
+                return
+            if event.opened != entry["surface"].opened:
+                return
             if event.opened:
                 if not entry["closing"]:
                     entry["ready"].set()
@@ -4950,6 +5083,7 @@ class MobileUI:
                      fullscreen=fullscreen, underlay=self._scene_host.controls[-1],
                      source_control=source, bounds=bounds, radius=radius, closing=False,
                      ready=asyncio.Event(), native_done=asyncio.Event(), native_frame=True,
+                     motion_epoch=0,
                      photo_viewport=(width, height), chat_content="body")
         self._secondary_serial += 1
         self._secondary_stack.append(entry)
@@ -6088,35 +6222,79 @@ class MobileUI:
             "raw": dict(item),
         }
         self.active_group_info = dict(item) if is_group else None
-        cached = self.store.read_cache(self._cache_scope(), self._chat_cache_key(self.active_chat))
+        scope, cache_key = self._cache_scope(), self._chat_cache_key(self.active_chat)
+        pending = self._chat_cache_pending.get((scope, cache_key))
+        previous_loading = self._chat_cache_loading
+        if previous_loading is not None:
+            previous_loading["host"] = None  # Unsaved bytes do not retain a closed control tree.
+        cached = self._performance.take_chat(scope, cache_key)
+        deferred = cached is None and (
+            self._native_scene_motion or (self.liquid_ui and self._liquid_native_page_motion)
+        )
+        if cached is None:
+            if deferred:
+                cached = {}
+            elif pending:
+                try:
+                    cached = self.store.read_cache(scope, cache_key, raise_errors=True)
+                except (OSError, sqlite3.Error, ValueError, TypeError):
+                    cached, deferred = {}, True  # Keep unread history protected on recovery too.
+            else:
+                cached = self.store.read_cache(scope, cache_key)
+        if pending and isinstance(pending.get("value"), bytes):
+            retained = marshal.loads(pending["value"])
+            cached = dict(cached)
+            cached["messages"] = self._merge_outgoing_records(
+                self._cached_records(cached.get("messages")), self._cached_records(retained.get("messages")),
+            )
+            try:
+                cached["next_index"] = max(int(cached.get("next_index") or 0), int(retained.get("next_index") or 0))
+            except (TypeError, ValueError):
+                pass
         self.chat_messages = self._cached_records(cached.get("messages"))
         room = self._outgoing_room(self.active_chat, self._cache_scope())
         live = self._outgoing_records.get(room, {})
         for message in self.chat_messages:
-            if message.get("_send_state") == "sending" and message.get("client_message_id") not in live:
+            if (message.get("_send_state") == "sending" and message.get("client_message_id") not in live
+                    and (*room, message.get("client_message_id")) not in self._sending_ids):
                 message.update(_send_state="failed", _send_error="发送未确认，点击重试")
-        for outgoing in live.values():
-            self.chat_messages = self._merge_outgoing(self.chat_messages, outgoing)
+        if live:
+            self.chat_messages = self._merge_outgoing_records(self.chat_messages, live.values())
         try:
             self.chat_next_index = max(0, int(cached.get("next_index") or 0))
         except (TypeError, ValueError):
             self.chat_next_index = 0
         self._last_chat_anchor_key = ""
         self._chat_bubble_cache = {}
+        self._chat_window_start = max(0, len(self.chat_messages) - 80)
+        self._chat_older_control = None
         self.pending_mentions.clear()
         self.chat_epoch += 1
+        loading = (pending or dict(scope=scope, name=cache_key, dirty=False)) if deferred else None
+        if loading is not None:
+            loading.update(epoch=self.chat_epoch, host=None)
+        self._chat_cache_loading = loading
         view = self.build_chat_detail()
+        if loading is not None:
+            loading["host"] = self.chat_list
         # The new liquid scene is normalized once by show_secondary below.
         # Normalizing every bubble here as well walks the whole history twice
         # before the native opening animation can even start.
-        self.render_chat_messages(normalize=not self.liquid_ui)
+        if loading is not None and not self.chat_messages:
+            self.chat_list.controls = [self.empty_state(
+                ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED, "正在读取本地聊天记录", "", expand=False,
+            )]
+        else:
+            self.render_chat_messages(normalize=not self.liquid_ui)
         self.show_secondary(
             view,
             origin=ft.Alignment(-0.72, -0.18),
             kind="chat",
         )
+        if pending and loading is None:
+            self._save_current_chat()
         epoch = self.chat_epoch
-        self.page.run_task(self.chat_poll_loop, epoch)
+        self.page.run_task(self.chat_poll_loop, epoch, loading)
 
     def build_chat_detail(self) -> ft.Control:
         chat = self.active_chat or {}
@@ -6250,10 +6428,110 @@ class MobileUI:
             ),
         )
 
-    async def chat_poll_loop(self, epoch: int) -> None:
+    async def _load_chat_cache(self, epoch: int, loading: dict[str, Any]) -> bool:
+        scope, name, host = loading["scope"], loading["name"], loading["host"]
+
+        def current() -> bool:
+            return (not self._stopped and epoch == self.chat_epoch
+                    and scope == self._cache_scope() and host is self.chat_list
+                    and self.active_chat is not None
+                    and self._chat_cache_key(self.active_chat) == name
+                    and self._chat_cache_loading is loading)
+
+        def read_failed() -> bool:
+            loading["failed"] = True
+            if current() and not self._cache_warning_shown:
+                self._cache_warning_shown = True
+                self.show_snack("本地记录读取失败，消息暂未保存，请检查存储空间", True)
+            return current()
+
+        # Writers retire successful outgoing overlays under this same lock.
+        # Reading and merging in one lease cannot miss a just-retired reply.
+        async with self._local_cache_lock(scope, name):
+            try:
+                cached = await asyncio.to_thread(self.store.read_cache, scope, name, raise_errors=True)
+            except (OSError, sqlite3.Error, ValueError, TypeError):
+                # Keep writes gated until the previous on-disk history can be read;
+                # a network tail alone must never replace unread older messages.
+                return read_failed()
+            if (not isinstance(cached, dict) or not isinstance(cached.get("messages", []), list)
+                    or any(not isinstance(message, dict) for message in cached.get("messages", []))):
+                return read_failed()
+            loading["failed"] = False
+            _, kind, target = name.split(":", 2)
+            room = (scope, kind, target)
+            records = self._cached_records(cached.get("messages"))
+            live = self._outgoing_records.get(room, {})
+            for message in records:
+                client_id = message.get("client_message_id")
+                if (message.get("_send_state") == "sending" and client_id not in live
+                        and (*room, client_id) not in self._sending_ids):
+                    message.update(_send_state="failed", _send_error="发送未确认，点击重试")
+            try:
+                next_index = max(0, int(cached.get("next_index") or 0))
+            except (TypeError, ValueError):
+                next_index = 0
+            deferred_payload = loading.get("value")
+            deferred_value = deferred_payload
+            if isinstance(deferred_value, bytes):
+                deferred_value = marshal.loads(deferred_value)
+            if isinstance(deferred_value, dict):
+                records = self._merge_outgoing_records(records, self._cached_records(deferred_value.get("messages")))
+                try:
+                    next_index = max(next_index, int(deferred_value.get("next_index") or 0))
+                except (TypeError, ValueError):
+                    pass
+            if current() and await self._wait_chat_transition(epoch) and current():
+                # New messages can arrive while native entry is settling.
+                # The current UI already includes every retained pending snapshot.
+                records = self._merge_outgoing_records(records, self.chat_messages)
+                records = self._merge_outgoing_records(records, self._outgoing_records.get(room, {}).values())
+                self.chat_messages = records
+                self.chat_next_index = max(next_index, self.chat_next_index)
+                self._chat_window_start = max(0, len(records) - 80)
+                self._chat_cache_loading = None
+                self.render_chat_messages()
+                if loading["dirty"]:
+                    self._chat_cache_pending[(scope, name)] = loading
+                    self._save_current_chat()
+                return True
+            # A read may finish after this room/account was closed. Persist its
+            # deferred sends to the original scope, never to the new UI's history.
+            if loading["dirty"]:
+                latest = loading.get("value")
+                if isinstance(latest, bytes) and latest is not deferred_payload:
+                    deferred_value = marshal.loads(latest)
+                    records = self._merge_outgoing_records(records, self._cached_records(deferred_value.get("messages")))
+                    try:
+                        next_index = max(next_index, int(deferred_value.get("next_index") or 0))
+                    except (TypeError, ValueError):
+                        pass
+                records = self._merge_outgoing_records(records, self._outgoing_records.get(room, {}).values())
+                payload = marshal.dumps({"messages": records, "next_index": next_index})
+                loading["value"] = payload
+                self._chat_cache_pending[(scope, name)] = loading
+                self.page.run_task(self._write_local_cache, scope, name,
+                                   payload,
+                                   time.time_ns(), None, self._outgoing_cache_snapshot(scope, name))
+            if self._chat_cache_loading is loading and loading["epoch"] == epoch:
+                self._chat_cache_loading = None
+            return False
+
+    async def chat_poll_loop(self, epoch: int, loading: dict[str, Any] | None = None) -> None:
+        if loading is None:
+            candidate = self._chat_cache_loading
+            if (candidate is not None and candidate["host"] is self.chat_list
+                    and candidate["scope"] == self._cache_scope() and self.active_chat
+                    and candidate["name"] == self._chat_cache_key(self.active_chat)):
+                loading = candidate
+                loading["epoch"] = epoch  # Resume a read interrupted by app backgrounding.
+        if loading is not None and not await self._load_chat_cache(epoch, loading):
+            return
         # 本地记录先呈现并定位末尾，不等网络超时。
         if self.chat_messages and await self._wait_chat_transition(epoch):
             await self._scroll_chat_to_latest(instant=True)
+        if self._stopped or epoch != self.chat_epoch or self.active_chat is None:
+            return
         self._chat_has_more = False
         await self.load_chat_messages(
             epoch, initial=self.chat_next_index == 0, force_bottom=True,
@@ -6264,6 +6542,11 @@ class MobileUI:
             and epoch == self.chat_epoch
         ):
             await asyncio.sleep(2.2)
+            if self._stopped or epoch != self.chat_epoch or self.active_chat is None:
+                return
+            loading = self._chat_cache_loading
+            if loading is not None and not await self._load_chat_cache(epoch, loading):
+                return
             # AI 占位消息是在原记录上就地改写的，不会增加 next_index。
             # 只要仍有“正在哈气中”，就刷新尾部记录以拿到完成后的同 ID 消息。
             has_ai_placeholder = any(
@@ -6302,9 +6585,12 @@ class MobileUI:
                 return
             self._received_sync_notice(notice)
             # 刷新尾部用于替换同 ID 的 AI 占位消息，绝不删除较早的本地历史。
-            old_messages = list(self.chat_messages)
-            known = {self._message_cache_id(m): i for i, m in enumerate(self.chat_messages)}
+            previous_count = len(self.chat_messages)
+            changed = False
+            known = ({self._message_cache_id(m): i for i, m in enumerate(self.chat_messages)}
+                     if messages else {})
             appended: list[dict[str, Any]] = []
+            room = self._outgoing_room(chat, scope)
             for message in messages:
                 message = dict(message)
                 recall_only = message.pop("_sync_recall", False)
@@ -6312,23 +6598,32 @@ class MobileUI:
                 if key in known:
                     if self.chat_messages[known[key]].get("type") == "recalled" and message.get("type") != "recalled":
                         continue
-                    self.chat_messages[known[key]] = message
+                    if self.chat_messages[known[key]] != message:
+                        self.chat_messages[known[key]] = message
+                        changed = True
                 elif not recall_only:
                     known[key] = len(self.chat_messages)
                     self.chat_messages.append(message)
                     appended.append(message)
+                    changed = True
                 client_id = message.get("client_message_id")
-                room = self._outgoing_room(chat, scope)
                 if (str(message.get("sender")) == phone and client_id
                         and client_id in self._outgoing_records.get(room, {})):
                     self._outgoing_records[room][client_id] = dict(message)
+                    token = (*room, client_id)
+                    if token in self._sending_ids:
+                        self._confirmed_sending_ids.add(token)
+                    changed = True  # Persist confirmation before retiring its registry entry.
             previous_index = self.chat_next_index
+            if not previous_count:
+                self._chat_window_start = max(0, len(self.chat_messages) - 80)
             # 服务端重置历史后游标可能缩短；从头重新合并而非漏掉新历史。
             self.chat_next_index = 0 if not initial and next_index < previous_index else next_index
             self._chat_has_more = not initial and sum(not m.get("_sync_recall") for m in messages) >= 300
-            if old_messages != self.chat_messages or previous_index != next_index:
+            if changed or previous_index != self.chat_next_index:
                 self._save_current_chat()
-            self.render_chat_messages()
+            if changed:
+                self.render_chat_messages()
             self.page.run_task(
                 self.mark_chat_read_safely,
                 self.phone,
@@ -6347,11 +6642,15 @@ class MobileUI:
             if epoch == self.chat_epoch and scope == self._cache_scope():
                 self._show_sync_error(status, scope, exc, "消息暂未同步，正在重试…")
             if not self.chat_messages and await self._wait_chat_transition(epoch):
+                loading = self._chat_cache_loading
+                local_read_failed = bool(loading and loading.get("failed")
+                    and loading.get("scope") == scope and loading.get("host") is self.chat_list)
                 self.chat_list.controls = [
                     self.empty_state(
                         ft.Icons.CLOUD_OFF_ROUNDED,
-                        "暂无本地聊天记录",
-                        "联网后会自动获取消息并保存到本机",
+                        "本地记录暂时无法读取" if local_read_failed else "暂无本地聊天记录",
+                        "原记录已保留，请稍后重试" if local_read_failed
+                            else "联网后会自动获取消息并保存到本机",
                         expand=False,
                     )
                 ]
@@ -6394,7 +6693,10 @@ class MobileUI:
             controls = []
             previous = getattr(self, "_chat_bubble_cache", {})
             cache = {}
-            for index, message in enumerate(self.chat_messages):
+            start = min(max(0, getattr(self, "_chat_window_start", 0)), len(self.chat_messages) - 1)
+            self._chat_window_start = start
+            for index in range(start, len(self.chat_messages)):
+                message = self.chat_messages[index]
                 raw_id = str(message.get("id") or f"index-{index}")
                 safe_id = re.sub(r"[^0-9A-Za-z_-]", "-", raw_id)
                 anchor_key = f"chat-message-{safe_id}-{index}"
@@ -6416,6 +6718,20 @@ class MobileUI:
             # 数据仍按时间正序保存；倒序交给 reverse ListView，
             # 屏幕上依然是旧消息在上、新消息在下。
             controls.reverse()
+            if start:
+                older = getattr(self, "_chat_older_control", None)
+                if older is None:
+                    epoch, chat_list = self.chat_epoch, self.chat_list
+
+                    def load_older(_: Any = None) -> None:
+                        if epoch == self.chat_epoch and chat_list is self.chat_list and self.active_chat:
+                            self._chat_window_start = max(0, self._chat_window_start - 80)
+                            self.render_chat_messages()
+
+                    older = ft.TextButton("加载更早的消息", on_click=load_older)
+                    self._chat_older_control = older
+                # reverse=True keeps the newest edge fixed as older rows are added.
+                controls.append(older)
         if len(controls) == len(self.chat_list.controls) and all(
             new is old for new, old in zip(controls, self.chat_list.controls)
         ):
@@ -6467,42 +6783,101 @@ class MobileUI:
         return scope, str(chat.get("type") or "friend"), str(chat.get("id") or "")
 
     def _merge_outgoing(self, records: list[dict[str, Any]], outgoing: dict[str, Any]) -> list[dict[str, Any]]:
-        key = self._message_cache_id(outgoing)
-        merged, found = [], False
+        return self._merge_outgoing_records(records, (outgoing,))
+
+    def _merge_outgoing_records(self, records: list[dict[str, Any]], outgoing: Any) -> list[dict[str, Any]]:
+        # Reopening merges the unresolved registry in one history pass, even
+        # when many failed messages have accumulated while the phone was offline.
+        pending = [dict(message) for message in outgoing]
+        by_key = {self._message_cache_id(message): index for index, message in enumerate(pending)}
+        by_id = {message["id"]: index for index, message in enumerate(pending) if message.get("id")}
+        merged, found = [], set()
         for record in records:
-            same = self._message_cache_id(record) == key or (record.get("id") and record.get("id") == outgoing.get("id"))
-            if same:
-                if not found:
+            index = by_key.get(self._message_cache_id(record))
+            if index is None and record.get("id"):
+                index = by_id.get(record["id"])
+            if index is not None:
+                if index not in found:
+                    message = pending[index]
                     # 已确认或已撤回的消息不能被迟到的失败响应恢复为待发送状态。
-                    keep = record.get("type") == "recalled" or (not record.get("_send_state") and outgoing.get("_send_state"))
-                    merged.append(record if keep else dict(outgoing))
-                found = True
+                    keep = record.get("type") == "recalled" or (not record.get("_send_state") and message.get("_send_state"))
+                    merged.append(record if keep else message)
+                found.add(index)
             else:
                 merged.append(record)
-        if not found:
-            merged.append(dict(outgoing))
+        merged.extend(message for index, message in enumerate(pending) if index not in found)
         return merged
 
-    def _publish_outgoing(self, chat: dict[str, Any], scope: str, message: dict[str, Any]) -> None:
+    def _outgoing_cache_snapshot(self, scope: str, name: str) -> tuple:
+        if not name.startswith("chat:"):
+            return ()
+        _, kind, target = name.split(":", 2)
+        return tuple(self._outgoing_records.get((scope, kind, target), {}).items())
+
+    def _retire_cached_outgoing(self, scope: str, name: str, snapshot: tuple) -> None:
+        if not snapshot:
+            return
+        _, kind, target = name.split(":", 2)
+        room = (scope, kind, target)
+        registry = self._outgoing_records.get(room, {})
+        for client_id, record in snapshot:
+            if (registry.get(client_id) is record
+                    and (not record.get("_send_state") or scope != self._cache_scope())):
+                registry.pop(client_id, None)
+        if not registry:
+            self._outgoing_records.pop(room, None)
+
+    def _finish_outgoing(self, token: tuple[str, str, str, str]) -> None:
+        self._sending_ids.discard(token)
+        self._confirmed_sending_ids.discard(token)
+
+    def _outgoing_retry_allowed(self, message: dict[str, Any], chat: dict[str, Any], scope: str) -> bool:
         room = self._outgoing_room(chat, scope)
-        registry = self._outgoing_records.setdefault(room, {})
+        token = (*room, message["client_message_id"])
+        if token in self._sending_ids or token in self._confirmed_sending_ids:
+            return False
+        if self.active_chat and self._outgoing_room(self.active_chat, self._cache_scope()) == room:
+            key = self._message_cache_id(message)
+            current = next((item for item in self.chat_messages if self._message_cache_id(item) == key), None)
+            return bool(current and current.get("_send_state") == "failed")
+        return False
+
+    def _publish_outgoing(self, chat: dict[str, Any], scope: str, message: dict[str, Any]) -> dict[str, Any] | None:
+        room = self._outgoing_room(chat, scope)
         client_id = message["client_message_id"]
+        token = (*room, client_id)
+        if message.get("_send_state") and token in self._confirmed_sending_ids:
+            return None
+        registry = self._outgoing_records.setdefault(room, {})
         previous = registry.get(client_id)
         if previous and (previous.get("type") == "recalled" or (not previous.get("_send_state") and message.get("_send_state"))):
             message = previous
+        if not message.get("_send_state") and token in self._sending_ids:
+            self._confirmed_sending_ids.add(token)
         registry[client_id] = dict(message)
         if self.active_chat and self._outgoing_room(self.active_chat, self._cache_scope()) == room:
             self.chat_messages = self._merge_outgoing(self.chat_messages, message)
+            key = self._message_cache_id(message)
+            effective = next(item for item in self.chat_messages if self._message_cache_id(item) == key
+                             or (item.get("id") and item.get("id") == message.get("id")))
+            registry[client_id] = dict(effective)
             self.render_chat_messages()
             self._save_current_chat()
         else:
             name = self._chat_cache_key(chat)
-            cached = self.store.read_cache(scope, name)
+            try:
+                cached = self.store.read_cache(scope, name, raise_errors=True)
+            except (OSError, sqlite3.Error, ValueError, TypeError):
+                if not self._cache_warning_shown:
+                    self._cache_warning_shown = True
+                    self.show_snack("本地记录暂时无法读取，未保存的消息已保留", True)
+                return registry.get(client_id)
             records = self._cached_records(cached.get("messages"))
-            for record in registry.values():
-                records = self._merge_outgoing(records, record)
+            records = self._merge_outgoing_records(records, registry.values())
             self.page.run_task(self._write_local_cache, scope, name,
-                               json.dumps({"messages": records, "next_index": cached.get("next_index", 0)}, ensure_ascii=False), time.time_ns())
+                               json.dumps({"messages": records, "next_index": cached.get("next_index", 0)}, ensure_ascii=False), time.time_ns(),
+                               None, self._outgoing_cache_snapshot(scope, name))
+        return registry.get(client_id)
 
     def _new_outgoing(self, text: str, kind: str = "text", **extra: Any) -> dict[str, Any]:
         client_id = secrets.token_hex(16)
@@ -6529,7 +6904,7 @@ class MobileUI:
                              [ft.TextButton("知道了", on_click=lambda _: self.close_dialog())])
 
     async def retry_outgoing(self, message: dict[str, Any], chat: dict[str, Any]) -> None:
-        if not self.active_chat or self._outgoing_room(chat, self._cache_scope()) != self._outgoing_room(self.active_chat, self._cache_scope()):
+        if not self._outgoing_retry_allowed(message, chat, self._cache_scope()):
             return
         if message.get("type") == "image":
             await self._send_outgoing_image(dict(message), dict(chat), self._cache_scope(), self.chat_epoch)
@@ -6540,7 +6915,8 @@ class MobileUI:
 
     async def _send_outgoing_share(self, outgoing: dict[str, Any], chat: dict[str, Any], scope: str) -> bool:
         token = (*self._outgoing_room(chat, scope), outgoing["client_message_id"])
-        if token in self._sending_ids:
+        if (token in self._sending_ids
+                or (outgoing.get("_send_state") == "failed" and not self._outgoing_retry_allowed(outgoing, chat, scope))):
             return False
         self._sending_ids.add(token)
         outgoing["_send_state"] = "sending"
@@ -6555,12 +6931,12 @@ class MobileUI:
             return True
         except ApiError as exc:
             outgoing.update(_send_state="failed", _send_error=str(exc))
-            self._publish_outgoing(chat, scope, outgoing)
-            if scope == self._cache_scope():
+            current = self._publish_outgoing(chat, scope, outgoing)
+            if current and current.get("_send_state") == "failed" and scope == self._cache_scope():
                 self.show_chat_error(exc)
             return False
         finally:
-            self._sending_ids.discard(token)
+            self._finish_outgoing(token)
 
     def _append_sent_message(self, result: Any, epoch: int) -> None:
         """立即显示服务端确认的本人消息，不等待下一次轮询。"""
@@ -7303,7 +7679,7 @@ class MobileUI:
         scope, phone, chat = self._cache_scope(), self.phone, dict(chat)
         outgoing = dict(retry_message) if retry_message else self._new_outgoing(text, mentions=mentions)
         token = (*self._outgoing_room(chat, scope), outgoing["client_message_id"])
-        if token in self._sending_ids:
+        if token in self._sending_ids or (retry_message and not self._outgoing_retry_allowed(outgoing, chat, scope)):
             return
         self._sending_ids.add(token)
         outgoing.update(_send_state="sending")
@@ -7377,12 +7753,11 @@ class MobileUI:
                 await self.load_chat_messages(epoch, initial=True, force_bottom=True)
         except ApiError as exc:
             outgoing.update(_send_state="failed", _send_error=str(exc))
-            self._publish_outgoing(chat, scope, outgoing)
-            current = self._outgoing_records[self._outgoing_room(chat, scope)][outgoing["client_message_id"]]
-            if current.get("_send_state") == "failed" and epoch == self.chat_epoch and scope == self._cache_scope():
+            current = self._publish_outgoing(chat, scope, outgoing)
+            if current and current.get("_send_state") == "failed" and epoch == self.chat_epoch and scope == self._cache_scope():
                 self.show_chat_error(exc)
         finally:
-            self._sending_ids.discard(token)
+            self._finish_outgoing(token)
 
     def open_chat_image_options(self, _: Any = None) -> None:
         if not self.active_chat or self._chat_image_picker_busy:
@@ -7470,7 +7845,8 @@ class MobileUI:
 
     async def _send_outgoing_image(self, outgoing: dict[str, Any], chat: dict[str, Any], scope: str, epoch: int) -> None:
         token = (*self._outgoing_room(chat, scope), outgoing["client_message_id"])
-        if token in self._sending_ids:
+        if (token in self._sending_ids
+                or (outgoing.get("_send_state") == "failed" and not self._outgoing_retry_allowed(outgoing, chat, scope))):
             return
         self._sending_ids.add(token)
         outgoing["_send_state"] = "sending"
@@ -7507,12 +7883,11 @@ class MobileUI:
             )
         except (ApiError, OSError) as exc:
             outgoing.update(_send_state="failed", _send_error=str(exc))
-            self._publish_outgoing(chat, scope, outgoing)
-            current = self._outgoing_records[self._outgoing_room(chat, scope)][outgoing["client_message_id"]]
-            if current.get("_send_state") == "failed" and epoch == self.chat_epoch and scope == self._cache_scope():
+            current = self._publish_outgoing(chat, scope, outgoing)
+            if current and current.get("_send_state") == "failed" and epoch == self.chat_epoch and scope == self._cache_scope():
                 self.show_chat_error(exc)
         finally:
-            self._sending_ids.discard(token)
+            self._finish_outgoing(token)
 
     async def _insert_group_mention(self, member: dict[str, Any]) -> None:
         field = self.chat_input
@@ -8906,10 +9281,11 @@ class MobileUI:
         self.search_draft = query
         self.ai_request_generation += 1
         generation = self.ai_request_generation
+        scope = self._cache_scope()
         self.show_ai_loading(query)
         try:
             result = await self.call_api(run_desktop_ai, query, [])
-            if generation != self.ai_request_generation:
+            if generation != self.ai_request_generation or scope != self._cache_scope() or self._stopped:
                 return
             answer = str(result.get("answer") or "").strip()
             messages = result.get("messages", [])
@@ -8933,10 +9309,11 @@ class MobileUI:
                     for item in self.ai_context
                 ],
             }
+            self._ai_history_scope = scope
             self.store.add_history(self.current_ai_record)
             self.show_ai_conversation()
         except ApiError as exc:
-            if generation != self.ai_request_generation:
+            if generation != self.ai_request_generation or scope != self._cache_scope() or self._stopped:
                 return
             self.show_ai_error(str(exc))
 
@@ -9166,6 +9543,9 @@ class MobileUI:
     async def perform_ai_followup(self, _: Any = None) -> None:
         if self.followup_input is None:
             return
+        scope = self._cache_scope()
+        if getattr(self, "_ai_history_scope", None) != scope:
+            return  # A retained conversation cannot follow a different login.
         query = self.followup_input.value.strip()
         if not query:
             return
@@ -9184,6 +9564,8 @@ class MobileUI:
         self.page.update()
         self.start_thinking_strip_animation(thinking_strip, True)
         await self._scroll_ai_bottom()
+        if generation != self.ai_request_generation or scope != self._cache_scope() or self._stopped:
+            return
         try:
             context_before_answer = [
                 {"role": str(item.get("role") or ""), "content": str(item.get("content") or "")}
@@ -9192,7 +9574,7 @@ class MobileUI:
             result = await self.call_api(
                 run_desktop_ai, query, context_before_answer
             )
-            if generation != self.ai_request_generation:
+            if generation != self.ai_request_generation or scope != self._cache_scope() or self._stopped:
                 return
             answer = str(result.get("answer") or "").strip()
             messages = result.get("messages")
@@ -9218,7 +9600,7 @@ class MobileUI:
                         break
                 self.store.save_history()
         except ApiError as exc:
-            if generation != self.ai_request_generation:
+            if generation != self.ai_request_generation or scope != self._cache_scope() or self._stopped:
                 return
             self.ai_context.append(
                 {
@@ -9230,7 +9612,7 @@ class MobileUI:
                 self.build_ai_message(self.ai_context[-1])
             )
         finally:
-            if generation == self.ai_request_generation:
+            if generation == self.ai_request_generation and scope == self._cache_scope() and not self._stopped:
                 self.stop_thinking_strip_animation()
                 self.followup_thinking.height = 0
                 self.followup_thinking.content = None
@@ -9722,6 +10104,9 @@ class MobileUI:
 
     def logout(self) -> None:
         self.stop()
+        for pending in self._chat_cache_pending.values():
+            pending["host"] = None
+        self._chat_cache_loading = None
         self.store.clear_session()
         self.session = {"phone": "", "nickname": "", "avatar": "", "uid": ""}
         self._full_account_ban = None
@@ -9736,6 +10121,29 @@ class MobileUI:
         self.friends = []
         self.groups = []
         self.chat_messages = []
+        # Queued writes and send replies still need this account-scoped overlay.
+        # A durable write retires it without exposing it to another login.
+        self._chat_bubble_cache = {}
+        self._chat_older_control = None
+        self.ai_request_generation += 1
+        self.ai_context = []
+        self.current_ai_record = None
+        self._ai_history_scope = None
+        self.search_draft = ""
+        self._normal_search_pending = None
+        self._retained_search_result = None
+        self._search_catalogs.clear()
+        self._search_catalog_updated.clear()
+        self.aurora_active = False
+        self.aurora_border = None
+        self.aurora_input = None
+        self.search_focus_sink = None
+        self.search_result_host = None
+        self.search_thinking = None
+        self._thinking_animation_generation += 1
+        self.followup_input = None
+        self.ai_messages_list = None
+        self.followup_thinking = None
         self._contacts_scope = ""
         self.active_chat = None
         self._stopped = False
@@ -10367,6 +10775,7 @@ class MobileUI:
     def open_history_page(self, *, replace: bool = False) -> None:
         if not replace and self._reopen_advanced_secondary("history"):
             return
+        scope = self._cache_scope()
         records = list(self.store.history)
         if not records:
             body: ft.Control = self.empty_state(
@@ -10431,7 +10840,7 @@ class MobileUI:
                                 ),
                                 self.round_icon_button(
                                     ft.Icons.DELETE_OUTLINE_ROUNDED,
-                                    lambda _, rid=str(record.get("id") or ""): self.delete_history_record(rid),
+                                    lambda _, rid=str(record.get("id") or ""), owner=scope: self.delete_history_record(rid, scope=owner),
                                     color=self.palette.danger,
                                     size=38,
                                     tooltip="删除记录",
@@ -10447,7 +10856,7 @@ class MobileUI:
                         ),
                         padding=11,
                         radius=16,
-                        on_click=lambda _, value=dict(record): self.open_history_detail(value),
+                        on_click=lambda _, value=dict(record), owner=scope: self.open_history_detail(value, scope=owner),
                     )
                 )
             body = ft.ListView(
@@ -10459,7 +10868,7 @@ class MobileUI:
             clear_action = [
                 self.round_icon_button(
                     ft.Icons.DELETE_SWEEP_OUTLINED,
-                    lambda _: self.confirm_clear_history(),
+                    lambda _, owner=scope: self.confirm_clear_history(scope=owner),
                     color=self.palette.danger,
                     tooltip="清空记录",
                 )
@@ -10487,7 +10896,9 @@ class MobileUI:
             replace=replace,
         )
 
-    def delete_history_record(self, record_id: str) -> None:
+    def delete_history_record(self, record_id: str, *, scope: str | None = None) -> None:
+        if scope is not None and scope != self._cache_scope():
+            return
         self.store.history = [
             item
             for item in self.store.history
@@ -10497,9 +10908,14 @@ class MobileUI:
         self.open_history_page(replace=True)
         self.show_snack("记录已删除")
 
-    def confirm_clear_history(self) -> None:
+    def confirm_clear_history(self, *, scope: str | None = None) -> None:
+        scope = scope or self._cache_scope()
+        if scope != self._cache_scope():
+            return
         def clear(_: Any = None) -> None:
             self.close_dialog()
+            if scope != self._cache_scope():
+                return
             self.store.history = []
             self.store.save_history()
             self.open_history_page(replace=True)
@@ -10514,7 +10930,9 @@ class MobileUI:
             ],
         )
 
-    def open_history_detail(self, record: dict[str, Any]) -> None:
+    def open_history_detail(self, record: dict[str, Any], *, scope: str | None = None) -> None:
+        if scope is not None and scope != self._cache_scope():
+            return
         is_ai = str(record.get("type") or "") == "ai"
         query = str(record.get("query") or "搜索详情")
         controls: list[ft.Control] = [

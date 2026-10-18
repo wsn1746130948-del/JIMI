@@ -21,6 +21,9 @@ class UpdateNativeBridge {
 
   Future<Map<String, dynamic>> installStatus() => _invoke('install_status');
 
+  Future<Map<String, dynamic>> clearBrowserCache() =>
+      _invoke('clear_browser_cache');
+
   Future<Map<String, dynamic>> launcherIconState() =>
       _invoke('launcher_icon_state');
 
@@ -59,6 +62,15 @@ class UpdateNativeBridge {
                   !const {'classic', 'cat'}.contains(value['icon'])))) {
         return unavailable('invalid_native_result');
       }
+      if (method == 'clear_browser_cache' &&
+          (value['available'] is! bool ||
+              (value['available'] == true &&
+                  (value['cache_cleared'] != true ||
+                      value['bytes_measured'] != false ||
+                      value['reclaimed_bytes'] is! int ||
+                      value['reclaimed_bytes'] != 0)))) {
+        return unavailable('invalid_native_result');
+      }
       return value;
     } on MissingPluginException {
       return unavailable('native_plugin_missing');
@@ -86,6 +98,8 @@ class UpdateNativeService extends FletService {
         return _bridge.installedPackage();
       case 'install_status':
         return _bridge.installStatus();
+      case 'clear_browser_cache':
+        return _bridge.clearBrowserCache();
       case 'launcher_icon_state':
         return _bridge.launcherIconState();
       case 'set_launcher_icon':

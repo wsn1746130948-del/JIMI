@@ -101,7 +101,7 @@ def show_primary(ui: Any, tab: str, version: str, *, native_event: bool = False)
         controller.mount()
     ui.active_tab = tab
     ui._primary_current = ui._primary_panes[tab]
-    ui._navigation_transitioning = False
+    ui._navigation_transitioning = native_event
     ui.bottom_nav.visible = False
     if native_event:
         # Native selection/physics has already started. Acknowledge without
@@ -125,6 +125,9 @@ class Controller:
         self.host = ui.screen_host
         self.generation = secrets.token_hex(12)
         self.nav_ack = self.revision = self.dismiss_focus = self.result_generation = 0
+        self._native_motion_serial = -1
+        self._finished_navigation = -1
+        self._sync_pending = False
         self.results: list[dict] = []
         self.result_query = ""
         self.searched = False
@@ -215,6 +218,10 @@ class Controller:
     def sync(self, update: bool = True) -> None:
         if not self.current():
             return
+        if update and self.ui._navigation_transitioning:
+            self._sync_pending = True
+            return  # Coalesce data/model work until native page motion settles.
+        self._sync_pending = False
         self._publish(self.model(), update=update)
 
     def sync_geometry(self) -> None:
@@ -236,10 +243,26 @@ class Controller:
         # Read-only refreshes and offstage Flutter mutations need not compete
         # with the navigation spring. A newer tap/session owns its own refresh.
         await asyncio.sleep(0.4)
-        if (not self.current() or serial != self.nav_ack or self.ui._secondary_stack
-                or self.ui._full_account_ban or self.ui._policy_pending()):
+        if not self.current() or serial != self.nav_ack:
             return
+        if self._native_motion_serial == serial and self.ui._navigation_transitioning:
+            return  # A new client reports the real spring endpoint.
+        await self._finish_navigation(serial)
+
+    async def _finish_navigation(self, serial: int) -> None:
+        if not self.current() or serial != self.nav_ack:
+            return
+        self.ui._navigation_transitioning = False
+        if self._finished_navigation == serial:
+            return
+        self._finished_navigation = serial
+        if (self.ui._secondary_stack or self.ui._full_account_ban
+                or self.ui._policy_pending()):
+            return
+        if self._sync_pending:
+            self.sync()
         self.ui._flush_primary_content()
+        self.ui._performance.schedule()
         if self.ui.active_tab == "chat":
             await self.ui.refresh_contacts(False)
 
@@ -275,8 +298,7 @@ class Controller:
 
     async def action(self, event: Any) -> None:
         ui = self.ui
-        if (not self.current() or ui._ui_switch_pending or ui._secondary_stack or ui._secondary_closing
-                or ui._full_account_ban or ui._policy_pending()):
+        if not self.current():
             return
         try:
             data = json.loads(event.payload)
@@ -286,6 +308,21 @@ class Controller:
             return
         name, payload = data.get("name"), data.get("payload", {})
         if not isinstance(name, str) or not isinstance(payload, dict):
+            return
+        if name == "navigation_motion":
+            serial, active = payload.get("serial"), payload.get("active")
+            if type(serial) is not int or type(active) is not bool or serial != self.nav_ack:
+                return
+            if active:
+                self._native_motion_serial = serial
+                self._finished_navigation = -1
+                ui._navigation_transitioning = True
+            elif ui._navigation_transitioning:
+                self._native_motion_serial = serial
+                await self._finish_navigation(serial)
+            return
+        if (ui._ui_switch_pending or ui._secondary_stack or ui._secondary_closing
+                or ui._full_account_ban or ui._policy_pending()):
             return
         if name == "tab":
             index, serial = payload.get("index"), payload.get("serial")

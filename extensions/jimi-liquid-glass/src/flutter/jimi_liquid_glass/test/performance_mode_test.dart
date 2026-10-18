@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jimi_liquid_glass/jimi_liquid_glass.dart';
+import 'package:jimi_liquid_glass/src/performance_mode.dart'
+    show warmLiquidMaterialPipelines;
 
 void main() {
   const channel = MethodChannel('jimi/liquid_glass/performance');
@@ -30,7 +32,10 @@ void main() {
       ),
     );
     var shaderCalls = 0;
-    final mode = NativePerformanceMode(warmGlass: () async => shaderCalls++);
+    final mode = NativePerformanceMode(
+      warmGlass: () async => shaderCalls++,
+      warmMaterials: (_) async {},
+    );
     addTearDown(mode.dispose);
     mode.didChangeAppLifecycleState(AppLifecycleState.resumed);
     await tester.pumpWidget(const SizedBox.shrink());
@@ -125,6 +130,7 @@ void main() {
         shaderCalls++;
         return shader.future;
       },
+      warmMaterials: (_) async {},
     );
     addTearDown(mode.dispose);
     mode.didChangeAppLifecycleState(AppLifecycleState.paused);
@@ -147,4 +153,106 @@ void main() {
     );
     expect(tester.binding.transientCallbackCount, 0);
   });
+
+  testWidgets(
+    'pending material work is cancelled on background and latest foreground resumes',
+    (tester) async {
+      final capability = Completer<dynamic>();
+      var probes = 0;
+      final continuations = <bool Function()>[];
+      final jobs = <Completer<void>>[];
+      final mode = NativePerformanceMode(
+        warmGlass: () {
+          probes++;
+          return capability.future;
+        },
+        warmMaterials: (current) {
+          continuations.add(current);
+          final job = Completer<void>();
+          jobs.add(job);
+          return job.future;
+        },
+      );
+      addTearDown(mode.dispose);
+      mode.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      mode.setEnabled(true, warmGlass: true);
+      mode.didChangeAppLifecycleState(AppLifecycleState.paused);
+      capability.complete({'available': true});
+      await tester.pump();
+      expect(
+        jobs,
+        isEmpty,
+      ); // No raster submission after suspended capability I/O.
+      mode.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(jobs, hasLength(1));
+      expect(continuations.single(), true);
+      mode.setEnabled(false);
+      expect(continuations.single(), false);
+      jobs.single.complete();
+      await tester.pump();
+      expect(mode.setEnabled(true, warmGlass: true)['warm_complete'], false);
+      expect(jobs, hasLength(2));
+      expect(probes, 1); // Successfully loaded programs are not reloaded.
+      jobs.last.complete();
+      await tester.pump();
+      expect(mode.setEnabled(true, warmGlass: true)['warm_complete'], true);
+      mode.didChangeAppLifecycleState(AppLifecycleState.paused);
+      mode.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      expect(jobs, hasLength(2));
+      expect(tester.binding.transientCallbackCount, 0);
+      mode.dispose();
+      expect(continuations.last(), false);
+    },
+  );
+
+  testWidgets(
+    'failed capability never retries continuously or renders unsupported glass',
+    (tester) async {
+      var probes = 0;
+      var draws = 0;
+      final mode = NativePerformanceMode(
+        warmGlass: () async {
+          probes++;
+          return {'available': false};
+        },
+        warmMaterials: (_) async {
+          draws++;
+        },
+      );
+      addTearDown(mode.dispose);
+      mode.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      mode.setEnabled(true, warmGlass: true);
+      await tester.pump();
+      for (var i = 0; i < 8; i++) {
+        mode.setEnabled(true, warmGlass: true);
+      }
+      await tester.pump();
+      expect(probes, 1);
+      expect(draws, 0);
+      mode.setEnabled(false);
+      mode.setEnabled(true, warmGlass: true);
+      await tester.pump();
+      expect(probes, 2); // A new explicit activation may recover a renderer.
+      expect(draws, 0);
+      expect(tester.binding.transientCallbackCount, 0);
+      mode.dispose();
+    },
+  );
+
+  testWidgets(
+    'bounded material pipeline submits real GPU draws without an idle animation',
+    (tester) async {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+      final capabilities = await tester.runAsync(
+        () => LiquidProgram.capabilities(),
+      );
+      expect(capabilities?['available'], true);
+      await tester.runAsync(() => warmLiquidMaterialPipelines(() => true));
+      await tester.pumpAndSettle();
+      expect(tester.binding.transientCallbackCount, 0);
+      expect(tester.binding.hasScheduledFrame, false);
+      expect(tester.takeException(), isNull);
+    },
+  );
 }

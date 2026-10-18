@@ -86,8 +86,10 @@ class NativeSceneMotionTests(unittest.TestCase):
         callback, args, kwargs = ui.page.scheduled[-1]
 
         async def reverse():
+            epoch = entry["surface"].motion_epoch
             await asyncio.wait_for(old_callback(*old_args, **old_kwargs), 1)
-            self.assertTrue(entry["surface"].opened)
+            self.assertFalse(entry["surface"].opened)
+            self.assertEqual(entry["surface"].motion_epoch, epoch)
             self.assertTrue(ui._secondary_closing)
             task = asyncio.create_task(callback(*args, **kwargs))
             await asyncio.sleep(0)
@@ -287,6 +289,42 @@ class NativeSceneMotionTests(unittest.TestCase):
             await asyncio.wait_for(new_close, 1)
 
         asyncio.run(reverse_twice())
+        self.assertEqual(ui._secondary_stack, [])
+
+
+    def test_old_epoch_does_not_complete_a_new_close_after_reopen(self):
+        ui = self.make_ui("liquid")
+        ui._advanced_material_ready = True
+        ui.performance_mode = True
+        ui._native_scene_motion = True
+        ui._mount_scene_host()
+        ui.open_account_page()
+        entry = ui._secondary_stack[-1]
+        frame = entry["surface"]
+
+        async def reverse():
+            ui.go_back()
+            first_epoch = frame.motion_epoch
+            callback, args, kwargs = ui.page.scheduled[-1]
+            old_close = asyncio.create_task(callback(*args, **kwargs))
+            await asyncio.sleep(0)
+            ui.open_account_page()
+            reopened_epoch = frame.motion_epoch
+            await asyncio.wait_for(old_close, 1)
+            ui.go_back()
+            current_epoch = frame.motion_epoch
+            self.assertGreater(current_epoch, reopened_epoch)
+            callback, args, kwargs = ui.page.scheduled[-1]
+            close = asyncio.create_task(callback(*args, **kwargs))
+            await asyncio.sleep(0)
+            await frame.on_settled(SimpleNamespace(opened=False, motion_epoch=first_epoch))
+            await frame.on_settled(SimpleNamespace(opened=True, motion_epoch=reopened_epoch))
+            self.assertIs(ui._secondary_stack[-1], entry)
+            self.assertFalse(close.done())
+            self.assertFalse(entry["ready"].is_set())
+            await frame.on_settled(SimpleNamespace(opened=False, motion_epoch=current_epoch))
+            await asyncio.wait_for(close, 1)
+        asyncio.run(reverse())
         self.assertEqual(ui._secondary_stack, [])
 
 

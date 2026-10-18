@@ -11,6 +11,37 @@ import 'performance_test.dart' show pixels;
 import 'flet_projection_test.dart' show OfflineBackend;
 
 void main() {
+  testWidgets('advanced routes freeze only the noninteractive return page', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: NativeSceneStack(
+          advancedMaterial: true,
+          ids: const [1, 2],
+          children: [
+            const ColoredBox(color: Colors.green),
+            NativeLiquidPageFrame(
+              advancedMaterial: true,
+              color: Colors.white,
+              source: const EdgeInsets.fromLTRB(.1, .2, .1, .7),
+              onSettled: (_) {},
+              child: const Text('live foreground'),
+            ),
+          ],
+        ),
+      ),
+    );
+    await tester.pump();
+    final states = tester.stateList<SceneSnapshotState>(
+      find.byType(SceneSnapshot),
+    );
+    expect(states.where((s) => s.debugFrozen), hasLength(1));
+    expect(states.where((s) => !s.debugFrozen), hasLength(2));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'Flet scene stack preserves positioned children and route identity',
     (tester) async {
@@ -99,8 +130,8 @@ void main() {
       await tester.pump();
       expect(tester.element(find.text('列表仍然保留')), same(rootElement));
       expect(backend.data, [
-        {'opened': true},
-        {'opened': false},
+        {'opened': true, 'motion_epoch': 0},
+        {'opened': false, 'motion_epoch': 0},
       ]);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox());

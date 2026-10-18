@@ -274,7 +274,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(backend.events, ['501:settled']);
-      expect(backend.data.single, {'opened': true});
+      expect(backend.data.single, {'opened': true, 'motion_epoch': 0});
       expect(
         tester
             .widget<NativeLiquidPageFrame>(find.byType(NativeLiquidPageFrame))
@@ -292,7 +292,7 @@ void main() {
       frame.updateProperties({'opened': false}, python: false, notify: true);
       await tester.pumpAndSettle();
       expect(backend.events, ['501:settled', '501:settled']);
-      expect(backend.data.last, {'opened': false});
+      expect(backend.data.last, {'opened': false, 'motion_epoch': 0});
       expect(
         identical(state, tester.state(find.byType(NativeLiquidPageFrame))),
         true,
@@ -457,6 +457,34 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('coalesced close-reopen-close uses the newest motion epoch', (
+    tester,
+  ) async {
+    final frame = GlobalKey<NativeLiquidPageFrameState>();
+    final events = <String>[];
+    Widget scene(bool opened, int epoch) => MaterialApp(
+      home: NativeLiquidPageFrame(
+        key: frame,
+        opened: opened,
+        motionEpoch: epoch,
+        color: Colors.white,
+        source: const EdgeInsets.fromLTRB(.1, .2, .1, .7),
+        onSettled: (value) => events.add('$epoch:$value'),
+        child: const Text('page'),
+      ),
+    );
+    await tester.pumpWidget(scene(true, 0));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(scene(false, 1));
+    await tester.pump(const Duration(milliseconds: 50));
+    final progress = frame.currentState!.debugProgress;
+    await tester.pumpWidget(scene(false, 3));
+    expect(frame.currentState!.debugProgress, closeTo(progress, .000001));
+    await tester.pumpAndSettle();
+    expect(events, ['0:true', '3:false']);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets(
     'reduced motion reaches exact endpoints and keeps content mounted',

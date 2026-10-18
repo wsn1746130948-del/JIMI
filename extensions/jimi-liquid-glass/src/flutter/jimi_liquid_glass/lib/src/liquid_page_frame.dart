@@ -25,37 +25,43 @@ class LiquidPageFrameControl extends StatelessWidget {
   final Control control;
 
   @override
-  Widget build(BuildContext context) => LayoutControl(
-    control: control,
-    child: NativeLiquidPageFrame(
-      opened: control.getBool('opened', true)!,
-      animateEntry: control.getBool('animate_entry', true)!,
-      advancedMaterial: control.getBool('advanced_material', false)!,
-      platformContent: control.getBool('platform_content', false)!,
-      target: EdgeInsets.fromLTRB(
-        control.getDouble('target_left', 0)!,
-        control.getDouble('target_top', 0)!,
-        control.getDouble('target_right', 0)!,
-        control.getDouble('target_bottom', 0)!,
+  Widget build(BuildContext context) {
+    final epoch = control.getInt('motion_epoch', 0)!;
+    return LayoutControl(
+      control: control,
+      child: NativeLiquidPageFrame(
+        opened: control.getBool('opened', true)!,
+        motionEpoch: epoch,
+        animateEntry: control.getBool('animate_entry', true)!,
+        advancedMaterial: control.getBool('advanced_material', false)!,
+        platformContent: control.getBool('platform_content', false)!,
+        target: EdgeInsets.fromLTRB(
+          control.getDouble('target_left', 0)!,
+          control.getDouble('target_top', 0)!,
+          control.getDouble('target_right', 0)!,
+          control.getDouble('target_bottom', 0)!,
+        ),
+        targetRadius: control.getDouble('target_radius', 0)!,
+        source: EdgeInsets.fromLTRB(
+          control.getDouble('source_left', 0)!,
+          control.getDouble('source_top', 0)!,
+          control.getDouble('source_right', 0)!,
+          control.getDouble('source_bottom', 0)!,
+        ),
+        radius: control.getDouble('source_radius', 24)!,
+        color:
+            HexColor.fromString(null, control.getString('bgcolor')) ??
+            const Color(0xfffafafa),
+        backgroundColors: _backgroundColors(control),
+        dark: control.getBool('dark', false)!,
+        onSettled: (opened) => control.triggerEvent('settled', {
+          'opened': opened,
+          'motion_epoch': epoch,
+        }),
+        child: control.buildWidget('content') ?? const SizedBox.shrink(),
       ),
-      targetRadius: control.getDouble('target_radius', 0)!,
-      source: EdgeInsets.fromLTRB(
-        control.getDouble('source_left', 0)!,
-        control.getDouble('source_top', 0)!,
-        control.getDouble('source_right', 0)!,
-        control.getDouble('source_bottom', 0)!,
-      ),
-      radius: control.getDouble('source_radius', 24)!,
-      color:
-          HexColor.fromString(null, control.getString('bgcolor')) ??
-          const Color(0xfffafafa),
-      backgroundColors: _backgroundColors(control),
-      dark: control.getBool('dark', false)!,
-      onSettled: (opened) =>
-          control.triggerEvent('settled', {'opened': opened}),
-      child: control.buildWidget('content') ?? const SizedBox.shrink(),
-    ),
-  );
+    );
+  }
 }
 
 /// Only paint geometry changes during motion. The full-size child is laid out
@@ -68,6 +74,7 @@ class NativeLiquidPageFrame extends StatefulWidget {
     required this.color,
     required this.onSettled,
     this.opened = true,
+    this.motionEpoch = 0,
     this.animateEntry = true,
     this.radius = 24,
     this.dark = false,
@@ -82,6 +89,7 @@ class NativeLiquidPageFrame extends StatefulWidget {
   final Color color;
   final ValueChanged<bool> onSettled;
   final bool opened, animateEntry, dark;
+  final int motionEpoch;
   final double radius;
   final bool advancedMaterial;
   final bool platformContent;
@@ -134,12 +142,16 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   @override
   void didUpdateWidget(NativeLiquidPageFrame oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.opened != widget.opened) _retarget();
+    if (oldWidget.opened != widget.opened ||
+        oldWidget.motionEpoch != widget.motionEpoch) {
+      _retarget();
+    }
   }
 
   Future<void> _retarget() async {
     final generation = ++_generation;
     final opened = widget.opened;
+    final onSettled = widget.onSettled;
     final target = opened ? 1.0 : 0.0;
     final velocity = _motion.velocity;
     setState(() {
@@ -193,7 +205,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
       // Hand over only after the live page has painted at its final size.
       // Background results may now update without competing with the spring.
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && generation == _generation) widget.onSettled(opened);
+        if (mounted && generation == _generation) onSettled(opened);
       });
       WidgetsBinding.instance.ensureVisualUpdate();
     } on TickerCanceled {

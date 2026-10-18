@@ -46,6 +46,21 @@ class UpdateNative(ft.Service):
         result = await self._invoke_method("launcher_icon_state", timeout=15)
         return self._launcher_result(result)
 
+    async def clear_browser_cache(self) -> dict[str, Any]:
+        """Explicitly clear shared WebView resource cache, preserving web data.
+
+        Android provides neither a completion callback nor a trustworthy byte
+        count. Unmeasured browser bytes must never inflate the storage total.
+        """
+        result = await self._invoke_method("clear_browser_cache", timeout=15)
+        if (not isinstance(result, dict) or type(result.get("available")) is not bool
+                or (result["available"] and (result.get("cache_cleared") is not True
+                    or result.get("bytes_measured") is not False
+                    or type(result.get("reclaimed_bytes")) is not int
+                    or result["reclaimed_bytes"] != 0))):
+            return {"available": False, "reason": "invalid_native_result"}
+        return result
+
     async def set_launcher_icon(self, icon: str) -> dict[str, Any]:
         """Select ``classic`` or ``cat`` without restarting the application."""
         if not isinstance(icon, str) or icon not in {"classic", "cat"}:

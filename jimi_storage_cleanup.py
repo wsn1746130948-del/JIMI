@@ -125,16 +125,24 @@ def _strings(value):
 
 class StorageCleaner:
     def __init__(self, storage_root, protected_paths=(), update_client=None, *,
-                 server_url="", cache_roots=None, manual=True, native_installing=False):
+                 server_url="", cache_roots=None, manual=True, native_installing=False,
+                 clear_downloaded_chat_media=False, downloaded_media_scope="",
+                 protected_media_scopes=()):
         self.root = Path(storage_root).resolve()
         self.protected = set()
         for path in protected_paths:
             if path:
                 self.protected.update(_path_keys(path))
+        self.protected_media_scopes = {scope for scope in protected_media_scopes
+                                       if isinstance(scope, str) and _HASH.fullmatch(scope)}
         self.update_client = update_client
         self.server_url = server_url.rstrip("/")
         self.manual = manual
         self.native_installing = native_installing
+        # Only the explicit manual option may remove URL-backed image copies.
+        # Pin the initiating account so an account switch cannot broaden it.
+        self.clear_downloaded_chat_media = bool(clear_downloaded_chat_media and manual)
+        self.downloaded_media_scope = downloaded_media_scope
         raw_roots = tuple(cache_roots) if cache_roots is not None else (
             os.environ.get("FLET_APP_STORAGE_CACHE"), os.environ.get("FLET_APP_STORAGE_TEMP"))
         log_roots = raw_roots if cache_roots is not None else (
@@ -169,12 +177,22 @@ class StorageCleaner:
 
     def _metadata_stamp(self):
         result = []
-        for path in self._metadata:
+        for path in (*self._metadata, self.root / "search_history", *self._scoped_histories()):
             try:
-                result.append((path.name, _stamp(path.stat())))
+                result.append((str(path.relative_to(self.root)), _stamp(path.stat())))
             except FileNotFoundError:
-                result.append((path.name, None))
+                result.append((str(path.relative_to(self.root)), None))
         return result
+
+    def _scoped_histories(self):
+        directory = self.root / "search_history"
+        if not directory.exists():
+            return ()
+        info = _safe_stat(directory, self.root)
+        if not info or not stat.S_ISDIR(info.st_mode):
+            raise ValueError("Unsafe scoped history references")
+        return tuple(sorted(path for path in directory.iterdir()
+                            if path.suffix == ".json" and _HASH.fullmatch(path.stem)))
 
     def _read_json(self, name, default):
         path = self.root / name
@@ -187,7 +205,7 @@ class StorageCleaner:
 
     def _references(self):
         paths = set(self.protected)
-        hashes, keep_scopes = set(), set()
+        hashes, keep_scopes = set(), set(self.protected_media_scopes)
         settings = self._read_json("settings.json", {})
         if not isinstance(settings, dict):
             raise ValueError("Invalid settings references")
@@ -195,7 +213,7 @@ class StorageCleaner:
         current_scope = hashlib.sha256(
             f"{base}\n{settings.get('phone', '')}".encode("utf-8")).hexdigest()
 
-        def collect(value, scope=None):
+        def collect(value, scope=None, removable_urls=()):
             for text, field in _strings(value):
                 raw = text
                 text = text.strip()
@@ -207,14 +225,16 @@ class StorageCleaner:
                     os.path.abspath(text).startswith(str(root) + os.sep)
                     for root in (self.root, *self.cache_roots))
                 if scheme in ("http", "https"):
-                    hashes.add(hashlib.sha256(text.encode("utf-8")).hexdigest())
-                    hashes.add(hashlib.sha256(raw.encode("utf-8")).hexdigest())
+                    if field != "media_url" or text not in removable_urls:
+                        hashes.add(hashlib.sha256(text.encode("utf-8")).hexdigest())
+                        hashes.add(hashlib.sha256(raw.encode("utf-8")).hexdigest())
                 elif not local and text and not scheme and (
                         field in {"avatar", "ai_avatar", "media_url", "url", "src"} or
                         text.startswith(("/api/media/", "api/media/", "/uploads/", "uploads/"))):
                     if base:
                         absolute = base + "/" + text.lstrip("/")
-                        hashes.add(hashlib.sha256(absolute.encode("utf-8")).hexdigest())
+                        if field != "media_url" or text not in removable_urls:
+                            hashes.add(hashlib.sha256(absolute.encode("utf-8")).hexdigest())
                     if scope and (not base or scope != current_scope):
                         keep_scopes.add(scope)  # An older account/server's base URL is unknown.
                 elif os.path.isabs(text):
@@ -227,6 +247,11 @@ class StorageCleaner:
         if not isinstance(history, list):
             raise ValueError("Invalid history references")
         collect(history)
+        for history_path in self._scoped_histories():
+            history = self._read_json(str(history_path.relative_to(self.root)), [])
+            if not isinstance(history, list):
+                raise ValueError("Invalid scoped history references")
+            collect(history, history_path.stem)
         favorites = self._read_json("favorites.json", {})
         if not isinstance(favorites, dict):
             raise ValueError("Invalid favorite references")
@@ -239,8 +264,32 @@ class StorageCleaner:
                 raise ValueError("Unsafe database reference")
             db = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=1)
             try:
-                for scope, payload in db.execute("SELECT scope, payload FROM cache"):
-                    collect(json.loads(payload), scope)
+                for scope, name, payload in db.execute("SELECT scope, name, payload FROM cache"):
+                    value = json.loads(payload)
+                    removable = set()
+                    if (self.clear_downloaded_chat_media and scope == current_scope
+                            and scope == self.downloaded_media_scope
+                            and isinstance(name, str) and name.startswith("chat:")
+                            and isinstance(value, dict)):
+                        messages = value.get("messages")
+                        for message in messages if isinstance(messages, list) else ():
+                            if (not isinstance(message, dict) or message.get("type") != "image"
+                                    or message.get("_local_image")):
+                                continue
+                            url = message.get("media_url")
+                            if not isinstance(url, str) or not url.strip():
+                                continue
+                            text = url.strip()
+                            try:
+                                scheme = urlsplit(text).scheme
+                            except ValueError:
+                                continue
+                            # Preserve local-only attachments and unknown URL schemes.
+                            if scheme in {"http", "https"} or (not scheme and base
+                                    and text.startswith(("/api/media/", "api/media/",
+                                                         "/uploads/", "uploads/"))):
+                                removable.add(text)
+                    collect(value, scope, removable)
             finally:
                 db.close()
         return paths, hashes, keep_scopes
@@ -283,9 +332,10 @@ class StorageCleaner:
                 yield from self._files(path, boundary, depth + 1)
 
     def _plan(self):
-        with CACHE_GUARD:
-            before = self._metadata_stamp()
+        before = None
         try:
+            with CACHE_GUARD:
+                before = self._metadata_stamp()
             paths, hashes, scopes = self._references()
             with CACHE_GUARD:
                 valid = self._metadata_stamp() == before

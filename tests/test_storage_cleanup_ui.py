@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import marshal
 import threading
 import time
 import unittest
@@ -13,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 import test_liquid_contacts as fixtures
 from test_ui_versions import ft, labels
 from jimi_storage_cleanup import CleanupProgress, CleanupResult
-from jimi_storage_ui import StorageCleanupUI, format_bytes, protected_media_paths
+from jimi_storage_ui import StorageCleanupUI, format_bytes, protected_media_paths, protected_media_scopes
 
 
 class StorageCleanupUITests(unittest.TestCase):
@@ -181,6 +182,93 @@ class StorageCleanupUITests(unittest.TestCase):
         self.assertIn("已清理 2 个文件", cleanup._status.value)
         self.assertEqual(cleanup.dialog.actions[0].content, "完成")
 
+    def test_download_removal_is_default_off_explicit_and_reset_for_next_cleanup(self):
+        ui = self.make_ui()
+        ui.open_storage_cleanup()
+        cleanup = ui._storage_cleanup_ui
+        self.assertFalse(cleanup._downloaded_media_option.value)
+        cleanup._downloaded_media_option.value = True
+        cleanup.start()
+        self.assertTrue(cleanup._downloaded_media_option.disabled)
+        # A late checkbox event cannot broaden the already captured choice.
+        cleanup._downloaded_media_option.value = False
+        with patch("jimi_storage_cleanup.StorageCleaner") as cleaner:
+            cleaner.return_value.clean.return_value = CleanupResult()
+            asyncio.run(cleanup._run())
+        self.assertTrue(cleaner.call_args.kwargs["clear_downloaded_chat_media"])
+        self.assertEqual(cleaner.call_args.kwargs["downloaded_media_scope"], ui._cache_scope())
+        cleanup.dialog.actions[0].on_click(None)
+        cleanup.open()
+        self.assertFalse(cleanup._downloaded_media_option.value)
+
+    def test_web_resource_cleanup_runs_after_files_without_inflating_reclaimed_bytes(self):
+        ui = self.make_ui()
+        cleanup = self.open_started(ui)
+        order = []
+
+        def clean(progress):
+            order.append("files")
+            return CleanupResult(reclaimed_bytes=4096, deleted_files=2)
+
+        async def clear():
+            order.append("browser")
+            self.assertEqual(cleanup.phase, "browser_cache")
+            self.assertIsNone(cleanup._progress_value())
+            return {"available": True, "cache_cleared": True,
+                    "bytes_measured": False, "reclaimed_bytes": 0}
+
+        native = SimpleNamespace(clear_browser_cache=AsyncMock(side_effect=clear))
+        with patch("jimi_storage_cleanup.StorageCleaner") as cleaner, \
+                patch.object(ui, "_app_icon_service", return_value=native):
+            cleaner.return_value.clean.side_effect = clean
+            asyncio.run(cleanup._run())
+        self.assertEqual(order, ["files", "browser"])
+        self.assertEqual(cleanup.reclaimed_bytes, 4096)
+        self.assertEqual(cleanup.browser_cache_status, "requested")
+        self.assertIn("网页资源缓存，其释放空间未计入", cleanup._status.value)
+
+    def test_delayed_worker_keeps_the_account_that_confirmed_download_removal(self):
+        ui = self.make_ui()
+        ui.open_storage_cleanup()
+        cleanup = ui._storage_cleanup_ui
+        initiating_scope = ui._cache_scope()
+        cleanup._downloaded_media_option.value = True
+        cleanup.start()
+        ui.session["phone"] = "13911111111"
+        self.assertNotEqual(ui._cache_scope(), initiating_scope)
+        with patch("jimi_storage_cleanup.StorageCleaner") as cleaner:
+            cleaner.return_value.clean.return_value = CleanupResult()
+            asyncio.run(cleanup._run())
+        self.assertEqual(cleaner.call_args.kwargs["downloaded_media_scope"], initiating_scope)
+
+    def test_missing_native_cache_support_and_guessed_bytes_are_reported_separately(self):
+        for value in ({"available": False, "reason": "native_plugin_missing"},
+                      {"available": True, "cache_cleared": True,
+                       "bytes_measured": False, "reclaimed_bytes": 999999}):
+            with self.subTest(value=value):
+                ui = self.make_ui()
+                cleanup = self.open_started(ui)
+                native = SimpleNamespace(clear_browser_cache=AsyncMock(return_value=value))
+                with patch("jimi_storage_cleanup.StorageCleaner") as cleaner, \
+                        patch.object(ui, "_app_icon_service", return_value=native):
+                    cleaner.return_value.clean.return_value = CleanupResult(reclaimed_bytes=123)
+                    asyncio.run(cleanup._run())
+                self.assertEqual(cleanup.reclaimed_bytes, 123)
+                self.assertIn("网页资源缓存暂未能清理", cleanup._status.value)
+
+    def test_native_cache_timeout_does_not_discard_file_result_or_leave_running(self):
+        ui = self.make_ui()
+        cleanup = self.open_started(ui)
+        native = SimpleNamespace(clear_browser_cache=AsyncMock(side_effect=TimeoutError))
+        with patch("jimi_storage_cleanup.StorageCleaner") as cleaner, \
+                patch.object(ui, "_app_icon_service", return_value=native):
+            cleaner.return_value.clean.return_value = CleanupResult(reclaimed_bytes=123)
+            asyncio.run(cleanup._run())
+        self.assertFalse(cleanup.running)
+        self.assertEqual(cleanup.reclaimed_bytes, 123)
+        self.assertEqual(cleanup.phase, "complete")
+        self.assertEqual(cleanup.browser_cache_status, "unavailable")
+
     def test_real_empty_pass_is_visible_responsive_and_completes_with_zero_bytes(self):
         ui = self.make_ui()
         cleanup = self.open_started(ui)
@@ -346,6 +434,44 @@ class StorageCleanupUITests(unittest.TestCase):
                       ui.api.absolute_media_url("api/media/new.png")), protected)
         self.urlopen.assert_not_called()
         self.connect.assert_not_called()
+
+    def test_pending_snapshots_protect_original_scope_and_local_attachments_after_logout(self):
+        ui = self.make_ui()
+        original_scope = ui._cache_scope()
+        urls = ["https://old-server.invalid/api/media/pending.png",
+                "https://old-server.invalid/api/media/second.png"]
+        local = ui.store.root / "outgoing_images" / original_scope / ("a" * 32 + ".img")
+        for index, url in enumerate(urls):
+            ui._chat_cache_pending[(original_scope, f"chat:friend:{index}")] = {
+                "value": marshal.dumps({"messages": [{"media_url": url},
+                    {"_local_image": str(local)}, {"media_url": "/api/media/relative.png"}]})}
+        ui.session["phone"] = ""
+        current_scope = ui._cache_scope()
+        self.assertNotEqual(original_scope, current_scope)
+        protected = protected_media_paths(ui)
+        for url in urls:
+            self.assertIn(ui.store.media_path(original_scope, url), protected)
+            self.assertNotIn(ui.store.media_path(current_scope, url), protected)
+        self.assertIn(local, protected)
+        self.assertEqual(protected_media_scopes(ui), (original_scope,))
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_both_cleanup_paths_protect_pending_accounts_even_with_unreadable_snapshot(self):
+        ui = self.make_ui()
+        original_scope = ui._cache_scope()
+        ui._chat_cache_pending[(original_scope, "chat:friend:pending")] = {"value": b"\x00"}
+        ui.session["phone"] = ""
+        cleanup = self.open_started(ui)
+        with patch("jimi_storage_cleanup.StorageCleaner") as cleaner:
+            cleaner.return_value.clean.return_value = CleanupResult()
+            asyncio.run(cleanup._run())
+        self.assertEqual(cleaner.call_args.kwargs["protected_media_scopes"], (original_scope,))
+        automatic = StorageCleanupUI(ui)
+        with patch("jimi_storage_cleanup.maintain_storage") as maintain, \
+                patch("jimi_storage_ui.asyncio.sleep", new=AsyncMock()):
+            asyncio.run(automatic.automatic_once())
+        self.assertEqual(maintain.call_args.kwargs["protected_media_scopes"], (original_scope,))
 
     def test_size_labels_never_overstate_small_or_negative_sizes(self):
         self.assertEqual(format_bytes(-1), "0 B")

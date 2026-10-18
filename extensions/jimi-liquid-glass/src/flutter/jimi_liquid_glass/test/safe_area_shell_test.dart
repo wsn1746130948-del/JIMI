@@ -155,7 +155,7 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(creations, 1);
       expect(
-        tester.getRect(find.byType(AndroidView)),
+        tester.getRect(find.byType(PlatformViewLink)),
         const Rect.fromLTWH(0, 0, 390, 844),
       );
       expect(find.text('retained legacy'), findsNothing);
@@ -168,7 +168,7 @@ void main() {
         await tester.pump();
         expect(tester.takeException(), isNull);
         expect(
-          tester.getRect(find.byType(AndroidView)),
+          tester.getRect(find.byType(PlatformViewLink)),
           avoid
               ? const Rect.fromLTWH(4, 24, 380, 800)
               : const Rect.fromLTWH(0, 0, 390, 844),

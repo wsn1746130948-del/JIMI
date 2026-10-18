@@ -13,6 +13,11 @@ gradle.settingsEvaluated { settings ->
     }
     descriptor.projectDir = new File(repository,
         "extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass/android")
+    def updateDescriptor = settings.findProject(":jimi_update_native")
+    if (updateDescriptor != null) {
+        updateDescriptor.projectDir = new File(repository,
+            "extensions/jimi-update-native/src/flutter/jimi_update_native/android")
+    }
 }
 gradle.projectsEvaluated {
     if (gradle.parent != null) return

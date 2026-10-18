@@ -86,6 +86,91 @@ class StorageCleanupTests(unittest.TestCase):
         self.assertTrue(favorite.exists())
         self.assertTrue(unknown.exists())
 
+    def test_downloaded_chat_images_need_explicit_manual_account_scoped_choice(self):
+        url = self.base + "/api/media/offline.jpg"
+        photo = self.media(url)
+        self.record({"messages": [{"type": "image", "media_url": url}]})
+        before = (self.root / "chat_cache.sqlite3").read_bytes()
+        for kwargs in ({}, {"clear_downloaded_chat_media": True},
+                       {"clear_downloaded_chat_media": True, "downloaded_media_scope": "f" * 64},
+                       {"clear_downloaded_chat_media": True, "downloaded_media_scope": self.scope,
+                        "manual": False}):
+            self.assertEqual(self.cleaner(**kwargs).clean().deleted_files, 0)
+            self.assertTrue(photo.exists())
+        result = self.cleaner(clear_downloaded_chat_media=True,
+                              downloaded_media_scope=self.scope).clean()
+        self.assertFalse(photo.exists())
+        self.assertEqual(result.deleted_files, 1)
+        self.assertEqual(result.reclaimed_bytes, len(b"disposable"))
+        self.assertEqual((self.root / "chat_cache.sqlite3").read_bytes(), before)
+
+    def test_explicit_download_removal_preserves_favorites_local_sources_and_other_accounts(self):
+        other_scope = "d" * 64
+        urls = {name: self.base + "/api/media/" + name + ".jpg" for name in (
+            "favorite", "local", "current", "leased", "other", "contacts", "remove")}
+        photos = {name: self.media(url, other_scope if name == "other" else None)
+                  for name, url in urls.items()}
+        self.write_json("favorites.json", {self.scope: [{"payload": {"media_url": urls["favorite"]}}]})
+        messages = [{"type": "image", "media_url": url} for name, url in urls.items()
+                    if name not in {"other", "contacts"}]
+        messages[1]["_local_image"] = str(photos["local"])
+        self.record({"messages": messages})
+        self.record({"messages": [{"type": "image", "media_url": urls["other"]}]}, other_scope)
+        self.record({"friends": [{"avatar": urls["contacts"]}]}, name="contacts")
+        protect_cache_path(photos["leased"])
+        result = self.cleaner(clear_downloaded_chat_media=True, downloaded_media_scope=self.scope,
+                              protected_paths=[photos["current"]]).clean()
+        self.assertEqual(result.deleted_files, 1)
+        self.assertFalse(photos["remove"].exists())
+        self.assertTrue(all(photo.exists() for name, photo in photos.items() if name != "remove"))
+
+    def test_scoped_histories_protect_media_and_corruption_fails_closed(self):
+        photo = self.media(self.base + "/api/media/in-history.jpg")
+        orphan = self.media(self.base + "/orphan.jpg")
+        directory = self.root / "search_history"
+        directory.mkdir()
+        history = directory / (self.scope + ".json")
+        history.write_text(json.dumps([{"image": str(photo)}]), encoding="utf-8")
+        self.cleaner().clean()
+        self.assertTrue(photo.exists())
+        self.assertFalse(orphan.exists())
+        orphan = self.media(self.base + "/orphan.jpg")
+        history.write_text("broken", encoding="utf-8")
+        self.assertGreater(self.cleaner().clean().skipped_files, 0)
+        self.assertTrue(orphan.exists())
+
+    def test_scoped_history_change_after_plan_preserves_candidates(self):
+        photo = self.media(self.base + "/api/media/race.jpg")
+        directory = self.root / "search_history"
+        directory.mkdir()
+        history = directory / (self.scope + ".json")
+        history.write_text("[]", encoding="utf-8")
+        cleaner = self.cleaner()
+        original = cleaner._plan
+
+        def plan():
+            result = original()
+            history.write_text(json.dumps([{"image": str(photo)}]), encoding="utf-8")
+            return result
+
+        with patch.object(cleaner, "_plan", side_effect=plan):
+            self.assertEqual(cleaner.clean().skipped_files, 1)
+        self.assertTrue(photo.exists())
+
+    def test_unsaved_account_scope_survives_logout_and_explicit_download_cleanup(self):
+        photo = self.media(self.base + "/api/media/unsaved.png")
+        self.settings.update(server_url="https://new-server.invalid", phone="13911111111")
+        self.write_json("settings.json", self.settings)
+        for manual in (True, False):
+            with self.subTest(manual=manual):
+                orphan = self.media(self.base + f"/orphan-{manual}.png", "f" * 64)
+                result = self.cleaner(protected_media_scopes=[self.scope], manual=manual,
+                                      clear_downloaded_chat_media=True,
+                                      downloaded_media_scope=self.scope).clean()
+                self.assertTrue(photo.exists())
+                self.assertFalse(orphan.exists())
+                self.assertEqual(result.deleted_files, 1)
+
     def test_all_configured_wallpapers_including_disabled_are_kept(self):
         active = self.file(f"wallpapers/{self.scope}/{'a' * 64}.jpg")
         disabled = self.file(f"wallpapers/{'e' * 64}/{'b' * 64}.png")

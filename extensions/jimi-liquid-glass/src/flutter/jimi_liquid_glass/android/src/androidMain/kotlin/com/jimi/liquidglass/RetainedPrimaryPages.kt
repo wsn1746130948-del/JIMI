@@ -17,11 +17,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import kotlinx.coroutines.channels.Channel
 
 /**
  * Keep the three page compositions and their lazy-list/media caches alive.
@@ -35,6 +38,10 @@ internal fun RetainedPrimaryPages(
     modifier: Modifier = Modifier,
     onMotionChanged: (Boolean) -> Unit = {},
     requestSerial: Long = 0,
+    performanceMode: Boolean = false,
+    preparationKey: Any? = null,
+    preparationActive: Boolean = true,
+    canPrepare: () -> Boolean = { true },
     content: @Composable (Int) -> Unit,
 ) {
     val transition = updateTransition(selected, label = "primary pages")
@@ -60,7 +67,46 @@ internal fun RetainedPrimaryPages(
             setOf(selected) else participants + selected + transition.currentState
     }
     val shown = participants + selected
-    Layout(modifier = modifier.clipToBounds(), content = {
+    val eligible by rememberUpdatedState(canPrepare)
+    val prepared = remember(performanceMode, preparationKey) { mutableSetOf<Int>() }
+    val recorded = remember { Channel<Int>(Channel.CONFLATED) }
+    DisposableEffect(recorded) { onDispose { recorded.close() } }
+    var preparing by remember { mutableStateOf<Int?>(null) }
+    var pointerDown by remember { mutableStateOf(false) }
+    val preparationAllowed = performanceMode && preparationActive && !moving && !pointerDown
+    // At most the two never-drawn sibling pages. Record real text/layout/lens
+    // display lists, one per idle frame, without painting hidden page pixels.
+    // This is bounded preparation, not a promise to pin GPU clocks: a driver
+    // may still defer native shader compilation until a layer is visible.
+    val preparationLayer = if (performanceMode && preparationActive) rememberGraphicsLayer() else null
+    LaunchedEffect(preparationAllowed, preparationKey, selected, requestSerial) {
+        preparing = null
+        if (preparationAllowed) {
+            withFrameNanos { }
+            withFrameNanos { }
+            for (page in 0..2) {
+                if (page == selected || page in prepared) continue
+                if (!eligible()) break
+                preparing = page
+                while (recorded.receive() != page) { }
+                preparing = null
+                if (!eligible()) break
+                prepared.add(page)
+                withFrameNanos { }
+            }
+        }
+    }
+    val preparingPage = preparing.takeIf { preparationAllowed }
+    Layout(modifier = modifier.clipToBounds().pointerInput(performanceMode) {
+        if (performanceMode) try {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    pointerDown = event.changes.any { it.pressed }
+                }
+            }
+        } finally { pointerDown = false }
+    }, content = {
         repeat(3) { page ->
             key(page) {
                 val offset = transition.animateFloat(
@@ -79,8 +125,21 @@ internal fun RetainedPrimaryPages(
                             }
                         }
                     }
+                val preparingThisPage = page == preparingPage && page !in shown
                 Box(Modifier.fillMaxSize().graphicsLayer {
-                    translationX = offset.value * size.width
+                    translationX = if (preparingThisPage) 0f else offset.value * size.width
+                }.drawWithContent {
+                    if (preparingThisPage && preparationLayer != null && eligible()) {
+                        preparationLayer.record { this@drawWithContent.drawContent() }
+                        // Deliberately don't draw this recording into the
+                        // window; no ghost page, input, or intermediate tab.
+                        recorded.trySend(page)
+                    } else if (!preparingThisPage) {
+                        drawContent()
+                        prepared.add(page)
+                    } else {
+                        recorded.trySend(page)
+                    }
                 }.then(inactive)) {
                     content(page)
                 }
@@ -88,11 +147,14 @@ internal fun RetainedPrimaryPages(
         }
     }) { measurables, constraints ->
         val placeables = measurables.mapIndexed { page, measurable ->
-            if (warmup || page in shown) measurable.measure(constraints) else null
+            if (warmup || page in shown || page == preparingPage) measurable.measure(constraints) else null
         }
         layout(constraints.maxWidth, constraints.maxHeight) {
             // A direct chat -> mine switch never draws search sliding through
             // the middle. It is retained, but only transition participants draw.
+            // Hidden preparation is placed first. It cannot cover selected
+            // controls or intercept their gesture while recording a layer.
+            preparingPage?.takeIf { it !in shown }?.let { placeables[it]?.place(0, 0) }
             placeables.forEachIndexed { page, placeable ->
                 if (page in shown) placeable?.place(0, 0)
             }

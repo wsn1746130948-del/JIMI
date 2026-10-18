@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import marshal
 import math
 import threading
 from pathlib import Path
@@ -24,6 +25,21 @@ def format_bytes(size: int) -> str:
     return f"{value} B"
 
 
+def _pending_media_tokens(ui: Any) -> tuple[tuple[str, Any], ...]:
+    pending = getattr(ui, "_chat_cache_pending", None)
+    if not isinstance(pending, dict):
+        return ()
+    return tuple((key[0], token) for key, token in tuple(pending.items())
+                 if isinstance(key, tuple) and len(key) == 2
+                 and isinstance(key[0], str) and len(key[0]) == 64
+                 and all(char in "0123456789abcdef" for char in key[0]))
+
+
+def protected_media_scopes(ui: Any) -> tuple[str, ...]:
+    """Keep unsaved accounts' media even when their old server is unknown."""
+    return tuple(sorted({scope for scope, _ in _pending_media_tokens(ui)}))
+
+
 def protected_media_paths(ui: Any) -> tuple[Path, ...]:
     """Snapshot in-memory references without downloading or probing the disk.
 
@@ -32,21 +48,23 @@ def protected_media_paths(ui: Any) -> tuple[Path, ...]:
     """
     scope = ui._cache_scope()
     paths: set[Path] = set()
-    seen: set[int] = set()
+    seen: set[tuple[str, int]] = set()
 
-    def visit(value: Any) -> None:
+    def visit(value: Any, media_scope: str = scope) -> None:
         if isinstance(value, dict):
-            if id(value) in seen:
+            identity = (media_scope, id(value))
+            if identity in seen:
                 return
-            seen.add(id(value))
+            seen.add(identity)
             for child in value.values():
-                visit(child)
+                visit(child, media_scope)
         elif isinstance(value, (list, tuple, set)):
-            if id(value) in seen:
+            identity = (media_scope, id(value))
+            if identity in seen:
                 return
-            seen.add(id(value))
+            seen.add(identity)
             for child in value:
-                visit(child)
+                visit(child, media_scope)
         elif isinstance(value, (str, Path)):
             text = str(value)
             if not text or len(text) > 4096:
@@ -56,25 +74,40 @@ def protected_media_paths(ui: Any) -> tuple[Path, ...]:
             except ValueError:
                 return
             if parsed.scheme in {"http", "https"}:
-                paths.add(ui.store.media_path(scope, text))
+                paths.add(ui.store.media_path(media_scope, text))
             elif parsed.scheme == "file":
                 paths.add(Path(unquote(parsed.path)))
             elif text.startswith(("/", "\\")) or (len(text) > 2 and text[1] == ":"):
                 paths.add(Path(text))
-                if text.startswith("/"):
+                if text.startswith("/") and media_scope == scope:
                     # Relative server avatar/upload URLs have a different cache
                     # key from their raw JSON form. This helper is pure string work.
                     absolute = ui.api.absolute_media_url(text)
                     if absolute.startswith(("http://", "https://")):
-                        paths.add(ui.store.media_path(scope, absolute))
-            elif text.startswith(("api/", "media/", "uploads/", "avatars/")):
-                paths.add(ui.store.media_path(scope, ui.api.absolute_media_url(text)))
+                        paths.add(ui.store.media_path(media_scope, absolute))
+            elif media_scope == scope and text.startswith(("api/", "media/", "uploads/", "avatars/")):
+                paths.add(ui.store.media_path(media_scope, ui.api.absolute_media_url(text)))
 
     for name in ("chat_messages", "friends", "groups", "active_chat",
                  "active_group_info", "session", "_outgoing_records"):
         visit(getattr(ui, name, None))
     for name in ("settings", "favorites", "history"):
         visit(getattr(ui.store, name, None))
+    snapshots = []
+    for media_scope, token in _pending_media_tokens(ui):
+        payload = token.get("value") if isinstance(token, dict) else None
+        if not isinstance(payload, bytes):
+            continue
+        try:
+            # Only our own immutable in-memory snapshots use marshal. Nothing
+            # is unmarshalled from disk, a message body or a network response.
+            snapshots.append((media_scope, marshal.loads(payload)))
+        except (ValueError, TypeError, EOFError):
+            continue  # protected_media_scopes still retains the entire account.
+    # Keep decoded objects alive until traversal finishes, preventing id reuse
+    # in the cycle guard between independently decoded pending histories.
+    for media_scope, value in snapshots:
+        visit(value, media_scope)
     return tuple(paths)
 
 
@@ -96,6 +129,10 @@ class StorageCleanupUI:
         self.skipped_files = 0
         self.phase = "idle"
         self.error: str | None = None
+        self.browser_cache_status = "idle"
+        self._remove_downloaded_media = False
+        self._downloaded_media_scope = ""
+        self._downloaded_media_option: Any = None
         self._completion_pending = False
         self.dialog: Any = None
         self._ring: Any = None
@@ -149,6 +186,8 @@ class StorageCleanupUI:
             self.phase, self.fraction = "idle", 0.0
             self.reclaimed_bytes = self.deleted_files = self.failed_files = self.skipped_files = 0
             self.error = None
+            self.browser_cache_status = "idle"
+            self._remove_downloaded_media = False
             self._completion_pending = False
         self._show_dialog()
         self.indicator.visible = False
@@ -167,7 +206,11 @@ class StorageCleanupUI:
             self.phase, self.fraction = "scanning", 0.0
             self.reclaimed_bytes = self.deleted_files = self.failed_files = self.skipped_files = 0
             self.error = None
+            self.browser_cache_status = "idle"
+            self._remove_downloaded_media = bool(self._downloaded_media_option.value)
+            self._downloaded_media_scope = self.ui._cache_scope()
             self._completion_pending = False
+        self._downloaded_media_option.disabled = True
         self.dialog.actions = self._actions()
         self._refresh_progress()
         try:
@@ -196,10 +239,11 @@ class StorageCleanupUI:
         return [cancel, start]
 
     def _progress_value(self) -> float | None:
-        return None if self.phase in {"scanning", "finishing"} else self.fraction
+        return None if self.phase in {"scanning", "finishing", "browser_cache"} else self.fraction
 
     def _center_text(self) -> str:
         return {"idle": "就绪", "scanning": "检测中", "finishing": "汇总中",
+                "browser_cache": "网页缓存",
                 "failed": "未完成"}.get(self.phase, f"{int(self.fraction * 100)}%")
 
     def _status_text(self) -> str:
@@ -218,11 +262,17 @@ class StorageCleanupUI:
                 text += f"，{self.failed_files} 个文件暂未能清理"
             if self.skipped_files:
                 text += "；正在使用或受保护的文件已保留"
+            if self.browser_cache_status == "requested":
+                text += "；已请求清理网页资源缓存，其释放空间未计入"
+            elif self.browser_cache_status == "unavailable":
+                text += "；网页资源缓存暂未能清理（需客户端支持）"
             return text
         if self.phase == "scanning":
             return "正在查找可清理文件…"
         if self.phase == "finishing":
             return f"正在汇总清理结果 · 已释放 {format_bytes(self.reclaimed_bytes)}"
+        if self.phase == "browser_cache":
+            return "正在请求清理网页资源缓存，保留网页登录及网页数据…"
         return f"正在清理 · 已释放 {format_bytes(self.reclaimed_bytes)}"
 
     def _show_dialog(self) -> None:
@@ -241,15 +291,24 @@ class StorageCleanupUI:
         )
         self._status = ft.Text(self._status_text(), size=13,
                                color=palette.subtext, text_align=ft.TextAlign.CENTER)
+        self._downloaded_media_option = ft.Checkbox(
+            label=ft.Text("清理当前账号闲置的已下载聊天图片",
+                          size=13, color=palette.text, expand=True),
+            value=self._remove_downloaded_media,
+            disabled=self.phase not in {"idle", "failed"},
+        )
         content = ft.Column(tight=True, spacing=18,
             horizontal_alignment=ft.CrossAxisAlignment.CENTER, controls=[
                 ft.Container(width=138, height=138, content=ft.Stack(
                     alignment=ft.Alignment.CENTER, controls=[self._ring, self._percent])),
                 self._status,
-                ft.Text("清理旧更新文件、无用缓存和闲置日志，保留聊天记录、账号、收藏及已设置的背景。",
+                ft.Text("清理旧更新文件、无用缓存、闲置日志和网页资源缓存，保留聊天记录、账号、收藏、网页数据及已设置的背景。",
+                        size=12, color=palette.subtext, text_align=ft.TextAlign.CENTER),
+                self._downloaded_media_option,
+                ft.Text("聊天图片默认保留。勾选后，再次查看需联网；服务器已失效的图片可能无法恢复。收藏、本地附件及当前聊天图片仍保留。",
                         size=12, color=palette.subtext, text_align=ft.TextAlign.CENTER),
             ])
-        self.dialog = self.ui.show_dialog("存储清理", content, self._actions())
+        self.dialog = self.ui.show_dialog("存储清理", content, self._actions(), scrollable=True)
         dialog = self.dialog
         managed_dismiss = dialog.on_dismiss
 
@@ -334,9 +393,12 @@ class StorageCleanupUI:
                     pass  # A failed quiet pass must not block manual retry.
             root = self.ui.store.root
             options = dict(protected_paths=protected_media_paths(self.ui),
+                protected_media_scopes=protected_media_scopes(self.ui),
                 update_client=getattr(self.ui, "_hybrid_updater", None),
                 server_url=self.ui.api.base_url,
                 native_installing=bool(getattr(self.ui, "_installing_mobile_update", False)),
+                clear_downloaded_chat_media=self._remove_downloaded_media,
+                downloaded_media_scope=self._downloaded_media_scope,
             )
 
             def clean() -> Any:
@@ -354,6 +416,9 @@ class StorageCleanupUI:
             self.deleted_files = int(result.deleted_files)
             self.failed_files = int(result.failed_files)
             self.skipped_files = int(result.skipped_files)
+            self.phase = "browser_cache"
+            self._refresh_progress()
+            await self._clear_browser_cache()
             remaining = self.minimum_feedback_seconds - (asyncio.get_running_loop().time() - started)
             if remaining > 0:
                 self.phase = "finishing"
@@ -369,6 +434,27 @@ class StorageCleanupUI:
             self.running = False
             self._finish_dialog()
 
+    async def _clear_browser_cache(self) -> None:
+        # Android owns the cache. Never remove provider/profile directories or
+        # invoke this optional native operation from automatic maintenance.
+        if "android" not in str(self.ui.page.platform or "").lower():
+            self.browser_cache_status = "not_applicable"
+            return
+        self.browser_cache_status = "unavailable"
+        try:
+            service = self.ui._app_icon_service()
+            result = await asyncio.wait_for(service.clear_browser_cache(), timeout=8)
+            if (isinstance(result, dict) and result.get("available") is True
+                    and result.get("cache_cleared") is True
+                    and result.get("bytes_measured") is False
+                    and type(result.get("reclaimed_bytes")) is int
+                    and result["reclaimed_bytes"] == 0):
+                self.browser_cache_status = "requested"
+        except Exception:
+            # Hot-updated Python can run against an older installed native APK.
+            # Keep the exact file-cleanup result and explain unavailable coverage.
+            pass
+
     async def automatic_once(self) -> None:
         """Allow the first screen to render; daily maintenance stays silent."""
         await asyncio.sleep(2)
@@ -380,6 +466,7 @@ class StorageCleanupUI:
         self._maintenance_worker = asyncio.create_task(asyncio.to_thread(
             maintain_storage, self.ui.store.root,
             protected_paths=protected_media_paths(self.ui),
+            protected_media_scopes=protected_media_scopes(self.ui),
             update_client=getattr(self.ui, "_hybrid_updater", None),
             server_url=self.ui.api.base_url,
             native_installing=bool(getattr(self.ui, "_installing_mobile_update", False)),
@@ -402,6 +489,7 @@ class StorageCleanupUI:
         if self.background:
             self.ui.show_snack(self._status_text(), error=bool(self.error or self.failed_files))
         elif self.dialog is not None and self.dialog.open:
+            self._downloaded_media_option.disabled = self.phase == "complete"
             self._ring.value = self.fraction
             self._percent.value = self._center_text()
             self._status.value = self._status_text()

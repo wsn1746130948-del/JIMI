@@ -16,6 +16,7 @@ import android.provider.Settings;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
+import android.webkit.WebView;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
@@ -62,6 +63,25 @@ public final class JimiUpdateNativePlugin
                 || "set_launcher_icon".equals(call.method);
         final Context app = context;
         final int requestGeneration = generation;
+        if ("clear_browser_cache".equals(call.method)) {
+            if (app == null) {
+                result.success(unavailable("engine_detached"));
+                return;
+            }
+            // WebView APIs must run on the UI thread. No URL is loaded and no
+            // filesystem scan or update queue work runs in this short request.
+            main.post(() -> {
+                if (requestGeneration != generation || context == null) return;
+                result.success(BrowserResourceCache.clear(() -> {
+                    final WebView view = new WebView(app);
+                    return new BrowserResourceCache.ResourceView() {
+                        @Override public void clearCache(boolean disk) { view.clearCache(disk); }
+                        @Override public void destroy() { view.destroy(); }
+                    };
+                }));
+            });
+            return;
+        }
         // Icon selection must not wait behind an APK snapshot/session copy.
         // Separate serial queues keep both workflows ordered without UI blocking.
         final ExecutorService executor = launcherCall ? launcherWorker : worker;

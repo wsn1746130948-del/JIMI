@@ -274,6 +274,7 @@ class StylePicker:
                 return
             self.closing = False
             self._pending_choice = None
+            self._native_panel.motion_epoch += 1
             self._native_panel.opened = True
             self._update(self._native_panel)
             return
@@ -461,6 +462,9 @@ class StylePicker:
     def _native_settled(self, frame: Any, event: Any) -> None:
         if frame is not self._native_panel or not self.is_open or not self._mounted():
             return
+        epoch = getattr(event, "motion_epoch", -1)
+        if epoch != -1 and epoch != frame.motion_epoch:
+            return
         if getattr(event, "opened", True) or frame.opened or not self.closing:
             return  # Ignore a stale opening event after an interrupted reversal.
         version = self._pending_choice
@@ -526,6 +530,8 @@ class StylePicker:
         if self._native_panel is not None and self.is_open:
             self._pending_choice = version
             self.closing = True
+            if self._native_panel.opened:
+                self._native_panel.motion_epoch += 1
             self._native_panel.opened = False
             self._update(self._native_panel)
             return

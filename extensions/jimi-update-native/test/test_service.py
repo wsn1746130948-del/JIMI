@@ -6,6 +6,25 @@ from jimi_update_native import UpdateNative
 
 
 class UpdateNativeContractTests(unittest.TestCase):
+    def test_browser_cache_uses_only_explicit_resource_cache_method_and_no_guessed_bytes(self):
+        service = UpdateNative()
+        valid = {"available": True, "cache_cleared": True,
+                 "bytes_measured": False, "reclaimed_bytes": 0}
+        with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:
+            invoke.return_value = valid
+            self.assertEqual(asyncio.run(service.clear_browser_cache()), valid)
+            self.assertEqual(invoke.call_args.args, ("clear_browser_cache",))
+            self.assertEqual(invoke.call_args.kwargs, {"timeout": 15})
+            for result in (None, {}, {"available": True},
+                           {**valid, "reclaimed_bytes": 1024},
+                           {**valid, "bytes_measured": True},
+                           {**valid, "reclaimed_bytes": False}):
+                invoke.return_value = result
+                self.assertEqual(asyncio.run(service.clear_browser_cache()),
+                                 {"available": False, "reason": "invalid_native_result"})
+            invoke.return_value = {"available": False, "reason": "native_plugin_missing"}
+            self.assertEqual(asyncio.run(service.clear_browser_cache()), invoke.return_value)
+
     def test_service_methods_and_hash_normalization(self):
         service = UpdateNative()
         with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:

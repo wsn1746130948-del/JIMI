@@ -88,6 +88,46 @@ class ComposePrimaryTests(unittest.TestCase):
             compose.sync_geometry(ui)
             self.assertEqual(json.loads(controller.control.model)["revision"], after["revision"])
 
+    def test_native_motion_blocks_preparation_and_coalesces_models_until_settle(self):
+        ui = self.native_ui()
+        controller = ui._compose_primary
+        async def scenario():
+            with patch.object(ui, "_flush_primary_content") as flush, \
+                 patch.object(ui._performance, "schedule") as prepare, \
+                 patch.object(controller, "model", wraps=controller.model) as model:
+                await self.send(ui, "tab", index=2, serial=1)
+                await self.send(ui, "navigation_motion", serial=1, active=True)
+                self.assertTrue(ui._navigation_transitioning)
+                self.assertFalse(ui._performance._quiet())
+                for _ in range(5):
+                    compose.sync(ui)
+                model.assert_not_called()
+                with patch.object(compose.asyncio, "sleep", new_callable=AsyncMock):
+                    await controller.after_navigation(1)
+                flush.assert_not_called()
+                prepare.assert_not_called()
+                await self.send(ui, "navigation_motion", serial=0, active=False)
+                self.assertTrue(ui._navigation_transitioning)
+                await self.send(ui, "navigation_motion", serial=1, active=False)
+                self.assertFalse(ui._navigation_transitioning)
+                model.assert_called_once()
+                flush.assert_called_once()
+                prepare.assert_called_once()
+                await self.send(ui, "navigation_motion", serial=1, active=False)
+                self.assertEqual(prepare.call_count, 1)
+        asyncio.run(scenario())
+
+    def test_motion_end_releases_guard_even_if_secondary_opened(self):
+        ui = self.native_ui()
+        async def scenario():
+            await self.send(ui, "tab", index=2, serial=1)
+            await self.send(ui, "navigation_motion", serial=1, active=True)
+            ui.open_account_page()
+            await self.send(ui, "navigation_motion", serial=1, active=False)
+            self.assertFalse(ui._navigation_transitioning)
+            self.assertTrue(ui._secondary_stack)
+        asyncio.run(scenario())
+
     def test_delayed_refresh_cannot_update_after_new_navigation_or_logout(self):
         ui = self.native_ui()
         controller = ui._compose_primary
@@ -141,6 +181,7 @@ class ComposePrimaryTests(unittest.TestCase):
         ui._search_catalogs[ui._cache_scope()] = {"测试": ["https://example.invalid/result"]}
         asyncio.run(self.send(ui, "tab", index=1, serial=1))
         asyncio.run(self.send(ui, "search", query="测试"))
+        asyncio.run(self.send(ui, "navigation_motion", serial=1, active=False))
         model = json.loads(ui.screen_host.content.model)
         self.assertEqual(model["results"][0]["title"], "测试")
         self.assertFalse(model["search_loading"])

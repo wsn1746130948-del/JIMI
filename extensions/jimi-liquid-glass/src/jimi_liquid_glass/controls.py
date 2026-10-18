@@ -37,6 +37,7 @@ class LiquidTabChangeEvent(ft.Event["LiquidTabs"]):
 @dataclass
 class LiquidPageSettledEvent(ft.Event["LiquidPageFrame"]):
     opened: bool = True
+    motion_epoch: int = -1
 
 
 @ft.control("JimiLiquidPageFrame")
@@ -45,6 +46,7 @@ class LiquidPageFrame(ft.LayoutControl):
 
     content: ft.Control
     opened: bool = True
+    motion_epoch: int = 0
     animate_entry: bool = True
     source_left: float = 0.0
     source_top: float = 0.0

@@ -101,7 +101,6 @@ class _NativeSceneStackState extends State<NativeSceneStack> {
                   child: SceneSnapshot(
                     // At most one return-page texture, plus the moving page.
                     frozen:
-                        !widget.advancedMaterial &&
                         !(widget.platformPrimary && i == 0) &&
                         i == widget.children.length - 2,
                     child: widget.children[i],

@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+import json
+import time
 from typing import Any
 
 import flet as ft
@@ -39,6 +42,11 @@ class PerformanceMode:
     Native preparation is capability-gated and runs independently of navigation.
     """
 
+    CHAT_SLOTS = 4
+    CHAT_MAX_BYTES = 1024 * 1024
+    CHAT_TOTAL_BYTES = 2 * 1024 * 1024
+    CHAT_TTL = 30.0
+
     def __init__(self, ui: Any) -> None:
         self.ui = ui
         self.background = False
@@ -48,6 +56,12 @@ class PerformanceMode:
         self.native_applied: tuple[bool, bool] | None = None
         self.native_running = False
         self.native_supported: bool | None = None
+        self.chat_scope = ""
+        self.chat_generation = 0
+        self.chat_pending: tuple | None = None
+        self.chat_cache: OrderedDict[str, tuple[dict, float, int]] = OrderedDict()
+        self.chat_write_serial = 0
+        self.chat_writes: set[tuple] = set()
 
     def allowed(self) -> bool:
         ui = self.ui
@@ -65,6 +79,9 @@ class PerformanceMode:
     def cancel(self) -> None:
         self.generation += 1
         self.pending = None
+        self.chat_generation += 1
+        self.chat_pending = None
+        self.chat_cache.clear()
 
     def suspend(self) -> None:
         self.background = True
@@ -128,19 +145,26 @@ class PerformanceMode:
             return
         key = (id(ui._primary_stack), ui._primary_scene_key)
         if self.pending is not None and self.pending[1] == key:
+            self._schedule_chats()
             return
         if all(pane.content.content is not None for pane in ui._primary_panes.values()):
+            self._schedule_chats()
             return
-        self.cancel()
+        self.generation += 1
         token = (self.generation, key)
         self.pending = token
         ui.page.run_task(self._prepare, token)
+        self._schedule_chats()
 
     def idle(self, token: tuple) -> bool:
         ui = self.ui
         return (self.pending == token and self.preparation_allowed()
                 and token[1] == (id(ui._primary_stack), ui._primary_scene_key)
-                and not ui._navigation_transitioning and not ui._ui_switch_pending
+                and self._quiet())
+
+    def _quiet(self) -> bool:
+        ui = self.ui
+        return (not ui._navigation_transitioning and not ui._ui_switch_pending
                 and not ui._secondary_stack and not ui._secondary_closing
                 and ui.active_chat is None
                 and not getattr(ui, "_nav_dragging", False)
@@ -149,6 +173,94 @@ class PerformanceMode:
                 and not any(getattr(dialog, "open", False)
                             and not isinstance(dialog, ft.SnackBar)
                             for dialog in getattr(getattr(ui.page, "_dialogs", None), "controls", ())))
+
+    def begin_cache_write(self, scope: str, name: str) -> tuple | None:
+        if not name.startswith("chat:"):
+            return None
+        self.chat_write_serial += 1
+        token = (scope, name, self.chat_write_serial)
+        self.chat_writes.add(token)
+        self.chat_cache.pop(name, None)
+        return token
+
+    def finish_cache_write(self, token: tuple | None) -> None:
+        if token is not None:
+            self.chat_writes.discard(token)
+            self.chat_write_serial += 1
+            self.chat_cache.pop(token[1], None)
+
+    def take_chat(self, scope: str, name: str) -> dict | None:
+        """One-use raw snapshot, never a retained conversation controller."""
+        cached = self.chat_cache.pop(name, None)
+        if (not self.allowed() or scope != self.chat_scope or cached is None
+                or time.monotonic() - cached[1] > self.CHAT_TTL
+                or any(t[:2] == (scope, name) for t in self.chat_writes)):
+            return None
+        return cached[0]
+
+    def _schedule_chats(self) -> None:
+        if not self.allowed():
+            self.chat_cache.clear()
+            return
+        scope = self.ui._cache_scope()
+        if self.chat_scope != scope:
+            self.chat_generation += 1
+            self.chat_pending = None
+            self.chat_cache.clear()
+            self.chat_scope = scope
+        if self.chat_pending is not None:
+            return
+        token = (self.chat_generation, scope)
+        self.chat_pending = token
+        self.ui.page.run_task(self._prepare_chats, token)
+
+    def _chat_idle(self, token: tuple) -> bool:
+        return (self.chat_pending == token and self.allowed() and self._quiet()
+                and token == (self.chat_generation, self.ui._cache_scope()))
+
+    async def _prepare_chats(self, token: tuple) -> None:
+        """A bounded idle pass: disk/JSON off the UI loop, no network requests."""
+        ui = self.ui
+        try:
+            await asyncio.sleep(0.65)
+            candidates = []
+            for index in range(self.CHAT_SLOTS):
+                for kind, rows, key in (("friend", ui.friends, "phone"), ("group", ui.groups, "id")):
+                    if index < len(rows) and rows[index].get(key):
+                        candidates.append(f"chat:{kind}:{rows[index][key]}")
+            for name in dict.fromkeys(candidates[:self.CHAT_SLOTS]):
+                if not self._chat_idle(token):
+                    return
+                existing = self.chat_cache.get(name)
+                if existing is not None and time.monotonic() - existing[1] <= self.CHAT_TTL:
+                    continue
+                if any(t[:2] == (token[1], name) for t in self.chat_writes):
+                    continue
+                revision = self.chat_write_serial
+
+                def read():
+                    value = ui.store.read_cache(token[1], name, max_bytes=self.CHAT_MAX_BYTES)
+                    size = len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+                    return value, size
+
+                value, size = await asyncio.to_thread(read)
+                if not self._chat_idle(token):
+                    return
+                if (revision != self.chat_write_serial or not value
+                        or size > self.CHAT_MAX_BYTES):
+                    continue
+                self.chat_cache[name] = (value, time.monotonic(), size)
+                self.chat_cache.move_to_end(name)
+                while (len(self.chat_cache) > self.CHAT_SLOTS
+                       or sum(row[2] for row in self.chat_cache.values()) > self.CHAT_TOTAL_BYTES):
+                    self.chat_cache.popitem(last=False)
+                await asyncio.sleep(0.08)
+        except Exception:
+            # Actual navigation still reads the authoritative local cache.
+            pass
+        finally:
+            if self.chat_pending == token:
+                self.chat_pending = None
 
     async def _prepare(self, token: tuple) -> None:
         ui = self.ui

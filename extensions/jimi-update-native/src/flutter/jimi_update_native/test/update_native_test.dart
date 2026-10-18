@@ -165,6 +165,34 @@ void main() {
   );
 
   test(
+    'browser resource cleanup forwards once and never invents reclaimed bytes',
+    () async {
+      final calls = <MethodCall>[];
+      Map<String, dynamic> value = {
+        'available': true,
+        'cache_cleared': true,
+        'bytes_measured': false,
+        'reclaimed_bytes': 0,
+      };
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return value;
+      });
+      final bridge = UpdateNativeBridge(isAndroid: true);
+      expect(await bridge.clearBrowserCache(), value);
+      expect(calls.single.method, 'clear_browser_cache');
+      expect(calls.single.arguments, isNull);
+      value = {...value, 'reclaimed_bytes': 1000};
+      expect(await bridge.clearBrowserCache(), {
+        'available': false,
+        'reason': 'invalid_native_result',
+      });
+      value = {'available': false, 'reason': 'browser_cache_unavailable'};
+      expect(await bridge.clearBrowserCache(), value);
+    },
+  );
+
+  test(
     'non-Android refuses all native calls including fake installations',
     () async {
       var calls = 0;
@@ -186,6 +214,10 @@ void main() {
         'reason': 'android_only',
       });
       expect(await bridge.setLauncherIcon('cat'), {
+        'available': false,
+        'reason': 'android_only',
+      });
+      expect(await bridge.clearBrowserCache(), {
         'available': false,
         'reason': 'android_only',
       });
@@ -260,6 +292,24 @@ void main() {
             }, const Duration(seconds: 2))
             as Map)['icon'],
         'cat',
+      );
+      messenger.setMockMethodCallHandler(
+        channel,
+        (value) async => {
+          'available': true,
+          'cache_cleared': true,
+          'bytes_measured': false,
+          'reclaimed_bytes': 0,
+        },
+      );
+      expect(
+        (await control.invokeMethod(
+              'clear_browser_cache',
+              null,
+              const Duration(seconds: 2),
+            )
+            as Map)['cache_cleared'],
+        true,
       );
       service.dispose();
       backend.dispose();
