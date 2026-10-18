@@ -39,7 +39,7 @@ void main() {
   for (final fixture in cases) {
     final width = (fixture['width'] as num).toDouble();
     for (final (height, fontScale)
-        in (width == 390 ? [(780.0, 1.0)] : [(420.0, 1.0), (480.0, 2.0)])) {
+        in (width == 390 ? [(780.0, 1.0)] : [(420.0, 1.0), (560.0, 2.0)])) {
       testWidgets('${fixture['name']} at $width/$height font $fontScale', (
         tester,
       ) async {
@@ -73,32 +73,43 @@ void main() {
         final backend = ChatOfflineBackend();
         final root = Control.fromMap(fixture['view'], backend);
         final boundaryKey = GlobalKey();
-        await tester.pumpWidget(
-          ChangeNotifierProvider<FletBackend>.value(
-            value: backend,
-            child: MaterialApp(
-              theme: ThemeData(
-                fontFamily: 'ChatTestFont',
-                brightness: fixture['dark']
-                    ? Brightness.dark
-                    : Brightness.light,
-              ),
-              home: MediaQuery(
-                data: MediaQueryData(
-                  size: Size(width, height),
-                  textScaler: TextScaler.linear(fontScale),
+        // Create file-backed image streams in the real async zone as well as
+        // awaiting them there; otherwise FakeAsync can strand the first read.
+        await tester.runAsync(() async {
+          await tester.pumpWidget(
+            ChangeNotifierProvider<FletBackend>.value(
+              value: backend,
+              child: MaterialApp(
+                theme: ThemeData(
+                  fontFamily: 'ChatTestFont',
+                  brightness: fixture['dark']
+                      ? Brightness.dark
+                      : Brightness.light,
                 ),
-                child: Scaffold(
-                  body: RepaintBoundary(
-                    key: boundaryKey,
-                    child: ControlWidget(control: root),
+                home: MediaQuery(
+                  data: MediaQueryData(
+                    size: Size(width, height),
+                    padding: const EdgeInsets.only(top: 32, bottom: 24),
+                    viewPadding: const EdgeInsets.only(top: 32, bottom: 24),
+                    textScaler: TextScaler.linear(fontScale),
+                  ),
+                  child: Scaffold(
+                    body: RepaintBoundary(
+                      key: boundaryKey,
+                      child: ControlWidget(control: root),
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-        );
-        await tester.pump();
+          );
+          final context = boundaryKey.currentContext!;
+          await Future.wait(
+            tester
+                .widgetList<Image>(find.byType(Image))
+                .map((image) => precacheImage(image.image, context)),
+          );
+        });
         await tester.pump(const Duration(milliseconds: 500));
         expect(tester.takeException(), isNull);
         Finder control(int id) => find.byWidgetPredicate(
@@ -109,6 +120,7 @@ void main() {
         final list = tester.getRect(control(fixture['messages']));
         expect(header.left, greaterThanOrEqualTo(0));
         expect(header.right, lessThanOrEqualTo(width));
+        expect(header.top, 32); // Only controls avoid the camera/status area.
         expect(list.top, greaterThanOrEqualTo(header.bottom));
         expect(list.bottom, lessThanOrEqualTo(composer.top));
         expect(list.height, greaterThan(50));
@@ -129,6 +141,41 @@ void main() {
               boundaryKey.currentContext!.findRenderObject()
                   as RenderRepaintBoundary;
           final image = await boundary.toImage(pixelRatio: 1.5);
+          if (fixture['custom_photo'] == true) {
+            final rgba = (await image.toByteData(
+              format: ui.ImageByteFormat.rawRgba,
+            ))!;
+            List<int> pixel(double x, double y) {
+              final offset =
+                  ((y * 1.5).floor() * image.width + (x * 1.5).floor()) * 4;
+              return List.generate(
+                3,
+                (channel) => rgba.getUint8(offset + channel),
+              );
+            }
+
+            final top = pixel(width - 2, 2);
+            expect(
+              top[2],
+              greaterThan(100),
+              reason: 'The actual photo must reach the status area',
+            );
+            expect(
+              top[2] - top[0],
+              greaterThan(30),
+              reason: 'No flat theme-colour band may cover the photo',
+            );
+            final above = pixel(width - 2, 31);
+            final below = pixel(width - 2, 33);
+            for (var channel = 0; channel < 3; channel++) {
+              expect(
+                (above[channel] - below[channel]).abs(),
+                lessThan(8),
+                reason:
+                    'The photo/veil must be continuous across the safe-area boundary',
+              );
+            }
+          }
           final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
           await File(
             '${output.path}/${fixture['name']}-${width.toInt()}-${fontScale.toInt()}.png',

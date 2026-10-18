@@ -129,7 +129,9 @@ class ChatCapsuleTests(unittest.IsolatedAsyncioTestCase):
                 stack = next(control for control in walk(root) if isinstance(control, ft.Stack)
                              and any(child is ui._chat_wallpaper_layer for child in control.controls))
                 self.assertIs(stack.controls[0], ui._chat_wallpaper_layer)
-                column = stack.controls[1]
+                foreground = stack.controls[1]
+                self.assertIsInstance(foreground, ft.SafeArea)
+                column = foreground.content
                 self.assertIsInstance(column, ft.Column)
                 self.assertIs(column.controls[1], ui.chat_list)
                 self.assertTrue(ui.chat_list.expand)
@@ -231,11 +233,22 @@ def export_layout_fixtures():
     Generated fixtures/screenshots stay under the ignored repository build/.
     """
     import json
+    import struct
+    import zlib
     from pathlib import Path
     from flet.messaging.protocol import configure_encode_object_for_msgpack
 
     output = Path(__file__).resolve().parents[1] / "build/chat-layout-check"
     output.mkdir(parents=True, exist_ok=True)
+    # A generated, local photographic stand-in has a continuous colour ramp,
+    # making a flat status-area band or a restarted Cover crop measurable.
+    def png_chunk(kind, value):
+        return struct.pack(">I", len(value)) + kind + value + struct.pack(">I", zlib.crc32(kind + value))
+    pixels = b"".join(b"\0" + bytes((40, 70 + y // 3, 170)) * 256 for y in range(256))
+    photo = output / "wallpaper-fixture.png"
+    photo.write_bytes(b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 256, 256, 8, 2, 0, 0, 0))
+        + png_chunk(b"IDAT", zlib.compress(pixels)) + png_chunk(b"IEND", b""))
     cases = []
     for style, width in ((s, w) for s in STYLES for w in (390, 320)):
         for group in (False, True):
@@ -248,7 +261,11 @@ def export_layout_fixtures():
                 messages = [dict(id=str(i), sender=ui.phone if i % 2 else "13900000000",
                     msg="你好" if i % 3 else "这是一条用于检查聊天排版的离线消息", time="12:30:05")
                     for i in range(100)]
-                with patch.object(ui.store, "read_cache", return_value={"messages": messages}):
+                custom_photo = not group and style != "millennium"
+                original_wallpaper = ui._wallpaper_path
+                with patch.object(ui.store, "read_cache", return_value={"messages": messages}), \
+                        patch.object(ui, "_wallpaper_path", side_effect=lambda friend_id=None:
+                                     str(photo) if custom_photo and friend_id else original_wallpaper(friend_id)):
                     ui.open_chat(target, group)
                 view = ui._secondary_stack[-1]["body"].content
                 ui._chat_status.controls[1].value = "正在获取最新消息…"
@@ -259,7 +276,7 @@ def export_layout_fixtures():
                 for control in reversed(list(walk(view))):
                     control.before_update()
                 cases.append(dict(name=f"{style}-{'group' if group else 'friend'}",
-                    dark=group, width=width, view=view,
+                    dark=group, width=width, view=view, custom_photo=custom_photo,
                     header=tagged(view, "chat-floating-header")._i,
                     composer=tagged(view, "chat-floating-composer")._i,
                     identity=tagged(view, "chat-header-identity")._i,

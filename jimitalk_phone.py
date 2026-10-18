@@ -1431,11 +1431,12 @@ class MobileUI:
         if layer is not None and layer.data != (path, self.dark, self.ui_version):
             layer.data = (path, self.dark, self.ui_version)
             layer.content = self._wallpaper_art(path)
-        self.screen_host.bgcolor = "#00000000" if path or self.liquid_ui else self.palette.bg
+        full_background = bool(path or self.liquid_ui or self.millennium_ui)
+        self.screen_host.bgcolor = "#00000000" if full_background else self.palette.bg
         for pane in getattr(self, "_primary_panes", {}).values():
             view = pane.content.content
             if isinstance(view, ft.Container):
-                view.bgcolor = "#00000000" if path or self.liquid_ui else self.palette.bg
+                view.bgcolor = "#00000000" if full_background else self.palette.bg
         if sync_compose:
             compose_design.sync(self)
 
@@ -1718,6 +1719,12 @@ class MobileUI:
             color_scheme_seed=self.palette.accent,
             use_material3=True,
             font_family=_preferred_chinese_font(platform_text),
+            # Paint the real scene behind the camera/status area. Android's
+            # contrast scrim must not tint a separate strip above the wallpaper.
+            system_overlay_style=ft.SystemOverlayStyle(
+                status_bar_color="#00000000",
+                enforce_system_status_bar_contrast=False,
+            ),
             # 自绘卡片展开是唯一的路由转场，不能再叠加平台默认的向上滑入。
             page_transitions=ft.PageTransitionsTheme(
                 android=ft.PageTransitionTheme.NONE,
@@ -4887,8 +4894,11 @@ class MobileUI:
         elif self.millennium_ui and kind != "image":
             millennium_design.normalize_tree(self, view)
         wallpaper = self._wallpaper_path()
-        wrapped = view if fullscreen else ft.SafeArea(content=view, expand=True)
-        if (wallpaper or self.liquid_ui) and not fullscreen and kind not in {"chat", "image", "profile"}:
+        # Chat/profile already inset their foreground over a full-window
+        # personal wallpaper. Insetting that whole canvas cuts off its photo
+        # at the status bar and exposes the frame's flat fallback colour.
+        wrapped = view if fullscreen or kind in {"chat", "profile"} else ft.SafeArea(content=view, expand=True)
+        if (wallpaper or self.liquid_ui or self.millennium_ui) and not fullscreen and kind not in {"chat", "image", "profile"}:
             if isinstance(view, ft.Container):
                 view.bgcolor = "#00000000"
             # Wallpaper covers status/camera and gesture safe areas as well.
@@ -6188,7 +6198,8 @@ class MobileUI:
         self._profile_chat_wallpaper = (profile_scope, phone, profile_background)
         view.bgcolor = "#00000000"
         self.show_secondary(
-            ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[profile_background, view]),
+            ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[
+                profile_background, ft.SafeArea(content=view, expand=True)]),
             origin=ft.Alignment(0.78, -0.88),
             kind="profile",
         )
@@ -6435,7 +6446,8 @@ class MobileUI:
             # drafts and the keyboard, so neither can cover the newest message.
             content=ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[
                 self._chat_wallpaper_layer,
-                ft.Column(expand=True, spacing=0, controls=[header, self.chat_list, composer]),
+                ft.SafeArea(expand=True,
+                    content=ft.Column(expand=True, spacing=0, controls=[header, self.chat_list, composer])),
             ]),
         )
 

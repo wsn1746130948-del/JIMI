@@ -190,6 +190,123 @@ class ThemeEdgeCleanupTests(unittest.TestCase):
             self.assertEqual(frame.background_colors,
                              app.liquid_design.wallpaper_colors(ui))
 
+    def test_all_theme_status_bars_reveal_the_same_canvas_without_contrast_scrim(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            for dark in (False, True):
+                with self.subTest(style=style, dark=dark):
+                    ui = self.make_ui(style, dark=dark)
+                    ui.configure_page()
+                    overlay = ui.page.theme.system_overlay_style
+                    self.assertEqual(overlay.status_bar_color, "#00000000")
+                    self.assertIs(overlay.enforce_system_status_bar_contrast, False)
+                    self.assertEqual(ui.page.dark_theme.system_overlay_style, overlay)
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_millennium_primary_pages_reveal_the_full_window_fixed_wallpaper(self):
+        ui = self.make_ui("millennium")
+        self.media(ui)
+        root_wallpaper = ui._global_wallpaper_layer
+        fixed = app.millennium_design.fixed_wallpaper_path()
+        self.assertEqual(root_wallpaper.data, (fixed, ui.dark, "millennium"))
+        self.assertIsNotNone(root_wallpaper.content)
+        self.assertFalse(any(isinstance(control, ft.SafeArea)
+                             for control in walk(root_wallpaper)))
+        for tab in ("chat", "search", "mine"):
+            with self.subTest(tab=tab):
+                ui.show_primary(tab, animate=False)
+                ui._sync_global_wallpaper()
+                self.assertIs(ui._global_wallpaper_layer, root_wallpaper)
+                self.assertEqual(ui.screen_host.bgcolor, "#00000000")
+                view = ui._primary_panes[tab].content.content
+                self.assertEqual(view.bgcolor, "#00000000")
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_personal_chat_and_profile_wallpaper_are_full_canvas_with_one_foreground_inset(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                self.media(ui)
+                friend = ui.friends[0]
+                phone = friend["phone"]
+                personal_path = "D:/offline-personal-chat-wallpaper.jpg"
+                app_path = "D:/offline-home-wallpaper.jpg"
+
+                def wallpaper_path(friend_id=None):
+                    return personal_path if friend_id == phone else app_path
+
+                def wallpaper_art(path, *, chat=False):
+                    # A synthetic image plane avoids filesystem/image IO while
+                    # exercising the real builders, normalizers and route host.
+                    return ft.Container(expand=True, bgcolor="#182838",
+                                        data=("offline-wallpaper", path, chat))
+
+                with patch.object(ui, "_wallpaper_path", side_effect=wallpaper_path), \
+                        patch.object(ui, "_wallpaper_art", side_effect=wallpaper_art), \
+                        patch.object(ui.store, "read_cache", return_value={"messages": []}):
+                    ui.open_chat(friend, False)
+                    chat_entry = ui._secondary_stack[-1]
+                    chat_root = chat_entry["body"].content
+                    self.assertIsInstance(chat_root, ft.Container)
+                    chat_canvas = chat_root.content
+                    background, foreground = chat_canvas.controls
+                    self.assertIs(background, ui._chat_wallpaper_layer)
+                    self.assertEqual(background.content.data,
+                                     ("offline-wallpaper", personal_path, True))
+                    self.assertFalse(any(isinstance(control, ft.SafeArea)
+                                         for control in walk(background)))
+                    self.assertIsInstance(foreground, ft.SafeArea)
+                    self.assertEqual(sum(isinstance(control, ft.SafeArea)
+                                         for control in walk(chat_root)), 1)
+                    self.assertIn(ui.chat_list, list(walk(foreground)))
+                    self.assertIn(ui.chat_input, list(walk(foreground)))
+                    retained = (background, ui.chat_list, ui.chat_input)
+                    ui.chat_input.value = "未发送的草稿"
+
+                    ui.open_user_profile(friend)
+                    profile_root = ui._secondary_stack[-1]["body"].content
+                    self.assertIsInstance(profile_root, ft.Stack)
+                    profile_background, profile_foreground = profile_root.controls
+                    self.assertEqual(profile_background.content.data,
+                                     ("offline-wallpaper", personal_path, True))
+                    self.assertFalse(any(isinstance(control, ft.SafeArea)
+                                         for control in walk(profile_background)))
+                    self.assertIsInstance(profile_foreground, ft.SafeArea)
+                    self.assertEqual(sum(isinstance(control, ft.SafeArea)
+                                         for control in walk(profile_root)), 1)
+                    self.assertEqual(profile_foreground.content.bgcolor, "#00000000")
+                    self.assertTrue(ui._pop_secondary_now())
+                    self.assertIs(ui._secondary_stack[-1], chat_entry)
+                    self.assertIs(chat_entry["body"].content, chat_root)
+                    self.assertIs(ui._chat_wallpaper_layer, retained[0])
+                    self.assertIs(ui.chat_list, retained[1])
+                    self.assertIs(ui.chat_input, retained[2])
+                    self.assertEqual(ui.chat_input.value, "未发送的草稿")
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_millennium_account_background_extends_outside_its_foreground_safe_area(self):
+        ui = self.make_ui("millennium")
+        self.media(ui)
+        ui.open_account_page()
+        canvas = ui._secondary_stack[-1]["body"].content
+        self.assertIsInstance(canvas, ft.Stack)
+        background, foreground = canvas.controls
+        self.assertTrue(background.ignore_interactions)
+        self.assertIsNotNone(background.content)
+        self.assertFalse(any(isinstance(control, ft.SafeArea)
+                             for control in walk(background)))
+        self.assertIsInstance(foreground, ft.SafeArea)
+        self.assertEqual(foreground.content.bgcolor, "#00000000")
+        self.assertEqual(sum(isinstance(control, ft.SafeArea)
+                             for control in walk(canvas)), 1)
+        self.assertTrue(any(isinstance(control, ft.Image)
+                            and control.src == app.millennium_design._WALLPAPER_ASSET
+                            for control in walk(background)))
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
+
     def test_rotation_and_keyboard_send_logical_safe_insets_once(self):
         ui = self.native_ui()
         view = ui.screen_host.content
