@@ -1,9 +1,12 @@
 package com.jimi.liquidglass
 
 import android.app.Activity
+import android.animation.ObjectAnimator
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
@@ -13,9 +16,9 @@ import android.webkit.WebView
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.TextView
+import java.io.File
+import java.io.FileOutputStream
 import java.time.Duration
-import kotlin.math.cos
-import kotlin.math.sin
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
@@ -27,7 +30,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
+import org.robolectric.shadows.ShadowChoreographer
 
 /** Native UI tests only: Robolectric's WebView never contacts a search site. */
 @RunWith(RobolectricTestRunner::class)
@@ -37,6 +42,7 @@ class NativeBrowserActivityTest {
     private lateinit var owner: ActivityController<Activity>
     private lateinit var controller: ActivityController<NativeBrowserActivity>
     private lateinit var page: NativeBrowserActivity
+    private var pageDestroyed = false
     private var session = ""
     private val initial = "https://www.baidu.com/s?wd=test"
     private val stage: FrameLayout get() {
@@ -46,8 +52,13 @@ class NativeBrowserActivityTest {
     private val documentHost: FrameLayout get() = stage.getChildAt(0) as FrameLayout
     private val web: WebView get() = documentHost.getChildAt(0) as WebView
     private val query: EditText get() = stage.findViewWithTag("browser_query")
+    private val refresh: View get() = stage.findViewWithTag("browser_refresh")
 
     @Before fun setUp() {
+        // Give animation frames real test-clock spacing. Robolectric's
+        // unpaused Choreographer otherwise fast-forwards a turn during idle().
+        ShadowChoreographer.setPaused(true)
+        ShadowChoreographer.setFrameDelay(Duration.ofMillis(16))
         owner = Robolectric.buildActivity(Activity::class.java).setup().visible()
         session = NativeBrowserSessions.open(owner.get(), mapOf("url" to initial, "query" to "测试"))["session_id"] as String
         val intent = shadowOf(owner.get()).nextStartedActivity
@@ -57,7 +68,7 @@ class NativeBrowserActivityTest {
     }
 
     @After fun tearDown() {
-        controller.pause().stop().destroy()
+        if (!pageDestroyed) controller.pause().stop().destroy()
         NativeBrowserSessions.close(session)
         owner.pause().stop().destroy()
     }
@@ -90,31 +101,129 @@ class NativeBrowserActivityTest {
         assertEquals(1, shadowOf(web).reloadInvocations)
     }
 
-    @Test fun refreshArrowMeetsTheClockwiseArcAndPointsAlongItsTangentAfterResize() {
-        val refresh = stage.findViewWithTag<View>("browser_refresh")
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun standardRefreshGlyphKeepsItsSizeAndCenterWhenTheTapTargetChanges() {
+        complete(initial)
+        advanceMillis(900)
+        val density = page.resources.displayMetrics.density
         for (size in listOf(48, 64)) {
-            val pixels = (size * page.resources.displayMetrics.density).toInt()
+            val pixels = (size * density).toInt()
             refresh.layout(0, 0, pixels, pixels)
-            val canvas = Canvas()
-            refresh.draw(canvas)
-            val drawing = shadowOf(canvas)
-            assertEquals(1, drawing.arcPaintHistoryCount)
-            assertEquals(1, drawing.pathPaintHistoryCount)
-            val arc = drawing.getDrawnArc(0)
-            val arrow = shadowOf(drawing.getDrawnPath(0)).points
-            assertEquals(3, arrow.size)
-            assertTrue(arc.sweepAngle > 0f)
-            val endAngle = Math.toRadians((arc.startAngle + arc.sweepAngle).toDouble())
-            val radius = arc.oval.width() / 2f
-            val tip = arrow[1]
-            assertEquals(arc.oval.centerX() + radius * cos(endAngle).toFloat(), tip.x, 0.001f)
-            assertEquals(arc.oval.centerY() + radius * sin(endAngle).toFloat(), tip.y, 0.001f)
-            val headX = tip.x - (arrow.first().x + arrow.last().x) / 2f
-            val headY = tip.y - (arrow.first().y + arrow.last().y) / 2f
-            val tangentX = -sin(endAngle).toFloat(); val tangentY = cos(endAngle).toFloat()
-            assertEquals(0f, headX * tangentY - headY * tangentX, 0.001f)
-            assertTrue(headX * tangentX + headY * tangentY > 0f)
+            val bitmap = Bitmap.createBitmap(pixels, pixels, Bitmap.Config.ARGB_8888)
+            refresh.draw(Canvas(bitmap))
+            try {
+                val painted = ArrayList<Pair<Int, Int>>()
+                for (y in 0 until pixels) for (x in 0 until pixels)
+                    if (Color.alpha(bitmap.getPixel(x, y)) > 32) painted.add(x to y)
+                assertFalse("The vector resource must actually draw", painted.isEmpty())
+                val left = painted.minOf { it.first }; val right = painted.maxOf { it.first } + 1
+                val top = painted.minOf { it.second }; val bottom = painted.maxOf { it.second } + 1
+                assertEquals(pixels / 2f, (left + right) / 2f, 1f)
+                assertEquals(pixels / 2f, (top + bottom) / 2f, 1f)
+                assertEquals(16f * density, (right - left).toFloat(), 2f)
+                assertEquals(16f * density, (bottom - top).toFloat(), 2f)
+                fun alphaAt(x: Float, y: Float) = Color.alpha(bitmap.getPixel(
+                    (pixels / 2f + x * density).toInt(), (pixels / 2f + y * density).toInt()))
+                // Official refresh has a hollow ring and a solid arrow at the
+                // upper right; a disconnected hand-drawn chevron fails this.
+                assertEquals(0, alphaAt(0f, 0f))
+                assertTrue(alphaAt(7f, -5f) > 128)
+                assertEquals(0, alphaAt(-7f, -7f))
+                System.getenv("JIMI_BROWSER_PREVIEW_DIR")?.takeIf { it.isNotBlank() }?.let { directory ->
+                    val output = File(directory).apply { mkdirs() }
+                    FileOutputStream(File(output, "native-refresh-${size}dp.png")).use {
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                }
+            } finally { bitmap.recycle() }
         }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun refreshOnlyRotatesTheClickedGlyphWithoutRestartingForEachProgressEvent() {
+        complete(initial)
+        advanceMillis(900)
+        val originalDocument = web
+        refresh.performClick()
+        assertEquals(1, shadowOf(web).reloadInvocations)
+        val animator = refreshAnimator()
+        assertNotNull(animator)
+        advanceMillis(160)
+        val firstAngle = refresh.rotation
+        assertTrue("The reload glyph should visibly turn: running=${animator?.isRunning}, fraction=${animator?.animatedFraction}, playTime=${animator?.currentPlayTime}", firstAngle > 0f)
+        for (value in listOf(0.1, 0.4, 0.8)) {
+            show(JSONObject().put("progress", value).put("has_document", true))
+            assertSame("Progress must not restart the turn", animator, refreshAnimator())
+            advanceMillis(32)
+        }
+        assertTrue(refresh.rotation > firstAngle)
+        assertEquals(0f, stage.findViewWithTag<View>("browser_toolbar").rotation)
+        assertEquals(0f, query.rotation)
+        assertEquals(0f, stage.findViewWithTag<View>("browser_back").rotation)
+        assertSame(originalDocument, web)
+        assertEquals(1, shadowOf(web).reloadInvocations)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun completionAndFailureFinishTheCurrentTurnAndRestoreTheRestingGlyph() {
+        complete(initial)
+        advanceMillis(900)
+        for ((index, terminal) in listOf(
+            JSONObject().put("progress", 1.0).put("has_document", true),
+            JSONObject().put("progress", 0.5).put("error", "请重试")
+        ).withIndex()) {
+            // Keep the actual BrowserSession settled too. show() below
+            // injects Activity state, not WebView callbacks into the session.
+            complete(initial)
+            advanceMillis(900)
+            refresh.performClick()
+            advanceMillis(160)
+            val angle = refresh.rotation
+            assertTrue(angle > 0f)
+            show(terminal)
+            assertEquals("Stopping must not snap backwards", angle, refresh.rotation, 0.01f)
+            assertNotNull(refreshAnimator())
+            advanceMillis(800)
+            assertNull(refreshAnimator())
+            assertEquals(0f, refresh.rotation)
+            advanceMillis(900)
+            assertNull(refreshAnimator())
+            assertEquals(index + 1, shadowOf(web).reloadInvocations)
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun pauseIgnoresLateProgressAndResumeContinuesOnlyWhileLoadingThenDestroyReleasesIt() {
+        complete(initial)
+        advanceMillis(900)
+        val button = refresh
+        val originalWeb = web
+        button.performClick()
+        advanceMillis(160)
+        assertTrue(button.rotation > 0f)
+        controller.pause()
+        assertNull(refreshAnimator(button))
+        assertEquals(0f, button.rotation)
+        show(JSONObject().put("progress", 0.6).put("has_document", true))
+        advanceMillis(160)
+        assertNull(refreshAnimator(button))
+        assertEquals(0f, button.rotation)
+        controller.resume()
+        assertNotNull(refreshAnimator(button))
+        advanceMillis(160)
+        assertTrue(button.rotation > 0f)
+        assertEquals(1, shadowOf(originalWeb).reloadInvocations)
+        controller.pause().stop().destroy()
+        pageDestroyed = true
+        assertNull(refreshAnimator(button))
+        assertEquals(0f, button.rotation)
+        show(JSONObject().put("progress", 0.8))
+        advanceMillis(160)
+        assertNull(refreshAnimator(button))
     }
 
     @Test fun toolbarUsesTransformsUntilTheEndpointAndThenReleasesTheWholeViewport() {
@@ -176,6 +285,16 @@ class NativeBrowserActivityTest {
 
     private fun show(state: JSONObject) {
         page.javaClass.getDeclaredMethod("onBrowserState", JSONObject::class.java).apply { isAccessible = true }.invoke(page, state)
+    }
+    private fun refreshAnimator(button: View = refresh): ObjectAnimator? =
+        button.javaClass.getDeclaredField("rotationAnimator").apply { isAccessible = true }
+            .get(button) as? ObjectAnimator
+    private fun advanceMillis(millis: Long) {
+        // Paused vsync is delivered when the test clock advances. One large
+        // jump emits only its first frame, so advance through actual frames.
+        val main = shadowOf(Looper.getMainLooper())
+        repeat((millis / 16L).toInt()) { main.idleFor(Duration.ofMillis(16)) }
+        if (millis % 16L != 0L) main.idleFor(Duration.ofMillis(millis % 16L))
     }
     private fun complete(url: String) {
         shadowOf(web).webViewClient.onPageStarted(web, url, null)

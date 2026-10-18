@@ -1,12 +1,15 @@
 package com.jimi.liquidglass
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -18,6 +21,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -31,8 +35,6 @@ import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import org.json.JSONObject
-import kotlin.math.cos
-import kotlin.math.sin
 
 /** Browser chrome and the document share one native tree. There are no Flutter
  * platform-view frames, Python progress updates, or implicit retry timers here. */
@@ -43,6 +45,7 @@ class NativeBrowserActivity : Activity() {
     private lateinit var stage: FrameLayout
     private lateinit var toolbar: FrameLayout
     private lateinit var input: EditText
+    private lateinit var refreshButton: BrowserIcon
     private lateinit var progress: ProgressBar
     private lateinit var errorPane: LinearLayout
     private lateinit var errorText: TextView
@@ -50,6 +53,7 @@ class NativeBrowserActivity : Activity() {
     private var warningSequence = 0
     private var chromeAnimation = 0L
     private var destroyed = false
+    private var foreground = false
     private var backgroundColor = Color.WHITE
     private var ink = Color.rgb(32, 33, 36)
     private var accent = Color.rgb(0, 136, 255)
@@ -136,11 +140,12 @@ class NativeBrowserActivity : Activity() {
             setOnFocusChangeListener { _, focused -> if (focused) { browser?.showToolbar(); setToolbarHidden(false) } }
         }
         field.addView(input, FrameLayout.LayoutParams(-1, -1))
-        field.addView(BrowserIcon(true).apply {
+        refreshButton = BrowserIcon(true).apply {
             tag = "browser_refresh"; contentDescription = "刷新"; setOnClickListener {
                 leaveInput(); operation { browser?.reloadPage() }
             }
-        }, FrameLayout.LayoutParams(dp(44), -1, Gravity.END))
+        }
+        field.addView(refreshButton, FrameLayout.LayoutParams(dp(44), -1, Gravity.END))
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             tag = "browser_progress"; max = 100; progressTintList = android.content.res.ColorStateList.valueOf(accent)
             progressBackgroundTintList = android.content.res.ColorStateList.valueOf(Color.TRANSPARENT)
@@ -190,6 +195,7 @@ class NativeBrowserActivity : Activity() {
         if (progress.progress != value) progress.progress = value
         val progressVisibility = if (value in 0..99 && error.isEmpty()) View.VISIBLE else View.INVISIBLE
         if (progress.visibility != progressVisibility) progress.visibility = progressVisibility
+        refreshButton.setLoading(progressVisibility == View.VISIBLE)
         // Loading callbacks are independent of chrome motion. Reassigning a
         // TextView's unchanged text still schedules measure/layout and can
         // interrupt the toolbar animation with a whole native-tree traversal.
@@ -211,6 +217,7 @@ class NativeBrowserActivity : Activity() {
         if (destroyed || !::toolbar.isInitialized) return
         if (hidden == toolbarHidden && animate) return
         toolbarHidden = hidden
+        refreshButton.setMotionActive(foreground && !hidden)
         val animation = ++chromeAnimation
         val chromeY = if (hidden) -chromeHeight.toFloat() else 0f
         val currentMargin = (browser?.view?.layoutParams as? FrameLayout.LayoutParams)?.topMargin ?: chromeHeight
@@ -267,10 +274,19 @@ class NativeBrowserActivity : Activity() {
         outState.putBoolean("browser_chrome_hidden", toolbarHidden)
         super.onSaveInstanceState(outState)
     }
-    override fun onResume() { super.onResume(); requestSmoothRefresh(); browser?.setPageActive(true) }
-    override fun onPause() { browser?.setPageActive(false); super.onPause() }
+    override fun onResume() {
+        super.onResume(); foreground = true
+        if (::refreshButton.isInitialized) refreshButton.setMotionActive(!toolbarHidden)
+        requestSmoothRefresh(); browser?.setPageActive(true)
+    }
+    override fun onPause() {
+        foreground = false
+        if (::refreshButton.isInitialized) refreshButton.setMotionActive(false)
+        browser?.setPageActive(false); super.onPause()
+    }
     override fun onDestroy() {
         destroyed = true
+        if (::refreshButton.isInitialized) refreshButton.setMotionActive(false)
         if (::toolbar.isInitialized) toolbar.animate().cancel()
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null)
             onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)
@@ -314,33 +330,77 @@ class NativeBrowserActivity : Activity() {
             color = ink; strokeWidth = dp(2).toFloat(); style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND; strokeJoin = Paint.Join.ROUND
         }
-        private val refreshArc = RectF()
-        private val refreshArrow = Path()
+        private val refreshGlyph = if (refresh)
+            getDrawable(R.drawable.jimi_browser_refresh)?.mutate()?.apply { setTint(ink) } else null
+        private var loading = false
+        private var motionActive = false
+        private var rotationAnimator: ObjectAnimator? = null
+
+        fun setLoading(value: Boolean) {
+            if (!refresh || loading == value) return
+            loading = value
+            updateMotion()
+        }
+
+        fun setMotionActive(value: Boolean) {
+            if (motionActive == value) return
+            motionActive = value
+            updateMotion()
+        }
+
+        private fun cancelRotation() {
+            rotationAnimator?.removeAllListeners()
+            rotationAnimator?.cancel()
+            rotationAnimator = null
+        }
+
+        private fun updateMotion() {
+            if (!refresh) return
+            if (!motionActive || !isAttachedToWindow) {
+                cancelRotation(); rotation = 0f
+                return
+            }
+            val angle = ((rotation % 360f) + 360f) % 360f
+            val wasAnimating = rotationAnimator != null
+            cancelRotation()
+            if (!loading && !wasAnimating) return
+            // Only this 24dp glyph rotates. Progress events don't restart it,
+            // and finishing the current turn makes even a cached reload visible
+            // without snapping the arrow back to its resting orientation.
+            val next = ObjectAnimator.ofFloat(this, View.ROTATION,
+                angle, if (loading) angle + 360f else 360f).apply {
+                duration = if (loading) 800L else ((360f - angle) / 360f * 800f).toLong().coerceAtLeast(80L)
+                interpolator = LinearInterpolator()
+                repeatCount = if (loading) ValueAnimator.INFINITE else 0
+                addListener(object : AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: Animator) {
+                        if (rotationAnimator === animation) { rotationAnimator = null; rotation = 0f }
+                    }
+                })
+            }
+            rotationAnimator = next
+            next.start()
+        }
+
+        override fun onAttachedToWindow() { super.onAttachedToWindow(); updateMotion() }
+        override fun onDetachedFromWindow() {
+            cancelRotation(); rotation = 0f
+            super.onDetachedFromWindow()
+        }
+
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
             if (!refresh) return
-            val s = resources.displayMetrics.density
-            val cx = w / 2f; val cy = h / 2f
-            refreshArc.set(cx - 8 * s, cy - 8 * s, cx + 8 * s, cy + 8 * s)
-            // Android arcs advance clockwise. Attach the arrow to the 345°
-            // endpoint, pointing along the same tangent rather than away from it.
-            val endAngle = Math.toRadians(345.0)
-            val radialX = cos(endAngle).toFloat(); val radialY = sin(endAngle).toFloat()
-            val tipX = cx + 8 * s * radialX; val tipY = cy + 8 * s * radialY
-            val tangentX = -radialY; val tangentY = radialX
-            val baseX = tipX - 5 * s * tangentX; val baseY = tipY - 5 * s * tangentY
-            refreshArrow.rewind()
-            refreshArrow.moveTo(baseX + 3 * s * tangentY, baseY - 3 * s * tangentX)
-            refreshArrow.lineTo(tipX, tipY)
-            refreshArrow.lineTo(baseX - 3 * s * tangentY, baseY + 3 * s * tangentX)
+            val size = dp(24)
+            val left = (w - size) / 2; val top = (h - size) / 2
+            refreshGlyph?.setBounds(left, top, left + size, top + size)
         }
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val s = resources.displayMetrics.density
             val cx = width / 2f; val cy = height / 2f
             if (refresh) {
-                canvas.drawArc(refreshArc, 45f, 300f, false, paint)
-                canvas.drawPath(refreshArrow, paint)
+                refreshGlyph?.draw(canvas)
             } else canvas.drawPath(Path().apply {
                 moveTo(cx + 3 * s, cy - 9 * s); lineTo(cx - 6 * s, cy); lineTo(cx + 3 * s, cy + 9 * s)
             }, paint)
