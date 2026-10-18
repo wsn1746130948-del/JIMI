@@ -21,6 +21,8 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.view.animation.LinearInterpolator
 import android.view.animation.PathInterpolator
 import android.view.inputmethod.EditorInfo
@@ -50,6 +52,12 @@ class NativeBrowserActivity : Activity() {
     private lateinit var errorPane: LinearLayout
     private lateinit var errorText: TextView
     private var toolbarHidden = false
+    private var requestedToolbarHidden = false
+    private var videoPlaying = false
+    private var lastInsets: WindowInsets? = null
+    private var chromeTransitioning = false
+    private var videoOverlay: FrameLayout? = null
+    private var keptScreenOnBeforeVideo = false
     private var warningSequence = 0
     private var chromeAnimation = 0L
     private var destroyed = false
@@ -73,14 +81,18 @@ class NativeBrowserActivity : Activity() {
         // The restored document/history wins over the original search URL.
         // configure() only navigates when the requested entry really changes.
         browser = BrowserSession(this, this, keepVisibleOnFailure = true,
-            initialBackground = args["bgcolor"] as? String, listener = ::onBrowserState)
+            initialBackground = args["bgcolor"] as? String, observeMedia = true,
+            onShowFullscreen = { view, _ -> showVideoFullscreen(view) },
+            onHideFullscreen = ::hideVideoFullscreen,
+            listener = ::onBrowserState)
         stage.addView(browser!!.view, 0, FrameLayout.LayoutParams(-1, -1).apply { topMargin = chromeHeight })
         operation {
             if (savedInstanceState != null) browser!!.restoreState(savedInstanceState)
             browser!!.configure(args["url"] as String, dark,
                 args["bgcolor"] as? String ?: "#FFFFFF")
         }
-        setToolbarHidden(savedInstanceState?.getBoolean("browser_chrome_hidden") == true, animate = false)
+        requestedToolbarHidden = savedInstanceState?.getBoolean("browser_chrome_hidden") == true
+        setToolbarHidden(requestedToolbarHidden, animate = false)
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null)
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback)
@@ -89,6 +101,10 @@ class NativeBrowserActivity : Activity() {
     @Suppress("DEPRECATION")
     private fun createChrome(query: String) {
         if (Build.VERSION.SDK_INT >= 30) window.setDecorFitsSystemWindows(false)
+        if (Build.VERSION.SDK_INT >= 28) window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        if (Build.VERSION.SDK_INT >= 29) window.isStatusBarContrastEnforced = false
         window.setBackgroundDrawable(ColorDrawable(backgroundColor))
         window.statusBarColor = backgroundColor
         window.navigationBarColor = backgroundColor
@@ -98,14 +114,12 @@ class NativeBrowserActivity : Activity() {
             (if (!dark && Build.VERSION.SDK_INT >= 26) View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0)
         root = FrameLayout(this).apply {
             setBackgroundColor(backgroundColor)
-            clipToPadding = true
+            // During the transform-only transition the page can already paint
+            // into the camera area; reserve safe space only for visible chrome.
+            clipToPadding = false
             setOnApplyWindowInsetsListener { _, insets ->
-                if (Build.VERSION.SDK_INT >= 30) {
-                    val safe = insets.getInsets(WindowInsets.Type.systemBars() or
-                        WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
-                    setPadding(safe.left, safe.top, safe.right, safe.bottom)
-                } else setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
-                    insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+                lastInsets = insets
+                applyBrowserInsets()
                 insets
             }
         }
@@ -208,7 +222,10 @@ class NativeBrowserActivity : Activity() {
             warningSequence = sequence
             Toast.makeText(this, warning, Toast.LENGTH_SHORT).show()
         }
-        setToolbarHidden(state.optBoolean("toolbar_hidden") && error.isEmpty() && !input.hasFocus())
+        requestedToolbarHidden = state.optBoolean("toolbar_hidden")
+        videoPlaying = state.optBoolean("video_playing")
+        setToolbarHidden(videoOverlay != null ||
+            ((requestedToolbarHidden || videoPlaying) && error.isEmpty() && !input.hasFocus()))
         // Deliberately do not put a site's URL/title into the query field, do
         // not navigate on state updates, and never rebuild the document View.
     }
@@ -217,12 +234,17 @@ class NativeBrowserActivity : Activity() {
         if (destroyed || !::toolbar.isInitialized) return
         if (hidden == toolbarHidden && animate) return
         toolbarHidden = hidden
+        chromeTransitioning = animate
+        window.statusBarColor = if (hidden) Color.TRANSPARENT else backgroundColor
         refreshButton.setMotionActive(foreground && !hidden)
         val animation = ++chromeAnimation
         val chromeY = if (hidden) -chromeHeight.toFloat() else 0f
         val currentMargin = (browser?.view?.layoutParams as? FrameLayout.LayoutParams)?.topMargin ?: chromeHeight
         val documentY = (if (hidden) 0 else chromeHeight).toFloat() - currentMargin
         toolbar.animate().withEndAction(null).cancel(); browser?.view?.animate()?.cancel()
+        stage.animate().cancel()
+        val destinationTop = if (hidden || videoOverlay != null) 0 else safeTopInset()
+        val stageY = (destinationTop - root.paddingTop).toFloat()
         if (animate) {
             val easing = PathInterpolator(0.25f, 1f, 0.5f, 1f)
             // Only cache the small chrome while it moves. Keep the WebView
@@ -231,6 +253,7 @@ class NativeBrowserActivity : Activity() {
             toolbar.animate().translationY(chromeY).alpha(if (hidden) 0f else 1f).setDuration(320).setInterpolator(easing).withLayer()
                 .withEndAction { if (!destroyed && chromeAnimation == animation) commitViewport(hidden) }.start()
             browser?.view?.animate()?.translationY(documentY)?.setDuration(320)?.setInterpolator(easing)?.start()
+            stage.animate().translationY(stageY).setDuration(320).setInterpolator(easing).start()
         } else {
             toolbar.translationY = chromeY; toolbar.alpha = if (hidden) 0f else 1f
             commitViewport(hidden)
@@ -238,6 +261,10 @@ class NativeBrowserActivity : Activity() {
     }
 
     private fun commitViewport(hidden: Boolean) {
+        chromeTransitioning = false
+        stage.animate().cancel()
+        applyBrowserInsets()
+        stage.translationY = 0f
         val view = browser?.view ?: return
         view.animate().cancel()
         val params = view.layoutParams as? FrameLayout.LayoutParams ?: return
@@ -249,7 +276,87 @@ class NativeBrowserActivity : Activity() {
         view.translationY = 0f
     }
 
+    @Suppress("DEPRECATION")
+    private fun safeTopInset(): Int {
+        val insets = lastInsets ?: return 0
+        return if (Build.VERSION.SDK_INT >= 30)
+            insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()).top
+        else maxOf(insets.systemWindowInsetTop,
+            if (Build.VERSION.SDK_INT >= 28) insets.displayCutout?.safeInsetTop ?: 0 else 0)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applyBrowserInsets() {
+        val insets = lastInsets ?: return
+        val safe = if (Build.VERSION.SDK_INT >= 30)
+            insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+        else null
+        val fullscreen = videoOverlay != null
+        val left = if (fullscreen) 0 else safe?.left ?: insets.systemWindowInsetLeft
+        val right = if (fullscreen) 0 else safe?.right ?: insets.systemWindowInsetRight
+        val bottom = if (fullscreen) 0 else safe?.bottom ?: insets.systemWindowInsetBottom
+        val top = if (fullscreen) 0 else if (chromeTransitioning) root.paddingTop
+            else if (toolbarHidden) 0 else safeTopInset()
+        if (root.paddingLeft != left || root.paddingTop != top ||
+            root.paddingRight != right || root.paddingBottom != bottom)
+            root.setPadding(left, top, right, bottom)
+    }
+
+    private fun showVideoFullscreen(view: View) {
+        if (destroyed || isFinishing || videoOverlay != null || view.parent != null) {
+            // BrowserSession owns provider callbacks, including rejection.
+            throw IllegalStateException("Video surface cannot be attached")
+        }
+        leaveInput()
+        keptScreenOnBeforeVideo = window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
+        videoOverlay = FrameLayout(this).apply {
+            tag = "browser_video_fullscreen"
+            setBackgroundColor(Color.BLACK)
+            addView(view, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+        }
+        root.addView(videoOverlay, FrameLayout.LayoutParams(-1, -1))
+        toolbar.visibility = View.INVISIBLE
+        setToolbarHidden(true, animate = false)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        updateVideoSystemBars(true)
+        root.requestApplyInsets()
+    }
+
+    private fun hideVideoFullscreen() {
+        val overlay = videoOverlay ?: return
+        videoOverlay = null
+        overlay.removeAllViews()
+        root.removeView(overlay)
+        if (!keptScreenOnBeforeVideo) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        updateVideoSystemBars(false)
+        toolbar.visibility = View.VISIBLE
+        setToolbarHidden(requestedToolbarHidden || videoPlaying, animate = false)
+        root.requestApplyInsets()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun updateVideoSystemBars(fullscreen: Boolean) {
+        val normal = View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+            (if (!dark) View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR else 0) or
+            (if (!dark && Build.VERSION.SDK_INT >= 26) View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else 0)
+        window.decorView.systemUiVisibility = normal or if (fullscreen)
+            View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY else 0
+        window.statusBarColor = if (fullscreen || toolbarHidden) Color.TRANSPARENT else backgroundColor
+        window.navigationBarColor = if (fullscreen) Color.TRANSPARENT else backgroundColor
+        if (Build.VERSION.SDK_INT >= 30) window.insetsController?.apply {
+            if (fullscreen) {
+                systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                hide(WindowInsets.Type.systemBars())
+            } else {
+                systemBarsBehavior = WindowInsetsController.BEHAVIOR_DEFAULT
+                show(WindowInsets.Type.systemBars())
+            }
+        }
+    }
+
     private fun navigateBack() {
+        if (browser?.exitFullscreen() == true) return
         if (input.hasFocus()) { leaveInput(); return }
         operation { if (browser?.goBackPage() != true) finish() }
     }
@@ -266,18 +373,20 @@ class NativeBrowserActivity : Activity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         requestSmoothRefresh()
+        setToolbarHidden(toolbarHidden, animate = false)
         root.requestApplyInsets() // Rotation changes safe bounds, not the document/session.
     }
     override fun onSaveInstanceState(outState: Bundle) {
         browser?.saveState(outState)
         if (::input.isInitialized) outState.putString("browser_query", input.text.toString())
-        outState.putBoolean("browser_chrome_hidden", toolbarHidden)
+        outState.putBoolean("browser_chrome_hidden", requestedToolbarHidden)
         super.onSaveInstanceState(outState)
     }
     override fun onResume() {
         super.onResume(); foreground = true
         if (::refreshButton.isInitialized) refreshButton.setMotionActive(!toolbarHidden)
         requestSmoothRefresh(); browser?.setPageActive(true)
+        if (videoOverlay != null) updateVideoSystemBars(true)
     }
     override fun onPause() {
         foreground = false
@@ -288,10 +397,12 @@ class NativeBrowserActivity : Activity() {
         destroyed = true
         if (::refreshButton.isInitialized) refreshButton.setMotionActive(false)
         if (::toolbar.isInitialized) toolbar.animate().cancel()
+        if (::stage.isInitialized) stage.animate().cancel()
         if (Build.VERSION.SDK_INT >= 33 && backCallback != null)
             onBackInvokedDispatcher.unregisterOnBackInvokedCallback(backCallback)
         browser?.view?.animate()?.cancel()
         browser?.dispose(); browser = null
+        hideVideoFullscreen()
         NativeBrowserSessions.detached(sessionId, this, closing = !isChangingConfigurations)
         super.onDestroy()
     }

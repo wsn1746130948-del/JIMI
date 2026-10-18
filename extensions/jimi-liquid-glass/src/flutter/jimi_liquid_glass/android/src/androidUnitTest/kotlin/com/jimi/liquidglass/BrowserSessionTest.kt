@@ -3,7 +3,10 @@ package com.jimi.liquidglass
 import android.app.Activity
 import android.os.Bundle
 import android.os.Looper
+import android.view.View
+import android.webkit.ConsoleMessage
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebSettings
 import java.time.Duration
@@ -174,4 +177,207 @@ class BrowserSessionTest {
         broken.armed = false
         original.destroy()
     }
+
+    @Test fun fullscreenExitUpdatesPlaybackBeforeHostRemovalAndReleasesTheCallbackOnlyOnce() {
+        session.dispose()
+        val hosted = mutableListOf<View>()
+        var hides = 0
+        var callbacks = 0
+        session = BrowserSession(owner.get(), owner.get(), onShowFullscreen = { view, _ -> hosted.add(view) },
+            onHideFullscreen = {
+                hides++
+                assertFalse("Playback is updated before host chrome restores", states.last().getBoolean("video_playing"))
+            }) { states.add(it) }
+        session.configure(initial, false, "#FFFFFF")
+        complete(initial)
+        val client = shadowOf(web).webChromeClient
+        val view = View(owner.get())
+        val callback = WebChromeClient.CustomViewCallback { callbacks++ }
+        client.onShowCustomView(view, callback)
+        assertEquals(listOf(view), hosted)
+        assertTrue(states.last().getBoolean("video_playing"))
+        client.onShowCustomView(view, callback) // Same provider callback is not released prematurely.
+        assertEquals(0, callbacks)
+        var duplicateReleases = 0
+        val duplicate = WebChromeClient.CustomViewCallback { duplicateReleases++ }
+        client.onShowCustomView(View(owner.get()), duplicate)
+        client.onShowCustomView(View(owner.get()), duplicate)
+        assertEquals(1, duplicateReleases)
+        assertTrue(session.exitFullscreen())
+        assertFalse(session.exitFullscreen())
+        client.onHideCustomView()
+        assertEquals(1, callbacks)
+        assertEquals(1, hides)
+        assertEquals(1, hosted.size)
+        assertEquals(initial, shadowOf(web).lastLoadedUrl)
+        assertEquals(0, shadowOf(web).goBackInvocations)
+    }
+
+    @Test fun unsupportedInactiveAndFailingFullscreenHostsNeverCrashOrRetainCallbacks() {
+        session.configure(initial, false, "#FFFFFF")
+        complete(initial)
+        var callbacks = 0
+        shadowOf(web).webChromeClient.onShowCustomView(View(owner.get()), WebChromeClient.CustomViewCallback { callbacks++ })
+        assertEquals(1, callbacks)
+        assertFalse(session.exitFullscreen())
+        session.dispose()
+        session = BrowserSession(owner.get(), owner.get(), onShowFullscreen = { _, _ -> throw IllegalStateException("host") },
+            onHideFullscreen = { throw UnsatisfiedLinkError("vendor") }) { states.add(it) }
+        session.configure(initial, false, "#FFFFFF")
+        complete(initial)
+        val throwingCallback = WebChromeClient.CustomViewCallback { callbacks++; throw IllegalStateException("provider") }
+        shadowOf(web).webChromeClient.onShowCustomView(View(owner.get()), throwingCallback)
+        assertEquals(2, callbacks)
+        assertFalse(session.exitFullscreen())
+        assertFalse(states.last().getBoolean("video_playing"))
+        session.setPageActive(false)
+        shadowOf(web).webChromeClient.onShowCustomView(View(owner.get()), WebChromeClient.CustomViewCallback { callbacks++ })
+        assertEquals(3, callbacks)
+        assertFalse(states.last().getBoolean("video_playing"))
+    }
+
+    @Test fun navigationRendererLossAndDisposalRemoveFullscreenExactlyOnceAndRejectStaleClients() {
+        session.dispose()
+        var callbacks = 0
+        var hides = 0
+        session = BrowserSession(owner.get(), owner.get(), onShowFullscreen = { _, _ -> }, onHideFullscreen = { hides++ }) { states.add(it) }
+        session.configure(initial, false, "#FFFFFF")
+        complete(initial)
+        val firstWeb = web
+        val firstClient = shadowOf(firstWeb).webChromeClient
+        firstClient.onShowCustomView(View(owner.get()), WebChromeClient.CustomViewCallback { callbacks++ })
+        session.navigate("https://example.com/new")
+        assertEquals(1, hides)
+        assertEquals(1, callbacks)
+        complete("https://example.com/new")
+        firstClient.onShowCustomView(View(owner.get()), WebChromeClient.CustomViewCallback { callbacks++ })
+        val gone = object : RenderProcessGoneDetail() {
+            override fun didCrash() = true
+            override fun rendererPriorityAtExit() = 0
+        }
+        assertTrue(shadowOf(firstWeb).webViewClient.onRenderProcessGone(firstWeb, gone))
+        assertEquals(2, hides)
+        assertEquals(2, callbacks)
+        session.reloadPage()
+        complete("https://example.com/new")
+        val currentClient = shadowOf(web).webChromeClient
+        currentClient.onShowCustomView(View(owner.get()), WebChromeClient.CustomViewCallback { callbacks++ })
+        firstClient.onHideCustomView() // Dead renderer must not remove the replacement's video.
+        assertTrue(states.last().getBoolean("video_playing"))
+        firstClient.onShowCustomView(View(owner.get()), WebChromeClient.CustomViewCallback { callbacks++ })
+        assertEquals(3, callbacks)
+        assertTrue(states.last().getBoolean("video_playing"))
+        session.dispose()
+        session.dispose()
+        currentClient.onHideCustomView()
+        assertEquals(3, hides)
+        assertEquals(4, callbacks)
+    }
+
+    @Test fun mediaObserverAcceptsOnlyCurrentDocumentBooleanMarkersAndNeverNavigates() {
+        session.dispose()
+        session = BrowserSession(owner.get(), owner.get(), observeMedia = true) { states.add(it) }
+        session.configure(initial, false, "#FFFFFF")
+        assertNull(shadowOf(web).lastEvaluatedJavascript)
+        complete(initial)
+        val source = web
+        val client = shadowOf(source).webChromeClient
+        val script = shadowOf(source).lastEvaluatedJavascript
+        assertNotNull(script)
+        assertTrue(script.contains("querySelectorAll('video')"))
+        assertTrue(script.contains("requestAnimationFrame(check)"))
+        assertTrue(script.contains("video.paused || video.ended"))
+        assertTrue(script.contains("getBoundingClientRect()"))
+        assertFalse(script.contains("setInterval"))
+        assertFalse(script.contains("setTimeout"))
+        assertFalse(script.contains("addJavascriptInterface"))
+        val marker = mediaMarker()
+        val before = states.size
+        assertFalse(client.onConsoleMessage(console("__JIMI_MEDIA_wrong:1")))
+        assertFalse(client.onConsoleMessage(console(marker + "true")))
+        assertFalse(client.onConsoleMessage(ConsoleMessage(marker + "1", "", 0, ConsoleMessage.MessageLevel.LOG)))
+        assertEquals(before, states.size)
+        assertTrue(client.onConsoleMessage(console(marker + "1")))
+        assertTrue(states.last().getBoolean("video_playing"))
+        assertTrue(client.onConsoleMessage(console(marker + "1")))
+        assertEquals(before + 1, states.size)
+        assertTrue(client.onConsoleMessage(console(marker + "0")))
+        assertFalse(states.last().getBoolean("video_playing"))
+        session.navigate("https://example.com/video")
+        complete("https://example.com/video")
+        assertNotEquals(marker, mediaMarker())
+        assertFalse(client.onConsoleMessage(console(marker + "1")))
+        assertFalse(states.last().getBoolean("video_playing"))
+        assertEquals("https://example.com/video", shadowOf(source).lastLoadedUrl)
+        assertEquals(0, shadowOf(source).reloadInvocations)
+        assertSame(source, web)
+        assertTrue(session.diagnosticEvents().none { it.contains(marker) || it.contains("private-query") })
+    }
+
+    @Test fun inlineMediaIgnoresBackgroundAndDisposedCallbacksWhileFullscreenTakesPrecedence() {
+        session.dispose()
+        session = BrowserSession(owner.get(), owner.get(), observeMedia = true,
+            onShowFullscreen = { _, _ -> }, onHideFullscreen = { }) { states.add(it) }
+        session.configure(initial, false, "#FFFFFF")
+        complete(initial)
+        val client = shadowOf(web).webChromeClient
+        val marker = mediaMarker()
+        client.onConsoleMessage(console(marker + "1"))
+        session.setPageActive(false)
+        assertFalse(states.last().getBoolean("video_playing"))
+        client.onConsoleMessage(console(marker + "1"))
+        assertFalse(states.last().getBoolean("video_playing"))
+        session.setPageActive(true)
+        client.onConsoleMessage(console(marker + "1"))
+        assertTrue(states.last().getBoolean("video_playing"))
+        client.onShowCustomView(View(owner.get()), WebChromeClient.CustomViewCallback { })
+        client.onConsoleMessage(console(marker + "0"))
+        assertTrue(states.last().getBoolean("video_playing"))
+        client.onHideCustomView()
+        assertFalse(states.last().getBoolean("video_playing"))
+        session.dispose()
+        val before = states.size
+        assertFalse(client.onConsoleMessage(console(marker + "1")))
+        assertEquals(before, states.size)
+    }
+
+    @Test fun regularEmbeddedSessionsDoNotInjectOptionalMediaScripts() {
+        session.configure(initial, false, "#FFFFFF")
+        complete(initial)
+        assertNull(shadowOf(web).lastEvaluatedJavascript)
+        assertFalse(shadowOf(web).webChromeClient.onConsoleMessage(console(mediaMarker() + "1")))
+        assertFalse(states.last().getBoolean("video_playing"))
+    }
+
+    @Test fun optionalMediaScriptProviderFailureNeverFailsReloadsOrDestroysTheVisiblePage() {
+        session.dispose()
+        session = BrowserSession(owner.get(), owner.get(), observeMedia = true) { states.add(it) }
+        session.configure(initial, false, "#FFFFFF")
+        val original = web
+        val broken = object : WebView(owner.get()) {
+            override fun evaluateJavascript(script: String, callback: android.webkit.ValueCallback<String>?) {
+                throw UnsatisfiedLinkError("optional vendor API")
+            }
+        }
+        session.view.removeView(original)
+        session.view.addView(broken)
+        ReflectionHelpers.setField(session, "web", broken)
+        val client = shadowOf(original).webViewClient
+        client.onPageStarted(broken, initial, null)
+        client.onPageCommitVisible(broken, initial)
+        client.onPageFinished(broken, initial)
+        session.setPageActive(false)
+        session.setPageActive(true)
+        assertSame(broken, web)
+        assertEquals("", states.last().getString("error"))
+        assertEquals("", states.last().getString("warning"))
+        assertTrue(states.last().getBoolean("has_document"))
+        assertEquals(0, shadowOf(broken).reloadInvocations)
+        assertFalse(shadowOf(broken).wasDestroyCalled())
+        assertEquals("", ReflectionHelpers.getField<String>(session, "installedMediaNonce"))
+        original.destroy()
+    }
+
+    private fun mediaMarker(): String = "__JIMI_MEDIA_${ReflectionHelpers.getField<String>(session, "mediaNonce")}:"
+    private fun console(value: String) = ConsoleMessage(value, "", 0, ConsoleMessage.MessageLevel.DEBUG)
 }

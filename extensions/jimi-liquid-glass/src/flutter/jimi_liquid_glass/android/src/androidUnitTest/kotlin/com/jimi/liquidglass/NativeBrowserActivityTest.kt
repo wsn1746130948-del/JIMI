@@ -7,12 +7,16 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Insets
 import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.webkit.WebView
+import android.webkit.WebChromeClient
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -33,6 +37,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import org.robolectric.annotation.LooperMode
 import org.robolectric.shadows.ShadowChoreographer
+import org.robolectric.util.ReflectionHelpers
 
 /** Native UI tests only: Robolectric's WebView never contacts a search site. */
 @RunWith(RobolectricTestRunner::class)
@@ -242,6 +247,111 @@ class NativeBrowserActivityTest {
         assertEquals(0, shadowOf(web).reloadInvocations)
     }
 
+    @Test fun hiddenToolbarReleasesCameraSpaceAndRestoresItOnlyForVisibleControls() {
+        complete(initial)
+        val original = web
+        val scene = sceneRoot()
+        applySafeInsets(top = 36, bottom = 24)
+        assertEquals(36, scene.paddingTop)
+        assertEquals(24, scene.paddingBottom)
+        val visibleHeight = documentHost.measuredHeight
+        val chrome = (documentHost.layoutParams as FrameLayout.LayoutParams).topMargin
+        show(JSONObject().put("progress", 1.0).put("has_document", true).put("toolbar_hidden", true))
+        // No WebView relayout per animation frame, including the camera inset.
+        assertEquals(36, scene.paddingTop)
+        settleViewport(true)
+        layout()
+        assertEquals(0, scene.paddingTop)
+        assertEquals(24, scene.paddingBottom)
+        assertEquals(0, stage.top)
+        assertEquals(0, documentHost.top)
+        assertEquals(visibleHeight + chrome + 36, documentHost.measuredHeight)
+        assertEquals(Color.TRANSPARENT, page.window.statusBarColor)
+        assertEquals(0f, stage.translationY)
+        show(JSONObject().put("progress", 1.0).put("has_document", true).put("toolbar_hidden", false))
+        settleViewport(false)
+        layout()
+        assertEquals(36, scene.paddingTop)
+        assertEquals(visibleHeight, documentHost.measuredHeight)
+        assertSame(original, web)
+        assertEquals(0, shadowOf(web).reloadInvocations)
+        assertEquals(initial, shadowOf(web).lastLoadedUrl)
+    }
+
+    @Test fun inlineVideoKeepsChromeOutOfTheWayUntilPlaybackOrVisibilityEnds() {
+        complete(initial)
+        applySafeInsets(top = 36, bottom = 24)
+        val playing = JSONObject().put("progress", 1.0).put("has_document", true)
+            .put("toolbar_hidden", false).put("video_playing", true)
+        show(playing)
+        settleViewport(true)
+        layout()
+        assertEquals(0f, stage.findViewWithTag<View>("browser_toolbar").alpha)
+        assertEquals(0, sceneRoot().paddingTop)
+        // Progress/scroll callbacks must not bring JIMI's bar over the video.
+        show(playing.put("progress", .8))
+        assertEquals(0, (documentHost.layoutParams as FrameLayout.LayoutParams).topMargin)
+        show(playing.put("video_playing", false))
+        settleViewport(false)
+        layout()
+        assertEquals(36, sceneRoot().paddingTop)
+        assertTrue((documentHost.layoutParams as FrameLayout.LayoutParams).topMargin > 0)
+        assertEquals(0, shadowOf(web).reloadInvocations)
+    }
+
+    @Test fun fullscreenVideoCoversCutoutsAndBackRestoresTheSameDocumentBeforeHistory() {
+        complete(initial)
+        applySafeInsets(top = 36, bottom = 24)
+        val original = web
+        val chrome = shadowOf(web).webChromeClient
+        val player = FrameLayout(page)
+        var callbacks = 0
+        chrome.onShowCustomView(player, WebChromeClient.CustomViewCallback { callbacks++ })
+        layout()
+        val overlay = sceneRoot().findViewWithTag<FrameLayout>("browser_video_fullscreen")
+        assertNotNull(overlay)
+        assertSame(overlay, player.parent)
+        assertEquals(0, sceneRoot().paddingTop)
+        assertEquals(0, sceneRoot().paddingBottom)
+        assertEquals(View.INVISIBLE, stage.findViewWithTag<View>("browser_toolbar").visibility)
+        assertEquals(800, overlay.measuredHeight)
+        assertTrue(page.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
+        assertTrue(page.window.decorView.systemUiVisibility and View.SYSTEM_UI_FLAG_FULLSCREEN != 0)
+        page.onConfigurationChanged(Configuration(page.resources.configuration).apply {
+            orientation = Configuration.ORIENTATION_LANDSCAPE
+        })
+        layout()
+        assertSame(overlay, sceneRoot().findViewWithTag("browser_video_fullscreen"))
+        assertEquals(0, sceneRoot().paddingTop)
+        page.onBackPressed()
+        layout()
+        assertFalse(page.isFinishing)
+        assertNull(sceneRoot().findViewWithTag<View>("browser_video_fullscreen"))
+        assertNull(player.parent)
+        assertEquals(1, callbacks)
+        assertEquals(View.VISIBLE, stage.findViewWithTag<View>("browser_toolbar").visibility)
+        assertEquals(36, sceneRoot().paddingTop)
+        assertEquals(24, sceneRoot().paddingBottom)
+        assertEquals(0, page.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        assertSame(original, web)
+        assertEquals(0, shadowOf(web).reloadInvocations)
+        chrome.onHideCustomView()
+        assertEquals(1, callbacks)
+    }
+
+    @Test fun destroyingFullscreenReleasesThePlayerOnceAndKeepsExistingScreenOnPreference() {
+        complete(initial)
+        page.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val player = FrameLayout(page)
+        var callbacks = 0
+        shadowOf(web).webChromeClient.onShowCustomView(player, WebChromeClient.CustomViewCallback { callbacks++ })
+        controller.pause().stop().destroy()
+        pageDestroyed = true
+        assertNull(player.parent)
+        assertEquals(1, callbacks)
+        assertTrue(page.window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0)
+    }
+
     @Test fun aLateWarningKeepsResultsVisibleAndNeverStartsAnAutomaticRetry() {
         complete(initial)
         val original = web
@@ -285,6 +395,28 @@ class NativeBrowserActivityTest {
 
     private fun show(state: JSONObject) {
         page.javaClass.getDeclaredMethod("onBrowserState", JSONObject::class.java).apply { isAccessible = true }.invoke(page, state)
+    }
+    private fun sceneRoot(): FrameLayout =
+        (page.findViewById<View>(android.R.id.content) as FrameLayout).getChildAt(0) as FrameLayout
+    private fun applySafeInsets(top: Int, bottom: Int) {
+        val scene = sceneRoot()
+        val insets = WindowInsets.Builder()
+            .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, 24, 0, 0))
+            .setInsets(WindowInsets.Type.displayCutout(), Insets.of(0, top, 0, 0))
+            .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, bottom))
+            .build()
+        // Preserve the real handler, but make this simulated device's safe
+        // bounds consistent across later Robolectric window/layout dispatches.
+        val listeners = ReflectionHelpers.getField<Any>(scene, "mListenerInfo")
+        val original = ReflectionHelpers.getField<View.OnApplyWindowInsetsListener>(listeners, "mOnApplyWindowInsetsListener")
+        scene.setOnApplyWindowInsetsListener { view, _ -> original.onApplyWindowInsets(view, insets) }
+        scene.dispatchApplyWindowInsets(insets)
+        layout()
+    }
+    private fun settleViewport(hidden: Boolean) {
+        advanceMillis(400)
+        page.javaClass.getDeclaredMethod("commitViewport", Boolean::class.javaPrimitiveType)
+            .apply { isAccessible = true }.invoke(page, hidden)
     }
     private fun refreshAnimator(button: View = refresh): ObjectAnimator? =
         button.javaClass.getDeclaredField("rotationAnimator").apply { isAccessible = true }

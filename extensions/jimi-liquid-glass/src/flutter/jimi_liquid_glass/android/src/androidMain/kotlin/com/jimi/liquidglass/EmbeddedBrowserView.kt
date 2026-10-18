@@ -17,6 +17,7 @@ import android.view.ViewGroup
 import android.view.MotionEvent
 import android.view.ViewConfiguration
 import android.webkit.ClientCertRequest
+import android.webkit.ConsoleMessage
 import android.webkit.GeolocationPermissions
 import android.webkit.HttpAuthHandler
 import android.webkit.PermissionRequest
@@ -41,6 +42,7 @@ import java.io.ByteArrayInputStream
 import kotlin.math.abs
 import org.json.JSONObject
 import java.util.UUID
+import java.lang.ref.WeakReference
 
 class EmbeddedBrowserFactory(
     private val messenger: BinaryMessenger,
@@ -77,6 +79,9 @@ internal class BrowserSession(
     private val owner: Activity?,
     private val keepVisibleOnFailure: Boolean = false,
     initialBackground: String? = null,
+    private val observeMedia: Boolean = false,
+    private val onShowFullscreen: ((View, WebChromeClient.CustomViewCallback) -> Unit)? = null,
+    private val onHideFullscreen: (() -> Unit)? = null,
     private val listener: (JSONObject) -> Unit,
 ) : Application.ActivityLifecycleCallbacks {
     private val root = FrameLayout(context)
@@ -106,6 +111,13 @@ internal class BrowserSession(
     private var navigationInFlight = false
     private var callbacksBlocked = false
     private var toolbarHidden = false
+    private var inlineVideoPlaying = false
+    private var mediaNonce = UUID.randomUUID().toString()
+    private var installedMediaNonce = ""
+    private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
+    private var fullscreenSource: WebView? = null
+    private val releasedFullscreenCallbacks = ArrayList<WeakReference<WebChromeClient.CustomViewCallback>>()
+    private val videoPlaying get() = inlineVideoPlaying || fullscreenCallback != null
     private var touchDownX = 0f
     private var touchDownY = 0f
     private var touching = false
@@ -194,7 +206,7 @@ internal class BrowserSession(
                     if (Build.VERSION.SDK_INT >= 33) isAlgorithmicDarkeningAllowed = dark
                 }
                 view.webViewClient = BrowserClient()
-                view.webChromeClient = ChromeClient()
+                view.webChromeClient = ChromeClient(view)
                 view.setOnTouchListener { _, event ->
                     when (event.actionMasked) {
                         MotionEvent.ACTION_DOWN -> {
@@ -272,6 +284,7 @@ internal class BrowserSession(
             .put("can_go_back", canGoBack)
             .put("error", error)
             .put("toolbar_hidden", toolbarHidden)
+            .put("video_playing", videoPlaying)
             .put("has_document", hasDocument)
             .put("warning", warning)
             .put("warning_sequence", warningSequence)
@@ -296,6 +309,7 @@ internal class BrowserSession(
 
     private fun beginNavigation(url: String) {
         finishNavigation()
+        resetMediaDocument()
         callbacksBlocked = false
         navigationInFlight = true
         navigationDeadline = SystemClock.uptimeMillis() + 20_000L
@@ -389,6 +403,120 @@ internal class BrowserSession(
     fun showToolbar() { setToolbarHidden(false); resetScrollDirection() }
     fun setPageActive(enabled: Boolean) { active = enabled; operation(Unit) { applyLifecycle() } }
 
+    /** Browser back exits the video first, rather than navigating its document. */
+    fun exitFullscreen(): Boolean {
+        val callback = fullscreenCallback ?: return false
+        fullscreenCallback = null
+        fullscreenSource = null
+        // Let the host observe the new playback state before removing its video
+        // overlay and restoring chrome. Never retain a callback during reentry.
+        emit()
+        try { onHideFullscreen?.invoke() }
+        catch (_: RuntimeException) { }
+        catch (_: LinkageError) { }
+        releaseFullscreen(callback)
+        return true
+    }
+
+    private fun releaseFullscreen(callback: WebChromeClient.CustomViewCallback) {
+        if (wasFullscreenReleased(callback)) return
+        releasedFullscreenCallbacks.add(WeakReference(callback))
+        try { callback.onCustomViewHidden() }
+        catch (_: RuntimeException) { }
+        catch (_: LinkageError) { }
+    }
+
+    private fun wasFullscreenReleased(callback: WebChromeClient.CustomViewCallback): Boolean {
+        var released = false
+        val entries = releasedFullscreenCallbacks.iterator()
+        while (entries.hasNext()) {
+            val value = entries.next().get()
+            if (value == null) entries.remove()
+            else if (value === callback) released = true
+        }
+        return released
+    }
+
+    private fun showFullscreen(source: WebView, view: View, callback: WebChromeClient.CustomViewCallback) {
+        if (fullscreenCallback === callback) return
+        if (!isCurrent(source) || callbacksBlocked || !active || !foreground ||
+            onShowFullscreen == null || onHideFullscreen == null || fullscreenCallback != null ||
+            wasFullscreenReleased(callback)) {
+            releaseFullscreen(callback)
+            return
+        }
+        fullscreenCallback = callback
+        fullscreenSource = source
+        emit()
+        try { onShowFullscreen.invoke(view, callback) }
+        catch (_: RuntimeException) { exitFullscreen() }
+        catch (_: LinkageError) { exitFullscreen() }
+    }
+
+    private fun resetMediaDocument() {
+        inlineVideoPlaying = false
+        installedMediaNonce = ""
+        mediaNonce = UUID.randomUUID().toString()
+        exitFullscreen()
+    }
+
+    private fun installMediaObserver(view: WebView, refresh: Boolean = false) {
+        if (!observeMedia || !acceptCallbacks(view) || !hasDocument || !active || !foreground ||
+            !refresh && installedMediaNonce == mediaNonce) return
+        // This observer exposes no Android object or privileged methods to the
+        // untrusted site. Only one exact, document-specific boolean console
+        // marker is accepted. Nothing from the page is logged or forwarded.
+        val marker = JSONObject.quote("__JIMI_MEDIA_$mediaNonce:")
+        val token = JSONObject.quote(mediaNonce)
+        val script = """
+            (() => {
+              const key = '__jimiVisibleVideoObserver';
+              const token = $token;
+              const old = window[key];
+              if (old && old.token === token) { old.refresh(); return; }
+              if (old && typeof old.dispose === 'function') old.dispose();
+              let frame = 0, last = null;
+              const visible = video => {
+                if (video.paused || video.ended || video.readyState < 2) return false;
+                const r = video.getBoundingClientRect();
+                if (r.width < 120 || r.height < 68) return false;
+                const style = getComputedStyle(video);
+                if (style.visibility === 'hidden' || style.display === 'none' || Number(style.opacity) < 0.05) return false;
+                const w = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.left, 0));
+                const h = Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.top, 0));
+                return w >= 80 && h >= 45 && w * h >= Math.min(r.width * r.height * 0.25, 20000);
+              };
+              const check = () => {
+                frame = 0;
+                const playing = !document.hidden && Array.from(document.querySelectorAll('video')).some(visible);
+                if (playing !== last) { last = playing; console.debug($marker + (playing ? '1' : '0')); }
+              };
+              const schedule = () => { if (!frame) frame = requestAnimationFrame(check); };
+              const events = ['play', 'playing', 'pause', 'ended', 'emptied', 'abort', 'error', 'loadedmetadata'];
+              events.forEach(name => document.addEventListener(name, schedule, true));
+              document.addEventListener('visibilitychange', schedule, true);
+              window.addEventListener('scroll', schedule, {capture: true, passive: true});
+              window.addEventListener('resize', schedule, {passive: true});
+              const mutations = new MutationObserver(schedule);
+              mutations.observe(document.documentElement, {childList: true, subtree: true});
+              window[key] = {token, refresh: () => { last = null; schedule(); }, dispose: () => {
+                if (frame) cancelAnimationFrame(frame);
+                events.forEach(name => document.removeEventListener(name, schedule, true));
+                document.removeEventListener('visibilitychange', schedule, true);
+                window.removeEventListener('scroll', schedule, true);
+                window.removeEventListener('resize', schedule);
+                mutations.disconnect();
+              }};
+              schedule();
+            })();
+        """.trimIndent()
+        installedMediaNonce = mediaNonce
+        try { view.evaluateJavascript(script, null) }
+        catch (_: RuntimeException) { installedMediaNonce = "" }
+        catch (_: LinkageError) { installedMediaNonce = "" }
+        // Optional media detection must never fail or reload a healthy page.
+    }
+
     fun saveState(output: Bundle) {
         operation(Unit) {
             val browser = Bundle()
@@ -419,6 +547,7 @@ internal class BrowserSession(
             hasDocument = saved.getBoolean("browser_has_document")
             progress = 100
             trace("restore", savedUrl)
+            installMediaObserver(view)
             emit()
             true
         }
@@ -505,6 +634,7 @@ internal class BrowserSession(
             if (!isCurrent(view)) return
             if (callbacksBlocked) return
             if (!BrowserUrlPolicy.allowed(url)) { view.stopLoading(); return }
+            resetMediaDocument()
             trace("page_started", url)
             if (!navigationInFlight) beginNavigation(url)
             navigationUrl = url
@@ -522,6 +652,7 @@ internal class BrowserSession(
             finishNavigation()
             hasDocument = true
             progress = 100
+            installMediaObserver(view)
             emit()
         }
 
@@ -533,6 +664,7 @@ internal class BrowserSession(
                 finishNavigation()
                 hasDocument = true
                 progress = 100
+                installMediaObserver(view)
                 emit()
             }
         }
@@ -581,7 +713,29 @@ internal class BrowserSession(
         }
     }
 
-    private inner class ChromeClient : WebChromeClient() {
+    private inner class ChromeClient(private val source: WebView) : WebChromeClient() {
+        override fun onShowCustomView(view: View, callback: CustomViewCallback) =
+            showFullscreen(source, view, callback)
+
+        override fun onHideCustomView() {
+            if (isCurrent(source) && fullscreenSource === source) exitFullscreen()
+        }
+
+        override fun onConsoleMessage(message: ConsoleMessage): Boolean {
+            if (!observeMedia || !acceptCallbacks(source) || installedMediaNonce != mediaNonce ||
+                message.messageLevel() != ConsoleMessage.MessageLevel.DEBUG) return false
+            val prefix = "__JIMI_MEDIA_$mediaNonce:"
+            val value = when (message.message()) {
+                prefix + "1" -> true
+                prefix + "0" -> false
+                else -> return false
+            }
+            // Background pages cannot reenable immersive mode through a late
+            // event. Resume rechecks visible playing media without a timer.
+            if (!active || !foreground) return true
+            if (inlineVideoPlaying != value) { inlineVideoPlaying = value; emit() }
+            return true
+        }
         override fun onProgressChanged(view: WebView, newProgress: Int) {
             if (!acceptCallbacks(view)) return
             if (!navigationInFlight && newProgress < 100) return
@@ -610,10 +764,13 @@ internal class BrowserSession(
 
     private fun applyLifecycle() {
         if (active && foreground) web?.onResume() else web?.onPause()
+        if (active && foreground) web?.let { installMediaObserver(it, refresh = true) }
+        else if (inlineVideoPlaying) { inlineVideoPlaying = false; emit() }
         // pauseTimers() affects every WebView in the process; deliberately avoid it.
     }
 
     private fun destroyWeb() {
+        resetMediaDocument()
         trace("destroy")
         hasDocument = false
         callbacksBlocked = true
