@@ -291,7 +291,9 @@ def portrait_avatar(ui: Any, avatar: ft.Control) -> ft.Control:
     )
     frame = ft.Container(
         width=diameter, height=diameter, padding=3, border_radius=5,
-        gradient=_chrome_gradient(), border=_bevel("#6D96B6"),
+        # Rounded portrait mounts need a uniform border in Flutter; the chrome
+        # gradient already supplies the bright top/darker bottom bevel.
+        gradient=_chrome_gradient(), border=ft.Border.all(1.1, "#6D96B6"),
         shadow=ft.BoxShadow(color="#201A4667", blur_radius=3, offset=ft.Offset(0, 1)),
         content=inset,
     )
@@ -714,6 +716,13 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
                     control.border_radius = 8
             if message_radius is not None:
                 control.border_radius = message_radius
+                if isinstance(control.border, ft.Border):
+                    # Flutter cannot paint rounded borders whose sides have
+                    # different colors. Retain the message's avatar-facing
+                    # corners and chrome fill, using the bevel's outer shade
+                    # for a single legal outline on this scrolling bubble.
+                    edge = control.border.right
+                    control.border = ft.Border(top=edge, right=edge, bottom=edge, left=edge)
         if isinstance(control, ft.Icon):
             # Controller-held/referenced icons keep their identity as well.
             if any(getattr(control, name, None) for name in
@@ -740,7 +749,7 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
                 control.color = foreground or p.text
             if control.style is None:
                 control.style = ft.TextStyle(height=1.22)
-        if isinstance(control, ft.TextField):
+        if isinstance(control, ft.TextField) and role != "chat-input":
             # Do not touch value, selection, event handlers or input options.
             control.color = p.text
             control.cursor_color = p.accent
@@ -751,7 +760,7 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
             control.focused_border_color = "#347EC4"
             control.focused_border_width = 1.4
             control.hint_style = ft.TextStyle(color=p.subtext, size=13, height=1.2)
-        if isinstance(control, ft.IconButton):
+        if isinstance(control, ft.IconButton) and role != "chat-inline-action":
             control.icon_color = p.accent
             control.highlight_color = "#33A8DBFF"
             control.hover_color = "#20A8DBFF"

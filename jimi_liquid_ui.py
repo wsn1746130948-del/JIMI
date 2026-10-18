@@ -527,6 +527,11 @@ def appearance_page(ui: Any, *, replace: bool = False,
 
 def _message_surface(control: ft.Container) -> bool:
     """Recognize the existing chat/AI bubble structures, not layout boxes."""
+    # Chat rows move together for every scroll frame. A separate live backdrop
+    # lens per row invalidates and samples the scrolling scene repeatedly;
+    # retain their translucent fill and reserve optics for the fixed controls.
+    if control.data == "chat-message-bubble":
+        return False
     if control.bgcolor in (None, _CLEAR) or control.expand or control.image is not None:
         return False
     content = control.content

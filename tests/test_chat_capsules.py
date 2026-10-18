@@ -1,0 +1,280 @@
+"""Offline contracts for the floating chat chrome and retained conversation."""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import test_liquid_contacts as fixtures
+from test_ui_versions import ft, walk
+
+
+STYLES = ("legacy", "new", "millennium", "liquid")
+
+
+def tagged(root, tag):
+    return next(control for control in walk(root) if getattr(control, "data", None) == tag)
+
+
+class ChatCapsuleTests(unittest.IsolatedAsyncioTestCase):
+    setUp = fixtures.LiquidContactsTests.setUp
+    make_ui = fixtures.LiquidContactsTests.make_ui
+
+    def open_local_chat(self, ui, *, group=False):
+        target = ui.groups[0] if group else ui.friends[0]
+        with patch.object(ui.store, "read_cache", return_value={"messages": []}):
+            ui.open_chat(target, group)
+        return ui._secondary_stack[-1]["body"].content
+
+    def test_all_themes_have_three_separate_header_capsules_and_one_composer(self):
+        for style in STYLES:
+            for group in (False, True):
+                with self.subTest(style=style, group=group):
+                    ui = self.make_ui(style, width=320)
+                    root = self.open_local_chat(ui, group=group)
+                    header = tagged(root, "chat-floating-header")
+                    identity = tagged(root, "chat-header-identity")
+                    composer = tagged(root, "chat-floating-composer")
+                    composer_capsule = tagged(composer, "chat-composer-capsule")
+                    self.assertEqual(len(header.content.controls), 3)
+                    self.assertIs(header.content.controls[1], identity)
+                    self.assertIsNotNone(identity.border_radius)
+                    self.assertIsNotNone(composer_capsule.border_radius)
+                    self.assertGreater(identity.border_radius, 20)
+                    self.assertGreater(composer_capsule.border_radius, 20)
+                    self.assertGreater(header.content.spacing, 0)
+                    self.assertIsNone(header.bgcolor)
+                    self.assertIsNone(composer.bgcolor)
+                    self.assertIn(ui._chat_title, list(walk(identity)))
+                    self.assertIn(ui._chat_status, list(walk(identity)))
+                    self.assertIn(ui._chat_header_avatar, list(walk(identity)))
+                    self.assertIn(ui.chat_input, list(walk(composer_capsule)))
+                    self.assertFalse(any(isinstance(control, ft.TextField)
+                                         for control in walk(header)))
+                    self.urlopen.assert_not_called()
+                    self.connect.assert_not_called()
+
+    async def test_existing_actions_are_wired_to_the_same_friend_and_group(self):
+        for style in STYLES:
+            for group in (False, True):
+                with self.subTest(style=style, group=group):
+                    ui = self.make_ui(style)
+                    go_back, details, groups, pictures, mentions = (Mock() for _ in range(5))
+                    send = AsyncMock()
+                    with patch.object(ui, "go_back", go_back), \
+                            patch.object(ui, "open_user_profile", details), \
+                            patch.object(ui, "open_group_settings", groups), \
+                            patch.object(ui, "open_chat_image_options", pictures), \
+                            patch.object(ui, "open_mention_dialog", mentions), \
+                            patch.object(ui, "send_chat_message", send):
+                        root = self.open_local_chat(ui, group=group)
+                        header = tagged(root, "chat-floating-header").content
+                        event = object()
+                        header.controls[0].on_click(event)
+                        go_back.assert_called_once_with(event)
+                        header.controls[2].on_click(event)
+                        (groups if group else details).assert_called_once_with(
+                            ui.groups[0] if group else ui.friends[0])
+                        (details if group else groups).assert_not_called()
+                        buttons = {control.tooltip: control
+                                   for control in walk(tagged(root, "chat-floating-composer"))
+                                   if isinstance(control, ft.IconButton)}
+                        self.assertEqual(set(buttons),
+                                         {"发送图片", "发送", "@ 群成员"} if group else {"发送图片", "发送"})
+                        buttons["发送图片"].on_click(event)
+                        pictures.assert_called_once_with(event)
+                        await buttons["发送"].on_click(event)
+                        await ui.chat_input.on_submit(event)
+                        self.assertEqual(send.await_count, 2)
+                        if group:
+                            buttons["@ 群成员"].on_click(event)
+                            mentions.assert_called_once_with(event)
+                        else:
+                            mentions.assert_not_called()
+                    self.urlopen.assert_not_called()
+                    self.connect.assert_not_called()
+
+    def test_normalization_keeps_transparent_multiline_composer_and_ellipsized_identity(self):
+        for style in STYLES:
+            for dark in (False, True):
+                with self.subTest(style=style, dark=dark):
+                    ui = self.make_ui(style, width=320, dark=dark)
+                    ui.friends[0]["nickname"] = "这是一个很长的好友昵称" * 8
+                    root = self.open_local_chat(ui)
+                    field = ui.chat_input
+                    self.assertEqual(field.bgcolor, "#00000000")
+                    self.assertIn(field.fill_color, (None, "#00000000"))
+                    self.assertEqual(field.border, ft.InputBorder.NONE)
+                    self.assertGreater(field.border_radius, 20)
+                    self.assertTrue(field.multiline)
+                    self.assertEqual((field.min_lines, field.max_lines), (1, 5))
+                    self.assertEqual(ui._chat_title.max_lines, 1)
+                    self.assertEqual(ui._chat_title.overflow, ft.TextOverflow.ELLIPSIS)
+                    self.assertEqual(ui._chat_status.controls[1].max_lines, 1)
+                    self.assertEqual(ui._chat_status.controls[1].overflow, ft.TextOverflow.ELLIPSIS)
+                    composer = tagged(root, "chat-composer-capsule")
+                    for button in (control for control in walk(composer) if isinstance(control, ft.IconButton)):
+                        self.assertIsInstance(button.style.shape, ft.CircleBorder)
+
+    def test_list_stays_lazy_and_wallpaper_is_shared_behind_floating_controls(self):
+        for style in STYLES:
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                root = self.open_local_chat(ui)
+                self.assertTrue(ui.chat_list.build_controls_on_demand)
+                self.assertTrue(ui.chat_list.reverse)
+                self.assertFalse(ui.chat_list.auto_scroll)
+                self.assertIsNone(ui.chat_list.on_scroll)
+                self.assertGreaterEqual(ui.chat_list.cache_extent, 400)
+                self.assertLessEqual(ui.chat_list.cache_extent, 1000)
+                stack = next(control for control in walk(root) if isinstance(control, ft.Stack)
+                             and any(child is ui._chat_wallpaper_layer for child in control.controls))
+                self.assertIs(stack.controls[0], ui._chat_wallpaper_layer)
+                column = stack.controls[1]
+                self.assertIsInstance(column, ft.Column)
+                self.assertIs(column.controls[1], ui.chat_list)
+                self.assertTrue(ui.chat_list.expand)
+
+    async def test_group_avatar_upload_refreshes_existing_chat_header(self):
+        for style in STYLES:
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                group = ui.groups[0]
+                group["owner"] = ui.phone
+                self.open_local_chat(ui, group=True)
+                header = ui._chat_header_avatar
+                previous = header.content
+                new_url = "/offline-new-group-avatar.jpg"
+                result = {"group": dict(group, avatar=new_url)}
+                selected = SimpleNamespace(bytes=b"offline fixture", name="avatar.jpg", path=None)
+                with patch.object(ft.FilePicker, "pick_files", AsyncMock(return_value=[selected])), \
+                        patch.object(ui, "call_api", AsyncMock(return_value=result)) as request, \
+                        patch.object(ui, "avatar", wraps=ui.avatar) as avatar:
+                    await ui.pick_group_avatar(group, ft.Container())
+                self.assertEqual(request.await_args.args[1], "/api/set_group_avatar")
+                self.assertIs(ui._chat_header_avatar, header)
+                self.assertIsNot(header.content, previous)
+                self.assertEqual(ui.active_chat["avatar"], new_url)
+                self.assertEqual(ui.active_chat["raw"]["avatar"], new_url)
+                avatar.assert_any_call(group["name"], new_url, radius=20, is_group=True)
+                self.urlopen.assert_not_called()
+                self.connect.assert_not_called()
+
+    def test_millennium_message_outline_is_uniform_for_rounded_avatar_facing_corners(self):
+        ui = self.make_ui("millennium")
+        self.open_local_chat(ui)
+        portrait = next(control for control in walk(ui._chat_header_avatar)
+                        if getattr(control, "_millennium_role", None) == "portrait")
+        self.assertEqual(portrait.border.top, portrait.border.right)
+        self.assertEqual(portrait.border.top, portrait.border.bottom)
+        self.assertEqual(portrait.border.top, portrait.border.left)
+        for own in (False, True):
+            for kind in ("text", "image", "share", "ai_typing"):
+                with self.subTest(own=own, kind=kind):
+                    row = ui.build_message_bubble(dict(
+                        sender=ui.phone if own else ui.friends[0]["phone"],
+                        type=kind, msg="你好", time="12:34:56",
+                        _local_image="D:/offline-photo-original.jpg",
+                        share_data={"title": "分享内容", "url": ""},
+                    ))
+                    bubble = tagged(row, "chat-message-bubble")
+                    self.assertIsInstance(bubble.border, ft.Border)
+                    self.assertEqual(bubble.border.top, bubble.border.right)
+                    self.assertEqual(bubble.border.top, bubble.border.bottom)
+                    self.assertEqual(bubble.border.top, bubble.border.left)
+                    self.assertEqual(bubble.border_radius.top_left, 17 if own else 7)
+                    self.assertEqual(bubble.border_radius.top_right, 7 if own else 17)
+                    self.assertIsNotNone(bubble.gradient)
+
+    async def test_group_rename_refreshes_title_and_avatar_without_replacing_chat(self):
+        for style in STYLES:
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                group = ui.groups[0]
+                group["owner"] = ui.phone
+                # A group without a photograph displays its name's first
+                # character, so renaming must refresh that header portrait too.
+                group["avatar"] = ""
+                self.open_local_chat(ui, group=True)
+                ui.open_group_settings(group)
+                header, title, messages, draft = (
+                    ui._chat_header_avatar, ui._chat_title, ui.chat_list, ui.chat_input)
+                previous = header.content
+                with patch.object(ui, "show_dialog") as dialog:
+                    ui.open_rename_group_dialog(group)
+                body, actions = dialog.call_args.args[1:3]
+                field = next(control for control in walk(body) if isinstance(control, ft.TextField))
+                field.value = "新的群名称"
+                result = {"group": dict(group, name=field.value)}
+                with patch.object(ui, "call_api", AsyncMock(return_value=result)) as request, \
+                        patch.object(ui, "avatar", wraps=ui.avatar) as avatar, \
+                        patch.object(ui, "close_dialog"), patch.object(ui, "show_secondary"):
+                    await actions[-1].on_click(None)
+                self.assertEqual(request.await_args.args[1], "/api/rename_group")
+                self.assertEqual(ui.active_chat["name"], "新的群名称")
+                self.assertIs(ui._chat_title, title)
+                self.assertEqual(title.value, "新的群名称")
+                self.assertIs(ui._chat_header_avatar, header)
+                self.assertIsNot(header.content, previous)
+                self.assertIn("新", [control.value for control in walk(header)
+                                    if isinstance(control, ft.Text)])
+                self.assertIs(ui.chat_list, messages)
+                self.assertIs(ui.chat_input, draft)
+                avatar.assert_any_call("新的群名称", group["avatar"], radius=20, is_group=True)
+                self.urlopen.assert_not_called()
+                self.connect.assert_not_called()
+
+
+def export_layout_fixtures():
+    """Export actual offline Flet trees for the companion Flutter layout test.
+
+    python tests/test_chat_capsules.py --export-layout
+    Generated fixtures/screenshots stay under the ignored repository build/.
+    """
+    import json
+    from pathlib import Path
+    from flet.messaging.protocol import configure_encode_object_for_msgpack
+
+    output = Path(__file__).resolve().parents[1] / "build/chat-layout-check"
+    output.mkdir(parents=True, exist_ok=True)
+    cases = []
+    for style, width in ((s, w) for s in STYLES for w in (390, 320)):
+        for group in (False, True):
+            fixture = ChatCapsuleTests()
+            fixture.setUp()
+            try:
+                ui = fixture.make_ui(style, dark=group, width=width)
+                target = ui.groups[0] if group else ui.friends[0]
+                target["name" if group else "nickname"] = "离线测试群聊" if group else "离线测试好友"
+                messages = [dict(id=str(i), sender=ui.phone if i % 2 else "13900000000",
+                    msg="你好" if i % 3 else "这是一条用于检查聊天排版的离线消息", time="12:30:05")
+                    for i in range(100)]
+                with patch.object(ui.store, "read_cache", return_value={"messages": messages}):
+                    ui.open_chat(target, group)
+                view = ui._secondary_stack[-1]["body"].content
+                ui._chat_status.controls[1].value = "正在获取最新消息…"
+                ui.chat_input.value = "第一行\n第二行\n第三行\n第四行\n第五行" if group else ""
+                # FakePage deliberately doesn't transport controls; run Flet's
+                # real preparation hook so button styles and image slots are
+                # exported exactly as they are for a connected Flutter client.
+                for control in reversed(list(walk(view))):
+                    control.before_update()
+                cases.append(dict(name=f"{style}-{'group' if group else 'friend'}",
+                    dark=group, width=width, view=view,
+                    header=tagged(view, "chat-floating-header")._i,
+                    composer=tagged(view, "chat-floating-composer")._i,
+                    identity=tagged(view, "chat-header-identity")._i,
+                    messages=ui.chat_list._i, input=ui.chat_input._i))
+            finally:
+                fixture.doCleanups()
+    path = output / "controls.json"
+    path.write_text(json.dumps(cases, ensure_ascii=False,
+        default=configure_encode_object_for_msgpack(ft.BaseControl)), encoding="utf-8")
+    print(path)
+
+
+if __name__ == "__main__":
+    import sys
+    if sys.argv[1:] == ["--export-layout"]:
+        export_layout_fixtures()
+    else:
+        unittest.main()

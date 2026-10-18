@@ -1,0 +1,145 @@
+// Render the real exported Python tree, not a second hand-built UI.
+// Generate fixtures first: python tests/test_chat_capsules.py --export-layout
+import 'dart:convert';
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flet/flet.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:jimi_liquid_glass/jimi_liquid_glass.dart';
+import 'package:provider/provider.dart';
+
+class ChatOfflineBackend extends FletBackend {
+  ChatOfflineBackend()
+    : super(
+        pageUri: Uri.parse('http://127.0.0.1:1'),
+        assetsDir: '../../assets',
+        multiView: false,
+        extensions: [Extension()],
+      );
+  @override
+  void triggerControlEvent(Control control, String event, [dynamic data]) {}
+}
+
+void main() {
+  final output = Directory('../chat-layout-check');
+  final fixtures = File('${output.path}/controls.json');
+  if (!fixtures.existsSync()) {
+    test(
+      'export Python chat fixtures before running the layout check',
+      () {},
+      skip: 'Run python tests/test_chat_capsules.py --export-layout first.',
+    );
+    return;
+  }
+  final cases = jsonDecode(fixtures.readAsStringSync()) as List<dynamic>;
+  for (final fixture in cases) {
+    final width = (fixture['width'] as num).toDouble();
+    for (final (height, fontScale)
+        in (width == 390 ? [(780.0, 1.0)] : [(420.0, 1.0), (480.0, 2.0)])) {
+      testWidgets('${fixture['name']} at $width/$height font $fontScale', (
+        tester,
+      ) async {
+        tester.view.physicalSize = Size(width, height);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        await tester.runAsync(() async {
+          final font = File('C:/Windows/Fonts/msyh.ttc');
+          if (font.existsSync()) {
+            final loader = FontLoader('ChatTestFont')
+              ..addFont(
+                font.readAsBytes().then((bytes) => ByteData.sublistView(bytes)),
+              );
+            await loader.load();
+          }
+          final icons = File(
+            'C:/Users/example/flutter/3.44.8/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf',
+          );
+          if (icons.existsSync()) {
+            final loader = FontLoader('MaterialIcons')
+              ..addFont(
+                icons.readAsBytes().then(
+                  (bytes) => ByteData.sublistView(bytes),
+                ),
+              );
+            await loader.load();
+          }
+          await LiquidProgram.capabilities();
+        });
+        final backend = ChatOfflineBackend();
+        final root = Control.fromMap(fixture['view'], backend);
+        final boundaryKey = GlobalKey();
+        await tester.pumpWidget(
+          ChangeNotifierProvider<FletBackend>.value(
+            value: backend,
+            child: MaterialApp(
+              theme: ThemeData(
+                fontFamily: 'ChatTestFont',
+                brightness: fixture['dark']
+                    ? Brightness.dark
+                    : Brightness.light,
+              ),
+              home: MediaQuery(
+                data: MediaQueryData(
+                  size: Size(width, height),
+                  textScaler: TextScaler.linear(fontScale),
+                ),
+                child: Scaffold(
+                  body: RepaintBoundary(
+                    key: boundaryKey,
+                    child: ControlWidget(control: root),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(tester.takeException(), isNull);
+        Finder control(int id) => find.byWidgetPredicate(
+          (widget) => widget is ControlWidget && widget.control.id == id,
+        );
+        final header = tester.getRect(control(fixture['header']));
+        final composer = tester.getRect(control(fixture['composer']));
+        final list = tester.getRect(control(fixture['messages']));
+        expect(header.left, greaterThanOrEqualTo(0));
+        expect(header.right, lessThanOrEqualTo(width));
+        expect(list.top, greaterThanOrEqualTo(header.bottom));
+        expect(list.bottom, lessThanOrEqualTo(composer.top));
+        expect(list.height, greaterThan(50));
+        expect(composer.bottom, lessThanOrEqualTo(height));
+        // A long conversation is a native builder: offscreen Texts aren't
+        // eagerly attached, and scrolling doesn't mount a glass lens per row.
+        expect(find.byType(Scrollable), findsWidgets);
+        expect(find.text('你好').evaluate().length, lessThan(40));
+        expect(
+          find.byType(LiquidSurface).evaluate().length,
+          fixture['name'].toString().startsWith('liquid-') ? 4 : 0,
+        );
+        await tester.drag(control(fixture['messages']), const Offset(0, 140));
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(tester.takeException(), isNull);
+        await tester.runAsync(() async {
+          final boundary =
+              boundaryKey.currentContext!.findRenderObject()
+                  as RenderRepaintBoundary;
+          final image = await boundary.toImage(pixelRatio: 1.5);
+          final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+          await File(
+            '${output.path}/${fixture['name']}-${width.toInt()}-${fontScale.toInt()}.png',
+          ).writeAsBytes(bytes!.buffer.asUint8List());
+          image.dispose();
+        });
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        backend.dispose();
+        expect(tester.takeException(), isNull);
+      });
+    }
+  }
+}

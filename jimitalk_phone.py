@@ -6299,27 +6299,69 @@ class MobileUI:
     def build_chat_detail(self) -> ft.Control:
         chat = self.active_chat or {}
         self._chat_status = self._sync_status()
+        # Let the capsule grow with Android's font scale instead of clipping
+        # the name/status to a fixed-height bar.
+        self._chat_status.height = None
+        self._chat_status.alignment = ft.MainAxisAlignment.START
+        self._chat_status.controls[1].expand = True
+        self._chat_status.controls[1].max_lines = 1
+        self._chat_status.controls[1].overflow = ft.TextOverflow.ELLIPSIS
         is_group = chat.get("type") == "group"
         self._chat_wallpaper_layer = ft.Container(
             left=0, top=0, right=0, bottom=0, ignore_interactions=True,
-            content=self._wallpaper_art(self._wallpaper_path(str(chat.get("id") or "")), chat=True)
-                if not is_group or self.millennium_ui else None,
+            content=self._wallpaper_art(
+                "" if is_group else self._wallpaper_path(str(chat.get("id") or "")), chat=True),
         )
         info_callback = (
             (lambda _: self.open_group_settings(dict(chat.get("raw") or {})))
             if is_group
             else (lambda _: self.open_user_profile(dict(chat.get("raw") or {})))
         )
-        self._chat_title = ft.Text(str(chat.get("name") or "聊天"), size=20,
-                                   weight=ft.FontWeight.W_800, color=self.palette.text,
+        self._chat_title = ft.Text(str(chat.get("name") or "聊天"), size=18,
+                                   weight=ft.FontWeight.W_700, color=self.palette.text,
                                    max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
-        actions = [
-            self.round_icon_button(
-                ft.Icons.GROUPS_OUTLINED if is_group else ft.Icons.PERSON_OUTLINE_ROUNDED,
-                info_callback,
-                tooltip="群设置" if is_group else "好友详情",
-            )
-        ]
+
+        def capsule(content: ft.Control, **options: Any) -> ft.Container:
+            # Only the four fixed chrome surfaces sample the background. The
+            # scrolling conversation keeps ordinary, cacheable message planes.
+            paint = dict(border_radius=27, bgcolor=_with_opacity(
+                .88 if self.dark else .90, "#212730" if self.dark else "#FFFFFF"),
+                border=ft.Border.all(.7, _with_opacity(.12 if self.dark else .65, "#FFFFFF")))
+            paint.update(options)
+            if self.liquid_ui:
+                return liquid_design.liquid_surface(self, content, role="chat_chrome",
+                    blur_radius=8, lens_height=7, lens_amount=9, **paint)
+            result = ft.Container(content=content, **paint)
+            if self.millennium_ui:
+                result._millennium_role = "chat-chrome"
+            return result
+
+        def header_action(icon: Any, action: Callable[..., Any], tooltip: str) -> ft.Container:
+            surface = capsule(ft.Icon(icon, size=25, color=self.palette.text),
+                width=52, height=54, alignment=ft.Alignment.CENTER, tooltip=tooltip)
+            if self.liquid_ui:
+                surface.interactive = True
+            return self._press_feedback(surface, action)
+
+        self._chat_header_avatar = ft.Container(
+            width=40, height=40,
+            content=self.avatar(str(chat.get("name") or "聊天"), str(chat.get("avatar") or ""),
+                                radius=20, is_group=is_group))
+        identity = capsule(
+            ft.Row(spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                self._chat_header_avatar,
+                ft.Column(expand=True, tight=True, spacing=0,
+                    alignment=ft.MainAxisAlignment.CENTER,
+                    controls=[self._chat_title, self._chat_status]),
+            ]), expand=True, padding=ft.Padding(6, 7, 12, 7),
+            data="chat-header-identity")
+        header = ft.Container(data="chat-floating-header", padding=ft.Padding(10, 8, 10, 8),
+            content=ft.Row(spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                header_action(ft.Icons.ARROW_BACK_ROUNDED, self.go_back, "返回"),
+                identity,
+                header_action(ft.Icons.GROUPS_OUTLINED if is_group else ft.Icons.PERSON_OUTLINE_ROUNDED,
+                              info_callback, "群设置" if is_group else "好友详情"),
+            ]))
 
         self.chat_list = ft.ListView(
             expand=True,
@@ -6330,6 +6372,7 @@ class MobileUI:
             padding=ft.Padding(12, 10, 12, 12),
             auto_scroll=False,
             build_controls_on_demand=True,
+            cache_extent=600,
             controls=[
                 self.empty_state(
                     ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED,
@@ -6346,86 +6389,54 @@ class MobileUI:
             max_lines=5,
             shift_enter=True,
             border=ft.InputBorder.NONE,
-            border_radius=18,
+            border_radius=24,
             bgcolor="#00000000",
             color=self.palette.text,
             cursor_color=self.palette.accent,
             hint_style=ft.TextStyle(color=self.palette.subtext, size=14),
-            content_padding=ft.Padding(14, 11, 14, 11),
+            content_padding=ft.Padding(2, 11, 2, 11),
             on_submit=self.send_chat_message,
             expand=True,
         )
+        self.chat_input._millennium_role = "chat-input"
+
+        def inline_action(icon: Any, action: Callable[..., Any], tooltip: str,
+                          *, send: bool = False) -> ft.IconButton:
+            button = ft.IconButton(icon=icon, icon_size=24, width=44, height=44,
+                padding=9, icon_color=self.palette.on_accent if send else self.palette.subtext,
+                bgcolor=self.palette.accent if send else "#00000000",
+                style=ft.ButtonStyle(shape=ft.CircleBorder(),
+                    overlay_color=_with_opacity(.08, "#FFFFFF" if send else self.palette.text)),
+                tooltip=tooltip, on_click=action)
+            button._millennium_role = "chat-inline-action"
+            return button
+
         composer_buttons: list[ft.Control] = [
-            self.round_icon_button(
-                ft.Icons.IMAGE_OUTLINED,
-                self.open_chat_image_options,
-                size=46,
-                tooltip="发送图片",
-            )
-        ]
+            inline_action(ft.Icons.IMAGE_OUTLINED, self.open_chat_image_options, "发送图片")]
         if is_group:
             composer_buttons.append(
-                self.round_icon_button(
-                    ft.Icons.ALTERNATE_EMAIL_ROUNDED,
-                    self.open_mention_dialog,
-                    size=46,
-                    tooltip="@ 群成员",
-                )
+                inline_action(ft.Icons.ALTERNATE_EMAIL_ROUNDED, self.open_mention_dialog, "@ 群成员")
             )
-        composer_buttons.extend(
-            [
-                ft.Container(
-                    expand=True,
-                    border_radius=18,
-                    bgcolor=self.palette.input,
-                    border=ft.Border.all(1, self.palette.border),
-                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                    content=self.chat_input,
-                ),
-                self.round_icon_button(
-                    ft.Icons.SEND_ROUNDED,
-                    self.send_chat_message,
-                    color=self.palette.on_accent,
-                    bgcolor=self.palette.accent,
-                    size=46,
-                    tooltip="发送",
-                ),
-            ]
-        )
+        composer_buttons.extend([
+            self.chat_input,
+            inline_action(ft.Icons.SEND_ROUNDED, self.send_chat_message, "发送", send=True),
+        ])
         composer = ft.Container(
-            padding=ft.Padding(12, 9, 12, 10),
-            bgcolor=self.palette.card,
-            border=ft.Border(top=ft.BorderSide(1, self.palette.border)),
-            content=ft.Row(
-                controls=composer_buttons,
-                spacing=8,
-                vertical_alignment=ft.CrossAxisAlignment.END,
-            ),
+            data="chat-floating-composer", padding=ft.Padding(10, 6, 10, 10),
+            content=capsule(ft.Row(controls=composer_buttons, spacing=2,
+                vertical_alignment=ft.CrossAxisAlignment.END),
+                padding=5, border_radius=28, data="chat-composer-capsule"),
         )
         return ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
-            content=ft.Column(
-                expand=True,
-                spacing=0,
-                controls=[
-                    self.page_header(
-                        str(chat.get("name") or "聊天"),
-                        title_control=self._chat_title,
-                        subtitle="群聊" if is_group else None,
-                        back=self.go_back,
-                        actions=actions,
-                    ),
-                    self._chat_status,
-                    ft.Container(
-                        expand=True,
-                        bgcolor=self.palette.bg,
-                        content=ft.Stack(expand=True, fit=ft.StackFit.EXPAND,
-                                         controls=[self._chat_wallpaper_layer, self.chat_list]),
-                    ),
-                    composer,
-                ],
-            ),
+            # One retained wallpaper spans the gaps around the floating bars.
+            # Flex layout reserves their measured height, including five-line
+            # drafts and the keyboard, so neither can cover the newest message.
+            content=ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[
+                self._chat_wallpaper_layer,
+                ft.Column(expand=True, spacing=0, controls=[header, self.chat_list, composer]),
+            ]),
         )
 
     async def _load_chat_cache(self, epoch: int, loading: dict[str, Any]) -> bool:
@@ -7040,6 +7051,12 @@ class MobileUI:
                     width=bubble_width - 18,
                     height=180,
                     fit=ft.BoxFit.COVER,
+                    # Decode this small scrolling preview below the original
+                    # photo size. Flet's two-axis resize forces an exact ratio;
+                    # leave height unset so portraits keep their proportions.
+                    # The fullscreen viewer still uses the unchanged source.
+                    cache_width=768,
+                    gapless_playback=True,
                 ),
             )
             body = self._photo_thumbnail_source(body)
@@ -8344,6 +8361,12 @@ class MobileUI:
                 self.active_group_info = dict(group)
             if self.active_chat and self.active_chat.get("type") == "group" and str(self.active_chat.get("id")) == group_id:
                 self.active_chat["raw"] = dict(group)
+                if not ai:
+                    self.active_chat["avatar"] = avatar_url
+                    header_avatar = getattr(self, "_chat_header_avatar", None)
+                    if header_avatar is not None:
+                        header_avatar.content = self.avatar(
+                            str(group.get("name") or "群聊"), avatar_url, radius=20, is_group=True)
             self._queue_cache("contacts", {"friends": self.friends, "groups": self.groups})
             holder.content = self.avatar(
                 AI_NAME if ai else str(group.get("name") or "群聊"), avatar_url,
@@ -8391,6 +8414,11 @@ class MobileUI:
                     self.active_chat.update(name=group["name"], raw=dict(group))
                     self.active_group_info = dict(group)
                     self._chat_title.value = group["name"]
+                    header_avatar = getattr(self, "_chat_header_avatar", None)
+                    if header_avatar is not None:
+                        header_avatar.content = self.avatar(
+                            group["name"], str(self.active_chat.get("avatar") or ""),
+                            radius=20, is_group=True)
                 self._queue_cache("contacts", {"friends": self.friends, "groups": self.groups})
                 self.render_contact_list(update=False)
                 self.close_dialog()
