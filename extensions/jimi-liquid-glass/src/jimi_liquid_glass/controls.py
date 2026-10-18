@@ -96,6 +96,15 @@ class PrimaryMotionScope(ft.LayoutControl):
     moving: bool = False
 
 
+@ft.control("JimiFloatingChat")
+class FloatingChat(ft.LayoutControl):
+    """Full-height history under measured floating chrome, with native insets."""
+
+    content: ft.Control
+    header: ft.Control
+    composer: ft.Control
+
+
 @ft.control("JimiLiquidTabs")
 class LiquidTabs(ft.LayoutControl):
     """Three-layer glass tabs; pointer tracking and springs run inside Flutter."""

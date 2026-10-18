@@ -1060,6 +1060,7 @@ class MobileUI:
         self._browser_opening = False
         self._liquid_native_page_motion = False
         self._native_scene_motion = False
+        self._floating_chat_ready = False
         self._native_primary_motion_scope = False
         self._native_direct_primary_motion = False
         self._advanced_material_ready = False
@@ -1235,6 +1236,7 @@ class MobileUI:
         try:
             result = await self._motion_service().motion_capabilities(timeout=1.0)
             self._native_scene_motion = result.get("scene_snapshot_motion") is True
+            self._floating_chat_ready = result.get("floating_chat") is True
             self._native_primary_motion_scope = (result.get("primary_motion_scope") is True
                 and liquid_design.supports_primary_motion_scope())
             self._advanced_material_ready = result.get("advanced_materials") is True
@@ -1244,6 +1246,7 @@ class MobileUI:
         except Exception:
             # Stock previews and older APKs keep their compatible controls.
             self._native_scene_motion = False
+            self._floating_chat_ready = False
             self._native_primary_motion_scope = False
             self._advanced_material_ready = False
             self._native_direct_primary_motion = False
@@ -1288,6 +1291,7 @@ class MobileUI:
                 and result.get("direct_primary_motion") is True)
             self._native_scene_motion = bool(isinstance(result, dict)
                 and result.get("scene_snapshot_motion") is True)
+            self._floating_chat_ready = result.get("floating_chat") is True
             self._native_primary_motion_scope = bool(isinstance(result, dict)
                 and result.get("primary_motion_scope") is True
                 and liquid_design.supports_primary_motion_scope())
@@ -1295,6 +1299,7 @@ class MobileUI:
                 self._liquid_unavailable_reason = str(result.get("reason") or
                     "液态玻璃组件未能完成初始化，请重试或重新安装完整安装包")[:240]
         except Exception as exc:
+            self._floating_chat_ready = False
             self._compose_primary_ready = False
             self._compose_edge_to_edge_ready = False
             self._liquid_ready = False
@@ -6438,16 +6443,28 @@ class MobileUI:
                 vertical_alignment=ft.CrossAxisAlignment.END),
                 padding=5, border_radius=28, data="chat-composer-capsule"),
         )
+        if self._floating_chat_ready:
+            # Native automatic SliverPadding reserves only the settled ends of
+            # the conversation. Its viewport can still scroll BEHIND both bars.
+            self.chat_list.padding = None
+            foreground = liquid_design.floating_chat_type()(expand=True,
+                content=self.chat_list,
+                header=ft.SafeArea(content=header, expand=False, avoid_intrusions_bottom=False),
+                composer=ft.SafeArea(content=composer, expand=False, avoid_intrusions_top=False))
+        else:
+            # Older renderers can't decode the new native layout. Keep their
+            # existing usable input/history while they wait for a rebuilt APK.
+            foreground = ft.SafeArea(expand=True,
+                content=ft.Column(expand=True, spacing=0, controls=[header, self.chat_list, composer]))
         return ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
             # One retained wallpaper spans the gaps around the floating bars.
-            # Flex layout reserves their measured height, including five-line
-            # drafts and the keyboard, so neither can cover the newest message.
+            # Only the foreground avoids system intrusions; the wallpaper is
+            # continuous behind the camera, floating controls and conversation.
             content=ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[
                 self._chat_wallpaper_layer,
-                ft.SafeArea(expand=True,
-                    content=ft.Column(expand=True, spacing=0, controls=[header, self.chat_list, composer])),
+                foreground,
             ]),
         )
 

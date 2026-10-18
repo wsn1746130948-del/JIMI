@@ -58,6 +58,11 @@ def contact_pages_type() -> type:
     return importlib.import_module("jimi_liquid_glass").LiquidContacts
 
 
+def floating_chat_type() -> type:
+    native_controls()
+    return importlib.import_module("jimi_liquid_glass").FloatingChat
+
+
 def apply_palette(p: Any) -> Any:
     """Choose glass-friendly contrast while retaining the saved accent."""
     p.liquid = True

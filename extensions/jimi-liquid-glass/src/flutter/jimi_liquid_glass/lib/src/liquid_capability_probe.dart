@@ -7,6 +7,7 @@ const nativeMotionCapabilities = <String, dynamic>{
   'performance_mode': true,
   'advanced_materials': true,
   'direct_primary_motion': true,
+  'floating_chat': true,
 };
 
 /// Motion has a one-second bridge budget. Optional browser discovery must fit

@@ -22,6 +22,7 @@ void main() {
       expect(result['embedded_browser'], false);
       final motion = await probeMotionCapabilities();
       expect(motion['native_page_motion'], true);
+      expect(motion['floating_chat'], true);
       expect(motion['embedded_browser'], false);
     },
   );

@@ -12,11 +12,14 @@ import 'scene_stack.dart';
 import 'primary_pages.dart';
 import 'compose_primary.dart';
 import 'embedded_browser.dart';
+import 'floating_chat.dart';
 
 class Extension extends FletExtension {
   @override
   Widget? createWidget(Key? key, Control control) {
     switch (control.type) {
+      case 'JimiFloatingChat':
+        return FloatingChatControl(key: key, control: control);
       case 'JimiEmbeddedBrowser':
         return EmbeddedBrowserControl(key: key, control: control);
       case 'JimiComposePrimary':

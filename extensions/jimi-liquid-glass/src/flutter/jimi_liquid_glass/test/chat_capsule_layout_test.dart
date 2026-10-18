@@ -121,8 +121,27 @@ void main() {
         expect(header.left, greaterThanOrEqualTo(0));
         expect(header.right, lessThanOrEqualTo(width));
         expect(header.top, 32); // Only controls avoid the camera/status area.
-        expect(list.top, greaterThanOrEqualTo(header.bottom));
-        expect(list.bottom, lessThanOrEqualTo(composer.top));
+        // History has one continuous viewport; only its scrollable end padding
+        // clears the overlays, so older messages can pass underneath the bars.
+        expect(list.top, 0);
+        expect(list.bottom, height);
+        EdgeInsets messageInsets() => tester
+            .renderObject<RenderSliverPadding>(
+              find
+                  .descendant(
+                    of: control(fixture['messages']),
+                    matching: find.byType(SliverPadding),
+                  )
+                  .first,
+            )
+            .padding
+            .resolve(TextDirection.ltr);
+        expect(messageInsets().top, closeTo(header.bottom + 10, 1));
+        expect(messageInsets().bottom, closeTo(height - composer.top + 12, 1));
+        final newest = tester.getRect(
+          find.byKey(const ValueKey('chat-message-99-99')),
+        );
+        expect(newest.bottom, lessThanOrEqualTo(composer.top - 11));
         expect(list.height, greaterThan(50));
         expect(composer.bottom, lessThanOrEqualTo(height));
         // A long conversation is a native builder: offscreen Texts aren't
@@ -133,7 +152,65 @@ void main() {
           find.byType(LiquidSurface).evaluate().length,
           fixture['name'].toString().startsWith('liquid-') ? 4 : 0,
         );
-        await tester.drag(control(fixture['messages']), const Offset(0, 140));
+        final position = tester
+            .state<ScrollableState>(
+              find
+                  .descendant(
+                    of: control(fixture['messages']),
+                    matching: find.byType(Scrollable),
+                  )
+                  .first,
+            )
+            .position;
+        // The history scrolls independently underneath the floating controls.
+        await tester.dragFrom(
+          Offset(width / 2, (header.bottom + composer.top) / 2),
+          const Offset(0, 120),
+        );
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(position.pixels, greaterThan(0));
+        if (!fixture['dark']) {
+          await tester.enterText(
+            find.byType(TextField),
+            '第一行\n第二行\n第三行\n第四行\n第五行',
+          );
+          await tester.pump();
+          await tester.pump();
+          final grownComposer = tester.getRect(control(fixture['composer']));
+          expect(grownComposer.height, greaterThan(composer.height));
+          expect(
+            messageInsets().bottom,
+            closeTo(height - grownComposer.top + 12, 1),
+          );
+          expect(
+            tester
+                .state<ScrollableState>(
+                  find
+                      .descendant(
+                        of: control(fixture['messages']),
+                        matching: find.byType(Scrollable),
+                      )
+                      .first,
+                )
+                .position,
+            same(position),
+          );
+          await tester.enterText(find.byType(TextField), '');
+          await tester.pump();
+          await tester.pump();
+          expect(
+            tester.getRect(control(fixture['composer'])).height,
+            closeTo(composer.height, 1),
+          );
+          expect(
+            messageInsets().bottom,
+            closeTo(height - composer.top + 12, 1),
+          );
+        }
+        await tester.dragFrom(
+          Offset(width / 2, (header.bottom + composer.top) / 2),
+          const Offset(0, 140),
+        );
         await tester.pump(const Duration(milliseconds: 250));
         expect(tester.takeException(), isNull);
         await tester.runAsync(() async {

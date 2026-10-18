@@ -19,6 +19,27 @@ class ChatCapsuleTests(unittest.IsolatedAsyncioTestCase):
     setUp = fixtures.LiquidContactsTests.setUp
     make_ui = fixtures.LiquidContactsTests.make_ui
 
+    async def test_floating_chat_is_capability_gated_and_keeps_existing_callbacks(self):
+        for style in STYLES:
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                ui._liquid_capability_service = SimpleNamespace(
+                    motion_capabilities=AsyncMock(return_value={"floating_chat": True}))
+                await ui.prepare_page_motion()
+                root = self.open_local_chat(ui)
+                overlay = next(c for c in walk(root) if getattr(c, "_c", "") == "JimiFloatingChat")
+                self.assertIs(overlay.content, ui.chat_list)
+                self.assertIsNone(ui.chat_list.padding)
+                self.assertIsNone(ui.chat_list.on_scroll)
+                self.assertFalse(overlay.header.avoid_intrusions_bottom)
+                self.assertFalse(overlay.composer.avoid_intrusions_top)
+                self.assertIn(ui.chat_input, list(walk(overlay.composer)))
+                self.assertEqual(sum(isinstance(c, ft.ListView) for c in walk(overlay)), 1)
+                await ui.prepare_page_motion()
+                ui._liquid_capability_service.motion_capabilities.return_value = {}
+                await ui.prepare_page_motion()
+                self.assertFalse(ui._floating_chat_ready)
+
     def open_local_chat(self, ui, *, group=False):
         target = ui.groups[0] if group else ui.friends[0]
         with patch.object(ui.store, "read_cache", return_value={"messages": []}):
@@ -256,6 +277,7 @@ def export_layout_fixtures():
             fixture.setUp()
             try:
                 ui = fixture.make_ui(style, dark=group, width=width)
+                ui._floating_chat_ready = True
                 target = ui.groups[0] if group else ui.friends[0]
                 target["name" if group else "nickname"] = "离线测试群聊" if group else "离线测试好友"
                 messages = [dict(id=str(i), sender=ui.phone if i % 2 else "13900000000",
