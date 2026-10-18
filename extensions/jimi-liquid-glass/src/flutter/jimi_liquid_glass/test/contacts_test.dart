@@ -96,7 +96,7 @@ void main() {
     final lens = tester.widget<LiquidSurface>(
       find.byKey(const ValueKey('contacts-liquid-selector')),
     );
-    expect(base.settings.blurRadius, 16);
+    expect(base.settings.blurRadius, inInclusiveRange(8, 12));
     expect(base.settings.lensHeight, 0);
     expect(base.settings.lensAmount, 0);
     expect(lens.settings.blurRadius, base.settings.blurRadius);

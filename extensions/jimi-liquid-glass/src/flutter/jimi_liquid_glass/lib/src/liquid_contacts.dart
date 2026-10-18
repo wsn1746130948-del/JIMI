@@ -800,16 +800,20 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                               advancedMaterial: widget.advancedMaterial,
                               borderRadius: BorderRadius.circular(16),
                               settings: LiquidSettings(
-                                blurRadius: 16,
+                                blurRadius: 8,
                                 saturation: 1.15,
                                 lensHeight: 0,
                                 lensAmount: 0,
-                                highlight: 0.18,
+                                dark: widget.dark,
+                                highlight: 0.36,
+                                softHighlight: true,
                                 surfaceColor:
                                     (widget.dark
                                             ? const Color(0xff212730)
                                             : const Color(0xfff4f8fd))
-                                        .withValues(alpha: 0.4),
+                                        .withValues(
+                                          alpha: widget.dark ? .30 : .28,
+                                        ),
                               ),
                               child: const SizedBox.expand(),
                             ),
@@ -832,17 +836,19 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                                   // The fallback renderer has no exported
                                   // material texture. Retain frost in this
                                   // small lens too instead of exposing raw text.
-                                  blurRadius: 16,
+                                  blurRadius: 8,
                                   saturation: 1.15,
-                                  lensHeight: 8 + 2 * progress,
-                                  lensAmount: 12 + 2 * progress,
+                                  lensHeight: 10 + 2 * progress,
+                                  lensAmount: 14 + 2 * progress,
                                   dispersion: true,
-                                  highlight: 0.45,
+                                  dark: widget.dark,
+                                  highlight: 0.72 + .12 * progress,
+                                  softHighlight: true,
                                   press: progress,
                                   pointer: Offset(_slot / 2, 20),
                                   innerShadow: true,
                                   surfaceColor: Colors.white.withValues(
-                                    alpha: widget.dark ? 0.06 : 0.12,
+                                    alpha: widget.dark ? .035 : .055,
                                   ),
                                 ),
                                 child: const SizedBox.expand(),

@@ -17,7 +17,7 @@ SOURCE = ROOT / (
 
 
 class ContactFrostIntegrityTests(unittest.TestCase):
-    def test_selection_refracts_the_exported_frost_not_the_unfiltered_list(self):
+    def test_selection_refracts_the_complete_frost_not_the_unfiltered_list(self):
         source = SOURCE.read_text(encoding="utf-8")
         self.assertRegex(source, r"val frostedRail\s*=\s*rememberLayerBackdrop\(\)")
         surfaces = re.findall(
@@ -29,22 +29,36 @@ class ContactFrostIntegrityTests(unittest.TestCase):
         rail_input, rail = surfaces[0]
         lens_input, lens = surfaces[1]
         self.assertEqual("backdrop", rail_input)
-        self.assertIn("blur(16.dp.toPx())", rail)
-        self.assertIn("exportedBackdrop = frostedRail", rail)
+        self.assertIn("blur(8.dp.toPx())", rail)
+        self.assertIn("Highlight.Default.copy", rail)
+        # The capture must include the rail's reflection: drawBackdrop's export
+        # records surface fill but skips its separate HighlightElement.
+        self.assertIn("Box(Modifier.fillMaxSize().layerBackdrop(frostedRail).drawBackdrop(", source)
+        self.assertNotIn("exportedBackdrop = frostedRail", rail)
         self.assertEqual("frostedRail", lens_input)
         self.assertIn("lens(", lens)
         self.assertNotIn("blur(", lens, "Reuse the already frosted capture, not a second blur pass")
 
     def test_fixed_labels_are_not_part_of_the_lens_capture(self):
         source = SOURCE.read_text(encoding="utf-8")
-        rail = source.index("exportedBackdrop = frostedRail")
+        rail = source.index(".layerBackdrop(frostedRail)")
         lens = source.index(".drawBackdrop(backdrop = frostedRail")
         labels = source.index("FlatContactLabels(pager, press")
         self.assertLess(rail, lens)
         self.assertLess(lens, labels)
         # Exporting the complete selector would also capture its labels and
         # duplicate/magnify them as the selected optical shell moves.
-        self.assertNotIn(".layerBackdrop(", source)
+        self.assertEqual(source.count(".layerBackdrop("), 1)
+        self.assertIn("onDrawSurface = { drawRect(base) },\n            ))", source)
+
+    def test_moving_lens_uses_backdrop_transform_compensation(self):
+        source = SOURCE.read_text(encoding="utf-8")
+        lens = source[source.index(".drawBackdrop(backdrop = frostedRail"):]
+        self.assertIn("layerBlock = {", lens)
+        self.assertIn("translationX =", lens)
+        self.assertIn("scaleX =", lens)
+        self.assertIn("scaleY =", lens)
+        self.assertNotIn(".graphicsLayer", source)
 
 
 class ContactStatusRowTests(unittest.TestCase):

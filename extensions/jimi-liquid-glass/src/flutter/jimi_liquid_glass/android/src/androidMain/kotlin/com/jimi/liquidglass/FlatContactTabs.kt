@@ -18,7 +18,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -26,15 +25,18 @@ import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.lens
 import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
+import com.kyant.backdrop.shadow.InnerShadow
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -77,12 +79,14 @@ internal fun FlatContactTabs(
     val foreground = MaterialTheme.colorScheme.onSurfaceVariant
     val accent = MaterialTheme.colorScheme.primary
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
-    val base = if (dark) Color(0xff212730).copy(alpha = .4f)
-        else Color(0xfff4f8fd).copy(alpha = .4f)
+    val base = if (dark) Color(0xff212730).copy(alpha = .30f)
+        else Color(0xfff4f8fd).copy(alpha = .28f)
     // Refraction must sample the finished frosted rail, not the raw list below
     // it. Sampling the list again would punch a clear window through the blur.
-    // Export only the material, before the fixed labels are drawn, so this
-    // reuses the rail's blur pass without magnifying its text or icons.
+    // Capture the finished rail INCLUDING its soft edge reflection. The
+    // drawBackdrop export omits HighlightElement, leaving only an almost
+    // uniform blur for the lens to bend, especially on the default wallpaper.
+    // This sibling contains no labels, so refraction cannot magnify them.
     val frostedRail = rememberLayerBackdrop()
     val choose: (Int) -> Unit = { index ->
         selection?.cancel()
@@ -113,29 +117,32 @@ internal fun FlatContactTabs(
                 choose(dragPosition.roundToInt())
             },
         )) {
-            Box(Modifier.fillMaxSize().drawBackdrop(
+            Box(Modifier.fillMaxSize().layerBackdrop(frostedRail).drawBackdrop(
                 backdrop = backdrop, shape = { RoundedCornerShape(16.dp) },
-                effects = { vibrancy(); blur(16.dp.toPx()) },
-                highlight = { Highlight.Default.copy(alpha = .18f) }, shadow = null,
-                exportedBackdrop = frostedRail,
+                effects = { vibrancy(); blur(8.dp.toPx()) },
+                highlight = { Highlight.Default.copy(width = 1.dp, blurRadius = .7.dp, alpha = .65f) },
+                shadow = null,
                 onDrawSurface = { drawRect(base) },
             ))
             Box(Modifier.padding(start = 3.dp, top = 3.dp)
-                .graphicsLayer {
-                    translationX = (if (ltr) progress() else 1f - progress()) * slot
-                    scaleX = 1f + .045f * expansion.value
-                    scaleY = 1f + .12f * expansion.value
-                }.width(tabWidth).height(40.dp)
+                .width(tabWidth).height(40.dp)
                 .drawBackdrop(backdrop = frostedRail, shape = { RoundedCornerShape(13.dp) },
-                    // Match the fallback selector's resting optics. A zero-height
-                    // lens is skipped by Backdrop, making the selected shell flat
-                    // again as soon as a tap/swipe settles.
-                    effects = { lens((8.dp + 2.dp * amount.value).toPx(),
-                        (12.dp + 2.dp * amount.value).toPx(),
-                        chromaticAberration = true) },
-                    highlight = { Highlight.Default.copy(alpha = .45f) },
+                    // Let Backdrop compensate the moving/scaling sampling
+                    // coordinates itself, as in the upstream native tabs.
+                    layerBlock = {
+                        translationX = (if (ltr) progress() else 1f - progress()) * slot
+                        scaleX = 1f + .045f * expansion.value
+                        scaleY = 1f + .12f * expansion.value
+                    },
+                    effects = { lens((10.dp + 2.dp * amount.value).toPx(),
+                        (14.dp + 2.dp * amount.value).toPx(),
+                        depthEffect = true, chromaticAberration = true) },
+                    highlight = { Highlight.Default.copy(width = 1.dp, blurRadius = .7.dp,
+                        alpha = .72f + .12f * amount.value) },
                     shadow = null,
-                    onDrawSurface = { drawRect(Color.White.copy(alpha = if (dark) .06f else .12f)) }))
+                    innerShadow = { InnerShadow(radius = 3.dp, offset = DpOffset(0.dp, 1.dp),
+                        color = Color.Black.copy(alpha = if (dark) .12f else .06f)) },
+                    onDrawSurface = { drawRect(Color.White.copy(alpha = if (dark) .035f else .055f)) }))
             // Foreground is drawn once, above the optical shell. A moving or
             // growing lens must never magnify, warp, or duplicate these labels.
             FlatContactLabels(pager, press, foreground, accent, choose, icon)

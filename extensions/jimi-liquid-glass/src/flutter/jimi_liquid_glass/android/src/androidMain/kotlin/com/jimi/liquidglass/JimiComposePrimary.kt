@@ -319,9 +319,12 @@ private fun ContactActionGlyph(group: Boolean, modifier: Modifier, tint: Color) 
             // leaving the add sign separate and legible at the actual icon size.
             drawCircle(tint, w * .13f, Offset(w * .62f, h * .29f))
             drawPath(Path().apply {
-                moveTo(w * .55f, h * .53f)
-                cubicTo(w * .70f, h * .49f, w * .79f, h * .60f, w * .79f, h * .75f)
-                lineTo(w * .79f, h * .87f); lineTo(w * .55f, h * .87f); close()
+                moveTo(w * .58f, h * .54f)
+                cubicTo(w * .70f, h * .51f, w * .79f, h * .62f, w * .79f, h * .75f)
+                lineTo(w * .79f, h * .87f); lineTo(w * .67f, h * .87f)
+                lineTo(w * .67f, h * .78f)
+                cubicTo(w * .67f, h * .68f, w * .64f, h * .60f, w * .58f, h * .54f)
+                close()
             }, tint)
         }
         drawCircle(tint, w * .16f, Offset(w * frontX, h * .27f))
@@ -622,19 +625,21 @@ private fun Glyph(kind: Int, modifier: Modifier = Modifier, tint: Color = Materi
             3 -> { drawCircle(tint,w*.16f,Offset(w*.35f,h*.3f),style=stroke); drawArc(tint,180f,180f,false,Offset(w*.07f,h*.58f),androidx.compose.ui.geometry.Size(w*.55f,h*.5f),style=stroke); drawLine(tint,Offset(w*.72f,h*.45f),Offset(w*.72f,h*.8f),stroke.width); drawLine(tint,Offset(w*.55f,h*.62f),Offset(w*.9f,h*.62f),stroke.width) }
             4 -> {
                 val groupStroke = Stroke(width = 1.7.dp.toPx(), cap = StrokeCap.Round)
-                // The reference uses a three-person group, with a complete
-                // outlined foreground bust and smaller people on either side.
+                // Match the existing Material groups_outlined icon used by
+                // Flutter: the centre person is outlined, the side people solid.
                 drawCircle(tint, w * .12f, Offset(w * .50f, h * .27f), style = groupStroke)
-                drawCircle(tint, w * .09f, Offset(w * .15f, h * .42f), style = groupStroke)
-                drawCircle(tint, w * .09f, Offset(w * .85f, h * .42f), style = groupStroke)
+                drawCircle(tint, w * .105f, Offset(w * .15f, h * .42f))
+                drawCircle(tint, w * .105f, Offset(w * .85f, h * .42f))
                 drawPath(Path().apply {
-                    moveTo(w * .18f, h * .87f); lineTo(w * .055f, h * .87f)
-                    lineTo(w * .055f, h * .76f)
-                    cubicTo(w * .055f, h * .66f, w * .14f, h * .61f, w * .23f, h * .63f)
-                    moveTo(w * .82f, h * .87f); lineTo(w * .945f, h * .87f)
-                    lineTo(w * .945f, h * .76f)
-                    cubicTo(w * .945f, h * .66f, w * .86f, h * .61f, w * .77f, h * .63f)
-                }, tint, style = groupStroke)
+                    moveTo(w * .025f, h * .89f); lineTo(w * .025f, h * .75f)
+                    cubicTo(w * .025f, h * .65f, w * .14f, h * .60f, w * .23f, h * .63f)
+                    cubicTo(w * .18f, h * .70f, w * .17f, h * .76f, w * .17f, h * .83f)
+                    lineTo(w * .17f, h * .89f); close()
+                    moveTo(w * .975f, h * .89f); lineTo(w * .975f, h * .75f)
+                    cubicTo(w * .975f, h * .65f, w * .86f, h * .60f, w * .77f, h * .63f)
+                    cubicTo(w * .82f, h * .70f, w * .83f, h * .76f, w * .83f, h * .83f)
+                    lineTo(w * .83f, h * .89f); close()
+                }, tint)
                 drawPath(Path().apply {
                     moveTo(w * .26f, h * .89f); lineTo(w * .26f, h * .76f)
                     cubicTo(w * .26f, h * .64f, w * .38f, h * .57f, w * .50f, h * .57f)
