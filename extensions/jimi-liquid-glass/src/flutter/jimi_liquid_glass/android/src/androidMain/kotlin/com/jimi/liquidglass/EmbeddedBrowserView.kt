@@ -42,7 +42,34 @@ import java.io.ByteArrayInputStream
 import kotlin.math.abs
 import org.json.JSONObject
 import java.util.UUID
+import java.util.Locale
 import java.lang.ref.WeakReference
+
+/** Dedicated players may hide their <video> in a frame or use CSS fullscreen
+ * without WebChromeClient's custom-view callback. Never classify result lists
+ * or arbitrary sites merely because their query contains a video URL.
+ */
+internal fun isBaiduVideoDocument(url: String): Boolean {
+    if (!BrowserUrlPolicy.allowed(url)) return false
+    return try {
+        val uri = Uri.parse(url)
+        val host = uri.host.orEmpty().lowercase(Locale.ROOT)
+        if (host != "baidu.com" && !host.endsWith(".baidu.com")) return false
+        val path = uri.path.orEmpty().trimEnd('/')
+        val hasVideo = listOf("vid", "nid").any { key ->
+            val value = uri.getQueryParameter(key).orEmpty().removePrefix("sv_")
+            value.length in 4..24 && value.all { it in '0'..'9' }
+        }
+        when {
+            host == "haokan.baidu.com" && path == "/v" -> hasVideo
+            host == "sv.baidu.com" && path == "/videoui/page/videoland" -> true
+            path == "/video/page" -> hasVideo
+            path == "/sf/vsearch" -> hasVideo && uri.getQueryParameter("pd")
+                ?.lowercase(Locale.ROOT) in listOf("videopage", "video_page")
+            else -> false
+        }
+    } catch (_: RuntimeException) { false }
+}
 
 class EmbeddedBrowserFactory(
     private val messenger: BinaryMessenger,
@@ -285,6 +312,8 @@ internal class BrowserSession(
             .put("error", error)
             .put("toolbar_hidden", toolbarHidden)
             .put("video_playing", videoPlaying)
+            .put("video_page", observeMedia && error.isEmpty() && warning.isEmpty() &&
+                isBaiduVideoDocument(currentUrl))
             .put("has_document", hasDocument)
             .put("warning", warning)
             .put("warning_sequence", warningSequence)
@@ -489,16 +518,17 @@ internal class BrowserSession(
               const check = () => {
                 frame = 0;
                 const playing = !document.hidden && Array.from(document.querySelectorAll('video')).some(visible);
-                if (playing !== last) { last = playing; console.debug($marker + (playing ? '1' : '0')); }
+                if (playing !== last) { last = playing; console.info($marker + (playing ? '1' : '0')); }
               };
               const schedule = () => { if (!frame) frame = requestAnimationFrame(check); };
-              const events = ['play', 'playing', 'pause', 'ended', 'emptied', 'abort', 'error', 'loadedmetadata'];
+              const events = ['play', 'playing', 'pause', 'ended', 'emptied', 'abort', 'error', 'loadedmetadata', 'loadeddata', 'resize'];
               events.forEach(name => document.addEventListener(name, schedule, true));
               document.addEventListener('visibilitychange', schedule, true);
               window.addEventListener('scroll', schedule, {capture: true, passive: true});
               window.addEventListener('resize', schedule, {passive: true});
               const mutations = new MutationObserver(schedule);
-              mutations.observe(document.documentElement, {childList: true, subtree: true});
+              mutations.observe(document.documentElement, {childList: true, subtree: true,
+                attributes: true, attributeFilter: ['class', 'style', 'hidden']});
               window[key] = {token, refresh: () => { last = null; schedule(); }, dispose: () => {
                 if (frame) cancelAnimationFrame(frame);
                 events.forEach(name => document.removeEventListener(name, schedule, true));
@@ -723,7 +753,8 @@ internal class BrowserSession(
 
         override fun onConsoleMessage(message: ConsoleMessage): Boolean {
             if (!observeMedia || !acceptCallbacks(source) || installedMediaNonce != mediaNonce ||
-                message.messageLevel() != ConsoleMessage.MessageLevel.DEBUG) return false
+                message.messageLevel() !in listOf(ConsoleMessage.MessageLevel.DEBUG,
+                    ConsoleMessage.MessageLevel.LOG)) return false
             val prefix = "__JIMI_MEDIA_$mediaNonce:"
             val value = when (message.message()) {
                 prefix + "1" -> true

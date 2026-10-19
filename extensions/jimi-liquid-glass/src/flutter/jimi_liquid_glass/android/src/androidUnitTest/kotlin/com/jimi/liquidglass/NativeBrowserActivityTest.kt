@@ -299,6 +299,65 @@ class NativeBrowserActivityTest {
         assertEquals(0, shadowOf(web).reloadInvocations)
     }
 
+    @Test fun dedicatedPortraitVideoPageHidesChromeEvenWithoutPlaybackEventsAndRestoresItOnExit() {
+        complete(initial)
+        applySafeInsets(top = 36, bottom = 24)
+        query.requestFocus()
+        val player = JSONObject().put("progress", 1.0).put("has_document", true)
+            .put("toolbar_hidden", false).put("video_playing", false).put("video_page", true)
+        show(player)
+        settleViewport(true)
+        layout()
+        assertFalse(query.hasFocus())
+        assertEquals(0f, stage.findViewWithTag<View>("browser_toolbar").alpha)
+        assertEquals(0, sceneRoot().paddingTop)
+        show(player.put("progress", .2)) // Buffering/paused frame must not reveal JIMI's search box.
+        page.onConfigurationChanged(Configuration(page.resources.configuration).apply {
+            orientation = Configuration.ORIENTATION_PORTRAIT
+        })
+        layout()
+        assertEquals(0f, stage.findViewWithTag<View>("browser_toolbar").alpha)
+        assertEquals(0, (documentHost.layoutParams as FrameLayout.LayoutParams).topMargin)
+        show(player.put("video_page", false))
+        settleViewport(false)
+        layout()
+        assertEquals(1f, stage.findViewWithTag<View>("browser_toolbar").alpha)
+        assertEquals(36, sceneRoot().paddingTop)
+        assertTrue((documentHost.layoutParams as FrameLayout.LayoutParams).topMargin > 0)
+        assertEquals(0, shadowOf(web).reloadInvocations)
+        assertEquals(initial, shadowOf(web).lastLoadedUrl)
+    }
+
+    @Test fun baiduPortraitRouteHidesChromeThroughRealDocumentCallbacksAndFullscreenReturn() {
+        complete(initial)
+        applySafeInsets(top = 36, bottom = 24)
+        val original = web
+        val video = "https://m.baidu.com/sf/vsearch?pd=videoPage&nid=1275833191712771535"
+        complete(video) // BrowserSession -> real Activity listener, no injected UI state.
+        settleViewport(true)
+        layout()
+        assertEquals(0f, stage.findViewWithTag<View>("browser_toolbar").alpha)
+        assertEquals(0, sceneRoot().paddingTop)
+        val chrome = shadowOf(web).webChromeClient
+        val player = FrameLayout(page)
+        var hiddenCallbacks = 0
+        chrome.onShowCustomView(player, WebChromeClient.CustomViewCallback { hiddenCallbacks++ })
+        page.onBackPressed()
+        layout()
+        assertFalse(page.isFinishing)
+        assertEquals(1, hiddenCallbacks)
+        assertNull(player.parent)
+        assertEquals(0f, stage.findViewWithTag<View>("browser_toolbar").alpha)
+        shadowOf(web).webViewClient.doUpdateVisitedHistory(web, initial, false)
+        settleViewport(false)
+        layout()
+        assertEquals(1f, stage.findViewWithTag<View>("browser_toolbar").alpha)
+        assertEquals(36, sceneRoot().paddingTop)
+        assertSame(original, web)
+        assertEquals(0, shadowOf(web).reloadInvocations)
+        assertEquals(initial, shadowOf(web).lastLoadedUrl)
+    }
+
     @Test fun fullscreenVideoCoversCutoutsAndBackRestoresTheSameDocumentBeforeHistory() {
         complete(initial)
         applySafeInsets(top = 36, bottom = 24)

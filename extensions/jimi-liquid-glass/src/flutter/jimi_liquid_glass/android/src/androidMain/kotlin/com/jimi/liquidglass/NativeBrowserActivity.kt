@@ -54,6 +54,7 @@ class NativeBrowserActivity : Activity() {
     private var toolbarHidden = false
     private var requestedToolbarHidden = false
     private var videoPlaying = false
+    private var videoDocument = false
     private var lastInsets: WindowInsets? = null
     private var chromeTransitioning = false
     private var videoOverlay: FrameLayout? = null
@@ -224,8 +225,11 @@ class NativeBrowserActivity : Activity() {
         }
         requestedToolbarHidden = state.optBoolean("toolbar_hidden")
         videoPlaying = state.optBoolean("video_playing")
+        val enteredVideoDocument = !videoDocument && state.optBoolean("video_page")
+        videoDocument = state.optBoolean("video_page")
+        if (enteredVideoDocument) leaveInput()
         setToolbarHidden(videoOverlay != null ||
-            ((requestedToolbarHidden || videoPlaying) && error.isEmpty() && !input.hasFocus()))
+            ((requestedToolbarHidden || videoPlaying || videoDocument) && error.isEmpty() && !input.hasFocus()))
         // Deliberately do not put a site's URL/title into the query field, do
         // not navigate on state updates, and never rebuild the document View.
     }
@@ -330,7 +334,7 @@ class NativeBrowserActivity : Activity() {
         if (!keptScreenOnBeforeVideo) window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         updateVideoSystemBars(false)
         toolbar.visibility = View.VISIBLE
-        setToolbarHidden(requestedToolbarHidden || videoPlaying, animate = false)
+        setToolbarHidden(requestedToolbarHidden || videoPlaying || videoDocument, animate = false)
         root.requestApplyInsets()
     }
 

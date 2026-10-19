@@ -295,7 +295,7 @@ class BrowserSessionTest {
         val before = states.size
         assertFalse(client.onConsoleMessage(console("__JIMI_MEDIA_wrong:1")))
         assertFalse(client.onConsoleMessage(console(marker + "true")))
-        assertFalse(client.onConsoleMessage(ConsoleMessage(marker + "1", "", 0, ConsoleMessage.MessageLevel.LOG)))
+        assertFalse(client.onConsoleMessage(ConsoleMessage(marker + "1", "", 0, ConsoleMessage.MessageLevel.ERROR)))
         assertEquals(before, states.size)
         assertTrue(client.onConsoleMessage(console(marker + "1")))
         assertTrue(states.last().getBoolean("video_playing"))
@@ -303,6 +303,8 @@ class BrowserSessionTest {
         assertEquals(before + 1, states.size)
         assertTrue(client.onConsoleMessage(console(marker + "0")))
         assertFalse(states.last().getBoolean("video_playing"))
+        assertTrue(client.onConsoleMessage(ConsoleMessage(marker + "1", "", 0, ConsoleMessage.MessageLevel.LOG)))
+        assertTrue(states.last().getBoolean("video_playing"))
         session.navigate("https://example.com/video")
         complete("https://example.com/video")
         assertNotEquals(marker, mediaMarker())
@@ -347,6 +349,78 @@ class BrowserSessionTest {
         assertNull(shadowOf(web).lastEvaluatedJavascript)
         assertFalse(shadowOf(web).webChromeClient.onConsoleMessage(console(mediaMarker() + "1")))
         assertFalse(states.last().getBoolean("video_playing"))
+    }
+
+    @Test fun dedicatedBaiduPlayersAreRecognizedButSearchResultsAndLookalikeSitesAreNot() {
+        for (url in listOf(
+            "https://m.baidu.com/video/page?pd=video_page&nid=1275833191712771535",
+            "https://m.baidu.com/sf/vsearch?pd=videoPage&nid=1275833191712771535",
+            "https://m.baidu.com/sf/vsearch?pd=videoPage&nid=sv_1275833191712771535",
+            "https://www.baidu.com/sf/vsearch?pd=video_page&vid=5450484894608804171",
+            "https://haokan.baidu.com/v?pd=wisenatural&vid=5450484894608804171",
+            "https://sv.baidu.com/videoui/page/videoland?pd=bjh"
+        )) assertTrue(url, isBaiduVideoDocument(url))
+        for (url in listOf(
+            initial,
+            "https://m.baidu.com/sf/vsearch?pd=video&word=test&nid=1275833191712771535",
+            "https://m.baidu.com/s?wd=https%3A%2F%2Fhaokan.baidu.com%2Fv%3Fvid%3D12345678",
+            "https://example.com/video/page?nid=12345678",
+            "https://baidu.com.evil.invalid/video/page?nid=12345678",
+            "https://baidu.com@evil.invalid/video/page?nid=12345678",
+            "https://m.baidu.com/video/page?pd=video_page",
+            "https://haokan.baidu.com/v?vid=not-a-video",
+            "javascript:alert(1)"
+        )) assertFalse(url, isBaiduVideoDocument(url))
+    }
+
+    @Test fun baiduPlayerKeepsImmersiveChromeWhenItsVideoIsEmbeddedPausedOrLoading() {
+        session.dispose()
+        session = BrowserSession(owner.get(), owner.get(), observeMedia = true) { states.add(it) }
+        session.configure(initial, false, "#FFFFFF")
+        complete(initial)
+        val source = web
+        val player = "https://m.baidu.com/video/page?pd=video_page&nid=1275833191712771535"
+        session.navigate(player)
+        assertTrue(states.last().getBoolean("video_page"))
+        complete(player)
+        val client = shadowOf(source).webChromeClient
+        client.onConsoleMessage(console(mediaMarker() + "0"))
+        assertFalse(states.last().getBoolean("video_playing"))
+        assertTrue(states.last().getBoolean("video_page"))
+        session.showToolbar()
+        assertTrue(states.last().getBoolean("video_page"))
+        shadowOf(source).webViewClient.doUpdateVisitedHistory(source, initial, false)
+        assertFalse(states.last().getBoolean("video_page"))
+        assertSame(source, web)
+        assertEquals(player, shadowOf(web).lastLoadedUrl)
+        assertEquals(0, shadowOf(web).reloadInvocations)
+        // A dead/missing optional observer must not decide player-page chrome.
+        ReflectionHelpers.setField(session, "installedMediaNonce", "")
+        shadowOf(source).webViewClient.doUpdateVisitedHistory(source, player, false)
+        assertTrue(states.last().getBoolean("video_page"))
+        session.dispose()
+        session = BrowserSession(owner.get(), owner.get()) { states.add(it) }
+        session.configure(player, false, "#FFFFFF")
+        complete(player)
+        assertFalse(states.last().getBoolean("video_page"))
+    }
+
+    @Test fun failedBaiduVideoNavigationDoesNotHideControlsOverTheOldSearchResults() {
+        session.dispose()
+        session = BrowserSession(owner.get(), owner.get(), keepVisibleOnFailure = true,
+            observeMedia = true) { states.add(it) }
+        session.configure(initial, false, "#FFFFFF")
+        complete(initial)
+        val original = web
+        session.navigate("https://m.baidu.com/video/page?pd=video_page&nid=1275833191712771535")
+        assertTrue(states.last().getBoolean("video_page"))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(20))
+        assertEquals("", states.last().getString("error"))
+        assertTrue(states.last().getBoolean("has_document"))
+        assertTrue(states.last().getString("warning").isNotEmpty())
+        assertFalse(states.last().getBoolean("video_page"))
+        assertSame(original, web)
+        assertEquals(0, shadowOf(web).reloadInvocations)
     }
 
     @Test fun optionalMediaScriptProviderFailureNeverFailsReloadsOrDestroysTheVisiblePage() {
