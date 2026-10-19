@@ -62,7 +62,14 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
 
     Map<String, Object> show(Activity activity, String path, String key, boolean replay) {
         if (key == null || !key.matches("[a-zA-Z0-9_-]{1,64}")) return result(false, false, "invalid_edition");
-        if (active) return result(true, true, "already_open");
+        if (active) {
+            // Concurrent account/startup checks must not claim that a different
+            // edition played or silently move its completion flag to this film.
+            Map<String, Object> state = result(true, key.equals(edition),
+                    key.equals(edition) ? "already_open" : "welcome_in_progress");
+            state.put("active_edition", edition);
+            return state;
+        }
         if (!replay && app.getSharedPreferences("jimi_welcome", Context.MODE_PRIVATE).getBoolean(key, false)) {
             return result(true, false, "already_seen");
         }
@@ -381,7 +388,7 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
     }
 
     void close(boolean completed) {
-        if (completed && active && edition != null) {
+        if (completed && active && ended && endFrameReady && leaving && edition != null) {
             app.getSharedPreferences("jimi_welcome", Context.MODE_PRIVATE).edit().putBoolean(edition, true).apply();
         }
         active = false;

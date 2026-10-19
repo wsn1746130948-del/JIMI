@@ -69,7 +69,7 @@ import jimi_performance
 
 APP_NAME = "基米Talk"
 APP_TASK_TITLE = "JIMI"
-APP_VERSION = "0.6.2-mobile"
+APP_VERSION = "1.0.0-mobile"
 UPDATE_CHANNEL = "mobile"
 DEFAULT_SERVER_URL = os.environ.get(
     "JIMITALK_SERVER_URL", "http://relay.example.invalid:5000"
@@ -2004,6 +2004,10 @@ class MobileUI:
         self._mount_scene_host()
         self._performance.background = False
         self.show_primary("chat", animate=False)
+        # The native welcome slides away onto a ready, signed-in main screen.
+        # This path also runs after registration/login and policy acceptance.
+        from jimi_welcome import show_startup_welcome
+        self.page.run_task(show_startup_welcome, self)
         self._mark_update_ui_ready()
         self.page.run_task(self._allow_system_orientation)
         if not self._contacts_poll_started:
@@ -11143,8 +11147,6 @@ class MobileUI:
 async def main(page: ft.Page) -> None:
     ui = MobileUI(page)
     page.data = ui
-    from jimi_welcome import show_startup_welcome
-    await show_startup_welcome(ui)
     if ui._requested_ui_version == "liquid":
         page.add(ft.Container(expand=True, alignment=ft.Alignment.CENTER,
             content=ft.ProgressRing(width=32, height=32, stroke_width=3)))

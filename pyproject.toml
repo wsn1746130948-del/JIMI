@@ -1,6 +1,6 @@
 [project]
 name = "jimi"
-version = "0.5.1"
+version = "1.0.0"
 requires-python = ">=3.12"
 dependencies = [
     "flet==0.86.5",

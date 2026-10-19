@@ -1,25 +1,35 @@
-"""Optional, local-only first-use film; never changes login or access gates."""
+"""Local 1.0.0 welcome film, completed separately for each signed-in account."""
 
 import asyncio
 from pathlib import Path
 
 
-# Stable across release numbers: normal updates must not replay a 40-second film.
-WELCOME_EDITION = "jimi-welcome"
+# Deliberately independent of future patch versions. Upgrading to 1.0.0 gets a
+# fresh welcome, but 1.0.1 and later updates do not replay it for the same account.
+WELCOME_EDITION = "jimi_welcome_v1_0_0"
 
 
 async def show_startup_welcome(ui, *, replay: bool = False) -> bool:
-    """Attach Android's video overlay, then let the existing startup run below it.
+    """Cover the prepared main screen with Android's local welcome film.
 
     The native renderer owns playback, lifecycle, the real button, and the
     completed flag. An older APK or a source preview simply proceeds normally.
-    No account setting, agreement acceptance, or update state is changed here.
+    Login and access gates must finish before this is scheduled. Android records
+    completion only when the real "开始使用" button is pressed, not at playback
+    start, so an interrupted first run is offered again on the next launch.
     """
     if "android" not in str(ui.page.platform).lower() or getattr(ui, "_stopped", False):
         return False
-    if getattr(ui, "_welcome_attempted", False) and not replay:
+    if (not ui.phone or not ui._startup_access_ready or ui._full_account_ban
+            or ui._policy_pending() or ui._policy_gate_visible):
         return False
-    ui._welcome_attempted = True
+    edition = f"{WELCOME_EDITION}_{ui._cache_scope()[:24]}"
+    attempts = getattr(ui, "_welcome_attempted_editions", None)
+    if attempts is None:
+        attempts = ui._welcome_attempted_editions = set()
+    if edition in attempts and not replay:
+        return False
+    attempts.add(edition)
     try:
         from jimi_update_boot import asset_path
         path = Path(asset_path("intro/jimi-welcome.mp4"))
@@ -30,8 +40,10 @@ async def show_startup_welcome(ui, *, replay: bool = False) -> bool:
         if method is None:
             return False
         result = await asyncio.wait_for(
-            method(str(path.resolve()), WELCOME_EDITION, replay=replay), timeout=2.0,
+            method(str(path.resolve()), edition, replay=replay), timeout=2.0,
         )
+        if isinstance(result, dict) and result.get("reason") == "welcome_in_progress":
+            attempts.discard(edition)
         return isinstance(result, dict) and result.get("shown") is True
     except Exception:
         # A promotional asset is optional; it must never strand startup.

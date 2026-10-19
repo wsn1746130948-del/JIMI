@@ -12,6 +12,7 @@ import android.widget.TextView;
 import java.io.File;
 import java.nio.file.Files;
 import java.time.Duration;
+import java.util.Map;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -239,5 +240,44 @@ public class WelcomeIntroTest {
         assertSame(current, ReflectionHelpers.getField(intro, "player"));
         assertFalse((boolean) ReflectionHelpers.getField(intro, "frameRendered"));
         assertEquals(View.INVISIBLE, ((TextView) ReflectionHelpers.getField(intro, "start")).getVisibility());
+    }
+
+    @Test public void concurrentDifferentEditionDoesNotDoubleOpenOrBorrowCompletion() {
+        String upgrade = "jimi-v1_0_0", account = "jimi-v1_0_0-account_a1b2c3";
+        intro.show(activity, movie.getPath(), upgrade, false);
+        Dialog first = ReflectionHelpers.getField(intro, "dialog");
+        Map<String, Object> busy = intro.show(activity, movie.getPath(), account, false);
+        assertEquals(true, busy.get("available"));
+        assertEquals(false, busy.get("shown"));
+        assertEquals("welcome_in_progress", busy.get("reason"));
+        assertEquals(upgrade, busy.get("active_edition"));
+        assertSame(first, ReflectionHelpers.getField(intro, "dialog"));
+        ReflectionHelpers.setField(intro, "ended", true);
+        ReflectionHelpers.setField(intro, "endFrameReady", true);
+        ReflectionHelpers.callInstanceMethod(intro, "showStart");
+        ((TextView) ReflectionHelpers.getField(intro, "start")).performClick();
+        // Neither key is recorded until the real button's exit completes.
+        assertFalse(activity.getSharedPreferences("jimi_welcome", Context.MODE_PRIVATE).getBoolean(upgrade, false));
+        assertFalse(activity.getSharedPreferences("jimi_welcome", Context.MODE_PRIVATE).getBoolean(account, false));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+        assertTrue(activity.getSharedPreferences("jimi_welcome", Context.MODE_PRIVATE).getBoolean(upgrade, false));
+        assertFalse(activity.getSharedPreferences("jimi_welcome", Context.MODE_PRIVATE).getBoolean(account, false));
+        assertEquals(true, intro.show(activity, movie.getPath(), account, false).get("shown"));
+        intro.close(false);
+        assertFalse(activity.getSharedPreferences("jimi_welcome", Context.MODE_PRIVATE).getBoolean(account, false));
+        assertEquals(false, intro.show(activity, movie.getPath(), upgrade, false).get("shown"));
+    }
+
+    @Test public void completionCannotBeWrittenBeforeTheRealStartButtonIsUsed() {
+        String key = "jimi-v1_0_0-account_123";
+        intro.show(activity, movie.getPath(), key, false);
+        intro.close(true);
+        assertFalse(activity.getSharedPreferences("jimi_welcome", Context.MODE_PRIVATE).getBoolean(key, false));
+        intro.show(activity, movie.getPath(), key, false);
+        ReflectionHelpers.setField(intro, "ended", true);
+        ReflectionHelpers.setField(intro, "endFrameReady", true);
+        ReflectionHelpers.callInstanceMethod(intro, "showStart");
+        intro.close(true);
+        assertFalse(activity.getSharedPreferences("jimi_welcome", Context.MODE_PRIVATE).getBoolean(key, false));
     }
 }
