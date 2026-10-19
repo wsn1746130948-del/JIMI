@@ -351,6 +351,72 @@ class BrowserSessionTest {
         assertFalse(states.last().getBoolean("video_playing"))
     }
 
+    @Test fun cosmeticSearchRulesAreLimitedToKnownBaiduSearchDocuments() {
+        for (url in listOf(initial, "https://baidu.com/", "http://m.baidu.com/s?word=hello",
+            "https://m.baidu.com/index.php?word=hello",
+            "https://m.baidu.com/sf/vsearch?pd=video&word=hello"))
+            assertTrue(url, BaiduSearchChrome.appliesTo(url))
+        for (url in listOf("https://baidu.com.evil.invalid/s?wd=hello",
+            "https://www.baidu.com@evil.invalid/s?wd=hello", "https://user@www.baidu.com/s",
+            "https://example.com/s?wd=https://www.baidu.com/s", "https://tieba.baidu.com/s",
+            "https://m.baidu.com/video/page?pd=video_page&nid=12345678",
+            "https://m.baidu.com/sf/vsearch?pd=videoPage&nid=12345678",
+            "https://www.baidu.com/link?url=search", "https://haokan.baidu.com/v?vid=12345678",
+            "https://www.baidu.com/S/../s",
+            "file:///s", "javascript:alert(1)")) assertFalse(url, BaiduSearchChrome.appliesTo(url))
+    }
+
+    @Test fun searchStylesInstallOnlyAfterCommitAndRouteChangesNeverReloadTheDocument() {
+        session.dispose()
+        session = BrowserSession(owner.get(), owner.get(), keepVisibleOnFailure = true,
+            simplifySearchChrome = true) { states.add(it) }
+        session.configure(initial, false, "#FFFFFF")
+        val source = web
+        assertNull(shadowOf(source).lastEvaluatedJavascript)
+        complete(initial)
+        assertEquals(BaiduSearchChrome.script, shadowOf(source).lastEvaluatedJavascript)
+        val firstKey = ReflectionHelpers.getField<String>(session, "installedSearchChromeKey")
+        assertTrue(firstKey.endsWith(":true"))
+        shadowOf(source).webViewClient.onPageFinished(source, initial)
+        assertEquals(firstKey, ReflectionHelpers.getField<String>(session, "installedSearchChromeKey"))
+        val player = "https://m.baidu.com/video/page?pd=video_page&nid=12345678"
+        shadowOf(source).webViewClient.doUpdateVisitedHistory(source, player, false)
+        assertTrue(ReflectionHelpers.getField<String>(session, "installedSearchChromeKey").endsWith(":false"))
+        shadowOf(source).webViewClient.doUpdateVisitedHistory(source, initial, false)
+        session.setPageActive(false)
+        session.setPageActive(true)
+        assertTrue(ReflectionHelpers.getField<String>(session, "installedSearchChromeKey").endsWith(":true"))
+        assertSame(source, web)
+        assertEquals(initial, shadowOf(source).lastLoadedUrl)
+        assertEquals(0, shadowOf(source).reloadInvocations)
+        assertEquals(1, session.diagnosticEvents().count { it.contains(":navigate:") })
+        // No unknown/article document receives a fresh header-hiding injection.
+        session.navigate("https://example.com/article")
+        complete("https://example.com/article")
+        assertEquals("", ReflectionHelpers.getField<String>(session, "installedSearchChromeKey"))
+    }
+
+    @Test fun failedNavigationRetainsThePreviousSearchStylingWithoutPatchingTheOldDomAsANewPage() {
+        session.dispose()
+        session = BrowserSession(owner.get(), owner.get(), keepVisibleOnFailure = true,
+            simplifySearchChrome = true) { states.add(it) }
+        session.configure(initial, false, "#FFFFFF")
+        complete(initial)
+        val source = web
+        val previousScript = shadowOf(source).lastEvaluatedJavascript
+        session.navigate("https://example.com/stalled")
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(20))
+        session.setPageActive(false)
+        session.setPageActive(true)
+        assertEquals(previousScript, shadowOf(source).lastEvaluatedJavascript)
+        assertEquals("", ReflectionHelpers.getField<String>(session, "installedSearchChromeKey"))
+        assertTrue(states.last().getBoolean("has_document"))
+        assertEquals("", states.last().getString("error"))
+        assertTrue(states.last().getString("warning").isNotEmpty())
+        assertSame(source, web)
+        assertEquals(0, shadowOf(source).reloadInvocations)
+    }
+
     @Test fun dedicatedBaiduPlayersAreRecognizedButSearchResultsAndLookalikeSitesAreNot() {
         for (url in listOf(
             "https://m.baidu.com/video/page?pd=video_page&nid=1275833191712771535",
@@ -425,7 +491,8 @@ class BrowserSessionTest {
 
     @Test fun optionalMediaScriptProviderFailureNeverFailsReloadsOrDestroysTheVisiblePage() {
         session.dispose()
-        session = BrowserSession(owner.get(), owner.get(), observeMedia = true) { states.add(it) }
+        session = BrowserSession(owner.get(), owner.get(), observeMedia = true,
+            simplifySearchChrome = true) { states.add(it) }
         session.configure(initial, false, "#FFFFFF")
         val original = web
         val broken = object : WebView(owner.get()) {
@@ -449,6 +516,7 @@ class BrowserSessionTest {
         assertEquals(0, shadowOf(broken).reloadInvocations)
         assertFalse(shadowOf(broken).wasDestroyCalled())
         assertEquals("", ReflectionHelpers.getField<String>(session, "installedMediaNonce"))
+        assertEquals("", ReflectionHelpers.getField<String>(session, "installedSearchChromeKey"))
         original.destroy()
     }
 

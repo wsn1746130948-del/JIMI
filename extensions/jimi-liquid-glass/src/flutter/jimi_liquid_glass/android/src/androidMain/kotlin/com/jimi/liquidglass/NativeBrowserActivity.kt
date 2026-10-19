@@ -82,6 +82,7 @@ class NativeBrowserActivity : Activity() {
         // The restored document/history wins over the original search URL.
         // configure() only navigates when the requested entry really changes.
         browser = BrowserSession(this, this, keepVisibleOnFailure = true,
+            simplifySearchChrome = true,
             initialBackground = args["bgcolor"] as? String, observeMedia = true,
             onShowFullscreen = { view, _ -> showVideoFullscreen(view) },
             onHideFullscreen = ::hideVideoFullscreen,

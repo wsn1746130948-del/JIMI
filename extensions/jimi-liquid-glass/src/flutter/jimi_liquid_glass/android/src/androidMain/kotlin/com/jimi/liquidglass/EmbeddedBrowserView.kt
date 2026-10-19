@@ -89,7 +89,8 @@ private class EmbeddedBrowserView(
 ) : PlatformView, MethodChannel.MethodCallHandler {
     private val channel = MethodChannel(messenger, "jimi/embedded_browser/$viewId")
     private val session = BrowserSession(context, owner,
-        initialBackground = args?.get("bgcolor") as? String) { state ->
+        initialBackground = args?.get("bgcolor") as? String,
+        simplifySearchChrome = true) { state ->
         channel.invokeMethod("state", state.toString())
     }
     init { channel.setMethodCallHandler(this) }
@@ -107,6 +108,7 @@ internal class BrowserSession(
     private val keepVisibleOnFailure: Boolean = false,
     initialBackground: String? = null,
     private val observeMedia: Boolean = false,
+    private val simplifySearchChrome: Boolean = false,
     private val onShowFullscreen: ((View, WebChromeClient.CustomViewCallback) -> Unit)? = null,
     private val onHideFullscreen: (() -> Unit)? = null,
     private val listener: (JSONObject) -> Unit,
@@ -141,6 +143,7 @@ internal class BrowserSession(
     private var inlineVideoPlaying = false
     private var mediaNonce = UUID.randomUUID().toString()
     private var installedMediaNonce = ""
+    private var installedSearchChromeKey = ""
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var fullscreenSource: WebView? = null
     private val releasedFullscreenCallbacks = ArrayList<WeakReference<WebChromeClient.CustomViewCallback>>()
@@ -485,8 +488,26 @@ internal class BrowserSession(
     private fun resetMediaDocument() {
         inlineVideoPlaying = false
         installedMediaNonce = ""
+        installedSearchChromeKey = ""
         mediaNonce = UUID.randomUUID().toString()
         exitFullscreen()
+    }
+
+    private fun installSearchChrome(view: WebView, refresh: Boolean = false) {
+        if (!simplifySearchChrome || !acceptCallbacks(view) || !hasDocument ||
+            navigationInFlight || !active || !foreground) return
+        val enabled = BaiduSearchChrome.appliesTo(currentUrl)
+        // Never inject into an unrelated document. On an in-document route
+        // change, run once more to remove our own stylesheet and root marker.
+        if (!enabled && installedSearchChromeKey.isEmpty()) return
+        val key = "$mediaNonce:$enabled"
+        if (!refresh && key == installedSearchChromeKey) return
+        try {
+            view.evaluateJavascript(BaiduSearchChrome.script, null)
+            installedSearchChromeKey = key
+        } catch (_: RuntimeException) {
+        } catch (_: LinkageError) { }
+        // Cosmetic failures leave the original page usable, never fail/reload it.
     }
 
     private fun installMediaObserver(view: WebView, refresh: Boolean = false) {
@@ -577,6 +598,7 @@ internal class BrowserSession(
             hasDocument = saved.getBoolean("browser_has_document")
             progress = 100
             trace("restore", savedUrl)
+            installSearchChrome(view)
             installMediaObserver(view)
             emit()
             true
@@ -682,6 +704,7 @@ internal class BrowserSession(
             finishNavigation()
             hasDocument = true
             progress = 100
+            installSearchChrome(view)
             installMediaObserver(view)
             emit()
         }
@@ -694,6 +717,7 @@ internal class BrowserSession(
                 finishNavigation()
                 hasDocument = true
                 progress = 100
+                installSearchChrome(view)
                 installMediaObserver(view)
                 emit()
             }
@@ -708,6 +732,7 @@ internal class BrowserSession(
         override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
             if (!acceptCallbacks(view)) return
             if (BrowserUrlPolicy.allowed(url)) currentUrl = url
+            installSearchChrome(view)
             emit()
         }
 
@@ -795,7 +820,10 @@ internal class BrowserSession(
 
     private fun applyLifecycle() {
         if (active && foreground) web?.onResume() else web?.onPause()
-        if (active && foreground) web?.let { installMediaObserver(it, refresh = true) }
+        if (active && foreground) web?.let {
+            installSearchChrome(it, refresh = true)
+            installMediaObserver(it, refresh = true)
+        }
         else if (inlineVideoPlaying) { inlineVideoPlaying = false; emit() }
         // pauseTimers() affects every WebView in the process; deliberately avoid it.
     }
