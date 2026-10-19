@@ -3,6 +3,8 @@ package com.jimi.updatenative;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
+import android.graphics.Color;
+import android.graphics.Matrix;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.os.Looper;
@@ -10,6 +12,7 @@ import android.view.View;
 import android.view.TextureView;
 import android.widget.TextView;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Duration;
 import java.util.Map;
@@ -38,11 +41,15 @@ public class WelcomeIntroTest {
 
     private static final class TrackedPlayer extends MediaPlayer {
         int starts, pauses, releases;
+        int moviePosition = 12500, videoWidth = 720, videoHeight = 1280;
         boolean playing;
         @Override public void start() { starts++; playing = true; }
         @Override public void pause() { pauses++; playing = false; }
         @Override public boolean isPlaying() { return playing; }
-        @Override public int getCurrentPosition() { return 12500; }
+        @Override public int getCurrentPosition() { return moviePosition; }
+        @Override public int getDuration() { return 20000; }
+        @Override public int getVideoWidth() { return videoWidth; }
+        @Override public int getVideoHeight() { return videoHeight; }
         @Override public void setVolume(float left, float right) { }
         @Override public void release() { releases++; playing = false; super.release(); }
     }
@@ -60,6 +67,7 @@ public class WelcomeIntroTest {
         activity.getSharedPreferences("jimi_welcome", Context.MODE_PRIVATE).edit().clear().commit();
         movie = new File(activity.getFilesDir(), "test-welcome.mp4");
         Files.write(movie.toPath(), new byte[]{1});
+        Files.deleteIfExists(new File(movie.getParentFile(), "jimi-welcome-colors.json").toPath());
         intro = new WelcomeIntro(activity);
     }
     @After public void tearDown() {
@@ -279,5 +287,162 @@ public class WelcomeIntroTest {
         ReflectionHelpers.callInstanceMethod(intro, "showStart");
         intro.close(true);
         assertFalse(activity.getSharedPreferences("jimi_welcome", Context.MODE_PRIVATE).getBoolean(key, false));
+    }
+
+    private static String sample(int time, String color) {
+        return "{\"time_ms\":" + time + ",\"top\":\"" + color + "\",\"bottom\":\"" + color
+                + "\",\"left\":\"" + color + "\",\"right\":\"" + color + "\"}";
+    }
+
+    private String installPalette() throws Exception {
+        String text = "{\"version\":1,\"duration_ms\":20000,\"source_bytes\":1,\"samples\":["
+                + sample(0, "#ffffff") + "," + sample(1000, "#ffffff") + ","
+                + sample(2000, "#000000") + "," + sample(20000, "#000000") + "]}";
+        Files.write(new File(movie.getParentFile(), "jimi-welcome-colors.json").toPath(), text.getBytes(StandardCharsets.UTF_8));
+        return text;
+    }
+
+    private static int edgeColor(Object surround, int edge, int anchor) {
+        int[][] colors = ReflectionHelpers.getField(surround, "colors");
+        return colors[edge][anchor];
+    }
+
+    @Test public void edgeTrackInterpolatesSceneFadesAndClampsBeforeAndAfterMovie() throws Exception {
+        WelcomePalette track = WelcomePalette.parse(installPalette(), 1);
+        int[] colors = new int[4];
+        track.colorsAt(-100, colors);
+        assertArrayEquals(new int[]{Color.WHITE, Color.WHITE, Color.WHITE, Color.WHITE}, colors);
+        track.colorsAt(1500, colors);
+        int middle = Color.rgb(128, 128, 128);
+        assertArrayEquals(new int[]{middle, middle, middle, middle}, colors);
+        track.colorsAt(12500, colors);
+        assertArrayEquals(new int[]{Color.BLACK, Color.BLACK, Color.BLACK, Color.BLACK}, colors);
+        track.colorsAt(30000, colors);
+        assertArrayEquals(new int[]{Color.BLACK, Color.BLACK, Color.BLACK, Color.BLACK}, colors);
+        assertTrue(track.matchesDuration(20000));
+        assertFalse(track.matchesDuration(44800));
+    }
+
+    @Test public void corruptOrStaleSidecarsFallBackWithoutBlockingWelcome() throws Exception {
+        String valid = installPalette();
+        assertNull(WelcomePalette.parse(valid, 100));
+        assertNull(WelcomePalette.parse(valid.replace("\"version\":1", "\"version\":2"), 1));
+        assertNull(WelcomePalette.parse(valid.replace("#000000", "blue"), 1));
+        assertNull(WelcomePalette.parse(valid.replace("\"time_ms\":2000", "\"time_ms\":1000"), 1));
+        assertNull(WelcomePalette.parse(valid.replace("\"time_ms\":0", "\"time_ms\":10"), 1));
+        Files.write(new File(movie.getParentFile(), "jimi-welcome-colors.json").toPath(), "broken".getBytes(StandardCharsets.UTF_8));
+        assertEquals(true, intro.show(activity, movie.getPath(), "bad-palette", false).get("shown"));
+        assertNull(ReflectionHelpers.getField(intro, "palette"));
+        assertTrue(((Dialog) ReflectionHelpers.getField(intro, "dialog")).isShowing());
+    }
+
+    @Test public void surroundFollowsPresentedPlaybackAndDoesNotRunAnIndependentBackgroundClock() throws Exception {
+        installPalette();
+        intro.show(activity, movie.getPath(), "palette-playback", false);
+        TrackedPlayer player = preparedPlayer();
+        player.moviePosition = 0;
+        Object surround = ReflectionHelpers.getField(intro, "surround");
+        assertEquals(Color.WHITE, edgeColor(surround, 0, 0));
+        assertFalse(((TextureView) ReflectionHelpers.getField(intro, "texture")).isOpaque());
+        player.moviePosition = 1500;
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        assertEquals(Color.rgb(128, 128, 128), edgeColor(surround, 0, 0));
+        player.moviePosition = 1510;
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        assertEquals(1500, (int) ReflectionHelpers.getField(intro, "lastPalettePosition"));
+        intro.onActivityPaused(activity);
+        player.moviePosition = 10000;
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
+        assertEquals(Color.rgb(128, 128, 128), edgeColor(surround, 0, 0));
+        intro.onActivityResumed(activity);
+        // Resume itself does not jump the surround ahead of the displayed frame.
+        assertEquals(Color.rgb(128, 128, 128), edgeColor(surround, 0, 0));
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        assertEquals(Color.BLACK, edgeColor(surround, 0, 0));
+        player.moviePosition = 500;
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        assertEquals(Color.WHITE, edgeColor(surround, 0, 0));
+    }
+
+    @Test public void rotationRetainsLoadedTrackAndDarkSurroundInsteadOfFlashingDefaultWhite() throws Exception {
+        installPalette();
+        intro.show(activity, movie.getPath(), "palette-rotate", false);
+        preparedPlayer();
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        Object track = ReflectionHelpers.getField(intro, "palette");
+        intro.detach(true);
+        Files.delete(new File(movie.getParentFile(), "jimi-welcome-colors.json").toPath());
+        intro.attach(activity);
+        assertSame(track, ReflectionHelpers.getField(intro, "palette"));
+        Object surround = ReflectionHelpers.getField(intro, "surround");
+        assertEquals(Color.BLACK, edgeColor(surround, 0, 0));
+        assertEquals(Color.BLACK, edgeColor(surround, 1, 0));
+        assertEquals(12500, (int) ReflectionHelpers.getField(intro, "lastPalettePosition"));
+    }
+
+    @Test public void containFitRetainsEveryPixelAndChangesSurroundAxisForWideScreens() throws Exception {
+        installPalette();
+        intro.show(activity, movie.getPath(), "palette-fit", false);
+        preparedPlayer();
+        TextureView video = ReflectionHelpers.getField(intro, "texture");
+        Object surround = ReflectionHelpers.getField(intro, "surround");
+        video.layout(0, 0, 1080, 2400);
+        ReflectionHelpers.callInstanceMethod(intro, "fitVideo");
+        float[] values = new float[9];
+        video.getTransform(new Matrix()).getValues(values);
+        assertEquals(1f, values[Matrix.MSCALE_X], 0.0001f);
+        assertEquals(0.8f, values[Matrix.MSCALE_Y], 0.0001f);
+        assertEquals(1920f, (float) ReflectionHelpers.getField(surround, "fittedHeight"), 0.01f);
+        assertTrue((boolean) ReflectionHelpers.getField(surround, "vertical"));
+        video.layout(0, 0, 2400, 1080);
+        ReflectionHelpers.callInstanceMethod(intro, "fitVideo");
+        video.getTransform(new Matrix()).getValues(values);
+        assertEquals(0.253125f, values[Matrix.MSCALE_X], 0.0001f);
+        assertEquals(1f, values[Matrix.MSCALE_Y], 0.0001f);
+        assertFalse((boolean) ReflectionHelpers.getField(surround, "vertical"));
+    }
+
+    @Test public void spatialEdgeProfilesRetainBlueToBlackGradientAndInterpolateEveryAnchor() {
+        String profile = "[\"#0000ff\",\"#0000e0\",\"#0000c0\",\"#0000a0\",\"#000080\","
+                + "\"#000060\",\"#000040\",\"#000020\",\"#000000\"]";
+        String start = sample(0, "#000080").replace("}", ",\"bottom_colors\":" + profile + "}");
+        String end = sample(1000, "#000000");
+        String text = "{\"version\":1,\"duration_ms\":1000,\"samples\":[" + start + "," + end + "]}";
+        WelcomePalette track = WelcomePalette.parse(text, 1);
+        int[] edges = new int[4 * WelcomePalette.PROFILE_SAMPLES];
+        track.edgeColorsAt(0, edges);
+        assertEquals(Color.BLUE, edges[9]);
+        assertEquals(Color.rgb(0, 0, 128), edges[13]);
+        assertEquals(Color.BLACK, edges[17]);
+        // Missing optional profiles use that edge's legacy average color.
+        assertEquals(Color.rgb(0, 0, 128), edges[0]);
+        track.edgeColorsAt(500, edges);
+        WelcomeIntro.SurroundDrawable surround = new WelcomeIntro.SurroundDrawable();
+        surround.fit(1080, 2400, 1080, 1920);
+        surround.setColors(edges);
+        assertEquals(Color.rgb(0, 0, 128), edgeColor(surround, 1, 0));
+        assertEquals(Color.rgb(0, 0, 64), edgeColor(surround, 1, 4));
+        assertEquals(Color.BLACK, edgeColor(surround, 1, 8));
+        assertNull(WelcomePalette.parse(text.replace(profile, "[\"#000000\"]"), 1));
+    }
+
+    @Test public void packagedWelcomeMovieAndItsActualSpatialTrackRemainCompatible() {
+        File folder = new File(System.getProperty("user.dir"));
+        File packaged = null;
+        while (folder != null) {
+            File candidate = new File(folder, "assets/intro/jimi-welcome.mp4");
+            if (candidate.isFile()) { packaged = candidate; break; }
+            folder = folder.getParentFile();
+        }
+        assertNotNull("Run this integration test within the JIMI checkout", packaged);
+        WelcomePalette track = WelcomePalette.load(packaged);
+        assertNotNull("Published color track must fit its size limit and match the exact movie byte size", track);
+        assertTrue(track.matchesDuration(44800));
+        int[] edges = new int[4 * WelcomePalette.PROFILE_SAMPLES];
+        for (int time = 0; time <= track.durationMs; time += 100) {
+            track.edgeColorsAt(time, edges);
+            for (int color : edges) assertEquals(255, Color.alpha(color));
+        }
     }
 }

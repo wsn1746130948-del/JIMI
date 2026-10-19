@@ -5,9 +5,17 @@ import android.app.Application;
 import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Color;
+import android.graphics.Canvas;
+import android.graphics.ColorFilter;
+import android.graphics.LinearGradient;
 import android.graphics.Matrix;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.graphics.Shader;
 import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
@@ -31,6 +39,7 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Arrays;
 
 /** Local first-use film. The untouched Flet login/policy UI stays below this window. */
 final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
@@ -48,6 +57,10 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
     private Surface surface;
     private AudioFocusRequest focusRequest;
     private File source;
+    private WelcomePalette palette;
+    private SurroundDrawable surround;
+    private final int[] edgeColors = new int[4 * WelcomePalette.PROFILE_SAMPLES];
+    private int lastPalettePosition = -1;
     private String edition;
     private int position;
     private boolean active, prepared, ended, foreground = true, leaving, registered, hasFocus;
@@ -78,6 +91,7 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
         }
         try {
             source = localMovie(new File(app.getApplicationInfo().dataDir), path);
+            palette = WelcomePalette.load(source);
             edition = key;
             position = 0;
             ended = false;
@@ -112,9 +126,15 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
         endFrameReady = false;
         renderingEnding = false;
         root = new FrameLayout(activity);
-        root.setBackgroundColor(BACKGROUND);
+        surround = new SurroundDrawable();
+        root.setBackground(surround);
+        lastPalettePosition = -1;
+        applySurround(position);
         root.setContentDescription("JIMI 欢迎影片");
         texture = new TextureView(activity);
+        // The transformed video occupies only its fitted rectangle. Let the
+        // sampled surround show through the remaining tall/wide screen area.
+        texture.setOpaque(false);
         root.addView(texture, new FrameLayout.LayoutParams(-1, -1));
         start = new TextView(activity);
         start.setText("开始使用");
@@ -198,6 +218,11 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
             current.setOnPreparedListener(media -> {
                 if (player != media || !active) return;
                 prepared = true;
+                if (palette != null && !palette.matchesDuration(media.getDuration())) {
+                    palette = null;
+                    Arrays.fill(edgeColors, BACKGROUND);
+                    surround.setColors(edgeColors);
+                }
                 fitVideo();
                 if (position > 0 || ended) {
                     seeking = true;
@@ -232,6 +257,7 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
 
     private void videoFrameRendered() {
         if (!active || !prepared || seeking) return;
+        updateSurroundFromPlayer();
         frameRendered = true;
         main.removeCallbacks(prepareTimeout);
         if (ended) {
@@ -274,6 +300,96 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
         Matrix matrix = new Matrix();
         matrix.setScale(videoWidth * scale / width, videoHeight * scale / height, width / 2f, height / 2f);
         texture.setTransform(matrix);
+        if (surround != null) surround.fit(width, height, videoWidth * scale, videoHeight * scale);
+    }
+
+    private void updateSurroundFromPlayer() {
+        if (!foreground || focusInterrupted || leaving || palette == null || player == null) return;
+        try { applySurround(player.getCurrentPosition()); }
+        catch (RuntimeException ignored) { }
+    }
+
+    private void applySurround(int moviePosition) {
+        if (palette == null || surround == null) return;
+        // Driven exclusively by presented video frames and playback position:
+        // pause/seek/background never advances an independent color animation.
+        // At most about 30 updates/second, and no repaint for unchanged colors.
+        if (lastPalettePosition >= 0 && moviePosition >= lastPalettePosition
+                && moviePosition - lastPalettePosition < 33) return;
+        palette.edgeColorsAt(moviePosition, edgeColors);
+        lastPalettePosition = moviePosition;
+        surround.setColors(edgeColors);
+    }
+
+    /** Extend each sampled edge outwards, retaining its horizontal/vertical color detail. */
+    static final class SurroundDrawable extends Drawable {
+        private final Paint[] paints = {new Paint(), new Paint(), new Paint(), new Paint()};
+        private final int[][] colors = new int[4][WelcomePalette.PROFILE_SAMPLES];
+        private float width = 1f, height = 1f, fittedWidth = 9f, fittedHeight = 16f;
+        private boolean vertical = true;
+
+        SurroundDrawable() {
+            for (int[] edge : colors) Arrays.fill(edge, BACKGROUND);
+            rebuild();
+        }
+
+        void fit(float width, float height, float fittedWidth, float fittedHeight) {
+            this.width = width;
+            this.height = height;
+            this.fittedWidth = fittedWidth;
+            this.fittedHeight = fittedHeight;
+            vertical = height - fittedHeight >= width - fittedWidth;
+            rebuild();
+        }
+
+        @Override protected void onBoundsChange(Rect bounds) {
+            if (bounds.width() <= 0 || bounds.height() <= 0) return;
+            float aspect = fittedWidth / fittedHeight;
+            float containedWidth = Math.min(bounds.width(), bounds.height() * aspect);
+            fit(bounds.width(), bounds.height(), containedWidth, containedWidth / aspect);
+        }
+
+        void setColors(int[] value) {
+            boolean changed = false;
+            for (int edge = 0; edge < 4; edge++) {
+                for (int anchor = 0; anchor < WelcomePalette.PROFILE_SAMPLES; anchor++) {
+                    int color = value[edge * WelcomePalette.PROFILE_SAMPLES + anchor];
+                    if (colors[edge][anchor] != color) {
+                        colors[edge][anchor] = color;
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) rebuild();
+        }
+
+        private void rebuild() {
+            float left = (width - fittedWidth) / 2f, top = (height - fittedHeight) / 2f;
+            for (int edge = 0; edge < 4; edge++) {
+                if ((edge < 2) != vertical) continue;
+                paints[edge].setShader(edge < 2
+                        ? new LinearGradient(left, 0f, left + Math.max(1f, fittedWidth), 0f, colors[edge], null, Shader.TileMode.CLAMP)
+                        : new LinearGradient(0f, top, 0f, top + Math.max(1f, fittedHeight), colors[edge], null, Shader.TileMode.CLAMP));
+            }
+            invalidateSelf();
+        }
+
+        @Override public void draw(Canvas canvas) {
+            canvas.drawColor(colors[0][0]);
+            float left = (width - fittedWidth) / 2f, top = (height - fittedHeight) / 2f;
+            // A one-pixel overlap lies beneath the opaque movie, avoiding a
+            // fractional layout seam without tinting any visible video pixels.
+            if (vertical) {
+                canvas.drawRect(0f, 0f, width, top + 1f, paints[0]);
+                canvas.drawRect(0f, top + fittedHeight - 1f, width, height, paints[1]);
+            } else {
+                canvas.drawRect(0f, 0f, left + 1f, height, paints[2]);
+                canvas.drawRect(left + fittedWidth - 1f, 0f, width, height, paints[3]);
+            }
+        }
+        @Override public void setAlpha(int alpha) { for (Paint paint : paints) paint.setAlpha(alpha); invalidateSelf(); }
+        @Override public void setColorFilter(ColorFilter filter) { for (Paint paint : paints) paint.setColorFilter(filter); invalidateSelf(); }
+        @Override public int getOpacity() { return PixelFormat.OPAQUE; }
     }
 
     private void showStart() {
@@ -382,6 +498,7 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
         }
         host = null;
         root = null;
+        surround = null;
         texture = null;
         start = null;
         leaving = false;
