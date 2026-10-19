@@ -43,6 +43,78 @@ class EmbeddedBrowserTests(unittest.TestCase):
             self.assertEqual(browser.safe_web_url(value), "", value)
         self.assertEqual(browser.safe_web_url("https://example.invalid/path"), "https://example.invalid/path")
 
+    def test_bing_queries_are_encoded_and_invalid_engine_settings_fall_back_to_baidu(self):
+        query = "中文 & + # https://example.invalid javascript:alert(1)"
+        for engine, host, key in (("baidu", "www.baidu.com", "wd"),
+                                  ("bing", "cn.bing.com", "q")):
+            target = urlsplit(browser.search_url(query, engine))
+            self.assertEqual(target.scheme, "https")
+            self.assertEqual(target.hostname, host)
+            self.assertEqual(parse_qs(target.query), {key: [query]})
+            for value in ("", " ", None, "x" * 4097):
+                with self.assertRaises(ValueError):
+                    browser.search_url(value, engine)
+        ui = self.make_ui()
+        for value in (None, "unknown", "https://evil.invalid", {"engine": "bing"}, ["bing"]):
+            ui.store.settings["web_search_engine"] = value
+            self.assertEqual(browser.preferred_engine(ui), "baidu")
+
+    def test_search_preferences_exist_in_every_style_persist_and_do_not_reopen_the_page(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                ui.store.settings.pop("web_search_engine", None)
+                self.assertIn("搜索偏好", labels(ui.build_mine_page()))
+                with patch.object(ui, "show_secondary", wraps=ui.show_secondary) as secondary:
+                    ui.open_search_preferences_page()
+                choices = next(n for n in walk(secondary.call_args.args[0]) if isinstance(n, ft.RadioGroup))
+                self.assertEqual(choices.value, "baidu")
+                self.assertEqual({n.value for n in walk(choices) if isinstance(n, ft.Radio)}, {"baidu", "bing"})
+                entry = ui._secondary_stack[-1]
+                with patch.object(ui, "show_secondary") as reopen:
+                    choices.value = "bing"
+                    choices.on_change(SimpleNamespace(control=choices))
+                    self.assertIs(ui._secondary_stack[-1], entry)
+                    self.assertEqual(browser.preferred_engine(ui), "bing")
+                    self.assertEqual(app.LocalStore().settings["web_search_engine"], "bing")
+                    reopen.assert_not_called()
+                ui.stop()
+        self.urlopen.assert_not_called()
+
+    def test_search_preference_save_failure_rolls_back_and_stale_controls_cannot_save(self):
+        ui = self.make_ui()
+        ui.store.settings["web_search_engine"] = "bing"
+        ui.store.save_settings()
+        with patch.object(ui, "show_secondary", wraps=ui.show_secondary) as secondary:
+            ui.open_search_preferences_page()
+        choices = next(n for n in walk(secondary.call_args.args[0]) if isinstance(n, ft.RadioGroup))
+        with patch.object(ui.store, "save_settings", side_effect=OSError("disk full")), \
+             patch.object(ui, "show_snack") as snack:
+            choices.value = "baidu"
+            choices.on_change(SimpleNamespace(control=choices))
+            self.assertEqual(browser.preferred_engine(ui), "bing")
+            self.assertEqual(choices.value, "bing")
+            self.assertEqual(app.LocalStore().settings["web_search_engine"], "bing")
+            snack.assert_called_once()
+        choices.value = "baidu"
+        with patch.object(ui, "_secondary_stack", []), patch.object(ui.store, "save_settings") as save:
+            choices.on_change(SimpleNamespace(control=choices))
+            save.assert_not_called()
+        self.assertEqual(browser.preferred_engine(ui), "bing")
+
+    def test_fallback_browser_keeps_bing_for_resubmits_without_following_result_domains(self):
+        ui = self.make_ui()
+        ui.store.settings["web_search_engine"] = "bing"
+        controller = self.open_browser(ui)
+        self.assertEqual(controller.browser.url, browser.search_url("中文 + 空格", "bing"))
+        with patch.object(controller.root, "update"), \
+             patch.object(controller.browser, "navigate", new_callable=AsyncMock) as navigate:
+            controller.state(SimpleNamespace(payload='{"url":"https://www.baidu.com/result","error":""}'))
+            ui.store.settings["web_search_engine"] = "baidu"  # Launch choice owns this document.
+            controller.input.value = "新的查询"
+            asyncio.run(controller.submit())
+            navigate.assert_awaited_once_with(browser.search_url("新的查询", "bing"))
+
     def test_footer_reuses_search_button_and_is_full_width_inside_result_list(self):
         for style in ("legacy", "new", "millennium", "liquid"):
             with self.subTest(style=style):
@@ -277,6 +349,17 @@ class NativeBrowserTests(unittest.TestCase):
                 self.assertRegex(controller.client_request_id, r"^[0-9a-f]{32}$")
                 browser.detach(ui)
                 asyncio.run(controller.stop())
+        self.urlopen.assert_not_called()
+
+    def test_saved_bing_preference_is_applied_to_native_launch_without_new_bridge_arguments(self):
+        ui = self.make_ui()
+        ui.store.settings["web_search_engine"] = "bing"
+        controller, service = self.open_native(ui)
+        self.assertIsInstance(controller, browser.NativeBrowserPage)
+        self.assertEqual(service.open_native_browser.await_args.args,
+                         (browser.search_url("中文搜索", "bing"),))
+        self.assertNotIn("engine", service.open_native_browser.await_args.kwargs)
+        service.open_native_browser.assert_awaited_once()
         self.urlopen.assert_not_called()
 
     def test_duplicate_presses_coalesce_and_do_not_reload_an_active_activity(self):

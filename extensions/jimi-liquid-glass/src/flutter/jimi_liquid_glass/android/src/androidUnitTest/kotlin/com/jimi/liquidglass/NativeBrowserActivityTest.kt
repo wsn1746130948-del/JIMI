@@ -8,6 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Insets
+import android.os.Bundle
 import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
@@ -104,6 +105,91 @@ class NativeBrowserActivityTest {
         assertEquals(1, shadowOf(web).reloadInvocations)
         show(JSONObject().put("progress", 1.0).put("has_document", true))
         assertEquals(1, shadowOf(web).reloadInvocations)
+    }
+
+    @Test fun bingPreferenceIsSelectedOnlyFromExactLaunchHosts() {
+        for (url in listOf("https://bing.com/search?q=a", "https://www.bing.com/search?q=a",
+            "https://cn.bing.com/search?q=a", "https://CN.BING.COM/search?q=a")) {
+            assertTrue(url, nativeBrowserUsesBing(url))
+        }
+        for (url in listOf(initial, "https://example.com/article", "https://bing.com.evil.invalid/search?q=a",
+            "https://www.baidu.com/s?wd=https%3A%2F%2Fcn.bing.com")) {
+            assertFalse(url, nativeBrowserUsesBing(url))
+        }
+    }
+
+    @Test fun bingLaunchAndLaterQueriesKeepTheChosenEngineWithoutReloadingResults() {
+        val launch = "https://cn.bing.com/search?q=first"
+        reopen(launch)
+        val original = web
+        assertEquals(launch, shadowOf(web).lastLoadedUrl)
+        complete(launch)
+        val article = "https://example.com/article"
+        shadowOf(web).webViewClient.onPageStarted(web, article, null)
+        complete(article)
+        shadowOf(web).webViewClient.doUpdateVisitedHistory(web, "https://www.baidu.com/s?wd=linked", false)
+        for (value in listOf(.2, .8, 1.0)) show(JSONObject().put("progress", value).put("has_document", true))
+        assertEquals(launch, shadowOf(web).lastLoadedUrl)
+        assertSame(original, web)
+
+        query.setText("中国 & 科技")
+        query.onEditorAction(EditorInfo.IME_ACTION_SEARCH)
+        val target = android.net.Uri.parse(shadowOf(web).lastLoadedUrl)
+        assertEquals("cn.bing.com", target.host)
+        assertEquals("/search", target.path)
+        assertEquals("中国 & 科技", target.getQueryParameter("q"))
+        assertNull(target.getQueryParameter("wd"))
+        assertEquals(0, shadowOf(web).reloadInvocations)
+        assertSame(original, web)
+    }
+
+    @Test fun browsingBingDoesNotChangeTheDefaultBaiduEngine() {
+        complete(initial)
+        val linked = "https://cn.bing.com/search?q=linked"
+        shadowOf(web).webViewClient.onPageStarted(web, linked, null)
+        complete(linked)
+        query.setText("新问题")
+        query.onEditorAction(EditorInfo.IME_ACTION_SEARCH)
+        val target = android.net.Uri.parse(shadowOf(web).lastLoadedUrl)
+        assertEquals("www.baidu.com", target.host)
+        assertEquals("/s", target.path)
+        assertEquals("新问题", target.getQueryParameter("wd"))
+        assertNull(target.getQueryParameter("q"))
+        assertEquals(0, shadowOf(web).reloadInvocations)
+    }
+
+    @Test fun recreatingBingBrowserRestoresItsEngineFromTheOriginalLaunchNotTheCurrentArticle() {
+        val launch = "https://cn.bing.com/search?q=first"
+        reopen(launch)
+        complete(launch)
+        val article = "https://example.com/article"
+        shadowOf(web).webViewClient.onPageStarted(web, article, null)
+        complete(article)
+        query.setText("保留的查询")
+
+        // Explicit configuration recreation avoids Robolectric's automatic
+        // window-focus replay, which assumes a ViewRoot even for a mocked WebView.
+        // Exercise the actual save/destroy/create path and retained native session.
+        val intent = page.intent
+        val saved = Bundle()
+        controller.pause().saveInstanceState(saved).stop()
+        ReflectionHelpers.setField(page, "mChangingConfigurations", true)
+        controller.destroy()
+        assertEquals(mapOf("open" to true), NativeBrowserSessions.state(session))
+        controller = Robolectric.buildActivity(NativeBrowserActivity::class.java, intent)
+            .setup(saved).visible()
+        page = controller.get()
+        layout()
+        assertFalse(page.isFinishing)
+        assertEquals(mapOf("open" to true), NativeBrowserSessions.state(session))
+        assertEquals("保留的查询", query.text.toString())
+        assertNotEquals(launch, shadowOf(web).lastLoadedUrl)
+        query.setText("恢复后搜索")
+        query.onEditorAction(EditorInfo.IME_ACTION_SEARCH)
+        val target = android.net.Uri.parse(shadowOf(web).lastLoadedUrl)
+        assertEquals("cn.bing.com", target.host)
+        assertEquals("恢复后搜索", target.getQueryParameter("q"))
+        assertEquals(0, shadowOf(web).reloadInvocations)
     }
 
     @Test
@@ -490,6 +576,15 @@ class NativeBrowserActivityTest {
     private fun complete(url: String) {
         shadowOf(web).webViewClient.onPageStarted(web, url, null)
         shadowOf(web).webViewClient.onPageCommitVisible(web, url)
+    }
+    private fun reopen(url: String) {
+        controller.pause().stop().destroy()
+        NativeBrowserSessions.close(session)
+        session = NativeBrowserSessions.open(owner.get(), mapOf("url" to url, "query" to "测试"))["session_id"] as String
+        controller = Robolectric.buildActivity(NativeBrowserActivity::class.java,
+            shadowOf(owner.get()).nextStartedActivity).setup().visible()
+        page = controller.get()
+        layout()
     }
     private fun layout() {
         val root = page.findViewById<View>(android.R.id.content)

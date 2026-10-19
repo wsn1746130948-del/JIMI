@@ -38,10 +38,19 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import org.json.JSONObject
 
+/** The launch URL selects an engine once. Following links must not change it. */
+internal fun nativeBrowserUsesBing(initialUrl: String): Boolean =
+    Uri.parse(initialUrl).host.let { host ->
+        host.equals("bing.com", ignoreCase = true) ||
+            host.equals("www.bing.com", ignoreCase = true) ||
+            host.equals("cn.bing.com", ignoreCase = true)
+    }
+
 /** Browser chrome and the document share one native tree. There are no Flutter
  * platform-view frames, Python progress updates, or implicit retry timers here. */
 class NativeBrowserActivity : Activity() {
     private var sessionId = ""
+    private var useBing = false
     private var browser: BrowserSession? = null
     private lateinit var root: FrameLayout
     private lateinit var stage: FrameLayout
@@ -74,6 +83,7 @@ class NativeBrowserActivity : Activity() {
         super.onCreate(savedInstanceState)
         sessionId = intent.getStringExtra(NativeBrowserSessions.EXTRA_SESSION).orEmpty()
         val args = NativeBrowserSessions.attach(sessionId, this) ?: run { finish(); return }
+        useBing = nativeBrowserUsesBing(args["url"] as String)
         dark = args["dark"] == true
         backgroundColor = color(args["bgcolor"], if (dark) 0xFF14161A.toInt() else Color.WHITE)
         ink = color(args["text_color"], if (dark) Color.WHITE else 0xFF202124.toInt())
@@ -194,7 +204,9 @@ class NativeBrowserActivity : Activity() {
         if (query.isEmpty()) return
         input.setText(query)
         leaveInput()
-        val target = Uri.Builder().scheme("https").authority("www.baidu.com").path("/s")
+        val target = if (useBing) Uri.Builder().scheme("https").authority("cn.bing.com").path("/search")
+            .appendQueryParameter("q", query).build().toString()
+        else Uri.Builder().scheme("https").authority("www.baidu.com").path("/s")
             .appendQueryParameter("wd", query).build().toString()
         operation { browser?.navigate(target) }
     }

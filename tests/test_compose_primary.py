@@ -156,6 +156,7 @@ class ComposePrimaryTests(unittest.TestCase):
             asyncio.run(self.send(ui, "chat", id="untrusted", group=False))
             self.assertEqual(chat.call_count, 1)
         for name, method in {"account": "open_account_page", "appearance": "open_appearance_page",
+                             "search_preferences": "open_search_preferences_page",
                              "favorites": "open_favorites_page", "add_friend": "open_add_friend_dialog",
                              "create_group": "open_create_group_dialog", "history": "open_history_page",
                              "cleanup": "open_storage_cleanup", "policies": "open_policies_page"}.items():

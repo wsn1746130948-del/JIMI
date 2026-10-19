@@ -18,6 +18,7 @@ from uuid import uuid4
 import flet as ft
 
 MAX_QUERY = 4096
+SEARCH_ENGINES = (("baidu", "百度"), ("bing", "Edge（必应）"))
 _logger = logging.getLogger(__name__)
 
 
@@ -32,10 +33,17 @@ class NativeBrowserLaunchError(RuntimeError):
         super().__init__(self.code)
 
 
-def search_url(query: str) -> str:
+def preferred_engine(ui: Any) -> str:
+    value = ui.store.settings.get("web_search_engine")
+    return "bing" if value == "bing" else "baidu"
+
+
+def search_url(query: str, engine: str = "baidu") -> str:
     if not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY:
         raise ValueError("请输入搜索内容（最多 4096 个字符）")
     # Treat all input as text, not a caller-supplied URL or script.
+    if engine == "bing":
+        return "https://cn.bing.com/search?" + urlencode({"q": query.strip()})
     return "https://www.baidu.com/s?" + urlencode({"wd": query.strip()})
 
 
@@ -76,7 +84,7 @@ async def open_search(ui: Any, query: str) -> None:
             return  # A rapid second press must not create/reload another browser.
         detach(ui)
     try:
-        url = search_url(query)
+        url = search_url(query, preferred_engine(ui))
     except ValueError as exc:
         ui.show_snack(str(exc), True)
         return
@@ -284,6 +292,9 @@ class NativeBrowserPage:
 class BrowserPage:
     def __init__(self, ui: Any, native: Any, query: str, url: str) -> None:
         self.ui, self.scope = ui, ui._cache_scope()
+        # Keep the launch choice while browsing results, just like the native
+        # Activity. A result's domain must not switch the next search provider.
+        self.search_engine = "bing" if urlsplit(url).hostname == "cn.bing.com" else "baidu"
         self.entry = None
         self.detached = self.closing = self.navigating_back = False
         self.browser = native(expand=True, url=url, dark=ui.dark,
@@ -383,7 +394,7 @@ class BrowserPage:
         if not self.current():
             return
         try:
-            url = search_url(self.input.value)
+            url = search_url(self.input.value, self.search_engine)
         except ValueError as exc:
             self.ui.show_snack(str(exc), True)
             return

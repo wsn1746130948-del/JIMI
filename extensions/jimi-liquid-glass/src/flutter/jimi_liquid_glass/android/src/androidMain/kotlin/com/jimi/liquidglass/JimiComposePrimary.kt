@@ -516,14 +516,23 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                     }
                 }
             }
-            itemsIndexed(listOf("账号" to "account", "外观" to "appearance", "搜索记录" to "history", "收藏" to "favorites", "存储清理" to "cleanup", "软件更新" to "update")) { index, (label, action) ->
+            itemsIndexed(listOf("账号" to "account", "外观" to "appearance", "搜索偏好" to "search_preferences", "搜索记录" to "history", "收藏" to "favorites", "存储清理" to "cleanup", "软件更新" to "update")) { _, (label, action) ->
                 var bounds by remember { mutableStateOf(Rect.Zero) }
                 val density = LocalDensity.current.density
                 Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }, onClick = {
                     dispatch(action, JSONObject().put("bounds", JSONArray(listOf(bounds.left / density, bounds.top / density, bounds.width / density, bounds.height / density))))
                 }) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                        Glyph(if (index == 0) 2 else index + 4, Modifier.size(24.dp), MaterialTheme.colorScheme.primary)
+                        val glyph = when (action) {
+                            "account" -> 2
+                            "appearance" -> 5
+                            "search_preferences" -> 1
+                            "history" -> 6
+                            "favorites" -> 7
+                            "cleanup" -> 8
+                            else -> 9
+                        }
+                        Glyph(glyph, Modifier.size(24.dp), MaterialTheme.colorScheme.primary)
                         Text(label, modifier = Modifier.weight(1f), fontWeight = FontWeight.Medium)
                         Text("›", fontSize = 24.sp)
                     }

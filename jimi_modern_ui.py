@@ -356,6 +356,7 @@ def new_mine_page(ui: Any, version: str = "") -> ft.Control:
     menus = [
         new_mine_menu(ui, "账号", "", ft.Icons.ACCOUNT_CIRCLE_OUTLINED, lambda _: ui.open_account_page()),
         new_mine_menu(ui, "外观", "", ft.Icons.PALETTE_OUTLINED, lambda _: ui.open_appearance_page()),
+        new_mine_menu(ui, "搜索偏好", "", ft.Icons.SEARCH_ROUNDED, lambda _: ui.open_search_preferences_page()),
         new_mine_menu(ui, "搜索记录", "", ft.Icons.HISTORY_ROUNDED, lambda _: ui.open_history_page()),
         new_mine_menu(ui, "收藏", "", ft.Icons.STAR_BORDER_ROUNDED, lambda _: ui.open_favorites_page()),
         new_mine_menu(ui, "存储清理", "", ft.Icons.CLEANING_SERVICES_OUTLINED, ui.open_storage_cleanup),

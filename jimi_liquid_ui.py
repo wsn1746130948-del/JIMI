@@ -332,12 +332,14 @@ def mine_page(ui: Any, version: str = "") -> ft.Control:
         height=112, padding=20, backdrop_grouped=True)
     ui._mine_profile_card = profile
     menus = [
-        # These seven spaced leaf cards sample the same primary-page input.
+        # These spaced leaf cards sample the same primary-page input.
         # Do not opt in generic cards/buttons or menus used inside other glass.
         mine_menu(ui, "账号", "", ft.Icons.ACCOUNT_CIRCLE_OUTLINED,
                   lambda _: ui.open_account_page(), backdrop_grouped=True),
         mine_menu(ui, "外观", "", ft.Icons.PALETTE_OUTLINED,
                   lambda _: ui.open_appearance_page(), backdrop_grouped=True),
+        mine_menu(ui, "搜索偏好", "", ft.Icons.SEARCH_ROUNDED,
+                  lambda _: ui.open_search_preferences_page(), backdrop_grouped=True),
         mine_menu(ui, "搜索记录", "", ft.Icons.HISTORY_ROUNDED,
                   lambda _: ui.open_history_page(), backdrop_grouped=True),
         mine_menu(ui, "收藏", "", ft.Icons.STAR_BORDER_ROUNDED,

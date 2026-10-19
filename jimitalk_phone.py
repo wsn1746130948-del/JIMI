@@ -9808,6 +9808,10 @@ class MobileUI:
                 lambda _: self.open_appearance_page(),
             ),
             self.mine_menu_card(
+                "搜索偏好", "", ft.Icons.SEARCH_ROUNDED,
+                lambda _: self.open_search_preferences_page(),
+            ),
+            self.mine_menu_card(
                 "搜索记录",
                 "查看网页搜索、AI 搜索与追问信息",
                 ft.Icons.HISTORY_ROUNDED,
@@ -9862,6 +9866,50 @@ class MobileUI:
                 ],
             ),
         )
+
+    def open_search_preferences_page(self) -> None:
+        scope = self._cache_scope()
+        entry: dict[str, Any] | None = None
+        choices = ft.RadioGroup(value=browser_design.preferred_engine(self),
+            content=ft.Column(spacing=10, controls=[
+                self.card(ft.Radio(value=engine, label=label,
+                    active_color=self.palette.accent,
+                    label_style=ft.TextStyle(size=16, color=self.palette.text)),
+                    padding=ft.Padding(14, 10, 14, 10), radius=18)
+                for engine, label in browser_design.SEARCH_ENGINES
+            ]))
+
+        def select(event: Any) -> None:
+            if (self._stopped or self._secondary_closing or scope != self._cache_scope()
+                    or not self._secondary_stack or self._secondary_stack[-1] is not entry
+                    or self._full_account_ban or self._policy_pending()):
+                return
+            value = event.control.value
+            if not isinstance(value, str) or value not in {"baidu", "bing"}:
+                return
+            previous = self.store.settings.get("web_search_engine")
+            if value == browser_design.preferred_engine(self):
+                return
+            self.store.settings["web_search_engine"] = value
+            try:
+                self.store.save_settings()
+            except (OSError, ValueError, TypeError):
+                if previous is None:
+                    self.store.settings.pop("web_search_engine", None)
+                else:
+                    self.store.settings["web_search_engine"] = previous
+                choices.value = browser_design.preferred_engine(self)
+                self.page.update()
+                self.show_snack("搜索偏好保存失败，请检查存储空间", True)
+
+        choices.on_change = select
+        self.show_secondary(ft.Container(expand=True, bgcolor=self.palette.bg,
+            content=ft.Column(expand=True, spacing=0, controls=[
+                self.page_header("搜索偏好", back=self.go_back),
+                ft.ListView(expand=True, padding=16, spacing=10, controls=[choices]),
+            ])), kind="search_preferences")
+        if self._secondary_stack and self._secondary_stack[-1].get("kind") == "search_preferences":
+            entry = self._secondary_stack[-1]
 
     def mine_menu_card(
         self,
