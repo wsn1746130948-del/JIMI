@@ -1,6 +1,8 @@
 package com.jimi.liquidglass
 
 import android.app.Activity
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Region
 import android.os.Looper
 import android.os.SystemClock
@@ -8,6 +10,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,12 +29,20 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.asAndroidPath
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.withFrameNanos
@@ -156,7 +167,7 @@ class ComposePrimaryLifecycleTest {
     }
 
     @Test
-    fun frostedHeaderMeasuresBeforeListAndKeepsTheFullScrollViewport() {
+    fun floatingHeaderMeasuresBeforeListAndKeepsTheFullScrollViewport() {
         val showNotice = mutableStateOf(false)
         var viewport = Rect.Zero
         var firstCard = Rect.Zero
@@ -192,6 +203,69 @@ class ComposePrimaryLifecycleTest {
             advanceFrames()
             assertEquals(compose.height.toFloat(), viewport.height)
             assertEquals(heading.bottom, firstCard.top)
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun floatingContactHeaderDoesNotPaintATintedRectangleOrAFadedWhiteEdgeOverWallpaper() {
+        val wallpaper = mutableStateOf(Color(0xFF2458A4))
+        var heading = Rect.Zero
+        var viewport = Rect.Zero
+        compose.setContent {
+            // A real colored drawing surface and an independent source avoid
+            // production wallpaper loading and self-sampling GPU glass. An
+            // empty header deliberately exposes the gaps between the actual
+            // title, action buttons, and selector, not their local materials.
+            val source = remember {
+                object : Backdrop {
+                    override val isCoordinatesDependent = false
+                    override fun DrawScope.drawBackdrop(density: Density,
+                        coordinates: LayoutCoordinates?,
+                        layerBlock: (GraphicsLayerScope.() -> Unit)?) {
+                        drawRect(wallpaper.value)
+                    }
+                }
+            }
+            Box(Modifier.fillMaxSize().background(wallpaper.value)) {
+                ContactHeaderLayout(source, header = {
+                    Box(Modifier.fillMaxWidth().height(128.dp)
+                        .onGloballyPositioned { heading = it.boundsInRoot() })
+                }) {
+                    Box(Modifier.fillMaxSize()
+                        .onGloballyPositioned { viewport = it.boundsInRoot() })
+                }
+            }
+        }
+        attachAndMeasure()
+        for (color in listOf(Color(0xFF2458A4), Color(0xFF447A31))) {
+            wallpaper.value = color
+            advanceFrames()
+            measureHost()
+            advanceFrames()
+            assertEquals(0f, viewport.top)
+            assertEquals(compose.height.toFloat(), viewport.height)
+            val bitmap = Bitmap.createBitmap(compose.width, compose.height,
+                Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = Canvas(bitmap)
+                repeat(3) {
+                    bitmap.eraseColor(android.graphics.Color.TRANSPARENT)
+                    compose.draw(canvas)
+                    advanceFrames()
+                }
+                val edge = heading.bottom.toInt()
+                // The former blanket tint covered the top and then faded for
+                // another 28dp. Check both sides of that exact boundary and
+                // a body reference point so a blank capture cannot pass.
+                for (x in listOf(compose.width / 4, compose.width * 3 / 4)) {
+                    for (y in listOf(8, edge / 2, edge - 2, edge + 2,
+                        edge + 16, compose.height - 8)) {
+                        assertEquals("Wallpaper must remain unchanged at $x,$y",
+                            color.toArgb(), bitmap.getPixel(x, y))
+                    }
+                }
+            } finally { bitmap.recycle() }
         }
     }
 

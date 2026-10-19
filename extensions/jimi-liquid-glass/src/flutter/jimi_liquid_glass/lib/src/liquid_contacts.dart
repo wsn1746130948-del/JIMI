@@ -838,8 +838,8 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                                   // small lens too instead of exposing raw text.
                                   blurRadius: 8,
                                   saturation: 1.15,
-                                  lensHeight: 10 * progress,
-                                  lensAmount: 14 * progress,
+                                  lensHeight: 12 * progress,
+                                  lensAmount: 16 * progress,
                                   dispersion: true,
                                   dark: widget.dark,
                                   highlight: 0.72 * progress,

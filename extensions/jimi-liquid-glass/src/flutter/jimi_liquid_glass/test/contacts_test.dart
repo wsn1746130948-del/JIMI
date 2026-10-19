@@ -85,7 +85,7 @@ Future<void> clean(WidgetTester tester) async {
 
 void main() {
   testWidgets(
-    'frosted base stays intact; holding activates the bottom-bar lens',
+    'frosted base stays intact; holding restores the deeper contact lens',
     (tester) async {
       addTearDown(tester.view.resetDevicePixelRatio);
       addTearDown(tester.view.resetPhysicalSize);
@@ -105,8 +105,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 600));
       await tester.pump(const Duration(milliseconds: 300));
       lens = tester.widget<LiquidSurface>(shell);
-      expect(lens.settings.lensHeight, closeTo(10, .05));
-      expect(lens.settings.lensAmount, closeTo(14, .05));
+      expect(lens.settings.lensHeight, closeTo(12, .05));
+      expect(lens.settings.lensAmount, closeTo(16, .05));
       expect(lens.settings.blurRadius, base.settings.blurRadius);
       await gesture.up();
       await tester.pumpAndSettle();

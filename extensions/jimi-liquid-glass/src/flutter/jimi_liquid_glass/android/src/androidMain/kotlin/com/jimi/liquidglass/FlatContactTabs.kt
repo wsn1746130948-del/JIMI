@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
@@ -88,13 +89,11 @@ internal fun FlatContactTabs(
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
     val base = if (dark) Color(0xff212730).copy(alpha = .30f)
         else Color(0xfff4f8fd).copy(alpha = .28f)
-    // Refraction must sample the finished frosted rail, not the raw list below
-    // it. Sampling the list again would punch a clear window through the blur.
-    // Capture the finished rail INCLUDING its soft edge reflection. The
-    // drawBackdrop export omits HighlightElement, leaving only an almost
-    // uniform blur for the lens to bend, especially on the default wallpaper.
-    // This sibling contains no labels, so refraction cannot magnify them.
+    // Capture the complete frosted rail, including its reflection but NOT
+    // labels. Compose it last over the surrounding page, as upstream tabs do:
+    // the lens gets valid surrounding texture without bypassing the frost.
     val frostedRail = rememberLayerBackdrop()
+    val selectorBackdrop = rememberCombinedBackdrop(backdrop, frostedRail)
     val choose: (Int) -> Unit = { index ->
         selection?.cancel()
         selection = scope.launch {
@@ -133,7 +132,7 @@ internal fun FlatContactTabs(
             ))
             Box(Modifier.padding(start = 3.dp, top = 3.dp)
                 .width(tabWidth).height(40.dp)
-                .drawBackdrop(backdrop = frostedRail, shape = { RoundedCornerShape(13.dp) },
+                .drawBackdrop(backdrop = selectorBackdrop, shape = { RoundedCornerShape(13.dp) },
                     // Let Backdrop compensate the moving/scaling sampling
                     // coordinates itself, as in the upstream native tabs.
                     layerBlock = {
@@ -142,11 +141,11 @@ internal fun FlatContactTabs(
                         scaleX = 1f + .045f * stretch
                         scaleY = 1f
                     },
-                    // Same native lens/dispersion recipe as LiquidBottomTabs,
-                    // but sample the finished frost and never the foreground.
+                    // Restore the original held lens's depth and 12/16dp
+                    // refraction. The shell still grows horizontally only.
                     effects = { val active = amount.value.coerceIn(0f, 1f)
-                        lens(10.dp.toPx() * active, 14.dp.toPx() * active,
-                            chromaticAberration = true) },
+                        lens(12.dp.toPx() * active, 16.dp.toPx() * active,
+                            depthEffect = true, chromaticAberration = true) },
                     highlight = { Highlight.Default.copy(width = 1.dp, blurRadius = .7.dp,
                         alpha = .72f * amount.value.coerceIn(0f, 1f)) },
                     shadow = null,
