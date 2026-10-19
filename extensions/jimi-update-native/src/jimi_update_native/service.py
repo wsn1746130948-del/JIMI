@@ -14,6 +14,20 @@ class UpdateNative(ft.Service):
     the actual installed package and its source hash after the app next opens.
     """
 
+    async def show_welcome(self, path: str, edition: str, *, replay: bool = False) -> dict[str, Any]:
+        """Show a local first-use movie; Android owns the real start button."""
+        if not isinstance(path, str) or not path or not isinstance(edition, str) or not edition:
+            raise ValueError("path and edition must be non-empty strings")
+        if type(replay) is not bool:
+            raise ValueError("replay must be a boolean")
+        result = await self._invoke_method("show_welcome", {
+            "path": path, "edition": edition, "replay": replay,
+        }, timeout=2)
+        if (not isinstance(result, dict) or type(result.get("available")) is not bool
+                or (result["available"] and type(result.get("shown")) is not bool)):
+            return {"available": False, "reason": "invalid_native_result"}
+        return result
+
     async def installed_package(self) -> dict[str, Any]:
         result = await self._invoke_method("installed_package", timeout=15)
         if not isinstance(result, dict):

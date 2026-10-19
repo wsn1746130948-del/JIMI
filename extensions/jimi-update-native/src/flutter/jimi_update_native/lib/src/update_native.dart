@@ -13,6 +13,16 @@ class UpdateNativeBridge {
   final MethodChannel _channel;
   final bool _isAndroid;
 
+  Future<Map<String, dynamic>> showWelcome(
+    String path,
+    String edition, {
+    bool replay = false,
+  }) => _invoke('show_welcome', {
+    'path': path,
+    'edition': edition,
+    'replay': replay,
+  });
+
   Future<Map<String, dynamic>> installedPackage() =>
       _invoke('installed_package');
 
@@ -48,6 +58,11 @@ class UpdateNativeBridge {
         arguments,
       );
       if (value == null) return unavailable('invalid_native_result');
+      if (method == 'show_welcome' &&
+          (value['available'] is! bool ||
+              (value['available'] == true && value['shown'] is! bool))) {
+        return unavailable('invalid_native_result');
+      }
       if (method == 'install_apk' &&
           !const {
             'submitted',
@@ -94,6 +109,18 @@ class UpdateNativeService extends FletService {
 
   Future<dynamic> _invoke(String method, dynamic arguments) async {
     switch (method) {
+      case 'show_welcome':
+        if (arguments is! Map ||
+            arguments['path'] is! String ||
+            arguments['edition'] is! String ||
+            arguments['replay'] is! bool) {
+          return {'available': false, 'reason': 'invalid_arguments'};
+        }
+        return _bridge.showWelcome(
+          arguments['path'] as String,
+          arguments['edition'] as String,
+          replay: arguments['replay'] as bool,
+        );
       case 'installed_package':
         return _bridge.installedPackage();
       case 'install_status':

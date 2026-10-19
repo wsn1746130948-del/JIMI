@@ -11143,6 +11143,8 @@ class MobileUI:
 async def main(page: ft.Page) -> None:
     ui = MobileUI(page)
     page.data = ui
+    from jimi_welcome import show_startup_welcome
+    await show_startup_welcome(ui)
     if ui._requested_ui_version == "liquid":
         page.add(ft.Container(expand=True, alignment=ft.Alignment.CENTER,
             content=ft.ProgressRing(width=32, height=32, stroke_width=3)))

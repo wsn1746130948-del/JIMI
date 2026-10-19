@@ -26,6 +26,57 @@ void main() {
   });
 
   test(
+    'first-use welcome stays local and handles older renderers safely',
+    () async {
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return {'available': true, 'shown': true};
+      });
+      final bridge = UpdateNativeBridge(isAndroid: true);
+      expect(
+        (await bridge.showWelcome(
+          '/private/welcome.mp4',
+          'jimi-welcome',
+        ))['shown'],
+        true,
+      );
+      expect(calls.single.method, 'show_welcome');
+      expect(calls.single.arguments, {
+        'path': '/private/welcome.mp4',
+        'edition': 'jimi-welcome',
+        'replay': false,
+      });
+      expect(
+        (await UpdateNativeBridge(
+          isAndroid: false,
+        ).showWelcome('/private/welcome.mp4', 'jimi-welcome'))['available'],
+        false,
+      );
+      expect(calls.length, 1);
+      messenger.setMockMethodCallHandler(
+        channel,
+        (call) async => {'available': true, 'shown': 'yes'},
+      );
+      expect(
+        (await bridge.showWelcome(
+          '/private/welcome.mp4',
+          'jimi-welcome',
+        ))['reason'],
+        'invalid_native_result',
+      );
+      messenger.setMockMethodCallHandler(channel, null);
+      expect(
+        (await bridge.showWelcome(
+          '/private/welcome.mp4',
+          'jimi-welcome',
+        ))['reason'],
+        'native_plugin_missing',
+      );
+    },
+  );
+
+  test(
     'installed metadata comes from Android channel without desktop claims',
     () async {
       MethodCall? call;

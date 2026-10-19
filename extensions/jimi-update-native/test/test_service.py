@@ -6,6 +6,21 @@ from jimi_update_native import UpdateNative
 
 
 class UpdateNativeContractTests(unittest.TestCase):
+    def test_welcome_is_local_optional_and_validates_native_success(self):
+        with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:
+            invoke.return_value = {"available": True, "shown": True}
+            self.assertTrue(asyncio.run(UpdateNative().show_welcome("/private/film.mp4", "jimi-welcome"))["shown"])
+            self.assertEqual(invoke.call_args.args, ("show_welcome", {
+                "path": "/private/film.mp4", "edition": "jimi-welcome", "replay": False}))
+            for value in (None, {}, {"available": True}, {"available": True, "shown": "yes"}):
+                invoke.return_value = value
+                self.assertFalse(asyncio.run(UpdateNative().show_welcome("/private/film.mp4", "jimi-welcome"))["available"])
+            invoke.reset_mock()
+            for path, edition, replay in (("", "jimi", False), ("/p.mp4", "", False), ("/p.mp4", "jimi", 1)):
+                with self.assertRaises(ValueError):
+                    asyncio.run(UpdateNative().show_welcome(path, edition, replay=replay))
+            invoke.assert_not_awaited()
+
     def test_browser_cache_uses_only_explicit_resource_cache_method_and_no_guessed_bytes(self):
         service = UpdateNative()
         valid = {"available": True, "cache_cleared": True,

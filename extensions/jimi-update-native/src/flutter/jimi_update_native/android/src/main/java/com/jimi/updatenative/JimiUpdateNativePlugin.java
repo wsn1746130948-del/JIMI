@@ -46,6 +46,7 @@ public final class JimiUpdateNativePlugin
     private Activity activity;
     private ExecutorService worker;
     private ExecutorService launcherWorker;
+    private WelcomeIntro welcome;
     private volatile int generation;
 
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
@@ -63,6 +64,16 @@ public final class JimiUpdateNativePlugin
                 || "set_launcher_icon".equals(call.method);
         final Context app = context;
         final int requestGeneration = generation;
+        if ("show_welcome".equals(call.method)) {
+            Object path = call.argument("path"), edition = call.argument("edition"), replay = call.argument("replay");
+            if (app == null || !(path instanceof String) || !(edition instanceof String) || !(replay instanceof Boolean)) {
+                result.success(unavailable("invalid_arguments"));
+                return;
+            }
+            if (welcome == null) welcome = new WelcomeIntro(app);
+            result.success(welcome.show(activity, (String) path, (String) edition, (Boolean) replay));
+            return;
+        }
         if ("clear_browser_cache".equals(call.method)) {
             if (app == null) {
                 result.success(unavailable("engine_detached"));
@@ -375,6 +386,7 @@ public final class JimiUpdateNativePlugin
 
     @Override public void onAttachedToActivity(ActivityPluginBinding binding) {
         activity = binding.getActivity();
+        if (welcome != null) welcome.attach(activity);
         final Activity attachedActivity = activity;
         final Context app = context;
         final int requestGeneration = generation;
@@ -399,16 +411,24 @@ public final class JimiUpdateNativePlugin
             // Engine detach raced the activity attachment.
         }
     }
-    @Override public void onDetachedFromActivityForConfigChanges() { activity = null; }
+    @Override public void onDetachedFromActivityForConfigChanges() {
+        if (welcome != null) welcome.detach(true);
+        activity = null;
+    }
     @Override public void onReattachedToActivityForConfigChanges(ActivityPluginBinding binding) {
         onAttachedToActivity(binding);
     }
-    @Override public void onDetachedFromActivity() { activity = null; }
+    @Override public void onDetachedFromActivity() {
+        if (welcome != null) welcome.detach(false);
+        activity = null;
+    }
 
     @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
         generation++;
         if (channel != null) channel.setMethodCallHandler(null);
         channel = null;
+        if (welcome != null) welcome.close(false);
+        welcome = null;
         activity = null;
         context = null;
         if (worker != null) worker.shutdownNow();

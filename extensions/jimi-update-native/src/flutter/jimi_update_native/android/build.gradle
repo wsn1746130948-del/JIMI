@@ -11,4 +11,21 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    sourceSets { test.java.srcDir "../test/robolectric" }
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            systemProperty "robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2"
+            systemProperty "maven.repo.local", rootProject.layout.buildDirectory.dir("robolectric-maven").get().asFile.absolutePath
+            if (System.getProperty("https.proxyHost")) {
+                systemProperty "robolectric.dependency.proxy.host", System.getProperty("https.proxyHost")
+                systemProperty "robolectric.dependency.proxy.port", System.getProperty("https.proxyPort", "443")
+            }
+        }
+    }
+}
+
+dependencies {
+    testImplementation "junit:junit:4.13.2"
+    testImplementation "org.robolectric:robolectric:4.16.1"
 }
