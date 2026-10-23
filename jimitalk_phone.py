@@ -299,10 +299,36 @@ def _preferred_chinese_font(platform: Any) -> str:
     return "Noto Sans CJK SC"
 
 
+def _account_ban_message(status: dict[str, Any], fallback: str = "") -> str:
+    """Keep the reason and deadline visible even with a short server message."""
+    full = status.get("mode") == "full"
+    message = str(status.get("message") or fallback or (
+        "您已被完全封禁，仅可登录和注销账号。" if full else "聊天功能已被封禁。"
+    )).strip()
+    reason = str(status.get("reason") or "").strip()
+    if reason and f"封禁原因：{reason}" not in message:
+        message += f"\n封禁原因：{reason}"
+    elif not reason and "封禁原因" not in message:
+        message += "\n封禁原因：管理员未提供具体原因，请联系管理员了解详情。"
+    until_text = str(status.get("until_text") or "").strip()
+    if not until_text and status.get("until") is not None:
+        try:
+            until_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(status["until"])))
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+    if until_text and "解封时间" not in message:
+        message += f"\n解封时间：{until_text}"
+    return message
+
+
 class ApiError(RuntimeError):
     """服务器不可用、响应无效或业务接口返回失败。"""
 
-    def __init__(self, message: str, *, code: str = "") -> None:
+    def __init__(self, message: str, *, code: str = "", details: dict[str, Any] | None = None) -> None:
+        self.details = dict(details or {})
+        ban = self.details.get("account_ban")
+        if code in {"ACCOUNT_BANNED", "ACCOUNT_FULL_BANNED", "CONTENT_BANNED", "CONTENT_FULL_BANNED"} and isinstance(ban, dict):
+            message = _account_ban_message(ban, message)
         super().__init__(message)
         self.code = code
 
@@ -646,6 +672,7 @@ class ApiClient:
         return ApiError(
             str(detail.get("msg") or detail.get("message") or fallback),
             code=str(detail.get("code") or f"HTTP_{error.code}"),
+            details=detail,
         )
 
     @staticmethod
@@ -695,7 +722,7 @@ class ApiClient:
                 with urllib.request.urlopen(request, timeout=remaining) as response:
                     result = self._decode_response(response)
                 if result.get("status") == "error":
-                    raise ApiError(str(result.get("msg") or "操作失败"), code=str(result.get("code") or ""))
+                    raise ApiError(str(result.get("msg") or "操作失败"), code=str(result.get("code") or ""), details=result)
                 return result
             except urllib.error.HTTPError as exc:
                 failure = self._http_failure(exc)
@@ -811,7 +838,7 @@ class ApiClient:
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
             raise self._transport_failure(exc, upload=True) from exc
         if result.get("status") == "error":
-            raise ApiError(str(result.get("msg") or "上传失败"), code=str(result.get("code") or ""))
+            raise ApiError(str(result.get("msg") or "上传失败"), code=str(result.get("code") or ""), details=result)
         return result
 
     # 账号
@@ -2444,10 +2471,16 @@ class MobileUI:
                     self._show_policy_gate()
                 self.page.run_task(self.refresh_policies)
             if exc.code in {"ACCOUNT_FULL_BANNED", "CONTENT_FULL_BANNED"} and phone and phone == self.phone:
-                self._apply_account_ban({"mode": "full", "message": str(exc)})
+                status = exc.details.get("account_ban")
+                ban = dict(self._full_account_ban or {})
+                if isinstance(status, dict):
+                    ban.update(status)
+                ban.update(mode="full", message=str(exc))
+                self._apply_account_ban(ban)
                 if exc.code == "CONTENT_FULL_BANNED":
                     self.show_dialog("违规处理", ft.Text(str(exc), color=self.palette.text),
-                                     [ft.TextButton("我知道了", on_click=lambda _: self.close_dialog())])
+                                     [ft.TextButton("我知道了", on_click=lambda _: self.close_dialog())],
+                                     scrollable=True)
             raise
         if server_request:
             self._server_reachable(scope)
@@ -2479,7 +2512,7 @@ class MobileUI:
             return  # 无效状态不能解除已知封禁。
         ban = dict(status) if isinstance(status, dict) and status.get("mode") == "full" else None
         if ban is not None:
-            ban.setdefault("message", "您已被完全封禁，仅可登录和注销账号。")
+            ban["message"] = _account_ban_message(ban)
         previous = self._full_account_ban
         self._full_account_ban = ban
         if previous != ban:
@@ -2505,7 +2538,7 @@ class MobileUI:
             return
         self._performance.cancel()
         self._performance.sync_native()
-        message = self._full_account_ban["message"]
+        message = _account_ban_message(self._full_account_ban)
         if self._full_ban_screen and getattr(self, "_full_ban_label", None) is not None:
             self._full_ban_label.value = message
             self.page.update()
@@ -2528,13 +2561,16 @@ class MobileUI:
         self._full_ban_label = ft.Text(message, size=15, color=self.palette.text)
         self.page.add(ft.Container(
             expand=True, padding=28, bgcolor=self.palette.bg, alignment=ft.Alignment.CENTER,
-            content=ft.Column(tight=True, spacing=24, controls=[
+            content=ft.SafeArea(expand=True, content=ft.Column(
+                expand=True, scroll=ft.ScrollMode.AUTO, spacing=24,
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH, controls=[
                 ft.Icon(ft.Icons.LOCK_OUTLINED, size=48, color=self.palette.danger),
                 ft.Text("账号已完全封禁", size=24, weight=ft.FontWeight.W_700),
                 self._full_ban_label,
                 ft.Text("到期或管理员解除后自动恢复。", color=self.palette.subtext),
                 ft.OutlinedButton("注销账号", on_click=lambda _: self.confirm_delete_account()),
-            ])))
+            ]))))
         self.page.update()
 
     @staticmethod
@@ -7698,6 +7734,9 @@ class MobileUI:
 
     def show_chat_error(self, exc: Exception) -> None:
         code = getattr(exc, "code", "")
+        if code in {"ACCOUNT_FULL_BANNED", "CONTENT_FULL_BANNED"}:
+            # call_api has already mounted the persistent full-ban explanation.
+            return
         if code in {"ACCOUNT_BANNED", "CONTENT_WARNING", "CONTENT_BANNED", "CONTENT_REJECTED", "MODERATION_UNAVAILABLE"}:
             title = {"ACCOUNT_BANNED": "聊天功能已被封禁", "CONTENT_WARNING": "违规警告",
                      "CONTENT_BANNED": "违规处理", "CONTENT_REJECTED": "消息未发送",
@@ -7706,6 +7745,7 @@ class MobileUI:
                 title,
                 ft.Text(str(exc), color=self.palette.text),
                 actions=[ft.TextButton("我知道了", on_click=lambda _: self.close_dialog())],
+                scrollable=True,
             )
         else:
             self.show_snack(str(exc), True)

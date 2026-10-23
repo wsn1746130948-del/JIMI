@@ -484,7 +484,7 @@ def account_ban_deadline(amount, unit, now=None):
 
 
 def set_account_ban(phone, amount, unit, now=None, mode="chat", reason="管理员手动封禁",
-                    source="管理员", notice="", moderation=None):
+                    source="管理员", notice="", moderation=None, public_reason=None):
     if mode not in ("chat", "full"):
         raise ValueError("封禁类型无效")
     now = time.time() if now is None else now
@@ -501,6 +501,9 @@ def set_account_ban(phone, amount, unit, now=None, mode="chat", reason="管理�
                        "unit": unit, "mode": mode, "reason": reason, "source": source,
                        "notice": notice, "history": history,
                        "uid": load_db(UID_DB).get("accounts", {}).get(phone, "")})
+        # 自动处罚的审计原因含命中词和消息片段；用户提示只保存可公开给本人的原因。
+        # 每次重新封禁都覆盖它，避免沿用上一条处罚的原因。
+        record["public_reason"] = str(reason if public_reason is None else public_reason).strip()
         record.pop("revoked_at", None)
         if moderation is not None:
             record["moderation"] = moderation
@@ -521,19 +524,37 @@ def release_account_ban(phone):
             save_db(BAN_DB, bans)
 
 
-def account_ban_status(phone):
-    record = active_account_ban(phone)
-    if not record:
-        return None
+def account_ban_reason(record):
+    reason = str(record.get("public_reason") or record.get("reason") or "").strip()
+    if record.get("source") == "违禁词自动检测":
+        # 兼容尚未保存 public_reason 的旧处罚，不向客户端发送内部审计片段。
+        reason = reason.split("；", 1)[0].strip()
+    if not reason or reason == "管理员手动封禁":
+        return "管理员未填写具体原因，请联系管理员了解详情。"
+    return reason
+
+
+def account_ban_details(record):
     full = record.get("mode", "chat") == "full"
-    until_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record["until"]))
+    until = float(record["until"])
+    until_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until))
+    reason = account_ban_reason(record)
     message = ("您已被完全封禁，仅可登录和注销账号。" if full else "您已被封禁，暂时无法使用聊天功能。")
     if record.get("notice"):
-        message = record["notice"] + "\n" + message
-    message += f"\n封禁时长：{record['amount']}{record['unit']}\n解封时间：{until_text}（服务器时间）"
+        message = str(record["notice"]).strip() + "\n" + message
+    message += f"\n封禁原因：{reason}"
+    if record.get("amount") and record.get("unit"):
+        message += f"\n封禁时长：{record['amount']}{record['unit']}"
+    message += f"\n解封时间：{until_text}（服务器时间）"
     if not full:
         message += "\n搜索功能仍可正常使用。"
-    return {"mode": "full" if full else "chat", "until": record["until"], "message": message}
+    return {"mode": "full" if full else "chat", "until": until,
+            "until_text": until_text, "reason": reason, "message": message}
+
+
+def account_ban_status(phone):
+    record = active_account_ban(phone)
+    return account_ban_details(record) if record else None
 
 
 def public_account_ban(phone):
@@ -541,9 +562,10 @@ def public_account_ban(phone):
     if not record:
         return None
     mode = "full" if record.get("mode") == "full" else "chat"
-    until = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record["until"]))
-    return {"mode": mode, "until": record["until"],
-            "message": f"该用户已被{'完全封禁' if mode == 'full' else '聊天封禁'}，暂时无法回复。\n解封时间：{until}（服务器时间）"}
+    until = float(record["until"])
+    until_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until))
+    return {"mode": mode, "until": until, "until_text": until_text,
+            "message": f"该用户已被{'完全封禁' if mode == 'full' else '聊天封禁'}，暂时无法回复。\n解封时间：{until_text}（服务器时间）"}
 
 
 def default_moderation_rules():
@@ -614,10 +636,15 @@ def moderate_chat_message(sender, room_id, client_message_id, message):
     token = hashlib.sha256(f"{room_id}\n{client_message_id}".encode()).hexdigest() if client_message_id else ""
     if token and token in rejections:
         previous = rejections[token]
-        if previous.get("code") in {"CONTENT_BANNED", "CONTENT_FULL_BANNED"} and not active_account_ban(sender):
-            return {"status": "error", "code": "CONTENT_REJECTED", "rejected": True,
-                    "severity": previous["severity"],
-                    "msg": "这条消息此前因违规被拒绝，不能重新发送。请修改内容后再发送。"}
+        if previous.get("code") in {"CONTENT_BANNED", "CONTENT_FULL_BANNED"}:
+            status = account_ban_status(sender)
+            if not status:
+                return {"status": "error", "code": "CONTENT_REJECTED", "rejected": True,
+                        "severity": previous["severity"],
+                        "msg": "这条消息此前因违规被拒绝，不能重新发送。请修改内容后再发送。"}
+            # 旧版缓存的拒绝回执没有 account_ban/原因，重试时也补齐当前处罚信息。
+            return {**previous, "code": "CONTENT_FULL_BANNED" if status["mode"] == "full" else "CONTENT_BANNED",
+                    "msg": status["message"], "account_ban": status, "banned_until": status["until"]}
         return previous
     # 防止并发请求在 before_request 检查后，被另一个请求封禁仍能发出消息。
     status = account_ban_status(sender)
@@ -665,11 +692,12 @@ def moderate_chat_message(sender, room_id, client_message_id, message):
         response["msg"] += f"\n轻度违规累计：{count}/{rules['repeated']['threshold']} 次"
     else:
         until = account_ban_deadline(rule["amount"], rule["unit"], now)
-        end = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until))
-        mode_text = "完全封禁（仅可登录和注销账号）" if rule["mode"] == "full" else "聊天封禁"
+        public_reason = labels[level] + (f"（累计 {count} 次）" if level == "repeated" else "")
+        ban_status = account_ban_details({"mode": rule["mode"], "until": until,
+                                         "amount": rule["amount"], "unit": rule["unit"],
+                                         "public_reason": public_reason, "notice": rule["message"]})
         response.update(code="CONTENT_FULL_BANNED" if rule["mode"] == "full" else "CONTENT_BANNED",
-                        banned_until=until)
-        response["msg"] += f"\n封禁类型：{mode_text}\n封禁时长：{rule['amount']}{rule['unit']}\n解封时间：{end}（服务器时间）"
+                        banned_until=until, account_ban=ban_status, msg=ban_status["message"])
         if level == "repeated":
             state["light_count"] = 0  # 达到阈值处罚后开始新一轮计次。
     if token:
@@ -684,7 +712,8 @@ def moderate_chat_message(sender, room_id, client_message_id, message):
         save_db(BAN_DB, bans)
     else:
         set_account_ban(sender, rule["amount"], rule["unit"], now=now, mode=rule["mode"],
-                        reason=reason, source="违禁词自动检测", notice=rule["message"], moderation=state)
+                        reason=reason, source="违禁词自动检测", notice=rule["message"], moderation=state,
+                        public_reason=public_reason)
     return response
 
 
