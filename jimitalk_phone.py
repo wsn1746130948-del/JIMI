@@ -2029,7 +2029,8 @@ class MobileUI:
                 try:
                     await self.call_api(self.api.heartbeat, self.phone)
                 except ApiError:
-                    pass  # 自动重试，不弹提示、不转圈，也不将业务缓存误标为已同步。
+                    # Cached membership can expire while the server is offline.
+                    self._refresh_plus_quota_ui()
                 if self._stopped or generation != self._heartbeat_generation:
                     break
                 try:
@@ -2254,16 +2255,17 @@ class MobileUI:
         scope = scope or self._cache_scope()
         document = self._current_plus_state(scope)
         status = document["status"] if document else None
-        is_plus = bool(status and status["enabled"])
+        now = max(0.0, time.time() + document["clock_offset"]) if document else time.time()
+        is_plus = bool(status and jimi_ai.is_plus_active(status, now))
         limited = bool(profile and profile.get("plus_only") and not is_plus)
         result = {"limited": limited, "is_plus": is_plus, "remaining": None, "total": None,
-                  "used": 0, "reset_at": None, "needs_sync": False, "error": None}
+                  "used": 0, "reset_at": None, "needs_sync": False, "error": None,
+                  "expires_at": status.get("expires_at") if status else None}
         if not limited:
             return result
         if status is None or status["free_question_limit"] is None:
             result["needs_sync"] = True
             return result
-        now = max(0.0, time.time() + document["clock_offset"])
         window_id, reset_at = jimi_ai.quota_window(status, now)
         observed_window, _ = jimi_ai.quota_window(status, status["server_time"])
         server_used = status["used"] if window_id == observed_window else 0
@@ -9865,7 +9867,7 @@ class MobileUI:
             if isinstance(reset_at, (int, float)) and reset_at > 0:
                 controls.append(ft.Text("下次重置：" + time.strftime("%m月%d日 %H:%M", time.localtime(reset_at)),
                                         size=13, color=self.palette.subtext))
-        controls.append(ft.Text("联系管理员开通Plus后，可不限次数使用。", size=13, color=self.palette.subtext))
+        controls.append(ft.Text("联系管理员开通Plus，有效期内可不限次数使用。", size=13, color=self.palette.subtext))
         self._plus_quota_dialog = self.show_dialog(
             "Plus 专享", ft.Column(tight=True, spacing=12, controls=controls),
             [ft.TextButton("知道了", on_click=lambda _: self.close_dialog())], scrollable=True)
@@ -10384,6 +10386,7 @@ class MobileUI:
         ai_choices = ft.RadioGroup(content=ft.Column(spacing=10))
         quota_notice = self._build_ai_quota_notice(register=False)
         quota_notice.padding = 0
+        plus_validity = ft.Text("", size=12, color=self.palette.subtext, visible=False)
 
         def current() -> bool:
             return not (self._stopped or self._secondary_closing or scope != self._cache_scope()
@@ -10404,12 +10407,24 @@ class MobileUI:
             quota_notice.visible = fresh.visible
             quota_notice.content.value = fresh.content.value
             quota_notice.content.visible = fresh.visible
+            state = self._plus_quota_state()
+            expires_at = state.get("expires_at")
+            plus_validity.value = ""
+            plus_validity.visible = False
+            if state.get("is_plus") and type(expires_at) in (int, float) and expires_at > 0:
+                try:
+                    plus_validity.value = "Plus有效期至 " + time.strftime(
+                        "%Y-%m-%d %H:%M", time.localtime(expires_at))
+                    plus_validity.visible = True
+                except (OverflowError, OSError, ValueError):
+                    pass
 
         def refresh_ai_choices() -> None:
             if current():
                 paint_ai_choices()
                 ai_choices.update()
                 quota_notice.update()
+                plus_validity.update()
 
         def select_ai(event: Any) -> None:
             if not current():
@@ -10427,6 +10442,7 @@ class MobileUI:
             paint_ai_choices()
             ai_choices.update()
             quota_notice.update()
+            plus_validity.update()
             if self._plus_quota_state(value).get("limited"):
                 self._show_plus_quota_hint()
 
@@ -10460,7 +10476,7 @@ class MobileUI:
             ft.Text(title, size=16, weight=ft.FontWeight.W_700, color=self.palette.text),
             controls,
         ]), padding=14) for title, controls in (("搜索引擎", choices),
-            ("AI模型", ft.Column(tight=True, spacing=8, controls=[ai_choices, quota_notice])))]
+            ("AI模型", ft.Column(tight=True, spacing=8, controls=[ai_choices, quota_notice, plus_validity])))]
         self.show_secondary(ft.Container(expand=True, bgcolor=self.palette.bg,
             content=ft.Column(expand=True, spacing=0, controls=[
                 self.page_header("搜索偏好", back=self.go_back),

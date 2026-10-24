@@ -81,6 +81,34 @@ class PlusStatusTests(unittest.TestCase):
             with self.subTest(now=now), self.assertRaises(ValueError):
                 ai.quota_window(status(), now)
 
+    def test_membership_expiry_is_optional_but_only_positive_finite_values_are_preserved(self):
+        original = status()
+        self.assertEqual(ai.validate_plus_status(original), original)
+        self.assertEqual(ai.validate_plus_status(status(expires_at=None)), original)
+        for expires_at in (1000, 1000.25):
+            with self.subTest(expires_at=expires_at):
+                self.assertEqual(ai.validate_plus_status(status(expires_at=expires_at))["expires_at"], expires_at)
+        for expires_at in (0, -1, True, False, "1000", [], {}, float("inf"), float("nan"), 10 ** 1000):
+            with self.subTest(expires_at=repr(expires_at)[:80]), self.assertRaises(ValueError):
+                ai.validate_plus_status(status(expires_at=expires_at))
+
+    def test_membership_expires_at_the_exact_deadline_and_revocation_takes_effect(self):
+        opened = status(enabled=True, expires_at=1000)
+        self.assertTrue(ai.is_plus_active(opened, 999.999))
+        self.assertFalse(ai.is_plus_active(opened, 1000))
+        self.assertFalse(ai.is_plus_active(opened, 1000.001))
+        self.assertFalse(ai.is_plus_active(status(enabled=False, expires_at=1000), 999))
+        self.assertTrue(opened["enabled"])
+        self.assertEqual(opened["expires_at"], 1000)
+
+    def test_legacy_enabled_memberships_without_a_deadline_are_not_permanent_plus(self):
+        for document in (status(enabled=True), status(enabled=True, expires_at=None)):
+            with self.subTest(document=document):
+                self.assertFalse(ai.is_plus_active(document, 999))
+        for now in (-1, True, "999", None, float("inf"), float("nan"), 10 ** 1000):
+            with self.subTest(now=repr(now)[:80]), self.assertRaises(ValueError):
+                ai.is_plus_active(status(enabled=True, expires_at=1000), now)
+
 
 class QuestionCounterTests(unittest.TestCase):
     def setUp(self):

@@ -1,6 +1,7 @@
 """Offline Plus allowance presentation; UI reads snapshots but never consumes."""
 
 from types import SimpleNamespace
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -11,7 +12,8 @@ from test_ai_catalog_mobile import catalog
 
 def limited_state(**changes):
     return {"limited": True, "is_plus": False, "remaining": 8, "total": 10,
-            "used": 2, "reset_at": 1900000000, "needs_sync": False, "error": None, **changes}
+            "used": 2, "reset_at": 1900000000, "expires_at": None,
+            "needs_sync": False, "error": None, **changes}
 
 
 class PlusMobileUITests(unittest.TestCase):
@@ -72,7 +74,7 @@ class PlusMobileUITests(unittest.TestCase):
         with patch.object(ui, "show_dialog") as show:
             self.choose(models, "fixture-deepseek")
             self.assertFalse(ui._build_ai_quota_notice(register=False).visible)
-            state["is_plus"] = True
+            state.update(is_plus=True, expires_at=time.time() + 86400)
             self.choose(models, "deepseek-pro")
             ui._show_plus_quota_hint()
             self.assertFalse(ui._build_ai_quota_notice(register=False).visible)
@@ -114,11 +116,11 @@ class PlusMobileUITests(unittest.TestCase):
                 state["remaining"] = 7
                 ui._refresh_plus_quota_ui()
                 self.assertIn("7 / 10", ui._ai_quota_label.value)
-                state["is_plus"] = True
+                state.update(is_plus=True, expires_at=time.time() + 86400)
                 ui._refresh_plus_quota_ui()
                 self.assertFalse(ui._ai_quota_notice.visible)
                 self.assertFalse(ui._ai_quota_label.visible)
-                state.update(is_plus=False, remaining=8)
+                state.update(is_plus=False, expires_at=None, remaining=8)
 
     def test_preference_refresh_hides_quota_when_plus_is_granted(self):
         ui, state = self.configured_ui()
@@ -128,7 +130,7 @@ class PlusMobileUITests(unittest.TestCase):
                       if isinstance(control, ft.Container) and isinstance(control.content, ft.Text)
                       and "8 / 10" in str(control.content.value))
         self.assertTrue(notice.visible)
-        state["is_plus"] = True
+        state.update(is_plus=True, expires_at=time.time() + 86400)
         ui._refresh_plus_quota_ui()
         self.assertFalse(notice.visible)
 
@@ -138,12 +140,58 @@ class PlusMobileUITests(unittest.TestCase):
         dialog = SimpleNamespace(open=True, update=Mock())
         with patch.object(ui, "show_dialog", return_value=dialog):
             ui._show_plus_quota_hint()
-        state["is_plus"] = True
+        state.update(is_plus=True, expires_at=time.time() + 86400)
         with patch.object(ui, "close_dialog") as close:
             ui._refresh_plus_quota_ui()
         self.assertFalse(dialog.open)
         dialog.update.assert_called_once()
         close.assert_not_called()
+
+    def test_expiring_plus_restores_quota_and_clears_validity_in_all_themes(self):
+        for version in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(version=version):
+                ui, state = self.configured_ui(version, is_plus=True, expires_at=time.time() + 86400)
+                ui._select_ai_model("deepseek-pro")
+                view, _, _ = self.preferences(ui)
+                validity = next(control for control in support.walk(view)
+                                if isinstance(control, ft.Text) and str(control.value).startswith("Plus有效期至 "))
+                self.assertTrue(validity.visible)
+                self.assertEqual(validity.size, 12)
+                self.assertFalse(ui._build_ai_quota_notice(register=False).visible)
+                with patch.object(ui, "show_dialog") as show:
+                    ui._show_plus_quota_hint()
+                show.assert_not_called()
+
+                state.update(is_plus=False, expires_at=time.time() - 1, remaining=4, used=6)
+                ui._refresh_plus_quota_ui()
+                self.assertFalse(validity.visible)
+                self.assertEqual(validity.value, "")
+                notice = next(control for control in support.walk(view)
+                              if isinstance(control, ft.Container) and isinstance(control.content, ft.Text)
+                              and "4 / 10" in str(control.content.value))
+                self.assertTrue(notice.visible)
+                with patch.object(ui, "show_dialog") as show:
+                    ui._show_plus_quota_hint()
+                labels = support.labels(show.call_args.args[1])
+                self.assertIn("4 / 10", labels)
+                self.assertFalse(any(value.startswith("Plus有效期至 ") for value in labels))
+                self.assertIn("联系管理员开通Plus，有效期内可不限次数使用。", labels)
+
+    def test_missing_plus_expiry_does_not_leave_a_validity_message(self):
+        ui, state = self.configured_ui(is_plus=True, expires_at=time.time() + 86400)
+        ui._select_ai_model("deepseek-pro")
+        view, _, _ = self.preferences(ui)
+        validity = next(control for control in support.walk(view)
+                        if isinstance(control, ft.Text) and str(control.value).startswith("Plus有效期至 "))
+        # The core returns non-Plus for legacy enabled records without an expiry.
+        state.update(is_plus=False, expires_at=None)
+        ui._refresh_plus_quota_ui()
+        self.assertFalse(validity.visible)
+        self.assertEqual(validity.value, "")
+        self.assertTrue(ui._build_ai_quota_notice(register=False).visible)
+        with patch.object(ui, "show_dialog") as show:
+            ui._show_plus_quota_hint()
+        self.assertIn("8 / 10", support.labels(show.call_args.args[1]))
 
     def test_failed_selection_and_stale_controls_do_not_open_quota_hints(self):
         ui, _ = self.configured_ui()

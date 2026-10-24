@@ -17,7 +17,8 @@ def status(phone, *, limit=3, enabled=False, **extra):
     now = time.time()
     return {"schema": 1, "phone": phone, "enabled": enabled, "free_question_limit": limit,
             "policy_id": "offline-policy", "reset_seconds": 3600, "reset_anchor": now + 3600,
-            "server_time": now, "used": 0, "device_used": 0, **extra}
+            "server_time": now, "used": 0, "device_used": 0,
+            **({"expires_at": now + 3600} if enabled else {}), **extra}
 
 
 class PlusMobileTests(unittest.IsolatedAsyncioTestCase):
@@ -59,7 +60,7 @@ class PlusMobileTests(unittest.IsolatedAsyncioTestCase):
             await self.ask(ui)
         ui._select_ai_model("deepseek-pro")
         self.assertEqual(ui._plus_quota_state()["remaining"], 1)
-        ui._apply_plus_status(dict(state, enabled=True))
+        ui._apply_plus_status(dict(state, enabled=True, expires_at=time.time() + 3600))
         for _ in range(4):
             await self.ask(ui)
         self.assertFalse(ui._plus_quota_state()["limited"])
@@ -74,7 +75,7 @@ class PlusMobileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored._plus_quota_state()["remaining"], 2)
         await self.ask(restored)
         self.assertEqual(restored._plus_quota_state()["remaining"], 1)
-        restored._apply_plus_status(dict(state, enabled=True))
+        restored._apply_plus_status(dict(state, enabled=True, expires_at=time.time() + 3600))
         plus_restart = app.MobileUI(support.FakePage())
         self.addCleanup(plus_restart.stop)
         self.assertTrue(plus_restart._plus_quota_state()["is_plus"])
@@ -114,9 +115,71 @@ class PlusMobileTests(unittest.IsolatedAsyncioTestCase):
             ui._queue_plus_sync()
             await ui._sync_plus_usage()
             self.assertEqual(server["plus_status_for"](ui.phone)["used"], 1)
-            server["set_user_plus"](ui.phone, True)
+            server["set_user_plus"](ui.phone, True, 3600)
             await ui.call_api(ui.api.heartbeat, ui.phone)
         self.assertTrue(ui._plus_quota_state()["is_plus"])
+
+    async def test_membership_expires_at_the_boundary_without_resetting_trial_usage(self):
+        ui, state = self.configured(limit=2)
+        await self.ask(ui)
+        now = time.time()
+        deadline = now + 300
+        with patch.object(app.time, "time", return_value=now):
+            ui._apply_plus_status(dict(state, enabled=True, server_time=now, expires_at=deadline))
+        with patch.object(app.time, "time", return_value=deadline - 0.001):
+            self.assertTrue(ui._plus_quota_state()["is_plus"])
+            await self.ask(ui)
+        with patch.object(app.time, "time", return_value=deadline):
+            quota = ui._plus_quota_state()
+            self.assertFalse(quota["is_plus"])
+            self.assertEqual(quota["remaining"], 1)
+            await self.ask(ui)
+            self.assertEqual(ui._plus_quota_state()["remaining"], 0)
+            with self.assertRaises(app.ApiError) as caught:
+                await self.ask(ui)
+            self.assertEqual(caught.exception.code, "PLUS_LIMIT_REACHED")
+            ui._select_ai_model("fixture-deepseek")
+            await self.ask(ui)
+
+    async def test_cached_expiry_uses_server_clock_and_survives_an_offline_restart(self):
+        ui, state = self.configured(limit=1)
+        device_now = time.time()
+        server_now = device_now + 600
+        deadline = server_now + 120
+        with patch.object(app.time, "time", return_value=device_now):
+            ui._apply_plus_status(dict(state, enabled=True, server_time=server_now, expires_at=deadline))
+        restored = app.MobileUI(support.FakePage())
+        self.addCleanup(restored.stop)
+        with patch.object(app.time, "time", return_value=device_now + 119):
+            self.assertTrue(restored._plus_quota_state()["is_plus"])
+        with patch.object(app.time, "time", return_value=device_now + 120):
+            self.assertFalse(restored._plus_quota_state()["is_plus"])
+            await self.ask(restored)
+            self.assertEqual(restored._plus_quota_state()["remaining"], 0)
+
+    async def test_legacy_membership_without_expiry_does_not_grant_permanent_access(self):
+        ui, state = self.configured(limit=0)
+        ui._apply_plus_status(dict(state, enabled=True))
+        self.assertFalse(ui._plus_quota_state()["is_plus"])
+        with self.assertRaises(app.ApiError) as caught:
+            await self.ask(ui)
+        self.assertEqual(caught.exception.code, "PLUS_LIMIT_REACHED")
+
+    async def test_offline_heartbeat_refreshes_an_expired_membership_notice(self):
+        ui, _ = self.configured(enabled=True)
+        ui._refresh_plus_quota_ui = Mock()
+        ui.call_api = AsyncMock(side_effect=app.ApiError("离线", code="CONNECTION_ERROR"))
+        ui._heartbeat_generation = 12
+
+        class OneCycle:
+            def clear(self):
+                pass
+
+            async def wait(self):
+                ui._stopped = True
+
+        await ui.heartbeat_loop(12, OneCycle())
+        ui._refresh_plus_quota_ui.assert_called_once()
 
     async def test_simultaneous_questions_share_one_device_and_cannot_overspend(self):
         ui, _ = self.configured(limit=2)

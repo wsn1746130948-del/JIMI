@@ -114,7 +114,10 @@ def validate_plus_status(raw: Any) -> dict[str, Any]:
         raise ValueError("次数重置间隔无效")
     anchor, server_time = raw.get("reset_anchor"), raw.get("server_time")
     def timestamp(value):
-        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+        try:
+            return type(value) in (int, float) and math.isfinite(value) and value >= 0
+        except OverflowError:
+            return False
     if not timestamp(server_time):
         raise ValueError("服务器时间无效")
     if (period == 0 and anchor is not None) or (period > 0 and (not timestamp(anchor) or anchor <= 0)):
@@ -123,9 +126,28 @@ def validate_plus_status(raw: Any) -> dict[str, Any]:
     if (type(used) is not int or used < 0 or type(device_used) is not int
             or device_used < 0 or used < device_used):
         raise ValueError("服务端提问用量无效")
-    return {"schema": 1, "phone": phone, "enabled": enabled, "free_question_limit": limit,
+    result = {"schema": 1, "phone": phone, "enabled": enabled, "free_question_limit": limit,
             "policy_id": policy_id, "reset_seconds": period, "reset_anchor": anchor,
             "server_time": server_time, "used": used, "device_used": device_used}
+    expires_at = raw.get("expires_at")
+    if expires_at is not None:
+        if not timestamp(expires_at) or expires_at <= 0:
+            raise ValueError("Plus 到期时间无效")
+        result["expires_at"] = expires_at
+    return result
+
+
+def is_plus_active(status: dict[str, Any], now: float) -> bool:
+    """An enabled legacy record without an expiry is never unlimited Plus."""
+    status = validate_plus_status(status)
+    try:
+        valid_now = type(now) in (int, float) and math.isfinite(now) and now >= 0
+    except OverflowError:
+        valid_now = False
+    if not valid_now:
+        raise ValueError("当前时间无效")
+    expires_at = status.get("expires_at")
+    return status["enabled"] and expires_at is not None and now < expires_at
 
 
 def quota_window(status: dict[str, Any], now: float) -> tuple[str, float | None]:

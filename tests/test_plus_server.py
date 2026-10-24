@@ -26,6 +26,10 @@ def admin_widgets(server):
         def pack(self, **kwargs): pass
         def grid(self, **kwargs): pass
         def grid_columnconfigure(self, *args, **kwargs): pass
+        def title(self, *args): pass
+        def geometry(self, *args): pass
+        def transient(self, *args): pass
+        def grab_set(self): pass
         def configure(self, **options): self.options.update(options)
         def set(self, value): self.value = value
         def get(self): return self.value
@@ -38,7 +42,7 @@ def admin_widgets(server):
                 child.destroy()
 
     kinds = ("CTkScrollableFrame", "CTkLabel", "CTkFrame", "CTkEntry", "CTkOptionMenu",
-             "CTkButton", "CTkSwitch", "CTkCheckBox", "BooleanVar")
+             "CTkButton", "CTkSwitch", "CTkCheckBox", "CTkToplevel", "BooleanVar")
     server["customtkinter"] = SimpleNamespace(**{
         kind: (lambda *args, kind=kind, **kwargs: Widget(kind, *args, **kwargs)) for kind in kinds})
     server["messagebox"] = Mock()
@@ -66,15 +70,57 @@ class PlusServerTests(unittest.TestCase):
     def test_grant_revoke_persists_without_erasing_consumption(self):
         self.policy()
         self.server["merge_plus_usage"]("fixture", self.report(2))
-        self.server["set_user_plus"]("fixture", True)
+        self.server["set_user_plus"]("fixture", True, 3600)
         self.assertTrue(self.status()["enabled"])
+        self.assertEqual(self.status()["expires_at"], self.now + 3600)
         saved = json.loads(self.files["plus"])
         self.assertTrue(saved["users"]["fixture"]["enabled"])
         self.server["set_user_plus"]("fixture", False)
         self.assertFalse(self.status()["enabled"])
         self.assertEqual(self.status()["used"], 2)
         with self.assertRaises(ValueError):
-            self.server["set_user_plus"]("unknown-account", True)
+            self.server["set_user_plus"]("unknown-account", True, 3600)
+
+    def test_duration_is_required_and_renewal_extends_active_membership(self):
+        self.policy(seconds=0)
+        self.server["merge_plus_usage"]("fixture", self.report(2))
+        original = copy.deepcopy(self.files)
+        for value in (None, 0, -1, True, 3.5, "3600", 10 ** 1000):
+            with self.subTest(duration=value), self.assertRaises(ValueError):
+                self.server["set_user_plus"]("fixture", True, value)
+        self.assertEqual(self.files, original)
+        self.server["set_user_plus"]("fixture", True, 3600)
+        first_expiry = self.status()["expires_at"]
+        self.now += 600
+        self.server["set_user_plus"]("fixture", True, 7200)
+        self.assertEqual(self.status()["expires_at"], first_expiry + 7200)
+        self.now = first_expiry + 7200
+        expired = self.status()
+        self.assertFalse(expired["enabled"])
+        self.assertEqual(expired["used"], 2)
+        self.assertTrue(json.loads(self.files["plus"])["users"]["fixture"]["enabled"])
+        self.server["set_user_plus"]("fixture", True, 86400)
+        self.assertEqual(self.status()["expires_at"], self.now + 86400)
+        self.assertEqual(self.status()["used"], 2)
+
+    def test_revocation_and_legacy_no_expiry_never_grant_permanent_membership(self):
+        self.policy(seconds=0)
+        self.server["set_user_plus"]("fixture", True, 86400)
+        self.server["set_user_plus"]("fixture", False)
+        self.now += 100
+        self.server["set_user_plus"]("fixture", True, 3600)
+        self.assertEqual(self.status()["expires_at"], self.now + 3600)
+        store = json.loads(self.files["plus"])
+        store["users"]["fixture"].pop("expires_at")
+        self.files["plus"] = json.dumps(store)
+        self.assertFalse(self.status()["enabled"])
+        self.assertNotIn("expires_at", self.status())
+        for value in (0, -1, True, None, "tomorrow", float("nan"), float("inf")):
+            damaged = copy.deepcopy(store)
+            damaged["users"]["fixture"]["expires_at"] = value
+            self.files["plus"] = json.dumps(damaged)
+            with self.subTest(expiry=value), self.assertRaises(ValueError):
+                self.server["load_plus_store"]()
 
     def test_reports_merge_device_high_watermarks_without_double_counting(self):
         self.policy(10)
@@ -133,7 +179,7 @@ class PlusServerTests(unittest.TestCase):
         original = copy.deepcopy(self.files)
         with patch.dict(self.server, {"save_db": Mock(side_effect=OSError("disk full"))}):
             with self.assertRaises(OSError):
-                self.server["set_user_plus"]("fixture", True)
+                self.server["set_user_plus"]("fixture", True, 3600)
             with self.assertRaises(OSError):
                 self.server["merge_plus_usage"]("fixture", self.report(1))
         self.assertEqual(self.files, original)
@@ -172,10 +218,15 @@ class PlusServerTests(unittest.TestCase):
         result = self.client.post("/api/heartbeat", json={"phone": "fixture", "plus_capable": True,
                      "plus_device_id": self.device, "plus_usage": self.report(3)})
         self.assertEqual(result.json["plus_status"]["used"], 3)
-        self.server["set_user_plus"]("fixture", True)
+        self.server["set_user_plus"]("fixture", True, 3600)
         login = self.client.post("/api/login", json={"phone": "fixture", "password": "fixture-password",
                        "plus_capable": True, "plus_device_id": self.device})
         self.assertTrue(login.json["plus_status"]["enabled"])
+        self.assertEqual(login.json["plus_status"]["expires_at"], self.now + 3600)
+        self.now += 3600
+        expired = self.client.post("/api/plus_sync", json={"phone": "fixture", "device_id": self.device})
+        self.assertFalse(expired.json["plus_status"]["enabled"])
+        self.assertEqual(expired.json["plus_status"]["expires_at"], self.now)
         failed = self.client.post("/api/login", json={"phone": "fixture", "password": "wrong", "plus_capable": True})
         self.assertNotIn("plus_status", failed.json)
 
@@ -213,14 +264,58 @@ class PlusServerTests(unittest.TestCase):
         grant = next(item for item in widgets if not item.destroyed and item.kind == "CTkButton"
                      and item.options["text"] == "开通Plus")
         grant.options["command"]()
+        self.assertFalse(self.status()["enabled"])
+        amount = [item for item in widgets if not item.destroyed and item.kind == "CTkEntry"][-1]
+        duration_unit = [item for item in widgets if not item.destroyed and item.kind == "CTkOptionMenu"][-1]
+        confirm = [item for item in widgets if not item.destroyed and item.kind == "CTkButton"
+                   and item.options["text"] == "确认开通／续期"][-1]
+        confirm.options["command"]()
+        self.assertFalse(self.status()["enabled"])
+        self.server["messagebox"].showerror.assert_called_once()
+        self.server["messagebox"].showerror.reset_mock()
+        amount.set("2")
+        duration_unit.set("天")
+        confirm.options["command"]()
         self.assertTrue(self.status()["enabled"])
+        self.assertEqual(self.status()["expires_at"], self.now + 2 * 86400)
         self.assertTrue(any("Plus已开通 · 不限次数" in item.options.get("text", "")
                             for item in widgets if not item.destroyed))
+        self.assertTrue(any("到期时间：" in item.options.get("text", "")
+                            for item in widgets if not item.destroyed))
+        renewal = next(item for item in widgets if not item.destroyed and item.kind == "CTkButton"
+                       and item.options["text"] == "续期Plus")
+        renewal.options["command"]()
+        amount = [item for item in widgets if not item.destroyed and item.kind == "CTkEntry"][-1]
+        duration_unit = [item for item in widgets if not item.destroyed and item.kind == "CTkOptionMenu"][-1]
+        amount.set("1")
+        duration_unit.set("月")
+        next(item for item in widgets if not item.destroyed and item.kind == "CTkButton"
+             and item.options["text"] == "确认开通／续期").options["command"]()
+        self.assertEqual(self.status()["expires_at"], self.now + 32 * 86400)
         revoke = next(item for item in widgets if not item.destroyed and item.kind == "CTkButton"
                       and item.options["text"] == "取消Plus")
         revoke.options["command"]()
         self.assertFalse(self.status()["enabled"])
         self.assertEqual(self.status()["used"], 2)
+        self.server["messagebox"].showerror.assert_not_called()
+
+    def test_admin_expired_and_legacy_memberships_offer_duration_setup(self):
+        self.policy(seconds=0)
+        self.server["set_user_plus"]("fixture", True, 1)
+        self.now += 2
+        store = self.server["load_plus_store"]()
+        store["users"]["friend"] = {"enabled": True}
+        self.files["plus"] = json.dumps(store)
+        widgets = admin_widgets(self.server)
+        self.server["build_plus_status_tab"](object())
+        self.assertTrue(any("Plus已到期" in item.options.get("text", "") for item in widgets))
+        self.assertTrue(any("待设置Plus时长" in item.options.get("text", "") for item in widgets))
+        reopen = next(item for item in widgets if item.kind == "CTkButton"
+                      and item.options["text"] == "重新开通Plus")
+        reopen.options["command"]()
+        self.assertFalse(self.status()["enabled"])
+        next(item for item in widgets if item.kind == "CTkButton" and item.options["text"] == "取消").options["command"]()
+        self.assertFalse(self.status()["enabled"])
         self.server["messagebox"].showerror.assert_not_called()
 
     def test_admin_plus_model_switch_persists_and_publication_requires_allowance(self):

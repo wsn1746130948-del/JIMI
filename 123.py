@@ -1065,6 +1065,10 @@ def load_plus_store():
                     or type(account.get("enabled", False)) is not bool
                     or not isinstance(account.get("usage", {}), dict)):
                 raise ValueError("Plus 用户状态格式错误，请恢复 plus_db.json")
+            if "expires_at" in account:
+                expiry = account["expires_at"]
+                if type(expiry) not in (int, float) or not math.isfinite(expiry) or expiry <= 0:
+                    raise ValueError("Plus 到期时间格式错误，请恢复 plus_db.json")
             usage = account.get("usage", {})
             if len(usage) > 4:
                 raise ValueError("Plus 用量窗口记录过多")
@@ -1102,15 +1106,27 @@ def save_plus_policy(limit, reset_seconds=0, reset_anchor=None):
         return store
 
 
-def set_user_plus(phone, enabled):
+def set_user_plus(phone, enabled, duration_seconds=None):
     if type(enabled) is not bool:
         raise ValueError("Plus 权限必须为开启或关闭")
+    if enabled and (type(duration_seconds) is not int or duration_seconds <= 0):
+        raise ValueError("开通或续期Plus时必须填写正整数时长")
     with DB_LOCK:
         if phone not in load_db(USER_DB):
             raise ValueError("该账号不存在，请刷新用户列表")
         store = load_plus_store()
         account = dict(store["users"].get(phone) or {})
-        account.update(enabled=enabled, changed_at=time.time())
+        now = time.time()
+        if enabled:
+            previous = account.get("expires_at", 0)
+            start = max(now, previous) if account.get("enabled") else now
+            try:
+                expires_at = start + duration_seconds
+                datetime.fromtimestamp(expires_at)
+            except (OverflowError, OSError, ValueError) as exc:
+                raise ValueError("开通时长过大，请填写较短时长") from exc
+            account["expires_at"] = expires_at
+        account.update(enabled=enabled, changed_at=now)
         store["users"][phone] = account
         save_db(PLUS_DB, store)
 
@@ -1126,6 +1142,9 @@ def plus_status_for(phone, device_id=""):
             "free_question_limit": store["free_question_limit"], "policy_id": store["policy_id"],
             "reset_seconds": store["reset_seconds"], "reset_anchor": store["reset_anchor"],
             "server_time": now, "used": 0, "device_used": 0}
+        if "expires_at" in account:
+            status["expires_at"] = account["expires_at"]
+        status["enabled"] = ai_runtime.is_plus_active(status, now)
         window, _ = ai_runtime.quota_window(status, now)
         devices = account.get("usage", {}).get(window, {})
         status.update(used=sum(devices.values()), device_used=devices.get(device_id, 0))
@@ -2692,7 +2711,7 @@ def build_plus_status_tab(parent):
     anchor = customtkinter.CTkEntry(policy, placeholder_text="YYYY-MM-DD HH:MM:SS；留空则按当前时间加间隔")
     anchor.grid(row=2, column=1, columnspan=2, sticky="ew", padx=12, pady=8)
     customtkinter.CTkLabel(panel, text="所有Plus专享模型共用体验次数，每次提交问题扣1次，普通模型不扣。\n"
-                          "开通Plus后不受次数限制；取消Plus保留原体验用量。\n"
+                          "Plus有效期内不受次数限制；到期或取消后恢复普通额度，保留原体验用量。\n"
                           "修改总次数不会清空用量；修改重置规则会开启新计数周期。\n"
                           "手机按本地规则离线计数，联网后上传用量；多设备离线仍属于软限额。",
                           wraplength=700, justify="left", text_color="gray").pack(fill="x", pady=(0, 10))
@@ -2701,12 +2720,48 @@ def build_plus_status_tab(parent):
     users_panel = customtkinter.CTkFrame(panel, fg_color="transparent")
     users_panel.pack(fill="x", pady=8)
 
-    def change(phone, enabled):
+    def revoke(phone):
         try:
-            set_user_plus(phone, enabled)
+            set_user_plus(phone, False)
             refresh_users()
         except (OSError, ValueError, TypeError) as exc:
             messagebox.showerror("Plus权限保存失败", str(exc), parent=parent)
+
+    def duration_dialog(phone, nickname):
+        dialog = customtkinter.CTkToplevel(parent)
+        dialog.title("开通／续期Plus")
+        dialog.geometry("420x290")
+        dialog.transient(parent)
+        dialog.grab_set()
+        customtkinter.CTkLabel(dialog, text=f"{nickname}\n账号：{phone}",
+                              font=("Microsoft YaHei", 15, "bold")).pack(pady=(18, 12))
+        row = customtkinter.CTkFrame(dialog, fg_color="transparent")
+        row.pack(fill="x", padx=24)
+        amount = customtkinter.CTkEntry(row, placeholder_text="填写正整数时长", width=210)
+        amount.pack(side="left", padx=(0, 12))
+        periods = {"小时": 3600, "天": 86400, "周": 7 * 86400, "月": 30 * 86400}
+        duration_unit = customtkinter.CTkOptionMenu(row, values=list(periods), width=100)
+        duration_unit.set("天")
+        duration_unit.pack(side="left")
+        customtkinter.CTkLabel(dialog, text="1个月按30天计算；未到期续期会延长现有期限。\n"
+                              "到期后恢复普通额度，原已用次数保留。",
+                              text_color="gray", wraplength=370).pack(pady=14)
+
+        def confirm():
+            try:
+                raw = amount.get().strip()
+                if not raw.isascii() or not raw.isdigit() or int(raw) <= 0:
+                    raise ValueError("开通时长请填写正整数")
+                set_user_plus(phone, True, int(raw) * periods[duration_unit.get()])
+                dialog.destroy()
+                refresh_users()
+            except (OSError, ValueError, TypeError, OverflowError) as exc:
+                messagebox.showerror("Plus权限保存失败", str(exc), parent=dialog)
+
+        actions = customtkinter.CTkFrame(dialog, fg_color="transparent")
+        actions.pack(pady=(4, 16))
+        customtkinter.CTkButton(actions, text="确认开通／续期", command=confirm).pack(side="left", padx=(0, 12))
+        customtkinter.CTkButton(actions, text="取消", fg_color="gray", command=dialog.destroy).pack(side="left")
 
     def refresh_users():
         try:
@@ -2725,13 +2780,30 @@ def build_plus_status_tab(parent):
         for phone, item in rows:
             row = customtkinter.CTkFrame(users_panel)
             row.pack(fill="x", pady=4)
-            text = f"{profiles.get(phone) or phone}  ·  {phone}\n"
-            text += "Plus已开通 · 不限次数" if item["enabled"] else f"未开通Plus · 本期已用 {item['used']} 次"
-            customtkinter.CTkLabel(row, text=text, anchor="w", justify="left", wraplength=470).pack(
+            nickname = profiles.get(phone) or phone
+            account = store["users"].get(phone, {})
+            expiry = item.get("expires_at")
+            expired = expiry is not None and expiry <= item["server_time"]
+            text = f"{nickname}  ·  {phone}\n"
+            if item["enabled"]:
+                text += "Plus已开通 · 不限次数"
+            elif expired:
+                text += f"Plus已到期 · 本期已用 {item['used']} 次"
+            elif account.get("enabled") and expiry is None:
+                text += f"待设置Plus时长 · 本期已用 {item['used']} 次"
+            else:
+                text += f"未开通Plus · 本期已用 {item['used']} 次"
+            if expiry is not None:
+                text += "\n到期时间：" + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(expiry))
+            customtkinter.CTkLabel(row, text=text, anchor="w", justify="left", wraplength=420).pack(
                 side="left", fill="x", expand=True, padx=12, pady=10)
-            customtkinter.CTkButton(row, text="取消Plus" if item["enabled"] else "开通Plus", width=100,
-                fg_color="#B33333" if item["enabled"] else "#258B4B",
-                command=lambda p=phone, enabled=not item["enabled"]: change(p, enabled)).pack(side="right", padx=12)
+            controls = customtkinter.CTkFrame(row, fg_color="transparent")
+            controls.pack(side="right", padx=12, pady=8)
+            customtkinter.CTkButton(controls, text="续期Plus" if item["enabled"] else "重新开通Plus" if expired else "开通Plus",
+                width=100, fg_color="#258B4B", command=lambda p=phone, n=nickname: duration_dialog(p, n)).pack(side="left")
+            if item["enabled"]:
+                customtkinter.CTkButton(controls, text="取消Plus", width=100, fg_color="#B33333",
+                    command=lambda p=phone: revoke(p)).pack(side="left", padx=(8, 0))
 
     def reload():
         try:
