@@ -1081,7 +1081,8 @@ def publish_ai_service(profile_id):
         profile = next((item for item in store["profiles"] if item["id"] == profile_id), None)
         if profile is None:
             raise ValueError("请先保存要启用的 AI 服务")
-        if store["published"] and store["published"]["profile"] == profile:
+        if (store["published"] and store["published"]["schema"] == 1
+                and store["published"]["profile"] == profile):
             return store["published"]
         release = ai_runtime.validate_release({"schema": 1, "revision": uuid.uuid4().hex,
                                               "profile": dict(profile)})
@@ -1090,23 +1091,61 @@ def publish_ai_service(profile_id):
         return release
 
 
+def publish_ai_services(profile_ids, default_id=None):
+    """Publish one atomic, ordered catalog; editing drafts never alters it."""
+    if (not isinstance(profile_ids, list) or len(profile_ids) > 32
+            or any(not isinstance(identifier, str) for identifier in profile_ids)
+            or len(set(profile_ids)) != len(profile_ids)):
+        raise ValueError("请选择有效且不重复的 AI 服务")
+    with DB_LOCK:
+        store = load_ai_service_store()
+        available = {profile["id"]: profile for profile in store["profiles"]}
+        if any(identifier not in available for identifier in profile_ids):
+            raise ValueError("选中的 AI 服务已不存在，请刷新后重新选择")
+        profiles = [dict(available[identifier]) for identifier in profile_ids]
+        previous = store["published"]
+        previous_default = (previous.get("default_id", "") if previous and previous["schema"] == 2
+                            else previous["profile"]["id"] if previous else "")
+        if default_id is None:
+            default_id = previous_default if previous_default in profile_ids else (profile_ids[0] if profile_ids else "")
+        release = ai_runtime.validate_release({"schema": 2, "revision": uuid.uuid4().hex,
+                                              "profiles": profiles, "default_id": default_id})
+        if (previous and previous["schema"] == 2 and previous["profiles"] == release["profiles"]
+                and previous["default_id"] == release["default_id"]):
+            return previous
+        store["published"] = release
+        save_db(AI_SERVICES_DB, store)
+        return release
+
+
 def delete_ai_service(profile_id):
     with DB_LOCK:
         store = load_ai_service_store()
-        if store["published"] and store["published"]["profile"]["id"] == profile_id:
-            raise ValueError("正在启用的 AI 服务不能删除，请先启用其他服务")
+        published = store["published"]
+        if published:
+            profiles = ai_runtime.release_profiles(published)
+            remaining = [profile for profile in profiles if profile["id"] != profile_id]
+            if len(remaining) != len(profiles):
+                current_default = ai_runtime.select_profile(published)
+                default_id = (current_default["id"] if current_default and current_default["id"] != profile_id
+                              else remaining[0]["id"] if remaining else "")
+                store["published"] = ai_runtime.validate_release({"schema": 2, "revision": uuid.uuid4().hex,
+                                                                  "profiles": remaining, "default_id": default_id})
         store["profiles"] = [item for item in store["profiles"] if item["id"] != profile_id]
         save_db(AI_SERVICES_DB, store)
 
 
 def get_published_ai_profile():
     published = load_ai_service_store()["published"]
-    return dict(published["profile"]) if published else None
+    return ai_runtime.select_profile(published)
 
 
 def run_configured_ai_chat(system_prompt, messages, search_query, legacy_client=None):
-    profile = get_published_ai_profile()
+    published = load_ai_service_store()["published"]
+    profile = ai_runtime.select_profile(published)
     if profile is None:
+        if published is not None:
+            raise AIServiceUnavailable("暂未开放 AI 模型，请联系管理员")
         client = legacy_client if legacy_client is not None else create_zhipu_client()
         return run_zhipu_chat(client, system_prompt, messages, search_query), AI_MODEL
     payload = {"model": profile["model"], "messages": [{"role": "system", "content": system_prompt}] + messages,
@@ -1165,6 +1204,10 @@ def ping():
 def get_ai_config():
     try:
         published = load_ai_service_store()["published"]
+        if published and published["schema"] == 2 and request.args.get("schema") != "2":
+            default_profile = ai_runtime.select_profile(published)
+            published = ({"schema": 1, "revision": published["revision"] + ":legacy",
+                          "profile": default_profile} if default_profile else None)
         if published is None:
             response = jsonify(status="success", configured=False, updated=False)
         elif request.args.get("revision", "") == published["revision"]:
@@ -2028,7 +2071,10 @@ def mobile_group_ai_ask():
         return jsonify({"status": "error", "msg": "@小基米 后面还要写上想问的内容"}), 400
 
     try:
-        client = create_zhipu_client() if get_published_ai_profile() is None else None
+        published = load_ai_service_store()["published"]
+        if published is not None and not ai_runtime.release_profiles(published):
+            raise AIServiceUnavailable("暂未开放 AI 模型，请联系管理员")
+        client = create_zhipu_client() if published is None else None
     except (AIServiceUnavailable, OSError, ValueError):
         return jsonify({"status": "error", "msg": "AI 服务暂时不可用，请联系管理员检查配置"}), 503
 
@@ -2263,18 +2309,20 @@ def build_ai_services_tab(parent):
     customtkinter.CTkLabel(panel, text="AI 服务", font=("Microsoft YaHei", 22, "bold")).pack(pady=(4, 8))
     status = customtkinter.CTkLabel(panel, text="", wraplength=700, justify="left", anchor="w")
     status.pack(fill="x", pady=(0, 12))
-    state = {"id": uuid.uuid4().hex, "profiles": {}, "choices": {}}
+    state = {"id": uuid.uuid4().hex, "profiles": {}, "choices": {}, "checks": {}, "loaded": False}
     picker_row = customtkinter.CTkFrame(panel, fg_color="transparent")
     picker_row.pack(fill="x", pady=(0, 12))
     picker = customtkinter.CTkOptionMenu(picker_row, values=["新增服务"], width=420)
     picker.pack(side="left", padx=(0, 12))
+    service_list = customtkinter.CTkFrame(panel, fg_color="transparent")
+    service_list.pack(fill="x", pady=(0, 12))
     providers = {"DeepSeek": "deepseek", "智谱": "zhipu", "OpenAI 兼容服务": "openai_compatible"}
     provider_labels = {value: label for label, value in providers.items()}
     form = customtkinter.CTkFrame(panel, fg_color="transparent")
     form.pack(fill="x")
     form.grid_columnconfigure(1, weight=1)
     fields = {}
-    for row, (key, label) in enumerate((("name", "服务名称"), ("provider", "服务商"),
+    for row, (key, label) in enumerate((("name", "展示名称"), ("provider", "服务商"),
                                        ("base_url", "API 地址"), ("model", "模型名称"), ("api_key", "API Key"))):
         customtkinter.CTkLabel(form, text=label, width=100, anchor="w").grid(row=row, column=0, padx=(0, 14), pady=7)
         if key == "provider":
@@ -2286,7 +2334,8 @@ def build_ai_services_tab(parent):
     search_var = customtkinter.BooleanVar(value=True)
     search_switch = customtkinter.CTkSwitch(panel, text="允许联网搜索", variable=search_var)
     search_switch.pack(anchor="w", pady=(12, 6))
-    customtkinter.CTkLabel(panel, text="保存只更新服务资料；启用并发布后，手机会在下次打开时同步，离线时沿用已保存的配置。\n"
+    customtkinter.CTkLabel(panel, text="展示名称会显示在手机的 AI模型列表中。保存资料后，勾选一个或多个服务，再点击“发布勾选服务”。\n"
+                          "手机下次打开时同步；取消所有勾选并发布会停用全部模型，离线时沿用上次同步的配置。\n"
                           "智谱使用内置联网工具，DeepSeek 使用其 Search API；兼容服务不发送专用联网参数。\n"
                           "发布后会向手机下发该 Key 用于直连 AI，请使用专用并设置额度的 Key。",
                           wraplength=700, justify="left", text_color="gray").pack(fill="x", pady=(6, 12))
@@ -2325,6 +2374,12 @@ def build_ai_services_tab(parent):
         if profile_id in state["profiles"]:
             fill(state["profiles"][profile_id])
 
+    def edit_profile(profile_id):
+        label = next((label for label, identifier in state["choices"].items() if identifier == profile_id), None)
+        if label is not None:
+            picker.set(label)
+            selected(label)
+
     def refresh(profile_id=None):
         try:
             store = load_ai_service_store()
@@ -2336,7 +2391,32 @@ def build_ai_services_tab(parent):
                             for index, profile in enumerate(store["profiles"])}
         picker.configure(values=list(state["choices"]) or ["新增服务"])
         published = store["published"]
-        status.configure(text=(f"当前已启用：{published['profile']['name']} · {published['profile']['model']}\n"
+        published_profiles = ai_runtime.release_profiles(published)
+        enabled_ids = {item["id"] for item in published_profiles}
+        checks = {}
+        for profile in store["profiles"]:
+            identifier = profile["id"]
+            checks[identifier] = (state["checks"][identifier] if state["loaded"] and identifier in state["checks"]
+                                  else customtkinter.BooleanVar(value=identifier in enabled_ids))
+        state["checks"] = checks
+        state["loaded"] = True
+        for child in service_list.winfo_children():
+            child.destroy()
+        if not store["profiles"]:
+            customtkinter.CTkLabel(service_list, text="尚未保存服务，请在下方填写后保存。", text_color="gray").pack(anchor="w")
+        for profile in store["profiles"]:
+            identifier = profile["id"]
+            row = customtkinter.CTkFrame(service_list)
+            row.pack(fill="x", pady=4)
+            label = profile["name"] if len(profile["name"]) <= 30 else profile["name"][:29] + "…"
+            customtkinter.CTkCheckBox(row, text=label, variable=checks[identifier]).pack(side="left", padx=12, pady=10,
+                                                                                      fill="x", expand=True)
+            customtkinter.CTkButton(row, text="编辑", width=65,
+                                   command=lambda value=identifier: edit_profile(value)).pack(side="right", padx=(4, 8))
+            customtkinter.CTkButton(row, text="删除", width=65, fg_color="#B33333",
+                                   command=lambda value=identifier: remove_profile(value)).pack(side="right", padx=4)
+        names = "、".join(profile["name"] for profile in published_profiles)
+        status.configure(text=(f"当前已发布：{names if names else '未开放任何 AI 模型'}\n"
                                f"发布版本：{published['revision'][:12]}" if published else
                                "尚未发布 AI 服务，手机继续使用本地配置。"), text_color="#34C759" if published else "gray")
         target = profile_id or state["id"]
@@ -2358,28 +2438,28 @@ def build_ai_services_tab(parent):
             messagebox.showerror("保存失败", str(exc), parent=parent)
             return None
         if show_notice:
-            messagebox.showinfo("已保存", "服务资料已保存，点击“启用并发布”后手机才会同步。", parent=parent)
+            messagebox.showinfo("已保存", "服务资料已保存，勾选后点击“发布勾选服务”让手机同步。", parent=parent)
         return profile
 
-    def publish_current():
-        profile = save_current(show_notice=False)
-        if profile is None:
-            return
+    def publish_selected():
         try:
-            publish_ai_service(profile["id"])
-            refresh(profile["id"])
-            messagebox.showinfo("已启用并发布", "新的 AI 配置已发布，手机下次打开时将自动同步。", parent=parent)
+            identifiers = [identifier for identifier in state["profiles"] if state["checks"][identifier].get()]
+            publish_ai_services(identifiers)
+            refresh()
+            messagebox.showinfo("已发布", "勾选的 AI 模型已发布，手机下次打开时将自动同步。", parent=parent)
         except (OSError, ValueError, TypeError) as exc:
             messagebox.showerror("发布失败", str(exc), parent=parent)
 
-    def remove_current():
-        if state["id"] not in state["profiles"]:
+    def remove_profile(profile_id):
+        if profile_id not in state["profiles"]:
             return
-        if not messagebox.askyesno("删除服务", "确定删除这个尚未启用的 AI 服务吗？", parent=parent):
+        if not messagebox.askyesno("删除服务", "确定删除这个 AI 服务吗？已发布的模型也会在手机下次同步时移除。", parent=parent):
             return
         try:
-            delete_ai_service(state["id"])
-            state["id"] = ""
+            delete_ai_service(profile_id)
+            state["checks"].pop(profile_id, None)
+            if state["id"] == profile_id:
+                state["id"] = ""
             refresh()
         except (OSError, ValueError, TypeError) as exc:
             messagebox.showerror("删除失败", str(exc), parent=parent)
@@ -2390,8 +2470,9 @@ def build_ai_services_tab(parent):
     actions = customtkinter.CTkFrame(panel, fg_color="transparent")
     actions.pack(fill="x", pady=(8, 12))
     customtkinter.CTkButton(actions, text="保存服务", command=save_current).pack(side="left", padx=(0, 10))
-    customtkinter.CTkButton(actions, text="启用并发布", command=publish_current, fg_color="#258B4B").pack(side="left", padx=(0, 10))
-    customtkinter.CTkButton(actions, text="删除服务", command=remove_current, fg_color="#B33333").pack(side="left")
+    customtkinter.CTkButton(actions, text="发布勾选服务", command=publish_selected, fg_color="#258B4B").pack(side="left", padx=(0, 10))
+    customtkinter.CTkButton(actions, text="删除服务", command=lambda: remove_profile(state["id"]),
+                           fg_color="#B33333").pack(side="left")
     fresh()
     refresh()
 

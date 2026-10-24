@@ -883,7 +883,7 @@ class ApiClient:
         return self.request("POST", "/api/heartbeat", {"phone": phone}, timeout=8)
 
     def check_ai_config(self, revision: str = "") -> dict[str, Any]:
-        return self.request("GET", "/api/ai_config", query={"revision": revision}, timeout=6)
+        return self.request("GET", "/api/ai_config", query={"revision": revision, "schema": "2"}, timeout=6)
 
     def login(self, phone: str, password: str) -> dict[str, Any]:
         return self.post("/api/login", {"phone": phone, "password": password})
@@ -2116,15 +2116,65 @@ class MobileUI:
             saved = await asyncio.to_thread(self.store.save_ai_config, server_url, release)
             if not self._stopped and self.api.base_url == server_url:
                 self._ai_release = saved
+                refresh = getattr(self, "_search_preferences_ai_refresh", None)
+                if callable(refresh):
+                    refresh()
         except (ApiError, jimi_ai.AIError, OSError, ValueError, TypeError, KeyError):
             pass  # Old servers, offline startups and invalid updates keep the last good key.
 
+    def _current_ai_release(self) -> dict[str, Any] | None:
+        server_url = self.api.base_url
+        return (self._ai_release if server_url == self._ai_config_server
+                else self.store.read_ai_config(server_url))
+
+    def _ai_model_options(self) -> list[dict[str, str]]:
+        release = self._current_ai_release()
+        if release is None:
+            return [{"id": "__builtin_zhipu__", "name": "智谱", "provider": "zhipu", "model": AI_MODEL}]
+        # Only display metadata belongs in the UI; never attach a Key to controls.
+        return [{key: profile[key] for key in ("id", "name", "provider", "model")}
+                for profile in jimi_ai.release_profiles(release)]
+
+    def _selected_ai_model_id(self) -> str:
+        release = self._current_ai_release()
+        if release is None:
+            return "__builtin_zhipu__"
+        choices = self.store.settings.get("ai_model_choices", {})
+        selected_id = choices.get(self._cache_scope(), "") if isinstance(choices, dict) else ""
+        profile = jimi_ai.select_profile(release, selected_id)
+        return profile["id"] if profile else ""
+
+    def _select_ai_model(self, profile_id: str) -> bool:
+        if (self._stopped or self._full_account_ban or self._policy_pending()
+                or not isinstance(profile_id, str)
+                or profile_id not in {item["id"] for item in self._ai_model_options()}):
+            return False
+        previous = self.store.settings.get("ai_model_choices")
+        choices = dict(previous) if isinstance(previous, dict) else {}
+        if choices.get(self._cache_scope()) == profile_id:
+            return True
+        choices[self._cache_scope()] = profile_id
+        self.store.settings["ai_model_choices"] = choices
+        try:
+            self.store.save_settings()
+        except (OSError, ValueError, TypeError):
+            if previous is None:
+                self.store.settings.pop("ai_model_choices", None)
+            else:
+                self.store.settings["ai_model_choices"] = previous
+            return False
+        return True
+
     def _run_ai(self, query: str, messages: list[dict[str, str]] | None = None,
                 system_prompt: str = JIMI_SYSTEM_PROMPT) -> dict[str, Any]:
-        server_url = self.api.base_url
-        release = (self._ai_release if server_url == self._ai_config_server
-                   else self.store.read_ai_config(server_url))
-        profile = dict(release["profile"]) if release else None
+        release = self._current_ai_release()
+        # Resolve the selected ID against this one release snapshot so a
+        # concurrent configuration update never mixes a model with another Key.
+        choices = self.store.settings.get("ai_model_choices", {})
+        selected_id = choices.get(self._cache_scope(), "") if isinstance(choices, dict) else ""
+        profile = jimi_ai.select_profile(release, selected_id) if release is not None else None
+        if release is not None and profile is None:
+            raise ApiError("暂无可用的 AI 模型，请联系管理员", code="AI_CONFIG_UNAVAILABLE")
         return run_desktop_ai(query, messages, system_prompt, profile)
 
     def _mark_update_ui_ready(self) -> None:
@@ -9999,17 +10049,53 @@ class MobileUI:
         entry: dict[str, Any] | None = None
         choices = ft.RadioGroup(value=browser_design.preferred_engine(self),
             content=ft.Column(spacing=10, controls=[
-                self.card(ft.Radio(value=engine, label=label,
+                ft.Radio(value=engine, label=label,
                     active_color=self.palette.accent,
-                    label_style=ft.TextStyle(size=16, color=self.palette.text)),
-                    padding=ft.Padding(14, 10, 14, 10), radius=18)
+                    label_style=ft.TextStyle(size=16, color=self.palette.text))
                 for engine, label in browser_design.SEARCH_ENGINES
             ]))
+        ai_choices = ft.RadioGroup(content=ft.Column(spacing=10))
+
+        def current() -> bool:
+            return not (self._stopped or self._secondary_closing or scope != self._cache_scope()
+                        or not self._secondary_stack or self._secondary_stack[-1] is not entry
+                        or entry.get("closing") or self._full_account_ban or self._policy_pending())
+
+        def paint_ai_choices() -> None:
+            options = self._ai_model_options()
+            ai_choices.value = self._selected_ai_model_id()
+            ai_choices.disabled = not options
+            ai_choices.content.controls = [
+                ft.Radio(value=option["id"], label=option["name"],
+                         active_color=self.palette.accent,
+                         label_style=ft.TextStyle(size=16, color=self.palette.text))
+                for option in options
+            ] if options else [ft.Text("暂无可用的AI模型", size=14, color=self.palette.subtext)]
+
+        def refresh_ai_choices() -> None:
+            if current():
+                paint_ai_choices()
+                ai_choices.update()
+
+        def select_ai(event: Any) -> None:
+            if not current():
+                return
+            value = event.control.value
+            if not isinstance(value, str) or value not in {option["id"] for option in self._ai_model_options()}:
+                ai_choices.value = self._selected_ai_model_id()
+                ai_choices.update()
+                return
+            if not self._select_ai_model(value):
+                ai_choices.value = self._selected_ai_model_id()
+                ai_choices.update()
+                self.show_snack("AI模型偏好保存失败，请检查存储空间", True)
+
+        paint_ai_choices()
+        ai_choices.on_change = select_ai
+        self._search_preferences_ai_refresh = refresh_ai_choices
 
         def select(event: Any) -> None:
-            if (self._stopped or self._secondary_closing or scope != self._cache_scope()
-                    or not self._secondary_stack or self._secondary_stack[-1] is not entry
-                    or self._full_account_ban or self._policy_pending()):
+            if not current():
                 return
             value = event.control.value
             if not isinstance(value, str) or value not in {"baidu", "bing"}:
@@ -10030,10 +10116,14 @@ class MobileUI:
                 self.show_snack("搜索偏好保存失败，请检查存储空间", True)
 
         choices.on_change = select
+        sections = [self.card(ft.Column(tight=True, spacing=10, controls=[
+            ft.Text(title, size=16, weight=ft.FontWeight.W_700, color=self.palette.text),
+            controls,
+        ]), padding=14) for title, controls in (("搜索引擎", choices), ("AI模型", ai_choices))]
         self.show_secondary(ft.Container(expand=True, bgcolor=self.palette.bg,
             content=ft.Column(expand=True, spacing=0, controls=[
                 self.page_header("搜索偏好", back=self.go_back),
-                ft.ListView(expand=True, padding=16, spacing=10, controls=[choices]),
+                ft.ListView(expand=True, padding=16, spacing=10, controls=sections),
             ])), kind="search_preferences")
         if self._secondary_stack and self._secondary_stack[-1].get("kind") == "search_preferences":
             entry = self._secondary_stack[-1]

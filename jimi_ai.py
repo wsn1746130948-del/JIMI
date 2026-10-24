@@ -84,10 +84,55 @@ def validate_profile(profile: Any) -> dict[str, Any]:
 
 
 def validate_release(document: Any) -> dict[str, Any]:
-    if not isinstance(document, dict) or type(document.get("schema")) is not int or document["schema"] != 1:
+    if (not isinstance(document, dict) or type(document.get("schema")) is not int
+            or document["schema"] not in (1, 2)):
         raise ValueError("AI 配置版本不受支持")
-    return {"schema": 1, "revision": _text(document, "revision", "发布版本", 200),
-            "profile": validate_profile(document.get("profile"))}
+    revision = _text(document, "revision", "发布版本", 200)
+    if document["schema"] == 1:
+        return {"schema": 1, "revision": revision,
+                "profile": validate_profile(document.get("profile"))}
+    raw_profiles = document.get("profiles")
+    if not isinstance(raw_profiles, list) or len(raw_profiles) > 32:
+        raise ValueError("已发布 AI 模型必须为数组，且不能超过 32 个")
+    profiles = [validate_profile(profile) for profile in raw_profiles]
+    identifiers = {profile["id"] for profile in profiles}
+    if len(identifiers) != len(profiles):
+        raise ValueError("已发布 AI 模型的服务编号不能重复")
+    if profiles:
+        default_id = _text(document, "default_id", "默认模型编号", 80)
+        if default_id not in identifiers:
+            raise ValueError("默认模型必须在已发布模型中")
+    else:
+        default_id = document.get("default_id")
+        if default_id != "" or not isinstance(default_id, str):
+            raise ValueError("没有已发布模型时，默认模型编号必须为空字符串")
+    release = {"schema": 2, "revision": revision, "profiles": profiles, "default_id": default_id}
+    if len(json.dumps(release, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > _MAX_DOCUMENT:
+        raise ValueError("已发布 AI 配置过大，请减少模型数量或密钥长度")
+    return release
+
+
+def release_profiles(document: Any) -> list[dict[str, Any]]:
+    """Return independent normalized profiles from either release format."""
+    if document is None:
+        return []
+    release = validate_release(document)
+    return [release["profile"]] if release["schema"] == 1 else release["profiles"]
+
+
+def select_profile(document: Any, selected_id: str = "") -> dict[str, Any] | None:
+    """Resolve a saved choice, falling back to the published default model."""
+    if document is None:
+        return None
+    release = validate_release(document)
+    profiles = [release["profile"]] if release["schema"] == 1 else release["profiles"]
+    if not profiles:
+        return None
+    for profile in profiles:
+        if profile["id"] == selected_id:
+            return profile
+    default_id = release.get("default_id")
+    return next((profile for profile in profiles if profile["id"] == default_id), profiles[0])
 
 
 def _key(key: bytes) -> bytes:

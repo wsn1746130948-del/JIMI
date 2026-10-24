@@ -24,7 +24,7 @@ def isolated_server():
     app = Flask(__name__)
     app.testing = True
     files, databases = {}, {"groups": {"group": {"members": ["fixture"], "ai_enabled": True}}, "chats": {}}
-    names = {"load_ai_service_store", "save_ai_service_profile", "publish_ai_service", "delete_ai_service",
+    names = {"load_ai_service_store", "save_ai_service_profile", "publish_ai_service", "publish_ai_services", "delete_ai_service",
              "get_published_ai_profile", "run_configured_ai_chat", "get_ai_config", "mobile_ai_search",
              "mobile_group_ai_ask", "normalize_ai_history", "jimi_system_prompt", "group_jimi_system_prompt",
              "web_search_tools", "enforce_account_ban", "enforce_policy_acceptance", "build_ai_services_tab"}
@@ -108,14 +108,15 @@ class AIProviderServerTests(unittest.TestCase):
         self.assertEqual(switched["profile"]["provider"], "zhipu")
         self.assertNotEqual(switched["revision"], rotated["revision"])
 
-    def test_delete_active_profile_is_blocked_and_other_profiles_can_be_deleted(self):
+    def test_delete_active_profile_removes_it_from_publication_and_unused_profiles_can_be_deleted(self):
         self.save()
         self.publish()
         self.save(profile("unused"))
         self.server["delete_ai_service"]("unused")
-        with self.assertRaises(ValueError):
-            self.server["delete_ai_service"]("deepseek")
-        self.assertEqual(len(self.server["load_ai_service_store"]()["profiles"]), 1)
+        self.server["delete_ai_service"]("deepseek")
+        store = self.server["load_ai_service_store"]()
+        self.assertEqual(store["profiles"], [])
+        self.assertEqual(store["published"]["profiles"], [])
 
     def test_corrupt_config_is_not_silently_replaced_and_error_contains_no_key(self):
         self.files["config"] = '{"api_key":"secret-broken-file"'
@@ -174,6 +175,9 @@ class AIProviderServerTests(unittest.TestCase):
             def __init__(self, kind, *args, **options):
                 self.kind, self.options = kind, dict(options)
                 self.value = options.get("value", (options.get("values") or [""])[0])
+                self.children, self.destroyed = [], False
+                if args and hasattr(args[0], "children"):
+                    args[0].children.append(self)
                 widgets.append(self)
 
             def pack(self, **kwargs): pass
@@ -184,9 +188,11 @@ class AIProviderServerTests(unittest.TestCase):
             def get(self): return self.value
             def delete(self, *args): self.value = ""
             def insert(self, index, value): self.value = str(value)
+            def winfo_children(self): return [child for child in self.children if not child.destroyed]
+            def destroy(self): self.destroyed = True
 
         kinds = ("CTkScrollableFrame", "CTkLabel", "CTkFrame", "CTkOptionMenu", "CTkEntry",
-                 "CTkSwitch", "CTkButton", "BooleanVar")
+                 "CTkSwitch", "CTkButton", "CTkCheckBox", "BooleanVar")
         self.server["customtkinter"] = SimpleNamespace(**{
             kind: (lambda *args, kind=kind, **kwargs: Widget(kind, *args, **kwargs)) for kind in kinds})
         self.server["messagebox"] = Mock()
@@ -204,9 +210,11 @@ class AIProviderServerTests(unittest.TestCase):
         api_key.set("offline-deepseek-key")
         buttons["保存服务"]()
         self.assertIsNone(self.server["load_ai_service_store"]()["published"])
-        buttons["启用并发布"]()
+        next(widget for widget in reversed(widgets) if widget.kind == "CTkCheckBox"
+             and not widget.destroyed).options["variable"].set(True)
+        buttons["发布勾选服务"]()
         original = self.server["load_ai_service_store"]()["published"]
-        self.assertEqual(original["profile"]["api_key"], "offline-deepseek-key")
+        self.assertEqual(original["profiles"][0]["api_key"], "offline-deepseek-key")
         buttons["新增服务"]()
         provider_picker.set("智谱")
         provider_picker.options["command"]("智谱")
@@ -214,9 +222,12 @@ class AIProviderServerTests(unittest.TestCase):
         api_key.set("offline-zhipu.secret")
         buttons["保存服务"]()
         self.assertEqual(self.server["load_ai_service_store"]()["published"], original)
-        buttons["启用并发布"]()
+        checkboxes = [widget for widget in widgets if widget.kind == "CTkCheckBox" and not widget.destroyed
+                      and any(widget in parent.children and not parent.destroyed for parent in widgets)]
+        checkboxes[-1].options["variable"].set(True)
+        buttons["发布勾选服务"]()
         switched = self.server["load_ai_service_store"]()["published"]
-        self.assertEqual(switched["profile"]["provider"], "zhipu")
+        self.assertEqual([item["provider"] for item in switched["profiles"]], ["deepseek", "zhipu"])
         self.assertNotEqual(switched["revision"], original["revision"])
         for widget in widgets:
             if widget.kind == "CTkLabel":
