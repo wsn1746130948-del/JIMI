@@ -25,6 +25,7 @@ exclude = [
     ".git", ".gitignore", ".idea", ".venv", "venv", ".flet", "__pycache__",
     "build", "build_templates", "dist", "extensions", "previews", "tests",
     "updates", "jimi_updates", "123.py", "serve plus.py", "requirements-server.txt",
+    "ai_services_db.json", "ai_services",
     "jimi_update_server.py", "jimi_update_setup.py", "build_apk.py", "apk-build.log",
     "AGENTS.md", "HYBRID_UPDATES.md", "LIQUID_GLASS.md", "UI版本说明.md",
     "代码回滚说明.md", "旧会话恢复记录.md", "jimitalk(refresh).py",
@@ -46,6 +47,7 @@ app_files = [
     "extensions", "previews", "tests", "build_templates", "dist", ".git", ".idea",
     ".venv", "venv", ".flet", "updates", "jimi_updates", "build_apk.py",
     "123.py", "serve plus.py", "jimi_update_server.py", "jimi_update_setup.py",
+    "ai_services_db.json", "ai_services",
     "requirements-server.txt", "jimitalk?refresh?*", "*.md", "*.spec", "*before*",
     "*.log", "*.pem", "*.key", "*.jks", "*.keystore", ".env*", "*_db.json",
 ]

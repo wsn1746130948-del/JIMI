@@ -4,7 +4,7 @@
 
 这是一个独立的 Flet 手机客户端，界面按 320–430 逻辑像素宽度设计，也可在
 Windows 上以手机尺寸预览。账号和聊天数据通过 123.py 的 REST API 访问；
-AI 搜索、追问和群聊小基米直接复用电脑端的智谱 API 配置与联网逻辑。
+AI 搜索、追问和群聊小基米使用本地保存的服务商配置直连 AI 接口。
 
 运行依赖：Python 3.12+、Flet 0.86+
 开发预览：flet run jimitalk_phone.py
@@ -65,6 +65,7 @@ from jimi_ui_components import UIComponents
 from jimi_ui_tokens import ACCENT_CHOICES, ThemePalette, _mix_hex, _with_opacity
 from jimi_storage_cleanup import CACHE_GUARD, protect_cache_path
 import jimi_performance
+import jimi_ai
 
 
 APP_NAME = "基米Talk"
@@ -243,8 +244,9 @@ def run_desktop_ai(
     query: str,
     messages: list[dict[str, str]] | None = None,
     system_prompt: str = JIMI_SYSTEM_PROMPT,
+    profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """完全沿用电脑端的模型、提示词、上下文和联网搜索参数。"""
+    """Keep JIMI's persona and context while adapting the active provider."""
     query = str(query or "").strip()
     history: list[dict[str, str]] = []
     for item in (messages or [])[-40:]:
@@ -262,15 +264,25 @@ def run_desktop_ai(
         history.append({"role": "user", "content": query[:12000]})
     if not query or not history:
         raise ApiError("请输入要询问小基米的内容")
-    result = _direct_zhipu_request(
-        {
-            "model": AI_MODEL,
-            "messages": [{"role": "system", "content": system_prompt}] + history,
-            "tools": _desktop_web_search_tools(query),
-            "tool_choice": "auto",
-            "stream": False,
-        }
-    )
+    payload = {
+        "model": AI_MODEL,
+        "messages": [{"role": "system", "content": system_prompt}] + history,
+        "tools": _desktop_web_search_tools(query),
+        "tool_choice": "auto",
+        "stream": False,
+    }
+    if profile is None:
+        result = _direct_zhipu_request(payload)
+    else:
+        try:
+            profile = jimi_ai.validate_profile(profile)
+            result = jimi_ai.request_completion(
+                profile, payload, user_agent=f"JimiTalkMobile/{APP_VERSION}",
+            )
+        except jimi_ai.AIError as exc:
+            raise ApiError(str(exc), code=exc.code) from exc
+        except ValueError as exc:
+            raise ApiError("AI 服务配置无效，请联系管理员", code="AI_CONFIG_INVALID") from exc
     try:
         answer = str(result["choices"][0]["message"]["content"] or "").strip()
     except (KeyError, IndexError, TypeError) as exc:
@@ -283,7 +295,10 @@ def run_desktop_ai(
         "status": "success",
         "answer": answer,
         "messages": history + [{"role": "assistant", "content": answer}],
-        "model": str(result.get("model") or AI_MODEL),
+        "model": str(result.get("model") or (profile["model"] if profile else AI_MODEL)),
+        "provider": profile["provider"] if profile else "zhipu",
+        "search_status": result.get("jimi_search_status", "native"),
+        "sources": result.get("jimi_sources", []),
     }
 
 
@@ -478,6 +493,25 @@ class LocalStore:
         if not self.valid_policies(document):
             raise ValueError("协议内容不完整")
         _atomic_json_write(self.policy_path(server_url), document)
+
+    def ai_config_path(self, server_url: str) -> Path:
+        key = hashlib.sha256(server_url.rstrip("/").encode("utf-8")).hexdigest()
+        return self.root / "ai_services" / f"{key}.json"
+
+    def read_ai_config(self, server_url: str) -> dict[str, Any] | None:
+        try:
+            envelope = self._read(self.ai_config_path(server_url), {})
+            return jimi_ai.validate_release(jimi_ai.unseal_document(
+                envelope, base64.urlsafe_b64decode(AI_CONFIG_KEY)))
+        except (jimi_ai.AIError, ValueError, TypeError, KeyError):
+            return None
+
+    def save_ai_config(self, server_url: str, document: dict[str, Any]) -> dict[str, Any]:
+        release = jimi_ai.validate_release(document)
+        envelope = jimi_ai.seal_document(release, base64.urlsafe_b64decode(AI_CONFIG_KEY))
+        # Replace the old active key only after a complete, validated write.
+        _atomic_json_write(self.ai_config_path(server_url), envelope)
+        return release
 
     def save_wallpaper(self, scope: str, content: bytes) -> str:
         if not content or len(content) > 25 * 1024 * 1024:
@@ -848,6 +882,9 @@ class ApiClient:
     def heartbeat(self, phone: str) -> dict[str, Any]:
         return self.request("POST", "/api/heartbeat", {"phone": phone}, timeout=8)
 
+    def check_ai_config(self, revision: str = "") -> dict[str, Any]:
+        return self.request("GET", "/api/ai_config", query={"revision": revision}, timeout=6)
+
     def login(self, phone: str, password: str) -> dict[str, Any]:
         return self.post("/api/login", {"phone": phone, "password": password})
 
@@ -1045,6 +1082,9 @@ class MobileUI:
         except ApiError:
             self.api = ApiClient(DEFAULT_SERVER_URL)
             self.store.settings["server_url"] = DEFAULT_SERVER_URL
+        self._ai_config_server = self.api.base_url
+        self._ai_release = self.store.read_ai_config(self._ai_config_server)
+        self._ai_config_checks: set[str] = set()
         self.session: dict[str, str] = {
             "phone": str(self.store.settings.get("phone") or ""),
             "nickname": str(self.store.settings.get("nickname") or ""),
@@ -1965,6 +2005,7 @@ class MobileUI:
                 self._heartbeat_started = False
 
     def mount(self) -> None:
+        self._start_ai_config_sync()
         self._clear_secondary_views(update=False)
         self.page.clean()
         self._full_ban_screen = False
@@ -2005,6 +2046,7 @@ class MobileUI:
             self.page.run_task(self.refresh_announcement)
 
     def mount_shell(self) -> None:
+        self._start_ai_config_sync()
         if self._full_account_ban:
             self._show_full_ban_page()
             self._mark_update_ui_ready()
@@ -2043,6 +2085,47 @@ class MobileUI:
             self.page.run_task(self.contacts_poll_loop, self._poll_generation)
 
         self._start_heartbeat()
+
+    def _start_ai_config_sync(self) -> None:
+        server_url = self.api.base_url
+        if server_url in self._ai_config_checks:
+            return
+        self._ai_config_checks.add(server_url)
+        if self._ai_config_server != server_url:
+            self._ai_config_server = server_url
+            self._ai_release = self.store.read_ai_config(server_url)
+        self.page.run_task(self._refresh_ai_config, server_url)
+
+    async def _refresh_ai_config(self, server_url: str) -> None:
+        # A separate request lane keeps startup config independent of long AI
+        # requests. This never blocks mounting or clears a working offline key.
+        revision = str((self._ai_release or {}).get("revision") or "")
+        client = ApiClient(server_url)
+        client.account_phone = self.phone
+        try:
+            result = await asyncio.get_running_loop().run_in_executor(
+                self._request_executor("ai-config"), client.check_ai_config, revision,
+            )
+            if self._stopped or self.api.base_url != server_url:
+                return
+            if result.get("configured") is not True or result.get("updated") is not True:
+                return
+            release = jimi_ai.validate_release(result.get("config"))
+            if release == self._ai_release:
+                return
+            saved = await asyncio.to_thread(self.store.save_ai_config, server_url, release)
+            if not self._stopped and self.api.base_url == server_url:
+                self._ai_release = saved
+        except (ApiError, jimi_ai.AIError, OSError, ValueError, TypeError, KeyError):
+            pass  # Old servers, offline startups and invalid updates keep the last good key.
+
+    def _run_ai(self, query: str, messages: list[dict[str, str]] | None = None,
+                system_prompt: str = JIMI_SYSTEM_PROMPT) -> dict[str, Any]:
+        server_url = self.api.base_url
+        release = (self._ai_release if server_url == self._ai_config_server
+                   else self.store.read_ai_config(server_url))
+        profile = dict(release["profile"]) if release else None
+        return run_desktop_ai(query, messages, system_prompt, profile)
 
     def _mark_update_ui_ready(self) -> None:
         if not self._update_start_confirmed:
@@ -7809,7 +7892,7 @@ class MobileUI:
                     )
                     try:
                         result = await self.call_api(
-                            run_desktop_ai,
+                            self._run_ai,
                             ai_prompt,
                             [],
                             GROUP_AI_PROMPT,
@@ -9385,7 +9468,7 @@ class MobileUI:
         scope = self._cache_scope()
         self.show_ai_loading(query)
         try:
-            result = await self.call_api(run_desktop_ai, query, [])
+            result = await self.call_api(self._run_ai, query, [])
             if generation != self.ai_request_generation or scope != self._cache_scope() or self._stopped:
                 return
             answer = str(result.get("answer") or "").strip()
@@ -9434,7 +9517,7 @@ class MobileUI:
                 controls=[
                     self.page_header(
                         "基米思考",
-                        subtitle="正在联网回答",
+                        subtitle="正在思考回答",
                         back=self.leave_ai_search,
                     ),
                     ft.Container(
@@ -9617,7 +9700,7 @@ class MobileUI:
                 controls=[
                     self.page_header(
                         "基米思考",
-                        subtitle="联网回答 · 可继续追问",
+                        subtitle="AI 回答 · 可继续追问",
                         back=self.leave_ai_search,
                         actions=[self.favorite_button("history", self.current_ai_record)] if self.current_ai_record else None,
                     ),
@@ -9673,7 +9756,7 @@ class MobileUI:
                 for item in self.ai_context[:-1]
             ]
             result = await self.call_api(
-                run_desktop_ai, query, context_before_answer
+                self._run_ai, query, context_before_answer
             )
             if generation != self.ai_request_generation or scope != self._cache_scope() or self._stopped:
                 return

@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 from urllib.parse import unquote, urlparse
 from flask import Flask, request, jsonify, send_from_directory, send_file, redirect
 from jimi_update_server import HybridPublisher, install_update_routes
+import jimi_ai as ai_runtime
 import customtkinter
 from tkinter import messagebox, filedialog
 from PIL import Image, ImageOps, ImageTk
@@ -96,6 +97,7 @@ JIMI_AI_ID = "__jimi_ai__"
 JIMI_AI_NAME = "小基米"
 AI_MODEL = "glm-4-flash"
 AI_KEY_FILE = os.path.join(BASE_DIR, "zhipuai_api_key.txt")
+AI_SERVICES_DB = os.path.join(BASE_DIR, "ai_services_db.json")
 AI_TYPING_TIMEOUT_MS = 120000
 
 
@@ -735,7 +737,7 @@ BAN_ACTOR_FIELDS = {
 @app.before_request
 def enforce_account_ban():
     # 登录、注销及后台状态检查始终可用；心跳不开放任何业务操作。
-    if request.endpoint in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies"}:
+    if request.endpoint in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies", "get_ai_config"}:
         return None
     field = BAN_ACTOR_FIELDS.get(request.endpoint)
     data = request.get_json(silent=True) if request.is_json else request.form
@@ -843,7 +845,7 @@ def accept_policies():
 
 @app.before_request
 def enforce_policy_acceptance():
-    if request.endpoint in {"login", "register", "delete_account", "heartbeat", "get_policies", "accept_policies", "ping"}:
+    if request.endpoint in {"login", "register", "delete_account", "heartbeat", "get_policies", "accept_policies", "ping", "get_ai_config"}:
         return None
     data = request.get_json(silent=True) if request.is_json else request.form
     data = data if hasattr(data, "get") else {}
@@ -1039,6 +1041,88 @@ def run_zhipu_chat(client, system_prompt, messages, search_query):
     return str(response.choices[0].message.content or "").strip()
 
 
+def load_ai_service_store():
+    """Strict reads preserve damaged configuration instead of replacing it."""
+    with DB_LOCK:
+        if not os.path.exists(AI_SERVICES_DB):
+            return {"schema": 1, "profiles": [], "published": None}
+        with open(AI_SERVICES_DB, "r", encoding="utf-8") as stream:
+            store = json.load(stream)
+        if (not isinstance(store, dict) or type(store.get("schema")) is not int
+                or store["schema"] != 1 or not isinstance(store.get("profiles"), list)
+                or len(store["profiles"]) > 32):
+            raise ValueError("AI 服务配置格式无效，请恢复配置文件")
+        profiles = [ai_runtime.validate_profile(item) for item in store["profiles"]]
+        if len({item["id"] for item in profiles}) != len(profiles):
+            raise ValueError("AI 服务配置标识重复")
+        published = store.get("published")
+        if published is not None:
+            published = ai_runtime.validate_release(published)
+        return {"schema": 1, "profiles": profiles, "published": published}
+
+
+def save_ai_service_profile(profile):
+    normalized = ai_runtime.validate_profile(profile)
+    with DB_LOCK:
+        store = load_ai_service_store()
+        previous = next((item for item in store["profiles"] if item["id"] == normalized["id"]), None)
+        if previous is None and len(store["profiles"]) >= 32:
+            raise ValueError("最多保存 32 个 AI 服务，请先删除不用的服务")
+        store["profiles"] = [normalized if item["id"] == normalized["id"] else item for item in store["profiles"]]
+        if previous is None:
+            store["profiles"].append(normalized)
+        save_db(AI_SERVICES_DB, store)
+    return normalized
+
+
+def publish_ai_service(profile_id):
+    with DB_LOCK:
+        store = load_ai_service_store()
+        profile = next((item for item in store["profiles"] if item["id"] == profile_id), None)
+        if profile is None:
+            raise ValueError("请先保存要启用的 AI 服务")
+        if store["published"] and store["published"]["profile"] == profile:
+            return store["published"]
+        release = ai_runtime.validate_release({"schema": 1, "revision": uuid.uuid4().hex,
+                                              "profile": dict(profile)})
+        store["published"] = release
+        save_db(AI_SERVICES_DB, store)
+        return release
+
+
+def delete_ai_service(profile_id):
+    with DB_LOCK:
+        store = load_ai_service_store()
+        if store["published"] and store["published"]["profile"]["id"] == profile_id:
+            raise ValueError("正在启用的 AI 服务不能删除，请先启用其他服务")
+        store["profiles"] = [item for item in store["profiles"] if item["id"] != profile_id]
+        save_db(AI_SERVICES_DB, store)
+
+
+def get_published_ai_profile():
+    published = load_ai_service_store()["published"]
+    return dict(published["profile"]) if published else None
+
+
+def run_configured_ai_chat(system_prompt, messages, search_query, legacy_client=None):
+    profile = get_published_ai_profile()
+    if profile is None:
+        client = legacy_client if legacy_client is not None else create_zhipu_client()
+        return run_zhipu_chat(client, system_prompt, messages, search_query), AI_MODEL
+    payload = {"model": profile["model"], "messages": [{"role": "system", "content": system_prompt}] + messages,
+               "stream": False}
+    if profile["provider"] == "zhipu" and profile["web_search"]:
+        payload.update(tools=web_search_tools(search_query), tool_choice="auto")
+    result = ai_runtime.request_completion(profile, payload, user_agent="JimiTalkServer", timeout=90)
+    try:
+        answer = str(result["choices"][0]["message"]["content"] or "").strip()
+    except (KeyError, IndexError, TypeError) as exc:
+        raise AIServiceUnavailable("AI 接口响应中没有回答内容") from exc
+    if not answer:
+        raise AIServiceUnavailable("AI 没有返回内容")
+    return answer, str(result.get("model") or profile["model"])
+
+
 def incremental_message_payload(messages, data):
     try:
         after_index = int(data.get("after_index", 0))
@@ -1075,6 +1159,25 @@ def incremental_message_payload(messages, data):
 @app.route('/api/ping', methods=['GET'])
 def ping():
     return jsonify({"status": "ok"})
+
+
+@app.route('/api/ai_config', methods=['GET'])
+def get_ai_config():
+    try:
+        published = load_ai_service_store()["published"]
+        if published is None:
+            response = jsonify(status="success", configured=False, updated=False)
+        elif request.args.get("revision", "") == published["revision"]:
+            response = jsonify(status="success", configured=True, updated=False, revision=published["revision"])
+        else:
+            response = jsonify(status="success", configured=True, updated=True, config=published)
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+        return response
+    except (OSError, ValueError, TypeError):
+        response = jsonify(status="error", msg="AI 服务配置暂时无法读取，继续使用本地配置")
+        response.headers["Cache-Control"] = "no-store"
+        return response, 503
 
 
 @app.route('/api/heartbeat', methods=['POST'])
@@ -1898,8 +2001,7 @@ def mobile_ai_search():
         return jsonify({"status": "error", "msg": "query 不能为空，且 messages 最后一项必须是用户提问"}), 400
 
     try:
-        client = create_zhipu_client()
-        answer = run_zhipu_chat(client, jimi_system_prompt(), history, query)
+        answer, model = run_configured_ai_chat(jimi_system_prompt(), history, query)
     except AIServiceUnavailable as exc:
         return jsonify({"status": "error", "msg": str(exc)}), 503
     except Exception as exc:
@@ -1908,7 +2010,7 @@ def mobile_ai_search():
         return jsonify({"status": "error", "msg": "AI 搜索没有返回内容"}), 502
 
     messages = history + [{"role": "assistant", "content": answer}]
-    return jsonify({"status": "success", "answer": answer, "messages": messages, "model": AI_MODEL})
+    return jsonify({"status": "success", "answer": answer, "messages": messages, "model": model})
 
 
 @app.route('/api/group_ai_ask', methods=['POST'])
@@ -1926,9 +2028,9 @@ def mobile_group_ai_ask():
         return jsonify({"status": "error", "msg": "@小基米 后面还要写上想问的内容"}), 400
 
     try:
-        client = create_zhipu_client()
-    except AIServiceUnavailable as exc:
-        return jsonify({"status": "error", "msg": str(exc)}), 503
+        client = create_zhipu_client() if get_published_ai_profile() is None else None
+    except (AIServiceUnavailable, OSError, ValueError):
+        return jsonify({"status": "error", "msg": "AI 服务暂时不可用，请联系管理员检查配置"}), 503
 
     message = {
         "id": uuid.uuid4().hex,
@@ -1954,11 +2056,11 @@ def mobile_group_ai_ask():
         save_db(CHAT_DB, chats)
 
     try:
-        answer = run_zhipu_chat(
-            client,
+        answer, _model = run_configured_ai_chat(
             group_jimi_system_prompt(),
             [{"role": "user", "content": prompt}],
-            prompt
+            prompt,
+            legacy_client=client,
         )
         if not answer:
             answer = "小基米刚刚走神了，请主人再问一次喵"
@@ -2154,6 +2256,146 @@ def run_flask():
     app.run(host='0.0.0.0', port=5000, use_reloader=False)
 
 
+def build_ai_services_tab(parent):
+    """Local administration only: edits become active after explicit publication."""
+    panel = customtkinter.CTkScrollableFrame(parent, fg_color="transparent")
+    panel.pack(fill="both", expand=True, padx=14, pady=12)
+    customtkinter.CTkLabel(panel, text="AI 服务", font=("Microsoft YaHei", 22, "bold")).pack(pady=(4, 8))
+    status = customtkinter.CTkLabel(panel, text="", wraplength=700, justify="left", anchor="w")
+    status.pack(fill="x", pady=(0, 12))
+    state = {"id": uuid.uuid4().hex, "profiles": {}, "choices": {}}
+    picker_row = customtkinter.CTkFrame(panel, fg_color="transparent")
+    picker_row.pack(fill="x", pady=(0, 12))
+    picker = customtkinter.CTkOptionMenu(picker_row, values=["新增服务"], width=420)
+    picker.pack(side="left", padx=(0, 12))
+    providers = {"DeepSeek": "deepseek", "智谱": "zhipu", "OpenAI 兼容服务": "openai_compatible"}
+    provider_labels = {value: label for label, value in providers.items()}
+    form = customtkinter.CTkFrame(panel, fg_color="transparent")
+    form.pack(fill="x")
+    form.grid_columnconfigure(1, weight=1)
+    fields = {}
+    for row, (key, label) in enumerate((("name", "服务名称"), ("provider", "服务商"),
+                                       ("base_url", "API 地址"), ("model", "模型名称"), ("api_key", "API Key"))):
+        customtkinter.CTkLabel(form, text=label, width=100, anchor="w").grid(row=row, column=0, padx=(0, 14), pady=7)
+        if key == "provider":
+            field = customtkinter.CTkOptionMenu(form, values=list(providers))
+        else:
+            field = customtkinter.CTkEntry(form, show="•" if key == "api_key" else "")
+        field.grid(row=row, column=1, sticky="ew", pady=7)
+        fields[key] = field
+    search_var = customtkinter.BooleanVar(value=True)
+    search_switch = customtkinter.CTkSwitch(panel, text="允许联网搜索", variable=search_var)
+    search_switch.pack(anchor="w", pady=(12, 6))
+    customtkinter.CTkLabel(panel, text="保存只更新服务资料；启用并发布后，手机会在下次打开时同步，离线时沿用已保存的配置。\n"
+                          "智谱使用内置联网工具，DeepSeek 使用其 Search API；兼容服务不发送专用联网参数。\n"
+                          "发布后会向手机下发该 Key 用于直连 AI，请使用专用并设置额度的 Key。",
+                          wraplength=700, justify="left", text_color="gray").pack(fill="x", pady=(6, 12))
+
+    def put(key, value):
+        fields[key].delete(0, "end")
+        fields[key].insert(0, str(value))
+
+    def provider_changed(label):
+        provider = providers[label]
+        preset = ai_runtime.PROVIDER_PRESETS[provider]
+        put("base_url", preset["base_url"])
+        put("model", preset["model"])
+        put("api_key", "")
+        search_var.set(preset["web_search"])
+        search_switch.configure(state="disabled" if provider == "openai_compatible" else "normal")
+        if not fields["name"].get().strip():
+            put("name", preset["name"])
+
+    def fill(profile):
+        state["id"] = profile["id"]
+        for key in ("name", "base_url", "model", "api_key"):
+            put(key, profile[key])
+        fields["provider"].set(provider_labels[profile["provider"]])
+        search_var.set(profile["web_search"])
+        search_switch.configure(state="disabled" if profile["provider"] == "openai_compatible" else "normal")
+
+    def fresh():
+        state["id"] = uuid.uuid4().hex
+        picker.set("新增服务")
+        preset = ai_runtime.PROVIDER_PRESETS["deepseek"]
+        fill({"id": state["id"], "provider": "deepseek", "api_key": "", **preset})
+
+    def selected(label):
+        profile_id = state["choices"].get(label)
+        if profile_id in state["profiles"]:
+            fill(state["profiles"][profile_id])
+
+    def refresh(profile_id=None):
+        try:
+            store = load_ai_service_store()
+        except (OSError, ValueError, TypeError):
+            status.configure(text="AI 配置读取失败，请检查或恢复 ai_services_db.json；现有文件不会被覆盖。", text_color="#FF9500")
+            return
+        state["profiles"] = {profile["id"]: profile for profile in store["profiles"]}
+        state["choices"] = {f"{index + 1}. {profile['name']}": profile["id"]
+                            for index, profile in enumerate(store["profiles"])}
+        picker.configure(values=list(state["choices"]) or ["新增服务"])
+        published = store["published"]
+        status.configure(text=(f"当前已启用：{published['profile']['name']} · {published['profile']['model']}\n"
+                               f"发布版本：{published['revision'][:12]}" if published else
+                               "尚未发布 AI 服务，手机继续使用本地配置。"), text_color="#34C759" if published else "gray")
+        target = profile_id or state["id"]
+        if target not in state["profiles"]:
+            target = next(iter(state["profiles"]), None)
+        if target is None:
+            fresh()
+        else:
+            picker.set(next(label for label, item_id in state["choices"].items() if item_id == target))
+            fill(state["profiles"][target])
+
+    def save_current(show_notice=True):
+        try:
+            profile = save_ai_service_profile({"id": state["id"], "name": fields["name"].get(),
+                "provider": providers[fields["provider"].get()], "base_url": fields["base_url"].get(),
+                "model": fields["model"].get(), "api_key": fields["api_key"].get(), "web_search": bool(search_var.get())})
+            refresh(profile["id"])
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror("保存失败", str(exc), parent=parent)
+            return None
+        if show_notice:
+            messagebox.showinfo("已保存", "服务资料已保存，点击“启用并发布”后手机才会同步。", parent=parent)
+        return profile
+
+    def publish_current():
+        profile = save_current(show_notice=False)
+        if profile is None:
+            return
+        try:
+            publish_ai_service(profile["id"])
+            refresh(profile["id"])
+            messagebox.showinfo("已启用并发布", "新的 AI 配置已发布，手机下次打开时将自动同步。", parent=parent)
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror("发布失败", str(exc), parent=parent)
+
+    def remove_current():
+        if state["id"] not in state["profiles"]:
+            return
+        if not messagebox.askyesno("删除服务", "确定删除这个尚未启用的 AI 服务吗？", parent=parent):
+            return
+        try:
+            delete_ai_service(state["id"])
+            state["id"] = ""
+            refresh()
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror("删除失败", str(exc), parent=parent)
+
+    fields["provider"].configure(command=provider_changed)
+    picker.configure(command=selected)
+    customtkinter.CTkButton(picker_row, text="新增服务", width=120, command=fresh).pack(side="left")
+    actions = customtkinter.CTkFrame(panel, fg_color="transparent")
+    actions.pack(fill="x", pady=(8, 12))
+    customtkinter.CTkButton(actions, text="保存服务", command=save_current).pack(side="left", padx=(0, 10))
+    customtkinter.CTkButton(actions, text="启用并发布", command=publish_current, fg_color="#258B4B").pack(side="left", padx=(0, 10))
+    customtkinter.CTkButton(actions, text="删除服务", command=remove_current, fg_color="#B33333").pack(side="left")
+    fresh()
+    refresh()
+
+
 # =====================================================================
 # 【3. 管理员图形化终端】
 # =====================================================================
@@ -2174,6 +2416,8 @@ tab_announce = tabview.add("📢 强推全网公告")
 tab_videodb = tabview.add("🎬 视频库管理")
 tab_update = tabview.add("🚀 更新发布")
 tab_compliance = tabview.add("🛡️ 状态监测")
+tab_ai_services = tabview.add("AI 服务")
+build_ai_services_tab(tab_ai_services)
 
 # -----------------------------------------------------------
 # 🌐 面板一：服务器总览 (带地理位置树状展示)

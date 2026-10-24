@@ -38,7 +38,7 @@ REQUIRED_APP_FILES = (
     "jimi_modern_ui.py", "jimi_ui_picker.py", "jimi_update_boot.py",
     "jimi_update_client.py", "jimi_update_protocol.py",
     "jimi_storage_cleanup.py", "jimi_storage_ui.py",
-    "jimi_browser.py", "jimi_compose_ui.py",
+    "jimi_browser.py", "jimi_compose_ui.py", "jimi_ai.py",
     "jimi_update_trust.json", "pyproject.toml",
 )
 
@@ -48,7 +48,8 @@ def packaging_exclusions(root: Path) -> list[str]:
     excluded = set(config["tool"]["flet"]["app"].get("exclude", []))
     # CLI --exclude overrides the TOML list. Merge first and expand patterns
     # ourselves; serious_python compares each argument to a literal path.
-    excluded.update({"extensions", "previews", "build", "build_apk.py"})
+    excluded.update({"extensions", "previews", "build", "build_apk.py",
+                     "ai_services_db.json", "ai_services"})
     for child in root.iterdir():
         if any(fnmatch.fnmatchcase(child.name.lower(), pattern) for pattern in EXCLUDE_PATTERNS):
             excluded.add(child.name)
@@ -101,6 +102,9 @@ def verify_apk(path: Path, *, architectures: tuple[str, ...] | None = None) -> d
         with zipfile.ZipFile(io.BytesIO(data)) as app:
             names = set(app.namelist())
             for member in app.infolist():
+                if (member.filename == "ai_services_db.json"
+                        or member.filename.startswith("ai_services/")):
+                    raise ValueError(f"Private AI configuration leaked into APK: {member.filename}")
                 if member.filename.startswith(("extensions/", "previews/", "tests/")):
                     raise ValueError(f"Build/source directory leaked into APK: {member.filename}")
                 if member.file_size > MAX_FILE_SIZE:
