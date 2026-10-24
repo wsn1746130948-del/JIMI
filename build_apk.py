@@ -49,7 +49,7 @@ def packaging_exclusions(root: Path) -> list[str]:
     # CLI --exclude overrides the TOML list. Merge first and expand patterns
     # ourselves; serious_python compares each argument to a literal path.
     excluded.update({"extensions", "previews", "build", "build_apk.py",
-                     "ai_services_db.json", "ai_services"})
+                     "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state"})
     for child in root.iterdir():
         if any(fnmatch.fnmatchcase(child.name.lower(), pattern) for pattern in EXCLUDE_PATTERNS):
             excluded.add(child.name)
@@ -103,7 +103,7 @@ def verify_apk(path: Path, *, architectures: tuple[str, ...] | None = None) -> d
             names = set(app.namelist())
             for member in app.infolist():
                 if (member.filename == "ai_services_db.json"
-                        or member.filename.startswith("ai_services/")):
+                        or member.filename.startswith(("ai_services/", "ai_question_counts/", "plus_state/"))):
                     raise ValueError(f"Private AI configuration leaked into APK: {member.filename}")
                 if member.filename.startswith(("extensions/", "previews/", "tests/")):
                     raise ValueError(f"Build/source directory leaked into APK: {member.filename}")

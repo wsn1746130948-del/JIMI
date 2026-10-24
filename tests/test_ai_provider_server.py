@@ -4,6 +4,8 @@ import ast
 import copy
 import io
 import json
+import math
+from datetime import datetime
 from pathlib import Path
 import re
 import threading
@@ -23,11 +25,15 @@ SOURCE = Path(__file__).resolve().parents[1] / "123.py"
 def isolated_server():
     app = Flask(__name__)
     app.testing = True
-    files, databases = {}, {"groups": {"group": {"members": ["fixture"], "ai_enabled": True}}, "chats": {}}
+    files, databases = {}, {"groups": {"group": {"members": ["fixture"], "ai_enabled": True}}, "chats": {},
+                            "users": {"fixture": "fixture-password", "friend": "friend-password"},
+                            "profiles": {"fixture": "测试用户", "friend": "另一用户"}}
     names = {"load_ai_service_store", "save_ai_service_profile", "publish_ai_service", "publish_ai_services", "delete_ai_service",
              "get_published_ai_profile", "run_configured_ai_chat", "get_ai_config", "mobile_ai_search",
              "mobile_group_ai_ask", "normalize_ai_history", "jimi_system_prompt", "group_jimi_system_prompt",
-             "web_search_tools", "enforce_account_ban", "enforce_policy_acceptance", "build_ai_services_tab"}
+             "web_search_tools", "enforce_account_ban", "enforce_policy_acceptance", "build_ai_services_tab",
+             "load_plus_store", "save_plus_policy", "set_user_plus", "plus_status_for", "merge_plus_usage",
+             "plus_sync", "attach_plus_status", "build_plus_status_tab", "login", "heartbeat"}
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     nodes = [node for node in tree.body if
              isinstance(node, ast.FunctionDef) and node.name in names or
@@ -35,13 +41,14 @@ def isolated_server():
     assert {node.name for node in nodes if isinstance(node, ast.FunctionDef)} == names
 
     def save(path, value):
-        if path == "config":
+        if path in {"config", "plus"}:
             files[path] = json.dumps(value)
         else:
             databases[path] = copy.deepcopy(value)
 
     env = {"app": app, "jsonify": jsonify, "request": request, "json": json, "uuid": uuid,
            "DB_LOCK": threading.RLock(), "AI_SERVICES_DB": "config", "ai_runtime": jimi_ai,
+           "PLUS_DB": "plus", "USER_DB": "users", "PROFILE_DB": "profiles", "math": math, "datetime": datetime,
            "os": SimpleNamespace(path=SimpleNamespace(exists=lambda path: path in files)),
            "open": lambda path, *args, **kwargs: io.StringIO(files[path]), "save_db": save,
            "load_db": lambda path: copy.deepcopy(databases[path]), "re": re, "time": time,
@@ -50,6 +57,8 @@ def isolated_server():
            "AI_MODEL": "glm-4-flash", "JIMI_AI_ID": "__jimi_ai__", "JIMI_AI_NAME": "小基米",
            "create_zhipu_client": Mock(return_value=object()), "run_zhipu_chat": Mock(return_value="旧模型回答喵"),
            "GROUP_DB": "groups", "CHAT_DB": "chats", "finalize_stale_ai_typing": Mock()}
+    env.update(mark_active=Mock(), ONLINE_TIMEOUT=45,
+               user_summary=lambda phone: {"phone": phone, "nickname": databases["profiles"].get(phone, phone)})
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "isolated-ai-server", "exec"), env)
     return env, files, databases, app.test_client()
 

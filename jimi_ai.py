@@ -13,8 +13,11 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
+from pathlib import Path
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -77,10 +80,64 @@ def validate_profile(profile: Any) -> dict[str, Any]:
         raise ValueError("联网搜索开关必须为布尔值")
     if provider == "openai_compatible" and web_search:
         raise ValueError("自定义兼容服务暂不支持内置联网检索，请关闭联网搜索")
-    return {"id": identifier, "name": _text(profile, "name", "服务名称", 80),
+    plus_only = profile.get("plus_only", False)
+    if not isinstance(plus_only, bool):
+        raise ValueError("Plus 专享开关必须为布尔值")
+    result = {"id": identifier, "name": _text(profile, "name", "服务名称", 80),
             "provider": provider, "base_url": base_url,
             "model": _text(profile, "model", "模型名称", 160),
             "api_key": _text(profile, "api_key", "API Key", 16384), "web_search": web_search}
+    if plus_only:
+        result["plus_only"] = True
+    return result
+
+
+def validate_plus_status(raw: Any) -> dict[str, Any]:
+    """Validate the account's cached membership and quota-window baseline."""
+    required = {"schema", "phone", "policy_id", "enabled", "free_question_limit",
+                "reset_seconds", "reset_anchor", "server_time", "used", "device_used"}
+    if (not isinstance(raw, dict) or not required.issubset(raw)
+            or type(raw.get("schema")) is not int or raw["schema"] != 1):
+        raise ValueError("Plus 状态格式不正确")
+    phone = _text(raw, "phone", "Plus 账号", 128)
+    policy_id = _text(raw, "policy_id", "次数规则编号", 80)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", policy_id):
+        raise ValueError("次数规则编号无效")
+    enabled = raw.get("enabled")
+    if type(enabled) is not bool:
+        raise ValueError("Plus 开通状态必须为布尔值")
+    limit = raw.get("free_question_limit")
+    if limit is not None and (type(limit) is not int or not 0 <= limit <= 1_000_000_000):
+        raise ValueError("体验提问总次数无效")
+    period = raw.get("reset_seconds")
+    if type(period) is not int or period < 0:
+        raise ValueError("次数重置间隔无效")
+    anchor, server_time = raw.get("reset_anchor"), raw.get("server_time")
+    def timestamp(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+    if not timestamp(server_time):
+        raise ValueError("服务器时间无效")
+    if (period == 0 and anchor is not None) or (period > 0 and (not timestamp(anchor) or anchor <= 0)):
+        raise ValueError("首次次数重置时间无效")
+    used, device_used = raw.get("used"), raw.get("device_used")
+    if (type(used) is not int or used < 0 or type(device_used) is not int
+            or device_used < 0 or used < device_used):
+        raise ValueError("服务端提问用量无效")
+    return {"schema": 1, "phone": phone, "enabled": enabled, "free_question_limit": limit,
+            "policy_id": policy_id, "reset_seconds": period, "reset_anchor": anchor,
+            "server_time": server_time, "used": used, "device_used": device_used}
+
+
+def quota_window(status: dict[str, Any], now: float) -> tuple[str, float | None]:
+    status = validate_plus_status(status)
+    if type(now) not in (int, float) or not math.isfinite(now) or now < 0:
+        raise ValueError("当前时间无效")
+    period = status["reset_seconds"]
+    if not period:
+        return status["policy_id"] + ":0", None
+    anchor = status["reset_anchor"]
+    index = max(0, math.floor((now - anchor) / period) + 1)
+    return f"{status['policy_id']}:{index}", anchor + index * period
 
 
 def validate_release(document: Any) -> dict[str, Any]:
@@ -185,6 +242,96 @@ def unseal_document(envelope: Any, key: bytes) -> dict[str, Any]:
         return result
     except (ValueError, TypeError, UnicodeDecodeError) as exc:
         raise ValueError("本地 AI 配置无法读取或校验失败") from exc
+
+
+_QUESTION_LOCK = threading.RLock()
+
+
+class QuestionCounter:
+    """Durable local high-water marks, merged with server acknowledgements."""
+
+    def __init__(self, directory: Path, key: bytes, write_json: Any) -> None:
+        self.directory = Path(directory)
+        self.key = _key(key)
+        if not callable(write_json):
+            raise ValueError("次数保存器无效")
+        self.write_json = write_json
+
+    def _path(self, scope: str) -> Path:
+        if not isinstance(scope, str) or not re.fullmatch(r"[0-9a-f]{64}", scope):
+            raise ValueError("次数记录账号标识无效")
+        return self.directory / f"{scope}.json"
+
+    @staticmethod
+    def _window(window_id: str) -> str:
+        if not isinstance(window_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", window_id):
+            raise ValueError("次数记录周期标识无效")
+        return window_id
+
+    def _load(self, path: Path, scope: str) -> dict[str, int]:
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(8193)
+            if len(raw) > 8192:
+                raise ValueError("次数记录过大")
+            document = unseal_document(json.loads(raw.decode("utf-8")), self.key)
+            windows = document.get("windows")
+            if (type(document.get("schema")) is not int or document["schema"] != 1
+                    or document.get("scope") != scope or not isinstance(windows, dict)
+                    or len(windows) > 8):
+                raise ValueError("次数记录格式不正确")
+            for identifier, used in windows.items():
+                self._window(identifier)
+                if type(used) is not int or used < 0:
+                    raise ValueError("次数记录用量无效")
+            return dict(windows)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise AIError("本地提问次数暂时无法读取，请稍后重试", "PLUS_COUNTER_UNAVAILABLE") from exc
+
+    def used(self, scope: str, window_id: str = "lifetime") -> int:
+        path, identifier = self._path(scope), self._window(window_id)
+        with _QUESTION_LOCK:
+            return self._load(path, scope).get(identifier, 0)
+
+    @staticmethod
+    def _usage(local_used: int, limit: int, server_used: int, server_device_used: int) -> dict[str, int]:
+        if (type(limit) is not int or not 0 <= limit <= 1_000_000_000
+                or type(server_used) is not int or server_used < 0
+                or type(server_device_used) is not int or server_device_used < 0
+                or server_used < server_device_used):
+            raise ValueError("提问次数额度或服务端用量无效")
+        effective = server_used + max(0, local_used - server_device_used)
+        return {"used": effective, "local_used": local_used,
+                "remaining": max(0, limit - effective), "total": limit}
+
+    def snapshot(self, scope: str, limit: int, window_id: str = "lifetime", *,
+                 server_used: int = 0, server_device_used: int = 0) -> dict[str, int]:
+        path, identifier = self._path(scope), self._window(window_id)
+        with _QUESTION_LOCK:
+            local = self._load(path, scope).get(identifier, 0)
+            return self._usage(local, limit, server_used, server_device_used)
+
+    def consume(self, scope: str, limit: int, window_id: str = "lifetime", *,
+                server_used: int = 0, server_device_used: int = 0) -> dict[str, int]:
+        path, identifier = self._path(scope), self._window(window_id)
+        with _QUESTION_LOCK:
+            windows = self._load(path, scope)
+            current = self._usage(windows.get(identifier, 0), limit, server_used, server_device_used)
+            if current["remaining"] == 0:
+                raise AIError("Plus 专享模型的体验提问次数已用完，请联系管理员开通 Plus。",
+                              "PLUS_LIMIT_REACHED")
+            local = max(current["local_used"], server_device_used) + 1
+            windows.pop(identifier, None)
+            windows[identifier] = local
+            windows = dict(list(windows.items())[-8:])
+            envelope = seal_document({"schema": 1, "scope": scope, "windows": windows}, self.key)
+            try:
+                self.write_json(path, envelope)
+            except (OSError, ValueError, TypeError) as exc:
+                raise AIError("本地提问次数暂时无法保存，本次未提交，请稍后重试", "PLUS_COUNTER_UNAVAILABLE") from exc
+            return self._usage(local, limit, server_used, server_device_used)
 
 
 def _base64_url(value: bytes) -> str:

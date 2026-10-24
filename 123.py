@@ -7,6 +7,7 @@ import logging
 import shutil
 import base64
 import hashlib
+import math
 import re
 import tempfile
 import uuid
@@ -98,6 +99,7 @@ JIMI_AI_NAME = "小基米"
 AI_MODEL = "glm-4-flash"
 AI_KEY_FILE = os.path.join(BASE_DIR, "zhipuai_api_key.txt")
 AI_SERVICES_DB = os.path.join(BASE_DIR, "ai_services_db.json")
+PLUS_DB = os.path.join(BASE_DIR, "plus_db.json")
 AI_TYPING_TIMEOUT_MS = 120000
 
 
@@ -737,7 +739,7 @@ BAN_ACTOR_FIELDS = {
 @app.before_request
 def enforce_account_ban():
     # 登录、注销及后台状态检查始终可用；心跳不开放任何业务操作。
-    if request.endpoint in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies", "get_ai_config"}:
+    if request.endpoint in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies", "get_ai_config", "plus_sync"}:
         return None
     field = BAN_ACTOR_FIELDS.get(request.endpoint)
     data = request.get_json(silent=True) if request.is_json else request.form
@@ -845,7 +847,7 @@ def accept_policies():
 
 @app.before_request
 def enforce_policy_acceptance():
-    if request.endpoint in {"login", "register", "delete_account", "heartbeat", "get_policies", "accept_policies", "ping", "get_ai_config"}:
+    if request.endpoint in {"login", "register", "delete_account", "heartbeat", "get_policies", "accept_policies", "ping", "get_ai_config", "plus_sync"}:
         return None
     data = request.get_json(silent=True) if request.is_json else request.form
     data = data if hasattr(data, "get") else {}
@@ -1041,6 +1043,119 @@ def run_zhipu_chat(client, system_prompt, messages, search_query):
     return str(response.choices[0].message.content or "").strip()
 
 
+def load_plus_store():
+    with DB_LOCK:
+        if not os.path.exists(PLUS_DB):
+            return {"schema": 1, "free_question_limit": None, "policy_id": "unconfigured",
+                    "reset_seconds": 0, "reset_anchor": None, "users": {}}
+        with open(PLUS_DB, "r", encoding="utf-8") as stream:
+            store = json.load(stream)
+        if (not isinstance(store, dict)
+                or not {"schema", "free_question_limit", "policy_id", "reset_seconds", "reset_anchor", "users"}.issubset(store)
+                or type(store.get("schema")) is not int
+                or store["schema"] != 1 or not isinstance(store.get("users"), dict)):
+            raise ValueError("Plus 数据格式错误，请恢复 plus_db.json")
+        # Reuse the wire validator for policy types and timestamp boundaries.
+        ai_runtime.validate_plus_status({"schema": 1, "phone": "validation", "enabled": False,
+            "free_question_limit": store.get("free_question_limit"), "policy_id": store.get("policy_id"),
+            "reset_seconds": store.get("reset_seconds"), "reset_anchor": store.get("reset_anchor"),
+            "server_time": time.time(), "used": 0, "device_used": 0})
+        for phone, account in store["users"].items():
+            if (not isinstance(phone, str) or not isinstance(account, dict)
+                    or type(account.get("enabled", False)) is not bool
+                    or not isinstance(account.get("usage", {}), dict)):
+                raise ValueError("Plus 用户状态格式错误，请恢复 plus_db.json")
+            usage = account.get("usage", {})
+            if len(usage) > 4:
+                raise ValueError("Plus 用量窗口记录过多")
+            for window, devices in usage.items():
+                if (not isinstance(window, str) or len(window) > 120
+                        or not isinstance(devices, dict) or len(devices) > 256):
+                    raise ValueError("Plus 用量格式错误")
+                for device, used in devices.items():
+                    if (not isinstance(device, str) or not re.fullmatch(r"[0-9a-f]{32}", device)
+                            or type(used) is not int or not 0 <= used <= 1_000_000_000):
+                        raise ValueError("Plus 设备用量格式错误")
+        return store
+
+
+def save_plus_policy(limit, reset_seconds=0, reset_anchor=None):
+    if type(limit) is not int or not 0 <= limit <= 1_000_000_000:
+        raise ValueError("普通用户体验次数请填写 0 到 1000000000 的整数")
+    if type(reset_seconds) is not int or not 0 <= reset_seconds <= 366 * 86400:
+        raise ValueError("重置间隔应为 0 到 366 天；0 表示不自动重置")
+    if not reset_seconds:
+        if reset_anchor is not None:
+            raise ValueError("不自动重置时无需填写首次重置时间")
+    elif (type(reset_anchor) not in (int, float) or not math.isfinite(reset_anchor) or reset_anchor <= 0):
+        raise ValueError("请填写有效的首次重置时间")
+    with DB_LOCK:
+        store = load_plus_store()
+        changed_window = (store["policy_id"] == "unconfigured"
+                          or store["reset_seconds"] != reset_seconds or store["reset_anchor"] != reset_anchor)
+        store.update(free_question_limit=limit, reset_seconds=reset_seconds, reset_anchor=reset_anchor)
+        if changed_window:
+            store["policy_id"] = uuid.uuid4().hex
+            for account in store["users"].values():
+                account["usage"] = {}
+        save_db(PLUS_DB, store)
+        return store
+
+
+def set_user_plus(phone, enabled):
+    if type(enabled) is not bool:
+        raise ValueError("Plus 权限必须为开启或关闭")
+    with DB_LOCK:
+        if phone not in load_db(USER_DB):
+            raise ValueError("该账号不存在，请刷新用户列表")
+        store = load_plus_store()
+        account = dict(store["users"].get(phone) or {})
+        account.update(enabled=enabled, changed_at=time.time())
+        store["users"][phone] = account
+        save_db(PLUS_DB, store)
+
+
+def plus_status_for(phone, device_id=""):
+    with DB_LOCK:
+        if phone not in load_db(USER_DB):
+            raise ValueError("账号不存在")
+        store = load_plus_store()
+        account = store["users"].get(phone, {})
+        now = time.time()
+        status = {"schema": 1, "phone": phone, "enabled": account.get("enabled", False),
+            "free_question_limit": store["free_question_limit"], "policy_id": store["policy_id"],
+            "reset_seconds": store["reset_seconds"], "reset_anchor": store["reset_anchor"],
+            "server_time": now, "used": 0, "device_used": 0}
+        window, _ = ai_runtime.quota_window(status, now)
+        devices = account.get("usage", {}).get(window, {})
+        status.update(used=sum(devices.values()), device_used=devices.get(device_id, 0))
+        return ai_runtime.validate_plus_status(status)
+
+
+def merge_plus_usage(phone, report):
+    if (not isinstance(report, dict) or not isinstance(report.get("device_id"), str)
+            or not re.fullmatch(r"[0-9a-f]{32}", report["device_id"])
+            or not isinstance(report.get("window_id"), str) or len(report["window_id"]) > 120
+            or type(report.get("used")) is not int or not 0 <= report["used"] <= 1_000_000_000):
+        raise ValueError("本地提问次数上报格式无效")
+    with DB_LOCK:
+        status = plus_status_for(phone, report["device_id"])
+        window, _ = ai_runtime.quota_window(status, status["server_time"])
+        if report["window_id"] != window:
+            return status
+        store = load_plus_store()
+        account = dict(store["users"].get(phone) or {"enabled": False})
+        previous = dict(account.get("usage", {}).get(window, {}))
+        if report["device_id"] not in previous and len(previous) >= 256:
+            raise ValueError("此账号的设备记录过多，请联系管理员")
+        if report["used"] > previous.get(report["device_id"], 0):
+            previous[report["device_id"]] = report["used"]
+            account["usage"] = {window: previous}
+            store["users"][phone] = account
+            save_db(PLUS_DB, store)
+        return plus_status_for(phone, report["device_id"])
+
+
 def load_ai_service_store():
     """Strict reads preserve damaged configuration instead of replacing it."""
     with DB_LOCK:
@@ -1081,6 +1196,8 @@ def publish_ai_service(profile_id):
         profile = next((item for item in store["profiles"] if item["id"] == profile_id), None)
         if profile is None:
             raise ValueError("请先保存要启用的 AI 服务")
+        if profile.get("plus_only") and load_plus_store()["free_question_limit"] is None:
+            raise ValueError("请先在 Plus开通状况 中设置普通用户体验次数")
         if (store["published"] and store["published"]["schema"] == 1
                 and store["published"]["profile"] == profile):
             return store["published"]
@@ -1103,6 +1220,8 @@ def publish_ai_services(profile_ids, default_id=None):
         if any(identifier not in available for identifier in profile_ids):
             raise ValueError("选中的 AI 服务已不存在，请刷新后重新选择")
         profiles = [dict(available[identifier]) for identifier in profile_ids]
+        if any(profile.get("plus_only") for profile in profiles) and load_plus_store()["free_question_limit"] is None:
+            raise ValueError("请先在 Plus开通状况 中设置普通用户体验次数")
         previous = store["published"]
         previous_default = (previous.get("default_id", "") if previous and previous["schema"] == 2
                             else previous["profile"]["id"] if previous else "")
@@ -1204,6 +1323,18 @@ def ping():
 def get_ai_config():
     try:
         published = load_ai_service_store()["published"]
+        plus_capable = request.args.get("plus") == "1"
+        if published and not plus_capable:
+            profiles = ai_runtime.release_profiles(published)
+            basic = [profile for profile in profiles if not profile.get("plus_only")]
+            if len(basic) != len(profiles):
+                if not basic:
+                    published = None
+                else:
+                    default = ai_runtime.select_profile(published)
+                    default_id = default["id"] if default and default in basic else basic[0]["id"]
+                    published = {"schema": 2, "revision": published["revision"] + ":basic",
+                                 "profiles": basic, "default_id": default_id}
         if published and published["schema"] == 2 and request.args.get("schema") != "2":
             default_profile = ai_runtime.select_profile(published)
             published = ({"schema": 1, "revision": published["revision"] + ":legacy",
@@ -1214,6 +1345,12 @@ def get_ai_config():
             response = jsonify(status="success", configured=True, updated=False, revision=published["revision"])
         else:
             response = jsonify(status="success", configured=True, updated=True, config=published)
+        if plus_capable:
+            phone = str(request.headers.get("X-Jimi-Account") or "").strip()
+            status = plus_status_for(phone, request.args.get("device_id", "")) if phone in load_db(USER_DB) else None
+            body = response.get_json()
+            body["plus_status"] = status
+            response = jsonify(body)
         response.headers["Cache-Control"] = "no-store, private"
         response.headers["Pragma"] = "no-cache"
         return response
@@ -1221,6 +1358,58 @@ def get_ai_config():
         response = jsonify(status="error", msg="AI 服务配置暂时无法读取，继续使用本地配置")
         response.headers["Cache-Control"] = "no-store"
         return response, 503
+
+
+@app.route('/api/plus_sync', methods=['POST'])
+def plus_sync():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(status="error", msg="同步请求格式无效"), 400
+    phone = data.get("phone")
+    if not isinstance(phone, str) or phone not in load_db(USER_DB):
+        return jsonify(status="error", msg="账号不存在"), 404
+    try:
+        device_id = data.get("device_id") or ""
+        if device_id and (not isinstance(device_id, str) or not re.fullmatch(r"[0-9a-f]{32}", device_id)):
+            raise ValueError("设备编号无效")
+        report = data.get("plus_usage")
+        if report is not None:
+            if isinstance(report, dict) and device_id and report.get("device_id") != device_id:
+                raise ValueError("设备用量编号不一致")
+            status = merge_plus_usage(phone, report)
+        else:
+            status = plus_status_for(phone, device_id)
+        response = jsonify(status="success", plus_status=status)
+        response.headers["Cache-Control"] = "no-store, private"
+        return response
+    except (ValueError, TypeError):
+        return jsonify(status="error", msg="Plus 次数同步信息无效，请稍后重试"), 400
+    except OSError:
+        return jsonify(status="error", msg="Plus 次数暂时无法同步，请稍后重试"), 503
+
+
+@app.after_request
+def attach_plus_status(response):
+    if request.endpoint not in {"login", "heartbeat"} or response.status_code >= 400:
+        return response
+    data = request.get_json(silent=True)
+    body = response.get_json(silent=True)
+    if (not isinstance(data, dict) or data.get("plus_capable") is not True
+            or not isinstance(body, dict) or body.get("status") != "success"):
+        return response
+    phone = body.get("phone") if request.endpoint == "login" else data.get("phone")
+    try:
+        if request.endpoint == "heartbeat" and data.get("plus_usage") is not None:
+            body["plus_status"] = merge_plus_usage(phone, data["plus_usage"])
+        else:
+            body["plus_status"] = plus_status_for(phone, data.get("plus_device_id") or "")
+    except (OSError, ValueError, TypeError):
+        # A damaged quota file must not turn a successful login into a crash.
+        # The client keeps its last complete cached entitlement and allowance.
+        body["plus_error"] = "Plus 状态暂未同步，请稍后重试"
+    response.set_data(json.dumps(body, ensure_ascii=False))
+    response.headers["Cache-Control"] = "no-store, private"
+    return response
 
 
 @app.route('/api/heartbeat', methods=['POST'])
@@ -2334,6 +2523,8 @@ def build_ai_services_tab(parent):
     search_var = customtkinter.BooleanVar(value=True)
     search_switch = customtkinter.CTkSwitch(panel, text="允许联网搜索", variable=search_var)
     search_switch.pack(anchor="w", pady=(12, 6))
+    plus_var = customtkinter.BooleanVar(value=False)
+    customtkinter.CTkSwitch(panel, text="Plus专享", variable=plus_var).pack(anchor="w", pady=(4, 6))
     customtkinter.CTkLabel(panel, text="展示名称会显示在手机的 AI模型列表中。保存资料后，勾选一个或多个服务，再点击“发布勾选服务”。\n"
                           "手机下次打开时同步；取消所有勾选并发布会停用全部模型，离线时沿用上次同步的配置。\n"
                           "智谱使用内置联网工具，DeepSeek 使用其 Search API；兼容服务不发送专用联网参数。\n"
@@ -2361,6 +2552,7 @@ def build_ai_services_tab(parent):
             put(key, profile[key])
         fields["provider"].set(provider_labels[profile["provider"]])
         search_var.set(profile["web_search"])
+        plus_var.set(profile.get("plus_only", False))
         search_switch.configure(state="disabled" if profile["provider"] == "openai_compatible" else "normal")
 
     def fresh():
@@ -2409,6 +2601,8 @@ def build_ai_services_tab(parent):
             row = customtkinter.CTkFrame(service_list)
             row.pack(fill="x", pady=4)
             label = profile["name"] if len(profile["name"]) <= 30 else profile["name"][:29] + "…"
+            if profile.get("plus_only"):
+                label += " · Plus"
             customtkinter.CTkCheckBox(row, text=label, variable=checks[identifier]).pack(side="left", padx=12, pady=10,
                                                                                       fill="x", expand=True)
             customtkinter.CTkButton(row, text="编辑", width=65,
@@ -2432,7 +2626,8 @@ def build_ai_services_tab(parent):
         try:
             profile = save_ai_service_profile({"id": state["id"], "name": fields["name"].get(),
                 "provider": providers[fields["provider"].get()], "base_url": fields["base_url"].get(),
-                "model": fields["model"].get(), "api_key": fields["api_key"].get(), "web_search": bool(search_var.get())})
+                "model": fields["model"].get(), "api_key": fields["api_key"].get(),
+                "web_search": bool(search_var.get()), "plus_only": bool(plus_var.get())})
             refresh(profile["id"])
         except (OSError, ValueError, TypeError) as exc:
             messagebox.showerror("保存失败", str(exc), parent=parent)
@@ -2477,6 +2672,116 @@ def build_ai_services_tab(parent):
     refresh()
 
 
+def build_plus_status_tab(parent):
+    panel = customtkinter.CTkScrollableFrame(parent, fg_color="transparent")
+    panel.pack(fill="both", expand=True, padx=14, pady=12)
+    customtkinter.CTkLabel(panel, text="Plus开通状况", font=("Microsoft YaHei", 22, "bold")).pack(pady=(4, 10))
+    policy = customtkinter.CTkFrame(panel)
+    policy.pack(fill="x", pady=(0, 14))
+    policy.grid_columnconfigure(1, weight=1)
+    customtkinter.CTkLabel(policy, text="普通用户总提问次数", anchor="w").grid(row=0, column=0, padx=12, pady=8)
+    limit = customtkinter.CTkEntry(policy, placeholder_text="填写非Plus用户的体验次数，0为无体验次数")
+    limit.grid(row=0, column=1, columnspan=2, sticky="ew", padx=12, pady=8)
+    customtkinter.CTkLabel(policy, text="重置间隔", anchor="w").grid(row=1, column=0, padx=12, pady=8)
+    interval = customtkinter.CTkEntry(policy, placeholder_text="填写正整数")
+    interval.grid(row=1, column=1, sticky="ew", padx=12, pady=8)
+    units = {"不自动重置": 0, "秒": 1, "分钟": 60, "小时": 3600, "天": 86400}
+    unit = customtkinter.CTkOptionMenu(policy, values=list(units), width=120)
+    unit.grid(row=1, column=2, padx=12, pady=8)
+    customtkinter.CTkLabel(policy, text="首次重置时间", anchor="w").grid(row=2, column=0, padx=12, pady=8)
+    anchor = customtkinter.CTkEntry(policy, placeholder_text="YYYY-MM-DD HH:MM:SS；留空则按当前时间加间隔")
+    anchor.grid(row=2, column=1, columnspan=2, sticky="ew", padx=12, pady=8)
+    customtkinter.CTkLabel(panel, text="所有Plus专享模型共用体验次数，每次提交问题扣1次，普通模型不扣。\n"
+                          "开通Plus后不受次数限制；取消Plus保留原体验用量。\n"
+                          "修改总次数不会清空用量；修改重置规则会开启新计数周期。\n"
+                          "手机按本地规则离线计数，联网后上传用量；多设备离线仍属于软限额。",
+                          wraplength=700, justify="left", text_color="gray").pack(fill="x", pady=(0, 10))
+    status = customtkinter.CTkLabel(panel, text="", anchor="w", justify="left", wraplength=700)
+    status.pack(fill="x", pady=(0, 10))
+    users_panel = customtkinter.CTkFrame(panel, fg_color="transparent")
+    users_panel.pack(fill="x", pady=8)
+
+    def change(phone, enabled):
+        try:
+            set_user_plus(phone, enabled)
+            refresh_users()
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror("Plus权限保存失败", str(exc), parent=parent)
+
+    def refresh_users():
+        try:
+            store = load_plus_store()
+            users, profiles = load_db(USER_DB), load_db(PROFILE_DB)
+            rows = [(phone, plus_status_for(phone)) for phone in users]
+        except (OSError, ValueError, TypeError):
+            status.configure(text="Plus状态读取失败，请修复或恢复 plus_db.json；现有数据不会被覆盖。",
+                             text_color="#FF9500")
+            return
+        for child in users_panel.winfo_children():
+            child.destroy()
+        total = store["free_question_limit"]
+        status.configure(text=f"普通用户每个周期：{total if total is not None else '尚未设置'} 次；共 {len(rows)} 个账号。",
+                         text_color="gray")
+        for phone, item in rows:
+            row = customtkinter.CTkFrame(users_panel)
+            row.pack(fill="x", pady=4)
+            text = f"{profiles.get(phone) or phone}  ·  {phone}\n"
+            text += "Plus已开通 · 不限次数" if item["enabled"] else f"未开通Plus · 本期已用 {item['used']} 次"
+            customtkinter.CTkLabel(row, text=text, anchor="w", justify="left", wraplength=470).pack(
+                side="left", fill="x", expand=True, padx=12, pady=10)
+            customtkinter.CTkButton(row, text="取消Plus" if item["enabled"] else "开通Plus", width=100,
+                fg_color="#B33333" if item["enabled"] else "#258B4B",
+                command=lambda p=phone, enabled=not item["enabled"]: change(p, enabled)).pack(side="right", padx=12)
+
+    def reload():
+        try:
+            store = load_plus_store()
+            limit.delete(0, "end")
+            if store["free_question_limit"] is not None:
+                limit.insert(0, str(store["free_question_limit"]))
+            period = store["reset_seconds"]
+            label = next((label for label in ("天", "小时", "分钟") if period and period % units[label] == 0),
+                         "秒" if period else "不自动重置")
+            unit.set(label)
+            interval.delete(0, "end")
+            if period:
+                interval.insert(0, str(period // units[label]))
+            anchor.delete(0, "end")
+            if store["reset_anchor"] is not None:
+                anchor.insert(0, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(store["reset_anchor"])))
+        except (OSError, ValueError, TypeError):
+            pass
+        refresh_users()
+
+    def save_policy():
+        try:
+            raw = limit.get().strip()
+            if not raw.isascii() or not raw.isdigit():
+                raise ValueError("普通用户总次数请填写非负整数")
+            multiplier = units[unit.get()]
+            if multiplier:
+                amount = interval.get().strip()
+                if not amount.isascii() or not amount.isdigit() or int(amount) <= 0:
+                    raise ValueError("重置间隔请填写正整数")
+                period = int(amount) * multiplier
+                raw_anchor = anchor.get().strip()
+                first = (datetime.strptime(raw_anchor, "%Y-%m-%d %H:%M:%S").timestamp()
+                         if raw_anchor else int(time.time()) + period)
+            else:
+                period, first = 0, None
+            save_plus_policy(int(raw), period, first)
+            reload()
+            messagebox.showinfo("已保存", "体验次数和重置规则已保存，手机联网后自动同步。", parent=parent)
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            messagebox.showerror("规则保存失败", str(exc), parent=parent)
+
+    actions = customtkinter.CTkFrame(panel, fg_color="transparent")
+    actions.pack(fill="x", before=users_panel, pady=(0, 8))
+    customtkinter.CTkButton(actions, text="保存次数与重置规则", command=save_policy).pack(side="left", padx=(0, 10))
+    customtkinter.CTkButton(actions, text="刷新用户列表", command=refresh_users).pack(side="left")
+    reload()
+
+
 # =====================================================================
 # 【3. 管理员图形化终端】
 # =====================================================================
@@ -2499,6 +2804,8 @@ tab_update = tabview.add("🚀 更新发布")
 tab_compliance = tabview.add("🛡️ 状态监测")
 tab_ai_services = tabview.add("AI 服务")
 build_ai_services_tab(tab_ai_services)
+tab_plus_status = tabview.add("Plus开通状况")
+build_plus_status_tab(tab_plus_status)
 
 # -----------------------------------------------------------
 # 🌐 面板一：服务器总览 (带地理位置树状展示)

@@ -141,7 +141,8 @@ class AICatalogMobileTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(api, "request", return_value={}) as request:
             api.check_ai_config("old-version")
         request.assert_called_once_with("GET", "/api/ai_config",
-                                        query={"revision": "old-version", "schema": "2"}, timeout=6)
+                                        query={"revision": "old-version", "schema": "2",
+                                               "plus": "1", "device_id": ""}, timeout=6)
 
     async def test_multiselect_publication_preference_and_deletion_reach_the_actual_phone_flow(self):
         from test_ai_provider_server import isolated_server

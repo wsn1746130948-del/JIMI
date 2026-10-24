@@ -1,0 +1,252 @@
+"""Plus administration, window resets, and duplicate-safe usage synchronization."""
+
+import copy
+import json
+from types import SimpleNamespace
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import jimi_ai
+from test_ai_provider_server import isolated_server, profile
+
+
+def admin_widgets(server):
+    widgets = []
+
+    class Widget:
+        def __init__(self, kind, *args, **options):
+            self.kind, self.options = kind, options
+            self.value = options.get("value", (options.get("values") or [""])[0])
+            self.children, self.destroyed = [], False
+            if args and hasattr(args[0], "children"):
+                args[0].children.append(self)
+            widgets.append(self)
+
+        def pack(self, **kwargs): pass
+        def grid(self, **kwargs): pass
+        def grid_columnconfigure(self, *args, **kwargs): pass
+        def configure(self, **options): self.options.update(options)
+        def set(self, value): self.value = value
+        def get(self): return self.value
+        def delete(self, *args): self.value = ""
+        def insert(self, index, value): self.value = str(value)
+        def winfo_children(self): return [child for child in self.children if not child.destroyed]
+        def destroy(self):
+            self.destroyed = True
+            for child in self.children:
+                child.destroy()
+
+    kinds = ("CTkScrollableFrame", "CTkLabel", "CTkFrame", "CTkEntry", "CTkOptionMenu",
+             "CTkButton", "CTkSwitch", "CTkCheckBox", "BooleanVar")
+    server["customtkinter"] = SimpleNamespace(**{
+        kind: (lambda *args, kind=kind, **kwargs: Widget(kind, *args, **kwargs)) for kind in kinds})
+    server["messagebox"] = Mock()
+    return widgets
+
+
+class PlusServerTests(unittest.TestCase):
+    def setUp(self):
+        self.server, self.files, self.databases, self.client = isolated_server()
+        self.now = 1800000000.0
+        self.server["time"] = SimpleNamespace(time=lambda: self.now, localtime=time.localtime, strftime=time.strftime)
+        self.device = "a" * 32
+
+    def policy(self, limit=3, seconds=3600, anchor=None):
+        return self.server["save_plus_policy"](limit, seconds, self.now + seconds if anchor is None and seconds else anchor)
+
+    def status(self, device=None):
+        return self.server["plus_status_for"]("fixture", self.device if device is None else device)
+
+    def report(self, used, device=None, window=None):
+        state = self.status(device)
+        return {"device_id": self.device if device is None else device,
+                "window_id": window or jimi_ai.quota_window(state, self.now)[0], "used": used}
+
+    def test_grant_revoke_persists_without_erasing_consumption(self):
+        self.policy()
+        self.server["merge_plus_usage"]("fixture", self.report(2))
+        self.server["set_user_plus"]("fixture", True)
+        self.assertTrue(self.status()["enabled"])
+        saved = json.loads(self.files["plus"])
+        self.assertTrue(saved["users"]["fixture"]["enabled"])
+        self.server["set_user_plus"]("fixture", False)
+        self.assertFalse(self.status()["enabled"])
+        self.assertEqual(self.status()["used"], 2)
+        with self.assertRaises(ValueError):
+            self.server["set_user_plus"]("unknown-account", True)
+
+    def test_reports_merge_device_high_watermarks_without_double_counting(self):
+        self.policy(10)
+        merge = self.server["merge_plus_usage"]
+        merge("fixture", self.report(3))
+        original = copy.deepcopy(self.files)
+        merge("fixture", self.report(3))
+        merge("fixture", self.report(1))
+        self.assertEqual(self.files, original)
+        merge("fixture", self.report(2, "b" * 32))
+        self.assertEqual(self.status()["used"], 5)
+        self.assertEqual(self.status()["device_used"], 3)
+        merge("fixture", self.report(4))
+        self.assertEqual(self.status()["used"], 6)
+        self.assertEqual(self.server["plus_status_for"]("friend")["used"], 0)
+
+    def test_reset_window_and_stale_report_do_not_restore_old_usage(self):
+        self.policy()
+        stale = self.report(3)
+        self.server["merge_plus_usage"]("fixture", stale)
+        self.now += 3600
+        self.assertEqual(self.status()["used"], 0)
+        self.server["merge_plus_usage"]("fixture", stale)
+        self.assertEqual(self.status()["used"], 0)
+        self.server["merge_plus_usage"]("fixture", self.report(1))
+        self.assertEqual(self.status()["used"], 1)
+        self.assertEqual(len(self.server["load_plus_store"]()["users"]["fixture"]["usage"]), 1)
+
+    def test_limit_change_keeps_usage_but_reset_rule_change_starts_a_new_window(self):
+        first = self.policy()
+        self.server["merge_plus_usage"]("fixture", self.report(2))
+        same_window = self.server["save_plus_policy"](10, 3600, first["reset_anchor"])
+        self.assertEqual(same_window["policy_id"], first["policy_id"])
+        self.assertEqual(self.status()["used"], 2)
+        replacement = self.server["save_plus_policy"](10, 7200, self.now + 7200)
+        self.assertNotEqual(replacement["policy_id"], first["policy_id"])
+        self.assertEqual(self.status()["used"], 0)
+
+    def test_invalid_or_corrupt_data_is_not_silently_reset(self):
+        self.policy()
+        original = copy.deepcopy(self.files)
+        for report in ({}, self.report(-1), self.report(True), self.report(1, "bad")):
+            with self.subTest(report=report), self.assertRaises(ValueError):
+                self.server["merge_plus_usage"]("fixture", report)
+        self.assertEqual(self.files, original)
+        self.files["plus"] = "corrupt-json"
+        with self.assertRaises(ValueError):
+            self.server["load_plus_store"]()
+        self.assertEqual(self.files["plus"], "corrupt-json")
+        self.files["plus"] = json.dumps({"schema": 1, "users": {}})
+        with self.assertRaises(ValueError):
+            self.server["load_plus_store"]()
+
+    def test_failed_atomic_save_preserves_old_permissions_and_usage(self):
+        self.policy()
+        original = copy.deepcopy(self.files)
+        with patch.dict(self.server, {"save_db": Mock(side_effect=OSError("disk full"))}):
+            with self.assertRaises(OSError):
+                self.server["set_user_plus"]("fixture", True)
+            with self.assertRaises(OSError):
+                self.server["merge_plus_usage"]("fixture", self.report(1))
+        self.assertEqual(self.files, original)
+
+    def test_plus_models_require_policy_and_are_hidden_from_old_clients(self):
+        basic = profile("basic", "basic-test-key")
+        premium = dict(profile("premium", "premium-test-key"), plus_only=True)
+        self.server["save_ai_service_profile"](basic)
+        self.server["save_ai_service_profile"](premium)
+        with self.assertRaises(ValueError):
+            self.server["publish_ai_services"](["basic", "premium"])
+        self.policy()
+        published = self.server["publish_ai_services"](["basic", "premium"], "premium")
+        old = self.client.get("/api/ai_config", query_string={"schema": "2"}).json
+        self.assertEqual([item["id"] for item in old["config"]["profiles"]], ["basic"])
+        self.assertNotIn("premium-test-key", json.dumps(old))
+        self.assertTrue(old["config"]["revision"].endswith(":basic"))
+        new = self.client.get("/api/ai_config", query_string={"schema": "2", "plus": "1",
+                  "device_id": self.device, "revision": old["config"]["revision"]},
+                  headers={"X-Jimi-Account": "fixture"}).json
+        self.assertEqual(new["config"], published)
+        self.assertEqual(new["plus_status"]["free_question_limit"], 3)
+        unchanged = self.client.get("/api/ai_config", query_string={"schema": "2", "plus": "1",
+                  "revision": published["revision"]}, headers={"X-Jimi-Account": "fixture"}).json
+        self.assertFalse(unchanged["updated"])
+        self.assertIn("plus_status", unchanged)
+        self.assertNotIn("api_key", json.dumps(unchanged))
+
+    def test_explicit_sync_and_heartbeat_uploads_are_idempotent(self):
+        self.policy()
+        payload = {"phone": "fixture", "device_id": self.device, "plus_usage": self.report(2)}
+        for _ in range(2):
+            result = self.client.post("/api/plus_sync", json=payload)
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json["plus_status"]["used"], 2)
+        result = self.client.post("/api/heartbeat", json={"phone": "fixture", "plus_capable": True,
+                     "plus_device_id": self.device, "plus_usage": self.report(3)})
+        self.assertEqual(result.json["plus_status"]["used"], 3)
+        self.server["set_user_plus"]("fixture", True)
+        login = self.client.post("/api/login", json={"phone": "fixture", "password": "fixture-password",
+                       "plus_capable": True, "plus_device_id": self.device})
+        self.assertTrue(login.json["plus_status"]["enabled"])
+        failed = self.client.post("/api/login", json={"phone": "fixture", "password": "wrong", "plus_capable": True})
+        self.assertNotIn("plus_status", failed.json)
+
+    def test_sync_remains_available_without_unlocking_banned_business(self):
+        self.policy()
+        self.server["account_ban_status"].return_value = {"mode": "full", "message": "封禁", "until": self.now + 3600}
+        self.server["policy_status"].return_value = {"policy_required": True}
+        sync = self.client.post("/api/plus_sync", json={"phone": "fixture", "device_id": self.device})
+        self.assertEqual(sync.status_code, 200)
+        self.assertIn("plus_status", sync.json)
+        blocked = self.client.post("/api/group_ai_ask", json={"requester": "fixture"})
+        self.assertEqual(blocked.status_code, 403)
+
+    def test_admin_policy_and_membership_callbacks_show_usage_and_preserve_limit_only_edits(self):
+        self.now += 0.75
+        widgets = admin_widgets(self.server)
+        self.server["build_plus_status_tab"](object())
+        limit, interval, anchor = [item for item in widgets if item.kind == "CTkEntry"]
+        unit = next(item for item in widgets if item.kind == "CTkOptionMenu")
+        save = next(item.options["command"] for item in widgets
+                    if item.kind == "CTkButton" and item.options["text"] == "保存次数与重置规则")
+        limit.set("3")
+        interval.set("1")
+        unit.set("小时")
+        save()
+        first = self.server["load_plus_store"]()
+        self.assertEqual(first["reset_anchor"], int(self.now) + 3600)
+        self.server["merge_plus_usage"]("fixture", self.report(2))
+        limit.set("10")
+        save()
+        self.assertEqual(self.status()["used"], 2)
+        self.assertEqual(self.status()["policy_id"], first["policy_id"])
+        self.assertTrue(any("本期已用 2 次" in item.options.get("text", "")
+                            for item in widgets if not item.destroyed))
+        grant = next(item for item in widgets if not item.destroyed and item.kind == "CTkButton"
+                     and item.options["text"] == "开通Plus")
+        grant.options["command"]()
+        self.assertTrue(self.status()["enabled"])
+        self.assertTrue(any("Plus已开通 · 不限次数" in item.options.get("text", "")
+                            for item in widgets if not item.destroyed))
+        revoke = next(item for item in widgets if not item.destroyed and item.kind == "CTkButton"
+                      and item.options["text"] == "取消Plus")
+        revoke.options["command"]()
+        self.assertFalse(self.status()["enabled"])
+        self.assertEqual(self.status()["used"], 2)
+        self.server["messagebox"].showerror.assert_not_called()
+
+    def test_admin_plus_model_switch_persists_and_publication_requires_allowance(self):
+        widgets = admin_widgets(self.server)
+        self.server["build_ai_services_tab"](object())
+        name, address, model, key = [item for item in widgets if item.kind == "CTkEntry"]
+        name.set("Plus 模型")
+        key.set("private-plus-fixture")
+        next(item for item in widgets if item.kind == "CTkSwitch" and
+             item.options["text"] == "Plus专享").options["variable"].set(True)
+        buttons = {item.options["text"]: item.options["command"] for item in widgets
+                   if item.kind == "CTkButton"}
+        buttons["保存服务"]()
+        draft = self.server["load_ai_service_store"]()["profiles"][0]
+        self.assertTrue(draft["plus_only"])
+        next(item for item in widgets if not item.destroyed and item.kind == "CTkCheckBox").options["variable"].set(True)
+        buttons["发布勾选服务"]()
+        self.assertIsNone(self.server["load_ai_service_store"]()["published"])
+        self.server["messagebox"].showerror.assert_called_once()
+        self.policy()
+        buttons["发布勾选服务"]()
+        self.assertTrue(self.server["load_ai_service_store"]()["published"]["profiles"][0]["plus_only"])
+        self.assertTrue(any("Plus 模型" in item.options.get("text", "") and "Plus" in item.options["text"]
+                            for item in widgets if item.kind == "CTkCheckBox" and not item.destroyed))
+        self.assertFalse(any("private-plus-fixture" in item.options.get("text", "") for item in widgets))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -28,6 +28,8 @@ __pycache__/
 *_db.json
 # Downloaded AI credentials belong to app data, never project source.
 ai_services/
+ai_question_counts/
+plus_state/
 *credentials*
 *token*.json
 *cache*.json
