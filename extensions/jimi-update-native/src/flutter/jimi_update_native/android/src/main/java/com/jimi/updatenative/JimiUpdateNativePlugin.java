@@ -125,6 +125,13 @@ public final class JimiUpdateNativePlugin
             result.success(unavailable("invalid_icon"));
             return;
         }
+        if (setIcon && LauncherEntryActivity.needsEntryRefresh(activity)) {
+            // Do not disable the identity of a pre-upgrade task restored from
+            // Recents. The user can close that task, then open the desktop entry
+            // to create a stable Main task without losing the current UI here.
+            result.success(unavailable("launcher_entry_refresh_required"));
+            return;
+        }
         if (install && (!(pathValue instanceof String) || !(hashValue instanceof String))) {
             installing.set(false);
             result.success(unsupported("invalid_arguments"));

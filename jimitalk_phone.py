@@ -3886,7 +3886,7 @@ class MobileUI:
                         spacing=3,
                         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                         controls=[
-                            modern_design.line_icon(icon, size=22, color=color) if self.modern_ui else ft.Icon(icon, size=22, color=color),
+                            modern_design.line_icon(icon, size=22, color=color) if self.modern_ui else self._ui_components.icon(icon, size=22, color=color),
                             ft.Text(label, size=11.5, color=color,
                                     weight=ft.FontWeight.W_600),
                         ],
@@ -4187,7 +4187,7 @@ class MobileUI:
 
         def nav_item(tab: str, label: str, icon: Any) -> ft.Container:
             active = self.active_tab == tab
-            icon_control = ft.Icon(icon, size=25, color=p.accent if active else p.subtext)
+            icon_control = self._ui_components.icon(icon, size=25, color=p.accent if active else p.subtext)
             label_control = ft.Text(
                 label, size=12, weight=ft.FontWeight.W_600,
                 color=p.accent if active else p.subtext,
@@ -4261,7 +4261,7 @@ class MobileUI:
                         "#E4AFD4", _with_opacity(0, "#E4AFD4")],
             ),
         )
-        self._orb_icon = ft.Icon(
+        self._orb_icon = self._ui_components.icon(
             ft.Icons.SEARCH_ROUNDED, size=28,
             color="#FFFFFF" if selected or self.dark else _mix_hex(p.accent, "#24354D", 0.5),
         )
@@ -10707,7 +10707,7 @@ class MobileUI:
                         border_radius=13,
                         bgcolor=_with_opacity(0.12, self.palette.accent),
                         alignment=ft.Alignment.CENTER,
-                        content=ft.Icon(icon, size=22, color=self.palette.accent),
+                        content=self._ui_components.icon(icon, size=22, color=self.palette.accent),
                     ),
                     ft.Container(
                         expand=True,
@@ -11276,6 +11276,11 @@ class MobileUI:
         self._update_app_icon_choices()
         try:
             result = await asyncio.wait_for(self._app_icon_service().set_launcher_icon(icon), timeout=8)
+            if (isinstance(result, dict) and result.get("available") is False
+                    and result.get("reason") == "launcher_entry_refresh_required"):
+                if not self._stopped:
+                    self.show_snack("请先从最近任务划掉 JIMI，再从桌面图标打开一次后切换图标。")
+                return
             if (not isinstance(result, dict) or result.get("available") is not True
                     or result.get("icon") != icon):
                 raise RuntimeError("launcher_unavailable")

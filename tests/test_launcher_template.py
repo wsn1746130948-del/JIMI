@@ -85,7 +85,7 @@ class LauncherTemplateTests(unittest.TestCase):
         ).getroot().find("application")
         activity = application.find("activity")
         self.assertEqual(activity.get(ANDROID + "name"), ".MainActivity")
-        self.assertEqual(len(application.findall("activity")), 1)
+        self.assertEqual(len(application.findall("activity")), 2)
         self.assertEqual(activity.get(ANDROID + "theme"), "@style/JimiLauncherTheme")
         self.assertFalse(activity.findall("intent-filter/action[@" + ANDROID +
                                         "name='android.intent.action.MAIN']"))
@@ -99,7 +99,8 @@ class LauncherTemplateTests(unittest.TestCase):
                                 list(application).index(alias))
                 self.assertEqual(alias.get(ANDROID + "name"),
                                  "${applicationId}." + expected_name)
-                self.assertEqual(alias.get(ANDROID + "targetActivity"), ".MainActivity")
+                self.assertEqual(alias.get(ANDROID + "targetActivity"),
+                                 "com.jimi.updatenative.LauncherEntryActivity")
                 self.assertEqual(alias.get(ANDROID + "enabled"), enabled)
                 self.assertEqual(alias.get(ANDROID + "exported"), "true")
                 self.assertEqual(alias.get(ANDROID + "label"), "JIMI")
@@ -113,6 +114,23 @@ class LauncherTemplateTests(unittest.TestCase):
                     "android.intent.category.LAUNCHER",
                     "android.intent.category.LEANBACK_LAUNCHER",
                 })
+
+    def test_switchable_aliases_have_no_live_flutter_task_or_extra_splash(self):
+        shell = self.render("stable-task")
+        application = ET.parse(shell / "android/app/src/main/AndroidManifest.xml").getroot().find("application")
+        main, entry = application.findall("activity")
+        self.assertEqual(main.get(ANDROID + "name"), ".MainActivity")
+        self.assertEqual(main.get(ANDROID + "taskAffinity"), "")
+        self.assertEqual(entry.get(ANDROID + "name"), "com.jimi.updatenative.LauncherEntryActivity")
+        self.assertEqual(entry.get(ANDROID + "taskAffinity"), "${applicationId}.launcher")
+        self.assertEqual(entry.get(ANDROID + "exported"), "false")
+        self.assertEqual(entry.get(ANDROID + "noHistory"), "true")
+        self.assertEqual(entry.get(ANDROID + "excludeFromRecents"), "true")
+        self.assertEqual(entry.get(ANDROID + "theme"), "@android:style/Theme.NoDisplay")
+        self.assertEqual(entry.find("meta-data").get(ANDROID + "value"), "com.flet.jimi.MainActivity")
+        for alias in application.findall("activity-alias"):
+            self.assertLess(list(application).index(entry), list(application).index(alias))
+        self.assertNotEqual(self.template["ref"], "jimi-icons-3")
 
     def test_deep_links_and_custom_manifest_configuration_survive(self):
         shell = self.render("configured", options={

@@ -13,7 +13,7 @@ reads a network URL, executes a config expression, or reloads a Python module.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 import hashlib
 import json
 import math
@@ -224,6 +224,36 @@ class SkinRuntime:
                 self._configs[version] = {"light": _EMPTY_MODE, "dark": _EMPTY_MODE}
         return self._configs[version]
 
+    def icon(self, original: ft.Icon, *, version: str, dark: bool) -> ft.Control:
+        """Resolve a classic icon when its existing page is constructed.
+
+        Signed resource updates activate on the next launch. Keep these leaves
+        stable during that page's lifetime: navigation may retain and recolor
+        them directly. A missing mapping returns the exact original control.
+        IconTheme-driven leaves (notably TabBar) stay native so their inherited
+        color interpolation is never lost by replacing them with an Image.
+        Artwork is an alpha mask tinted exactly like the original explicit color.
+        """
+        if version != "legacy" or original.color is None:
+            return original
+        _style(version)
+        if type(dark) is not bool:
+            raise SkinError("Invalid UI skin mode")
+        token = self._config(version)["dark" if dark else "light"]["icons"].get(_key(original.icon))
+        if token is None:
+            return original
+        # Only copy properties common to layout controls; no wrappers, handlers
+        # on parent controls, animation objects or theme surfaces are replaced.
+        properties = {item.name: getattr(original, item.name)
+                      for item in fields(ft.LayoutControl) if not item.name.startswith("_")}
+        properties.update(width=original.width or original.size or 24,
+                          height=original.height or original.size or 24)
+        return ft.Image(src=token[0], fit=ft.BoxFit.CONTAIN, color=original.color,
+                        color_blend_mode=ft.BlendMode.SRC_IN, gapless_playback=True,
+                        semantics_label=original.semantics_label,
+                        exclude_from_semantics=original.semantics_label is None,
+                        error_content=original, **properties)
+
     def bind(self, surface, role, *, version, dark, icon_key=None):
         _style(version)
         if role not in ROLES or type(dark) is not bool:
@@ -283,6 +313,8 @@ class SkinRuntime:
                 replacement = ft.Image(src=source, fit=ft.BoxFit.CONTAIN,
                     width=getattr(original, "width", None) or size,
                     height=getattr(original, "height", None) or size,
+                    color=getattr(original, "color", None) if binding.version == "legacy" else None,
+                    color_blend_mode=ft.BlendMode.SRC_IN if binding.version == "legacy" else None,
                     gapless_playback=True, exclude_from_semantics=True,
                     error_content=original)
                 changes.append((surface, "content", content, replacement))

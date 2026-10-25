@@ -80,7 +80,10 @@ def primary_button(
     color = ui.palette.danger if danger else ui.palette.accent
     controls: list[ft.Control] = []
     if icon is not None:
-        controls.append(ft.Icon(icon, color="#FFFFFF", size=19))
+        controls.append(
+            ft.Icon(icon, color="#FFFFFF", size=19) if danger or disabled
+            else ui._ui_components.icon(icon, color="#FFFFFF", size=19)
+        )
     controls.append(
         ft.Text(label, color="#FFFFFF", size=14, weight=ft.FontWeight.W_600)
     )

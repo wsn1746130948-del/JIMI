@@ -297,6 +297,75 @@ class UIComponentIntegrationTests(unittest.TestCase):
                      "jimi_update_trust.json", "assets/skins/execute.py", "assets/skins/.hidden/x.json"):
             self.assertFalse(update_protocol.is_hot_path(path), path)
 
+    def test_classic_menu_and_primary_icons_use_assets_without_changing_buttons(self):
+        ui = self.make_ui("legacy")
+        directory, config = self.skin_assets(ui, "legacy")
+        (directory / "holiday.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 1L20 20"/></svg>')
+        config.write_text(json.dumps({"schema": 1, "style": "legacy", "light": {"icons": {
+            "PALETTE_OUTLINED": "skins/holiday.svg", "CHECK": "skins/holiday.svg",
+            "PERSON_OUTLINE_ROUNDED": "skins/holiday.svg", "GROUPS_OUTLINED": "skins/holiday.svg",
+        }}}), encoding="utf-8")
+        ui._ui_components.skins.reload("legacy", False)
+        click = Mock()
+        menu = ui.mine_menu_card("外观", "", ft.Icons.PALETTE_OUTLINED, click)
+        button = ui.primary_button("继续", click, icon=ft.Icons.CHECK)
+        menu_surface, button_surface = map(components.UIComponents.surface, (menu, button))
+        self.assertEqual((menu_surface.height, menu_surface.border_radius), (76, 17))
+        self.assertEqual((button_surface.height, button_surface.border_radius), (46, 14))
+        self.assertIsInstance(menu_surface.content.controls[0].content, ft.Image)
+        self.assertEqual(menu_surface.content.controls[0].content.color, ui.palette.accent)
+        self.assertIsInstance(button_surface.content.controls[0], ft.Image)
+        self.assertEqual(button_surface.content.controls[0].color, "#FFFFFF")
+        for semantic_state in ({"danger": True}, {"disabled": True}):
+            semantic_button = ui.primary_button("继续", click, icon=ft.Icons.CHECK, **semantic_state)
+            semantic_icon = components.UIComponents.surface(semantic_button).content.controls[0]
+            self.assertIsInstance(semantic_icon, ft.Icon)
+            self.assertEqual((semantic_icon.icon, semantic_icon.color, semantic_icon.size),
+                             (ft.Icons.CHECK, "#FFFFFF", 19))
+        ui.page.add(ft.Column(controls=[menu, button]))
+        self.tap(menu)
+        self.tap(button)
+        self.assertEqual(click.call_count, 2)
+        tabs = ui.build_contact_segment()
+        # Their colors are inherited from TabBar; preserve its native tint motion.
+        self.assertFalse(any(isinstance(node, ft.Image) for node in walk(tabs)))
+        self.assertEqual(len([node for node in walk(tabs) if isinstance(node, ft.Icon)]), 2)
+
+    def test_classic_dock_and_orb_recolor_resource_icons_with_existing_selection(self):
+        ui = self.make_ui("legacy")
+        directory, config = self.skin_assets(ui, "legacy")
+        (directory / "holiday.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 1L20 20"/></svg>')
+        baseline = ui.build_bottom_navigation()
+        icon_names = {node.icon.name for node in walk(baseline) if isinstance(node, ft.Icon)}
+        # Orb uses SEARCH_ROUNDED and two standard navigation glyphs.
+        ui.navigation_style = "orb"
+        baseline_orb = ui.build_bottom_navigation()
+        icon_names.update(node.icon.name for node in walk(baseline_orb) if isinstance(node, ft.Icon))
+        config.write_text(json.dumps({"schema": 1, "style": "legacy", "light": {
+            "icons": {name: "skins/holiday.svg" for name in icon_names}}}), encoding="utf-8")
+        ui._ui_components.skins.reload("legacy", False)
+        ui.navigation_style = "dock"
+        dock = ui.build_bottom_navigation()
+        self.assertTrue(any(isinstance(node, ft.Image) for node in walk(dock)))
+        selector, animation = ui._nav_selector, ui._nav_selector.animate_position
+        ui._paint_navigation(2.0)
+        self.assertIs(ui._nav_selector, selector)
+        self.assertIs(ui._nav_selector.animate_position, animation)
+        ui.navigation_style = "orb"
+        orb = ui.build_bottom_navigation()
+        orb_image = ui._orb_icon
+        self.assertIsInstance(orb_image, ft.Image)
+        for tab in ("search", "mine", "chat"):
+            ui._set_orb_navigation_selection(tab)
+            self.assertIs(ui._orb_icon, orb_image)
+            for name, (highlight, icon, label) in ui._nav_visuals.items():
+                self.assertIsInstance(icon, ft.Image)
+                self.assertEqual(icon.color, ui.palette.accent if name == tab else ui.palette.subtext)
+                self.assertEqual(icon.color, label.color)
+                self.assertEqual(icon.color_blend_mode, ft.BlendMode.SRC_IN)
+        self.assertEqual(orb.height, baseline_orb.height)
+        self.assertEqual(dock.height, baseline.height)
+
 
 if __name__ == "__main__":
     unittest.main()

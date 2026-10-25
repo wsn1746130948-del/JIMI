@@ -51,9 +51,23 @@
             </intent-filter>
             <!-- flet: end of deep linking {% endif %} -->
         </activity>
+        <!-- Keep switchable launcher identities out of the live Flutter task.
+             Android removes recent tasks rooted at an alias when it is disabled,
+             even when the icon update uses DONT_KILL_APP. -->
+        <activity
+            android:name="com.jimi.updatenative.LauncherEntryActivity"
+            android:exported="false"
+            android:noHistory="true"
+            android:excludeFromRecents="true"
+            android:taskAffinity="${applicationId}.launcher"
+            android:theme="@android:style/Theme.NoDisplay">
+            <meta-data
+                android:name="com.jimi.launcher.targetActivity"
+                android:value="{{ cookiecutter.org_name_2 }}.{{ cookiecutter.package_name }}.MainActivity" />
+        </activity>
         <activity-alias
             android:name="${applicationId}.JimiClassicIcon"
-            android:targetActivity=".MainActivity"
+            android:targetActivity="com.jimi.updatenative.LauncherEntryActivity"
             android:enabled="true"
             android:exported="true"
             android:label="{{ cookiecutter.product_name }}"
@@ -68,7 +82,7 @@
              whose text replacement rewrites every literal android:icon attribute. -->
         <activity-alias
             android:name="${applicationId}.JimiCatIcon"
-            android:targetActivity=".MainActivity"
+            android:targetActivity="com.jimi.updatenative.LauncherEntryActivity"
             android:enabled="false"
             android:exported="true"
             android:label="{{ cookiecutter.product_name }}"

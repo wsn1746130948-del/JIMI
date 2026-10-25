@@ -84,6 +84,21 @@ class AppIconTests(TestCase):
         self.assertEqual(self.ui.app_icon, "cat")
         self.assertEqual(self.ui.store.settings["app_icon"], "cat")
 
+    def test_old_recent_task_keeps_page_and_choice_until_user_reopens_launcher(self):
+        self.ui.open_appearance_page()
+        scene = self.ui._secondary_stack[-1]
+        session = dict(self.ui.session)
+        self.native.set_launcher_icon.return_value = {
+            "available": False, "reason": "launcher_entry_refresh_required"}
+        asyncio.run(self.ui.change_app_icon("cat"))
+        self.assertIs(scene, self.ui._secondary_stack[-1])
+        self.assertEqual(self.ui.session, session)
+        self.assertEqual(self.ui.app_icon, "classic")
+        self.assertNotIn("app_icon", self.ui.store.settings)
+        self.assertIsNone(self.ui._app_icon_pending)
+        self.assertFalse(self.ui._app_icon_picker.detector.disabled)
+        self.assertEqual(self.notices[-1][0], "请先从最近任务划掉 JIMI，再从桌面图标打开一次后切换图标。")
+
     def test_late_initial_query_cannot_undo_user_selection(self):
         async def exercise():
             started, finish = asyncio.Event(), asyncio.Event()

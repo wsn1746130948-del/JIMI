@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 import weakref
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -136,6 +137,64 @@ class SkinTests(unittest.TestCase):
         self.write()
         self.runtime.reload("legacy", False)
         self.assertIs(surface.content, original)
+
+    def test_classic_icon_resource_keeps_layout_motion_and_dynamic_tint(self):
+        art = self.assets / "skins/search.svg"
+        art.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><path d="M1 1L20 20"/></svg>')
+        self.write(light={"icons": {"SEARCH": "skins/search.svg"}})
+        animation = ft.Animation(330, ft.AnimationCurve.EASE_OUT_CUBIC)
+        original = ft.Icon(ft.Icons.SEARCH, size=28, color="#123456", opacity=0.7,
+                           scale=ft.Scale(0.9), animate_scale=animation,
+                           semantics_label="联网搜索", tooltip="搜索")
+        image = self.runtime.icon(original, version="legacy", dark=False)
+        self.assertIsInstance(image, ft.Image)
+        self.assertEqual((image.width, image.height), (28, 28))
+        self.assertEqual(image.color, original.color)
+        self.assertEqual(image.color_blend_mode, ft.BlendMode.SRC_IN)
+        self.assertIs(image.animate_scale, animation)
+        self.assertIs(image.scale, original.scale)
+        self.assertEqual(image.opacity, original.opacity)
+        self.assertEqual(image.semantics_label, original.semantics_label)
+        self.assertEqual(image.tooltip, original.tooltip)
+        self.assertIs(image.error_content, original)
+        with patch.object(self.runtime, "_read", side_effect=AssertionError("animation must not read disk")):
+            image.color = "#FFFFFF"
+            image.scale = ft.Scale(1.02)
+            image.opacity = 1
+            self.runtime.icon(ft.Icon(ft.Icons.SEARCH, color="#ABCDEF"), version="legacy", dark=False)
+        self.assertEqual(image.color, "#FFFFFF")
+
+    def test_standalone_icons_only_apply_to_classic_and_preserve_inherited_tab_color(self):
+        art = self.assets / "skins/search.svg"
+        art.write_text('<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0L1 1"/></svg>')
+        for version in ("legacy", "new", "millennium", "liquid"):
+            self.write(version, light={"icons": {"SEARCH": "skins/search.svg"}})
+            original = ft.Icon(ft.Icons.SEARCH, size=18, color="#123456")
+            result = self.runtime.icon(original, version=version, dark=False)
+            if version == "legacy":
+                self.assertIsInstance(result, ft.Image)
+            else:
+                self.assertIs(result, original)
+        inherited = ft.Icon(ft.Icons.SEARCH, size=18)
+        self.assertIs(self.runtime.icon(inherited, version="legacy", dark=False), inherited)
+        unmapped = ft.Icon(ft.Icons.CHECK, size=21, color="#123456")
+        self.assertIs(self.runtime.icon(unmapped, version="legacy", dark=False), unmapped)
+
+    def test_icon_resource_removal_restores_next_page_and_does_not_break_retained_references(self):
+        art = self.assets / "skins/search.svg"
+        art.write_text('<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0L1 1"/></svg>')
+        self.write(light={"icons": {"SEARCH": "skins/search.svg"}})
+        original = ft.Icon(ft.Icons.SEARCH, size=24, color="#445566")
+        image = self.runtime.icon(original, version="legacy", dark=False)
+        self.write()
+        self.runtime.reload("legacy", False)
+        self.assertEqual(image.src, str(art.resolve()))
+        self.assertIs(self.runtime.icon(original, version="legacy", dark=False), original)
+        # A bad later asset cannot erase the last valid icon mapping.
+        self.write(light={"icons": {"SEARCH": "skins/missing.svg"}})
+        self.runtime.reload("legacy", False)
+        self.assertTrue(self.runtime.last_error)
+        self.assertIs(self.runtime.icon(original, version="legacy", dark=False), original)
 
     def test_unknown_fields_bad_values_and_external_paths_reject_entire_reload(self):
         surface = self.bind()

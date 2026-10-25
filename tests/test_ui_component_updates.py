@@ -6,6 +6,7 @@ All temporary keys, release slots and mock transport files stay on D:.
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -49,6 +50,15 @@ class UIComponentUpdateTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="jimi-ui-update-", dir=REPOSITORY.anchor)
         self.addCleanup(temp.cleanup)
         self.f = Fixture(temp.name, self.key)
+        self.transfers = []
+        self.transfer_history = []
+
+        def measured_open(request, timeout=None):
+            response = self.f.open(request, timeout)
+            self.transfers.append((request.full_url, len(response.getvalue())))
+            return response
+
+        self.f.engine.opener = measured_open
         self.assets = {name: (REPOSITORY / name).read_bytes() for name in MODULES}
         for version in ("legacy", "new", "millennium", "liquid"):
             self.assets[f"assets/skins/{version}.json"] = canonical_json({
@@ -63,15 +73,22 @@ class UIComponentUpdateTests(unittest.TestCase):
     def publish_and_stage(self, name, assets, changed_path):
         apk = self.f.make_apk(name + ".apk", code=ENTRY, assets=assets)
         envelope = self.f.publisher.publish(apk, name)
+        self.transfers.clear()
         checked = self.f.engine.fetch_manifest()
+        manifest_bytes = sum(size for _, size in self.transfers)
         self.assertEqual(checked, envelope)
         self.assertTrue(self.f.engine.can_hot_update(checked["payload"]))
         self.f.calls.clear()
+        self.transfers.clear()
         record = self.f.engine.stage_hot(checked)
         descriptors = {item["path"]: item for item in checked["payload"]["hot"]["files"]}
-        self.assertEqual([url for url, _ in self.f.calls], [
-            self.f.engine.server_url + descriptors[changed_path]["url"],
-        ])
+        changed_paths = [changed_path] if isinstance(changed_path, str) else changed_path
+        self.assertCountEqual([url for url, _ in self.f.calls], [
+            self.f.engine.server_url + descriptors[path]["url"] for path in changed_paths])
+        artifact_bytes = sum(size for _, size in self.transfers)
+        self.assertEqual(artifact_bytes, sum(descriptors[path]["wire_size"] for path in changed_paths))
+        self.transfer_history.append({"release": name, "manifest_bytes": manifest_bytes,
+                                      "artifact_bytes": artifact_bytes, "paths": changed_paths})
         self.assertTrue(self.f.engine.verify_slot(record))
         folder = self.f.engine.root / "releases" / record["slot"]
         self.assertEqual({path.relative_to(folder).as_posix()
@@ -169,6 +186,41 @@ class UIComponentUpdateTests(unittest.TestCase):
         self.assertEqual(skins.reload("legacy", False), [])
         self.assertEqual(skins.last_error, "")
         self.assertIs(surface.content, content)
+
+    def test_classic_icon_update_downloads_config_and_art_then_only_changed_art(self):
+        artwork_path = "assets/skins/classic-search.svg"
+        icon_config = json.loads(self.assets[SKIN_PATH])
+        icon_config["light"]["icons"] = {"SEARCH": "skins/classic-search.svg"}
+        artwork = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M1 1L20 20"/></svg>'
+        assets = dict(self.assets, **{SKIN_PATH: canonical_json(icon_config), artwork_path: artwork})
+        first, folder, _ = self.publish_and_stage("classic-icon", assets, [SKIN_PATH, artwork_path])
+        entry = boot.select_slot(self.f.engine, self.runtime)
+        self.assertEqual(entry.parent, folder)
+        runtime = SkinRuntime(lambda path: str(folder / "assets" / path))
+        original = ft.Icon(ft.Icons.SEARCH, color="#6688AA", size=24)
+        replaced = runtime.icon(original, version="legacy", dark=False)
+        self.assertIsInstance(replaced, ft.Image)
+        self.assertEqual(replaced.src, str((folder / artwork_path).resolve()))
+        self.assertEqual(replaced.color, original.color)
+        self.assertIs(runtime.icon(original, version="new", dark=False), original)
+        self.confirm()
+
+        changed_art = dict(assets, **{artwork_path: artwork.replace(b"L20 20", b"L18 20")})
+        second, second_folder, _ = self.publish_and_stage("classic-icon-art-only", changed_art, artwork_path)
+        self.assertEqual(self.f.engine.state()["active"], first)
+        self.assertEqual((folder / artwork_path).read_bytes(), artwork)
+        self.assertEqual(boot.select_slot(self.f.engine, self.runtime).parent, second_folder)
+        self.confirm()
+
+        # Removing the mapping restores the native Icon on the next launch.
+        removed = dict(changed_art, **{SKIN_PATH: self.assets[SKIN_PATH]})
+        # This exact default config already exists in the installed bundle.
+        _, restored_folder, _ = self.publish_and_stage("classic-icon-restore", removed, [])
+        self.assertEqual(self.f.engine.state()["active"], second)
+        self.assertEqual(boot.select_slot(self.f.engine, self.runtime).parent, restored_folder)
+        restored = SkinRuntime(lambda path: str(restored_folder / "assets" / path))
+        self.assertIs(restored.icon(original, version="legacy", dark=False), original)
+        self.confirm()
 
 
 if __name__ == "__main__":

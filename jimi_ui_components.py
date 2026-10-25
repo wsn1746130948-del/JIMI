@@ -96,6 +96,11 @@ class UIComponents:
         return self._build("icon_button", icon, on_click, color=color,
                            bgcolor=bgcolor, size=size, tooltip=tooltip)
 
+    def icon(self, icon: Any, **kwargs: Any) -> ft.Control:
+        """A replaceable classic glyph; all other styles retain their Icon."""
+        host = self.host
+        return self.skins.icon(ft.Icon(icon, **kwargs), version=host.ui_version, dark=host.dark)
+
     def primary_button(self, label: str, on_click: Callable[..., Any], *,
                        icon: Any | None = None, expand: bool = False,
                        height: int = 46, danger: bool = False,
