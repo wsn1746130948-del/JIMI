@@ -21,7 +21,7 @@ class ContactFrostIntegrityTests(unittest.TestCase):
         source = SOURCE.read_text(encoding="utf-8")
         self.assertRegex(source, r"val frostedRail\s*=\s*rememberLayerBackdrop\(\)")
         surfaces = re.findall(
-            r"\.drawBackdrop\(\s*backdrop\s*=\s*(\w+)(.*?)(?=\.drawBackdrop\(|// Foreground)",
+            r"\.drawBackdrop\(\s*backdrop\s*=\s*(\w+)(.*?)(?=\.drawBackdrop\(|\Z)",
             source,
             flags=re.S,
         )
@@ -29,8 +29,9 @@ class ContactFrostIntegrityTests(unittest.TestCase):
         rail_input, rail = surfaces[0]
         lens_input, lens = surfaces[1]
         self.assertEqual("backdrop", rail_input)
-        self.assertIn("blur(8.dp.toPx())", rail)
+        self.assertIn("blur(16.dp.toPx())", rail)
         self.assertIn("Highlight.Default.copy", rail)
+        self.assertIn("alpha = .18f", rail)
         # The capture must include the rail's reflection: drawBackdrop's export
         # records surface fill but skips its separate HighlightElement.
         self.assertIn("Box(Modifier.fillMaxSize().layerBackdrop(frostedRail).drawBackdrop(", source)
@@ -40,17 +41,17 @@ class ContactFrostIntegrityTests(unittest.TestCase):
         self.assertIn("lens(", lens)
         self.assertNotIn("blur(", lens, "Reuse the already frosted capture, not a second blur pass")
 
-    def test_fixed_labels_are_not_part_of_the_lens_capture(self):
+    def test_old_style_foreground_is_captured_before_the_optical_lens(self):
         source = SOURCE.read_text(encoding="utf-8")
         rail = source.index(".layerBackdrop(frostedRail)")
         lens = source.index(".drawBackdrop(backdrop = selectorBackdrop")
         labels = source.index("FlatContactLabels(pager, press")
-        self.assertLess(rail, lens)
-        self.assertLess(lens, labels)
-        # Exporting the complete selector would also capture its labels and
-        # duplicate/magnify them as the selected optical shell moves.
+        self.assertLess(rail, labels)
+        self.assertLess(labels, lens)
+        # The requested old optics include fixed-layout glyphs in the frosted
+        # capture, allowing the moving glass to refract those glyphs as well.
+        self.assertEqual(source.count("FlatContactLabels(pager, press"), 1)
         self.assertEqual(source.count(".layerBackdrop("), 1)
-        self.assertIn("onDrawSurface = { drawRect(base) },\n            ))", source)
 
     def test_moving_lens_uses_backdrop_transform_compensation(self):
         source = SOURCE.read_text(encoding="utf-8")
@@ -58,19 +59,27 @@ class ContactFrostIntegrityTests(unittest.TestCase):
         self.assertIn("layerBlock = {", lens)
         self.assertIn("translationX =", lens)
         self.assertIn("scaleX =", lens)
-        self.assertIn("scaleY = 1f", lens)
+        self.assertIn("scaleX = (1f + .04f * stretch).coerceIn(.96f, 1.09f)", lens)
+        self.assertIn("scaleY = (1f + .075f * verticalExpansion.value).coerceIn(.96f, 1.12f)", lens)
         self.assertIn("contactSelectorOffset(slot, progress(), stretch, ltr)", lens)
         self.assertNotIn(".graphicsLayer", source)
 
-    def test_selector_restores_depth_refraction_without_vertical_growth(self):
+    def test_selector_keeps_058_refraction_and_the_complete_old_press_deformation(self):
         source = SOURCE.read_text(encoding="utf-8")
         lens = source[source.index(".drawBackdrop(backdrop = selectorBackdrop"):]
-        self.assertIn("lens(12.dp.toPx() * active, 16.dp.toPx() * active", lens)
+        self.assertIn("lens((8.dp + 2.dp * active).toPx(), (12.dp + 2.dp * active).toPx()", lens)
         self.assertIn("chromaticAberration = true", lens)
-        self.assertIn("depthEffect = true", lens)
-        self.assertIn(".1f * (1f - active)", lens)
-        self.assertIn(".03f * active", lens)
-        self.assertEqual(re.findall(r"scaleY\s*=\s*([^\n]+)", lens), ["1f"])
+        self.assertIn("depthEffect = false", lens)
+        self.assertIn("alpha = .45f", lens)
+        self.assertIn("Color.White.copy(alpha = if (dark) .06f else .12f)", lens)
+        self.assertIn("spring(dampingRatio = .6f, stiffness = 250f)", source)
+        self.assertIn("spring(dampingRatio = .7f, stiffness = 250f)", source)
+        self.assertNotIn("longPressTimeoutMillis", source)
+        # Direct seeks can hold a fractional page while isScrollInProgress is
+        # false; that handoff must not briefly turn off the interactive optics.
+        self.assertRegex(source, r"val pageMoving by remember\(pager\)\s*\{\s*derivedStateOf\s*\{")
+        self.assertIn("pager.isScrollInProgress || abs(pager.currentPageOffsetFraction) > .001f", source)
+        self.assertIn("if (pressed || dragging || pageMoving) 1f else 0f", source)
 
     def test_header_does_not_paint_a_partial_white_blur_panel(self):
         source = SOURCE.with_name("ContactHeaderLayout.kt").read_text(encoding="utf-8")

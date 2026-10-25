@@ -9,7 +9,7 @@ class ContactSelectorGeometryTest {
         for (slot in listOf(120f, 180f, 480f)) {
             for (ltr in listOf(true, false)) {
                 for (expansion in listOf(0f, .18f, .5f, 1f)) {
-                    val width = slot * (1f + .045f * expansion)
+                    val width = slot * (1f + .04f * expansion)
                     for (step in 0..100) {
                         val offset = contactSelectorOffset(slot, step / 100f, expansion, ltr)
                         val left = offset + (slot - width) / 2f
@@ -28,6 +28,21 @@ class ContactSelectorGeometryTest {
         for (expansion in listOf(0f, .18f, 1f)) {
             assertEquals(90f, contactSelectorOffset(180f, .5f, expansion, true), .001f)
             assertEquals(90f, contactSelectorOffset(180f, .5f, expansion, false), .001f)
+        }
+    }
+
+    @Test fun interruptedDragOvershootCannotPushTheLensPastEitherRailEdge() {
+        for (ltr in listOf(true, false)) {
+            for (expansion in listOf(-2f, -.1f, 0f, .18f, 1f, 1.2f, 3f)) {
+                val slot = 180f
+                val width = slot * (1f + .04f * expansion).coerceIn(.96f, 1.09f)
+                for (progress in listOf(-.2f, 0f, .001f, .499f, .501f, .999f, 1f, 1.2f)) {
+                    val offset = contactSelectorOffset(slot, progress, expansion, ltr)
+                    val left = offset + (slot - width) / 2f
+                    assertTrue(left >= -.001f)
+                    assertTrue(left + width <= 2f * slot + .001f)
+                }
+            }
         }
     }
 }

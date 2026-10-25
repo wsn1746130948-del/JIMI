@@ -405,7 +405,7 @@ class ComposePrimaryLifecycleTest {
     }
 
     @Test
-    fun contactSelectorKeepsItsForegroundFixedWhileTheLensCrossesTheRail() {
+    fun contactSelectorKeepsGlyphLayoutBoundsWhileAllowingOldOpticalRefraction() {
         var pager: PagerState? = null
         val icons = mutableMapOf<Int, Rect>()
         compose.setContent {
@@ -419,9 +419,14 @@ class ComposePrimaryLifecycleTest {
         val initial = icons.toMap()
         assertEquals(2, initial.size)
         for (offset in listOf(.25f, .5f, .75f, 1f, .5f, 0f)) {
-            val page = offset.toInt()
-            requireNotNull(pager).requestScrollToPage(page, offset - page)
+            val page = if (offset > .5f) 1 else 0
+            val actual = requireNotNull(pager)
+            actual.requestScrollToPage(page, offset - page)
             advanceFrames()
+            assertEquals(offset, actual.currentPage + actual.currentPageOffsetFraction, .001f)
+            // This is the direct-finger handoff that a scroll-in-progress-only
+            // optical gate misses: a real intermediate pager state, no scroll job.
+            assertFalse(actual.isScrollInProgress)
             assertEquals(initial, icons)
         }
     }

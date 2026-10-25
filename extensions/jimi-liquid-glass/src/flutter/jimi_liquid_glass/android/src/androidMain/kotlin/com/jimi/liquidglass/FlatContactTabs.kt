@@ -21,7 +21,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
@@ -39,14 +38,14 @@ import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.shadow.InnerShadow
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
-/** Keep the growing lens inside the rail, with no vertical geometry changes. */
+/** Keep the 0.5.8 spring's horizontal overshoot inside this selector's rail. */
 internal fun contactSelectorOffset(slot: Float, progress: Float, expansion: Float, ltr: Boolean): Float {
-    val edge = slot * .045f * expansion.coerceIn(0f, 1f) / 2f
+    val scale = (1f + .04f * expansion).coerceIn(.96f, 1.09f)
+    val edge = slot * (scale - 1f).coerceAtLeast(0f) / 2f
     return ((if (ltr) progress else 1f - progress).coerceIn(0f, 1f) * slot)
         .coerceIn(edge, slot - edge)
 }
@@ -62,36 +61,33 @@ internal fun FlatContactTabs(
     val scope = rememberCoroutineScope()
     val press = remember { MutableInteractionSource() }
     val pressed by press.collectIsPressedAsState()
-    var held by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     var dragPosition by remember { mutableFloatStateOf(0f) }
     var selection by remember { mutableStateOf<Job?>(null) }
     val ltr = LocalLayoutDirection.current == LayoutDirection.Ltr
-    val holdDelay = LocalViewConfiguration.current.longPressTimeoutMillis
-    LaunchedEffect(pressed, holdDelay) {
-        // A release/cancel also cancels the pending hold, so a quick tap cannot
-        // grow the shell after the finger has already left the selector.
-        held = false
-        if (pressed) {
-            delay(holdDelay)
-            held = true
-        }
-    }
     val progress = { (pager.currentPage + pager.currentPageOffsetFraction).coerceIn(0f, 1f) }
+    val pageMoving by remember(pager) { derivedStateOf {
+        pager.isScrollInProgress || abs(pager.currentPageOffsetFraction) > .001f
+    } }
     val amount = animateFloatAsState(
-        if (pressed || dragging || pager.isScrollInProgress) 1f else 0f,
+        // A requested pager position can be fractional without reporting a
+        // scroll mutation. Keep the optics active through those handoff frames.
+        if (pressed || dragging || pageMoving) 1f else 0f,
         spring(dampingRatio = 1f, stiffness = 700f), label = "contactGlass")
     val expansion = animateFloatAsState(
-        if (held || dragging) 1f else if (pressed) .18f else 0f,
-        spring(dampingRatio = .8f, stiffness = 500f), label = "contactHoldExpansion")
+        if (pressed || dragging) 1f else 0f,
+        spring(dampingRatio = .6f, stiffness = 250f), label = "contactHorizontalExpansion")
+    val verticalExpansion = animateFloatAsState(
+        if (pressed || dragging) 1f else 0f,
+        spring(dampingRatio = .7f, stiffness = 250f), label = "contactVerticalExpansion")
     val foreground = MaterialTheme.colorScheme.onSurfaceVariant
     val accent = MaterialTheme.colorScheme.primary
     val dark = androidx.compose.foundation.isSystemInDarkTheme()
-    val base = if (dark) Color(0xff212730).copy(alpha = .30f)
-        else Color(0xfff4f8fd).copy(alpha = .28f)
-    // Capture the complete frosted rail, including its reflection but NOT
-    // labels. Compose it last over the surrounding page, as upstream tabs do:
-    // the lens gets valid surrounding texture without bypassing the frost.
+    val base = if (dark) Color(0xff212730).copy(alpha = .4f)
+        else Color(0xfff4f8fd).copy(alpha = .4f)
+    // Restore the old optical order: frost and glyphs are recorded BEFORE
+    // the selector. The lens refracts that live capture while the glyphs'
+    // layout/font sizes themselves stay fixed. Never sample the lens itself.
     val frostedRail = rememberLayerBackdrop()
     val selectorBackdrop = rememberCombinedBackdrop(backdrop, frostedRail)
     val choose: (Int) -> Unit = { index ->
@@ -125,41 +121,40 @@ internal fun FlatContactTabs(
         )) {
             Box(Modifier.fillMaxSize().layerBackdrop(frostedRail).drawBackdrop(
                 backdrop = backdrop, shape = { RoundedCornerShape(16.dp) },
-                effects = { vibrancy(); blur(8.dp.toPx()) },
-                highlight = { Highlight.Default.copy(width = 1.dp, blurRadius = .7.dp, alpha = .65f) },
+                effects = { vibrancy(); blur(16.dp.toPx()) },
+                highlight = { Highlight.Default.copy(width = 1.dp, blurRadius = .7.dp, alpha = .18f) },
                 shadow = null,
                 onDrawSurface = { drawRect(base) },
-            ))
+            )) {
+                FlatContactLabels(pager, press, foreground, accent, choose, icon)
+            }
             Box(Modifier.padding(start = 3.dp, top = 3.dp)
                 .width(tabWidth).height(40.dp)
                 .drawBackdrop(backdrop = selectorBackdrop, shape = { RoundedCornerShape(13.dp) },
                     // Let Backdrop compensate the moving/scaling sampling
                     // coordinates itself, as in the upstream native tabs.
                     layerBlock = {
-                        val stretch = expansion.value.coerceIn(0f, 1f)
+                        val stretch = expansion.value
                         translationX = contactSelectorOffset(slot, progress(), stretch, ltr)
-                        scaleX = 1f + .045f * stretch
-                        scaleY = 1f
+                        scaleX = (1f + .04f * stretch).coerceIn(.96f, 1.09f)
+                        scaleY = (1f + .075f * verticalExpansion.value).coerceIn(.96f, 1.12f)
                     },
-                    // Restore the original held lens's depth and 12/16dp
-                    // refraction. The shell still grows horizontally only.
+                    // 0.5.8 kept an 8/12dp lens at rest and raised it to
+                    // 10/14dp while interacting. Its shader used the SDF
+                    // normal alone (depth=0), not the additional radial term.
+                    // Never turn this into a plain frosted block between drags.
                     effects = { val active = amount.value.coerceIn(0f, 1f)
-                        lens(12.dp.toPx() * active, 16.dp.toPx() * active,
-                            depthEffect = true, chromaticAberration = true) },
+                        lens((8.dp + 2.dp * active).toPx(), (12.dp + 2.dp * active).toPx(),
+                            depthEffect = false, chromaticAberration = true) },
                     highlight = { Highlight.Default.copy(width = 1.dp, blurRadius = .7.dp,
-                        alpha = .72f * amount.value.coerceIn(0f, 1f)) },
+                        alpha = .45f) },
                     shadow = null,
                     innerShadow = { val active = amount.value.coerceIn(0f, 1f)
                         InnerShadow(radius = 8.dp * active, offset = DpOffset(0.dp, 1.dp),
                             color = Color.Black.copy(alpha = (if (dark) .12f else .06f) * active)) },
                     onDrawSurface = {
-                        val active = amount.value.coerceIn(0f, 1f)
-                        drawRect((if (dark) Color.White else Color.Black).copy(alpha = .1f * (1f - active)))
-                        drawRect(Color.Black.copy(alpha = .03f * active))
+                        drawRect(Color.White.copy(alpha = if (dark) .06f else .12f))
                     }))
-            // Foreground is drawn once, above the optical shell. A moving or
-            // growing lens must never magnify, warp, or duplicate these labels.
-            FlatContactLabels(pager, press, foreground, accent, choose, icon)
         }
     }
 }
