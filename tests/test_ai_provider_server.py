@@ -3,6 +3,7 @@
 import ast
 import base64
 import copy
+import hashlib
 import io
 import json
 import math
@@ -13,12 +14,14 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+import unicodedata
 from unittest.mock import Mock, patch
 import uuid
 
 from flask import Flask, jsonify, request
 from PIL import Image
 import jimi_ai
+import jimi_group_assistant
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "123.py"
@@ -27,7 +30,8 @@ SOURCE = Path(__file__).resolve().parents[1] / "123.py"
 def isolated_server():
     app = Flask(__name__)
     app.testing = True
-    files, databases = {}, {"groups": {"group": {"members": ["fixture"], "ai_enabled": True}}, "chats": {},
+    files, databases = {}, {"groups": {"group": {"owner": "fixture", "members": ["fixture", "friend"],
+                                               "ai_enabled": True}}, "chats": {}, "reads": {},
                             "users": {"fixture": "fixture-password", "friend": "friend-password"},
                             "profiles": {"fixture": "测试用户", "friend": "另一用户"}}
     names = {"load_ai_service_store", "save_ai_service_profile", "publish_ai_service", "publish_ai_services", "delete_ai_service",
@@ -38,7 +42,14 @@ def isolated_server():
              "plus_sync", "attach_plus_status", "build_plus_status_tab", "login", "heartbeat",
              "normalize_plus_offer_price", "current_plus_offer", "save_plus_offer_price", "validate_plus_payment_code",
              "save_plus_payment_code", "delete_plus_payment_code", "plus_payment_response_headers",
-             "get_plus_offer", "get_plus_payment_code"}
+             "get_plus_offer", "get_plus_payment_code", "group_assistant_name", "group_summary",
+             "group_ai_mentioned", "group_ai_actor_allowed", "group_ai_chat_live", "end_group_assistant_session",
+             "notify_group_ai_failure",
+             "reserve_group_ai_usage", "finish_group_ai_usage",
+             "group_ai_existing_result", "run_group_assistant", "process_group_assistant", "group_assistant_engine",
+             "queue_group_assistant", "send_msg", "recall_message", "get_msg", "get_room_id",
+             "incremental_message_payload", "set_group_ai_settings", "set_group_ai_enabled", "group_ai_begin",
+             "group_ai_complete", "group_info"}
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     nodes = [node for node in tree.body if
              isinstance(node, ast.FunctionDef) and node.name in names or
@@ -53,6 +64,9 @@ def isolated_server():
 
     env = {"app": app, "jsonify": jsonify, "request": request, "json": json, "uuid": uuid,
            "DB_LOCK": threading.RLock(), "AI_SERVICES_DB": "config", "ai_runtime": jimi_ai,
+           "group_ai_runtime": jimi_group_assistant, "hashlib": hashlib, "threading": threading,
+           "unicodedata": unicodedata, "atexit": Mock(), "_GROUP_ASSISTANT_LOCKS": {},
+           "_GROUP_ASSISTANT_ENGINE": SimpleNamespace(submit=Mock(return_value=True)),
            "PLUS_DB": "plus", "USER_DB": "users", "PROFILE_DB": "profiles", "math": math, "datetime": datetime,
            "PLUS_PAYMENT_CODE": "payment-code", "PLUS_PAYMENT_MAX_BYTES": 2 * 1024 * 1024,
            "PLUS_PAYMENT_MAX_PIXELS": 16_000_000, "Image": Image, "io": io, "base64": base64,
@@ -60,13 +74,18 @@ def isolated_server():
            "os": SimpleNamespace(path=SimpleNamespace(exists=lambda path: path in files, isfile=lambda path: path in files)),
            "open": lambda path, *args, **kwargs: io.StringIO(files[path]), "save_db": save,
            "load_db": lambda path: copy.deepcopy(databases[path]), "re": re, "time": time,
-           "BAN_ACTOR_FIELDS": {"mobile_group_ai_ask": "requester"},
+           "BAN_ACTOR_FIELDS": {"mobile_group_ai_ask": "requester", "send_msg": "sender",
+                                "set_group_ai_settings": "phone", "set_group_ai_enabled": "phone",
+                                "group_ai_begin": "requester", "group_ai_complete": "requester"},
            "account_ban_status": Mock(return_value=None), "policy_status": Mock(return_value={"policy_required": False}),
            "AI_MODEL": "glm-4-flash", "JIMI_AI_ID": "__jimi_ai__", "JIMI_AI_NAME": "小基米",
            "create_zhipu_client": Mock(return_value=object()), "run_zhipu_chat": Mock(return_value="旧模型回答喵"),
-           "GROUP_DB": "groups", "CHAT_DB": "chats", "finalize_stale_ai_typing": Mock()}
+           "GROUP_DB": "groups", "CHAT_DB": "chats", "READ_DB": "reads",
+           "moderate_chat_message": Mock(return_value=None), "public_account_ban": Mock(return_value=None),
+           "ensure_group_numbers": lambda: {"groups": {key: "1234567" for key in databases["groups"]}},
+           "finalize_stale_ai_typing": Mock()}
     env.update(mark_active=Mock(), ONLINE_TIMEOUT=45,
-               user_summary=lambda phone: {"phone": phone, "nickname": databases["profiles"].get(phone, phone)})
+               user_summary=lambda phone, *args: {"phone": phone, "nickname": databases["profiles"].get(phone, phone)})
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "isolated-ai-server", "exec"), env)
     return env, files, databases, app.test_client()
 

@@ -225,7 +225,7 @@ class PlusMobileTests(unittest.IsolatedAsyncioTestCase):
         infer.assert_not_called()
         self.assertEqual(ui._plus_quota_state()["used"], 1)
 
-    async def test_zero_allowance_does_not_block_normal_search_or_send_a_group_ai_request(self):
+    async def test_zero_personal_allowance_does_not_block_search_or_managed_group_with_old_cache(self):
         ui, _ = self.configured(limit=0)
         ui.show_primary("search", animate=False)
         ui.aurora_input.value = "本地资料"
@@ -235,10 +235,13 @@ class PlusMobileTests(unittest.IsolatedAsyncioTestCase):
         ui.render_normal_search_results.assert_called_once()
         self.prepare_group(ui)
         ui._show_plus_quota_hint = Mock()
-        ui.api.send_message = Mock()
+        sent = []
+        ui.api.send_message = MethodType(lambda client, *args: sent.append(args) or
+                                        {"group_ai_handled": True}, ui.api)
         await ui.send_chat_message()
-        ui.api.send_message.assert_not_called()
-        ui._show_plus_quota_hint.assert_called_once()
+        self.assertEqual(len(sent), 1)
+        ui._show_plus_quota_hint.assert_not_called()
+        self.assertEqual(ui._plus_quota_state()["used"], 0)
 
     async def test_missing_rules_and_corrupt_count_do_not_grant_free_questions(self):
         ui, state = self.configured()

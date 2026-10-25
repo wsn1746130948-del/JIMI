@@ -38,7 +38,7 @@ REQUIRED_APP_FILES = (
     "jimi_modern_ui.py", "jimi_ui_picker.py", "jimi_update_boot.py",
     "jimi_update_client.py", "jimi_update_protocol.py",
     "jimi_storage_cleanup.py", "jimi_storage_ui.py",
-    "jimi_browser.py", "jimi_compose_ui.py", "jimi_ai.py", "jimi_plus_ui.py",
+    "jimi_browser.py", "jimi_compose_ui.py", "jimi_ai.py", "jimi_plus_ui.py", "jimi_group_assistant_ui.py",
     "jimi_update_trust.json", "pyproject.toml",
 )
 
@@ -49,7 +49,8 @@ def packaging_exclusions(root: Path) -> list[str]:
     # CLI --exclude overrides the TOML list. Merge first and expand patterns
     # ourselves; serious_python compares each argument to a literal path.
     excluded.update({"extensions", "previews", "build", "build_apk.py",
-                     "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin"})
+                     "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin",
+                     "jimi_group_assistant.py"})
     for child in root.iterdir():
         if any(fnmatch.fnmatchcase(child.name.lower(), pattern) for pattern in EXCLUDE_PATTERNS):
             excluded.add(child.name)
@@ -105,7 +106,7 @@ def verify_apk(path: Path, *, architectures: tuple[str, ...] | None = None) -> d
                 if (member.filename == "ai_services_db.json" or member.filename.startswith("plus_payment_code.")
                         or member.filename.startswith(("ai_services/", "ai_question_counts/", "plus_state/"))):
                     raise ValueError(f"Private AI configuration leaked into APK: {member.filename}")
-                if member.filename.startswith(("extensions/", "previews/", "tests/")):
+                if member.filename == "jimi_group_assistant.py" or member.filename.startswith(("extensions/", "previews/", "tests/")):
                     raise ValueError(f"Build/source directory leaked into APK: {member.filename}")
                 if member.file_size > MAX_FILE_SIZE:
                     raise ValueError(

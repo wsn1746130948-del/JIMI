@@ -5997,7 +5997,7 @@ class MobileUI:
         phone = str(profile.get("phone") or "").strip()
         name = str(profile.get("nickname") or "").strip()
         if phone == AI_ID:
-            return AI_NAME
+            return name or AI_NAME
         # 旧资料可能把手机号当默认昵称，聊天展示不回退到号码。
         return name if name and name != phone else "用户"
 
@@ -7155,6 +7155,7 @@ class MobileUI:
                 signature += f"|ui:{self.ui_version}:{self.dark}:{self.palette.accent}"
                 if str(message.get("sender") or "") == AI_ID:
                     signature += "|avatar:" + str(self._message_sender_profile(message).get("avatar") or "")
+                    signature += "|assistant:" + self._group_assistant_name()
                 cached = previous.get(anchor_key)
                 bubble = (
                     cached[1] if cached and cached[0] == signature else ft.Container(
@@ -7436,12 +7437,18 @@ class MobileUI:
         }
 
     def build_message_bubble(self, message: dict[str, Any], *, normalize: bool = True) -> ft.Control:
+        message_type = str(message.get("type") or "text")
+        if message_type == "system":
+            return ft.Container(
+                alignment=ft.Alignment.CENTER, padding=ft.Padding(16, 8, 16, 8),
+                content=ft.Text(str(message.get("msg") or ""), size=11.5,
+                                color=self.palette.subtext, text_align=ft.TextAlign.CENTER),
+            )
         sender = str(message.get("sender") or "")
         own = sender == self.phone
         ai = sender == AI_ID
         sender_profile = self._message_sender_profile(message)
-        sender_name = AI_NAME if ai else self._chat_display_name(sender_profile)
-        message_type = str(message.get("type") or "text")
+        sender_name = self._group_assistant_name() if ai else self._chat_display_name(sender_profile)
         if message_type == "recalled":
             return ft.Container(
                 alignment=ft.Alignment.CENTER, padding=8,
@@ -7702,7 +7709,7 @@ class MobileUI:
             pass
         if epoch != self.chat_epoch or scope != self._cache_scope() or not self.active_chat:
             return
-        if message.get("type") in {"recalled", "ai_typing"}:
+        if message.get("type") in {"recalled", "ai_typing", "system"}:
             return
         payload = {"message": message, "chat": {
             key: chat.get(key) for key in ("id", "type", "name")}}
@@ -8064,11 +8071,25 @@ class MobileUI:
         if self._secondary_stack and self._secondary_stack[-1]["body"].content is view:
             self._secondary_stack[-1]["image_chrome"] = chrome
 
+    def _group_assistant_name(self, group: dict[str, Any] | None = None) -> str:
+        if group is None:
+            group = self.active_group_info or (self.active_chat or {}).get("raw") or {}
+        name = str(group.get("ai_name") or AI_NAME).strip()
+        return name or AI_NAME
+
+    def _group_assistant_managed(self) -> bool:
+        if (self.active_chat or {}).get("type") != "group":
+            return False
+        info = self.active_group_info or (self.active_chat or {}).get("raw") or {}
+        return info.get("ai_managed") is True
+
     def _group_member_details(self) -> list[dict[str, Any]]:
         info = self.active_group_info or {}
         details = info.get("member_details", [])
         if isinstance(details, list):
-            return [item for item in details if isinstance(item, dict)]
+            return [dict(item, nickname=self._group_assistant_name(info))
+                    if item.get("phone") == AI_ID else item
+                    for item in details if isinstance(item, dict)]
         return []
 
     def resolve_mentions(self, text: str) -> tuple[list[str], str | None]:
@@ -8077,18 +8098,15 @@ class MobileUI:
         for member in self._group_member_details():
             phone = str(member.get("phone") or "")
             # 无昵称成员从选择器记录 pending_mentions，不把“用户”匹配为所有人。
-            name = AI_NAME if phone == AI_ID else str(member.get("nickname") or "").strip()
+            name = self._group_assistant_name() if phone == AI_ID else str(member.get("nickname") or "").strip()
             if name == phone:
                 continue
             if not name:
                 continue
-            mentioned = (
-                f"@{name}" in text
-                if phone == AI_ID
-                else bool(re.search(rf"@{re.escape(name)}(?:\s|$|[，,:：])", text))
-            )
+            mentioned = bool(re.search(rf"@{re.escape(name)}(?:\s|$|[，。！？,.!?：:])", text))
             if mentioned:
                 if phone == AI_ID:
+                    mentions.add(AI_ID)
                     match = re.search(
                         rf"@{re.escape(name)}[\s，,:：]*(.*)",
                         text,
@@ -8097,10 +8115,13 @@ class MobileUI:
                     ai_prompt = (match.group(1).strip() if match else "") or text.strip()
                 else:
                     mentions.add(phone)
-        actual = [phone for phone in mentions if phone and phone != AI_ID]
         if AI_ID in self.pending_mentions and ai_prompt is None:
-            match = re.search(r"@小基米[\s，,:：]*(.*)", text, flags=re.S)
-            ai_prompt = (match.group(1).strip() if match else "") or text.strip()
+            match = re.search(rf"@{re.escape(self._group_assistant_name())}[\s，,:：]*(.*)", text, flags=re.S)
+            if match and re.search(rf"@{re.escape(self._group_assistant_name())}(?:\s|$|[，。！？,.!?：:])", text):
+                ai_prompt = match.group(1).strip() or text.strip()
+        if ai_prompt is None:
+            mentions.discard(AI_ID)
+        actual = [phone for phone in mentions if phone and (phone != AI_ID or self._group_assistant_managed())]
         return actual, ai_prompt
 
     def show_chat_error(self, exc: Exception) -> None:
@@ -8136,12 +8157,9 @@ class MobileUI:
         ai_prompt: str | None = None
         if chat["type"] == "group":
             mentions, ai_prompt = self.resolve_mentions(text)
-        if ai_prompt:
-            try:
-                self._assert_plus_quota(self._plus_quota_state())
-            except ApiError as exc:
-                self.show_chat_error(exc)
-                return
+        # Cached group summaries from older releases have no ai_managed flag.
+        # Deliver the human message first; the server response selects managed
+        # or legacy inference. Legacy _run_ai still checks its own quota.
         if not retry_message:
             self.chat_input.value = ""
             self.chat_input.update()
@@ -8176,7 +8194,7 @@ class MobileUI:
             # 不受原先阅读位置或正在进行的滚动动画影响。
             await self._scroll_chat_to_latest(instant=False, expected_epoch=epoch)
             await self.load_chat_messages(epoch, initial=False, force_bottom=True)
-            if ai_prompt and chat["type"] == "group":
+            if ai_prompt and chat["type"] == "group" and sent_result.get("group_ai_handled") is not True:
                 # 服务端只保存占位与回答；AI 推理与联网搜索由手机端直接完成。
                 try:
                     begin = await self.call_api(
@@ -8441,18 +8459,74 @@ class MobileUI:
         )
 
     async def load_group_for_mentions(self) -> None:
-        if not self.active_chat:
+        chat = self.active_chat
+        if not chat or chat.get("type") != "group":
             return
+        scope, epoch, phone, group_id = self._cache_scope(), self.chat_epoch, self.phone, str(chat["id"])
+
+        def current() -> bool:
+            return bool(not self._stopped and scope == self._cache_scope() and epoch == self.chat_epoch
+                        and self.phone == phone and self.active_chat and self.active_chat.get("type") == "group"
+                        and str(self.active_chat.get("id")) == group_id)
+
         try:
-            result = await self.call_api(
-                self.api.group_info, self.phone, str(self.active_chat["id"])
-            )
-            self.active_group_info = dict(result.get("group") or {})
+            result = await self.call_api(self.api.group_info, phone, group_id)
+            if not current():
+                return
+            group = dict(result.get("group") or {})
+            if str(group.get("id") or "") != group_id:
+                raise ApiError("群聊信息不匹配，请重试")
+            self.active_group_info = group
             self.open_mention_dialog()
         except ApiError as exc:
-            self.show_snack(str(exc), True)
+            if current():
+                self.show_snack(str(exc), True)
 
     # ---------------------------- 群设置 ----------------------------
+    def open_group_assistant_settings(self, group: dict[str, Any]) -> None:
+        from jimi_group_assistant_ui import open_settings
+        open_settings(self, group)
+
+    def _apply_group_assistant_settings(self, group: dict[str, Any], updated: dict[str, Any]) -> None:
+        group_id = str(group.get("id") or "")
+        if not group_id or str(updated.get("id") or "") != group_id:
+            raise ApiError("群助手设置返回无效，请稍后重试")
+        self._group_settings_revision += 1
+        group.update(updated)
+        for item in self.groups:
+            if str(item.get("id") or "") == group_id:
+                item.update(updated)
+        if str((self.active_group_info or {}).get("id") or "") == group_id:
+            self.active_group_info = dict(group)
+        if self.active_chat and self.active_chat.get("type") == "group" and str(self.active_chat.get("id")) == group_id:
+            self.active_chat["raw"] = dict(group)
+            self.render_chat_messages()
+        labels = getattr(self, "_group_assistant_labels", None)
+        if labels and labels[0] == group_id:
+            labels[1].value = self._group_assistant_name(group)
+            labels[2].value = (f"开启后可 @{self._group_assistant_name(group)} 提问"
+                               if str(group.get("owner") or "") == self.phone else "由群主控制开启和关闭")
+            for control in labels[1:]:
+                try:
+                    control.update()
+                except (AssertionError, RuntimeError):
+                    pass
+        member_labels = getattr(self, "_group_assistant_member_labels", None)
+        if member_labels and member_labels[0] == group_id:
+            for title, subtitle, holder in member_labels[1]:
+                title.value = subtitle.value = self._group_assistant_name(group)
+                ai_member = next((item for item in group.get("member_details", [])
+                                  if isinstance(item, dict) and item.get("phone") == AI_ID), {})
+                holder.content = self.avatar(title.value, str(ai_member.get("avatar") or ""), radius=21)
+                for control in (title, subtitle, holder):
+                    try:
+                        control.update()
+                    except (AssertionError, RuntimeError):
+                        pass
+        self._queue_cache("contacts", {"friends": self.friends, "groups": self.groups})
+        self.render_contact_list(update=False)
+        compose_design.sync(self)
+
     def open_group_settings(self, group: dict[str, Any]) -> None:
         self._group_settings_revision += 1
         group_id = str(group.get("id") or (self.active_chat or {}).get("id") or "")
@@ -8522,6 +8596,12 @@ class MobileUI:
         name = str(group.get("name") or "群聊")
         owner = str(group.get("owner") or "")
         is_owner = owner == self.phone
+        assistant_name = self._group_assistant_name(group)
+        assistant_title = ft.Text(assistant_name, size=16, weight=ft.FontWeight.W_700, color=self.palette.text)
+        assistant_description = ft.Text(f"开启后可 @{assistant_name} 提问" if is_owner else "由群主控制开启和关闭",
+                                        size=12, color=self.palette.subtext)
+        self._group_assistant_labels = (group_id, assistant_title, assistant_description)
+        from jimi_group_assistant_ui import settings_link
         async def change_ai_enabled(event: Any) -> None:
             await self.set_group_ai_enabled(group, event.control)
         ai_switch = ft.Switch(
@@ -8551,11 +8631,19 @@ class MobileUI:
         ]
         member_count = sum(str(member.get("phone") or "") != AI_ID for member in members)
         member_cards: list[ft.Control] = []
+        assistant_member_labels = []
+        self._group_assistant_member_labels = (group_id, assistant_member_labels)
         for member in members:
             phone = str(member.get("phone") or "")
-            nickname = self._chat_display_name(member)
+            nickname = assistant_name if phone == AI_ID else self._chat_display_name(member)
             member_avatar = ft.Container(content=self.avatar(
                 nickname, str(member.get("avatar") or ""), radius=21))
+            member_title = ft.Text(nickname, size=14, weight=ft.FontWeight.W_600,
+                                   color=self.palette.text, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
+            member_subtitle = ft.Text(assistant_name if phone == AI_ID else "群成员", size=11,
+                                      color=self.palette.subtext)
+            if phone == AI_ID:
+                assistant_member_labels.append((member_title, member_subtitle, member_avatar))
             trailing: ft.Control
             if phone == AI_ID:
                 async def change_ai_avatar(event: Any, holder=member_avatar) -> None:
@@ -8607,19 +8695,8 @@ class MobileUI:
                                     tight=True,
                                     spacing=1,
                                     controls=[
-                                        ft.Text(
-                                            nickname,
-                                            size=14,
-                                            weight=ft.FontWeight.W_600,
-                                            color=self.palette.text,
-                                            max_lines=1,
-                                            overflow=ft.TextOverflow.ELLIPSIS,
-                                        ),
-                                        ft.Text(
-                                            "小基米" if phone == AI_ID else "群成员",
-                                            size=11,
-                                            color=self.palette.subtext,
-                                        ),
+                                        member_title,
+                                        member_subtitle,
                                     ],
                                 ),
                             ),
@@ -8719,9 +8796,9 @@ class MobileUI:
                                 ),
                                 self.card(ft.Row(controls=[
                                     ft.Container(expand=True, content=ft.Column(tight=True, spacing=4, controls=[
-                                        ft.Text("小基米", size=16, weight=ft.FontWeight.W_700, color=self.palette.text),
-                                        ft.Text("开启后可 @小基米 提问" if is_owner else "由群主控制开启和关闭",
-                                                size=12, color=self.palette.subtext),
+                                        assistant_title,
+                                        assistant_description,
+                                        settings_link(self, group),
                                     ])),
                                     ai_switch,
                                 ]), padding=14, radius=18),
@@ -8829,7 +8906,7 @@ class MobileUI:
                             str(group.get("name") or "群聊"), avatar_url, radius=20, is_group=True)
             self._queue_cache("contacts", {"friends": self.friends, "groups": self.groups})
             holder.content = self.avatar(
-                AI_NAME if ai else str(group.get("name") or "群聊"), avatar_url,
+                self._group_assistant_name(group) if ai else str(group.get("name") or "群聊"), avatar_url,
                 radius=21 if ai else 46, is_group=not ai)
             if ai and self.active_chat and self.active_chat.get("type") == "group" and str(self.active_chat.get("id")) == group_id:
                 self.render_chat_messages()

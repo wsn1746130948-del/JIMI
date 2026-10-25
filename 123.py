@@ -7,6 +7,7 @@ import logging
 import shutil
 import base64
 import io
+import atexit
 import hashlib
 import math
 import re
@@ -20,6 +21,7 @@ from urllib.parse import unquote, urlparse
 from flask import Flask, request, jsonify, send_from_directory, send_file, redirect
 from jimi_update_server import HybridPublisher, install_update_routes
 import jimi_ai as ai_runtime
+import jimi_group_assistant as group_ai_runtime
 import customtkinter
 from tkinter import messagebox, filedialog
 from PIL import Image, ImageOps, ImageTk
@@ -104,6 +106,8 @@ PLUS_DB = os.path.join(BASE_DIR, "plus_db.json")
 PLUS_PAYMENT_CODE = os.path.join(BASE_DIR, "plus_payment_code.bin")
 PLUS_PAYMENT_MAX_BYTES = 2 * 1024 * 1024
 PLUS_PAYMENT_MAX_PIXELS = 16_000_000
+_GROUP_ASSISTANT_ENGINE = None
+_GROUP_ASSISTANT_LOCKS = {}
 AI_TYPING_TIMEOUT_MS = 120000
 
 
@@ -734,7 +738,7 @@ BAN_ACTOR_FIELDS = {
     "create_group": "owner", "set_group_avatar": "phone",
     "request_group_join": "phone", "respond_group_request": "phone",
     "set_group_ai_avatar": "phone", "group_invite": "owner", "group_kick": "owner",
-    "group_disband": "owner", "set_group_ai_enabled": "phone", "rename_group": "phone",
+    "group_disband": "owner", "set_group_ai_enabled": "phone", "set_group_ai_settings": "phone", "rename_group": "phone",
     "group_ai_begin": "requester", "group_ai_complete": "requester",
     "mobile_group_ai_ask": "requester",
 }
@@ -921,11 +925,24 @@ def save_uploaded_image(file_storage, prefix, max_bytes=8 * 1024 * 1024):
     return public_media_url(filename)
 
 
+def group_assistant_name(group):
+    value = group.get("ai_name")
+    return value.strip() if isinstance(value, str) and value.strip() else JIMI_AI_NAME
+
+
 def group_summary(group_id, group, profiles=None, avatars=None, viewer=None, chats=None, read_states=None):
     members = list(dict.fromkeys(group.get("members", [])))
     member_details = [user_summary(p, profiles, avatars) for p in members]
     ai_avatar = str(group.get("ai_avatar") or "")
-    member_details.append({"phone": JIMI_AI_ID, "nickname": JIMI_AI_NAME, "avatar": ai_avatar, "is_ai": True})
+    ai_name = group_assistant_name(group)
+    ai_mode = "chat" if group.get("ai_mode") == "chat" else "single"
+    chat_active = bool(ai_mode == "chat" and group_ai_chat_live(group) and group.get("ai_enabled", True) is not False)
+    if chat_active:
+        try:
+            chat_active = plus_status_for(group.get("owner", ""))["enabled"]
+        except (OSError, ValueError, TypeError):
+            chat_active = False
+    member_details.append({"phone": JIMI_AI_ID, "nickname": ai_name, "avatar": ai_avatar, "is_ai": True})
     mention_count = 0
     if viewer:
         chats = chats if chats is not None else load_db(CHAT_DB)
@@ -943,11 +960,12 @@ def group_summary(group_id, group, profiles=None, avatars=None, viewer=None, cha
         "avatar": str(group.get("avatar") or ""),
         "ai_avatar": ai_avatar,
         "ai_enabled": group.get("ai_enabled", True) is not False,
+        "ai_name": ai_name, "ai_mode": ai_mode, "ai_chat_active": chat_active, "ai_managed": True,
         "members": members,
         "member_count": len(members) + 1,
         "member_details": member_details,
         "mention_count": mention_count,
-        "ai_member": {"phone": JIMI_AI_ID, "nickname": JIMI_AI_NAME, "avatar": ai_avatar, "is_ai": True}
+        "ai_member": {"phone": JIMI_AI_ID, "nickname": ai_name, "avatar": ai_avatar, "is_ai": True}
     }
 
 
@@ -974,8 +992,9 @@ def jimi_system_prompt():
     )
 
 
-def group_jimi_system_prompt():
+def group_jimi_system_prompt(name=None):
     return (
+        f"你的名字是{name or JIMI_AI_NAME}。"
         "你是一只可爱的猫娘，群主是你的主人，群友是你的好朋友，"
         "你要用可爱的语气来回答大家的问题，每句话都要带一个喵字作为你的语气词。"
     )
@@ -1106,6 +1125,23 @@ def load_plus_store():
                     if (not isinstance(device, str) or not re.fullmatch(r"[0-9a-f]{32}", device)
                             or type(used) is not int or not 0 <= used <= 1_000_000_000):
                         raise ValueError("Plus 设备用量格式错误")
+            group_usage = account.get("group_usage", {})
+            if not isinstance(group_usage, dict) or len(group_usage) > 4:
+                raise ValueError("群助手用量窗口格式错误")
+            for window, record in group_usage.items():
+                if (not isinstance(window, str) or len(window) > 120 or not isinstance(record, dict)
+                        or type(record.get("units")) is not int or record["units"] < 0
+                        or type(record.get("trial_units")) is not int
+                        or not 0 <= record["trial_units"] <= record["units"]
+                        or not isinstance(record.get("events"), dict) or len(record["events"]) > 2048):
+                    raise ValueError("群助手用量格式错误")
+                for event_id, event in record["events"].items():
+                    if (not isinstance(event_id, str) or not re.fullmatch(r"[0-9a-f]{64}", event_id)
+                            or not isinstance(event, dict) or type(event.get("units")) is not int
+                            or event["units"] not in (1, 3) or type(event.get("trial_units")) is not int
+                            or event["trial_units"] not in (0, event["units"])
+                            or event.get("outcome") not in {"running", "complete", "no_reply", "error", "cancelled"}):
+                        raise ValueError("群助手计费事件格式错误")
         return store
 
 
@@ -1173,7 +1209,8 @@ def plus_status_for(phone, device_id=""):
         status["enabled"] = ai_runtime.is_plus_active(status, now)
         window, _ = ai_runtime.quota_window(status, now)
         devices = account.get("usage", {}).get(window, {})
-        status.update(used=sum(devices.values()), device_used=devices.get(device_id, 0))
+        trial_units = account.get("group_usage", {}).get(window, {}).get("trial_units", 0)
+        status.update(used=sum(devices.values()) + trial_units, device_used=devices.get(device_id, 0))
         return ai_runtime.validate_plus_status(status)
 
 
@@ -1366,8 +1403,9 @@ def get_published_ai_profile():
     return ai_runtime.select_profile(published)
 
 
-def run_configured_ai_chat(system_prompt, messages, search_query, legacy_client=None):
-    published = load_ai_service_store()["published"]
+def run_configured_ai_chat(system_prompt, messages, search_query, legacy_client=None,
+                           *, published_snapshot=None, use_snapshot=False):
+    published = published_snapshot if use_snapshot else load_ai_service_store()["published"]
     profile = ai_runtime.select_profile(published)
     if profile is None:
         if published is not None:
@@ -1937,6 +1975,313 @@ def upload_chat_image():
 def get_room_id(p1, p2): return f"{min(p1, p2)}_{max(p1, p2)}"
 
 
+def group_ai_mentioned(message, name):
+    return (JIMI_AI_ID in message.get("mentions", [])
+            or re.search(r"@" + re.escape(name) + r"(?=$|\s|[，。！？,.!?：:])",
+                         str(message.get("msg") or "")) is not None)
+
+
+def group_ai_actor_allowed(phone, group):
+    return (phone in group.get("members", []) and phone in load_db(USER_DB)
+            and not account_ban_status(phone) and not policy_status(phone).get("policy_required"))
+
+
+def group_ai_chat_live(group, now=None):
+    if not group.get("ai_chat_active"):
+        return False
+    last = group.get("ai_chat_last_interaction", 0)
+    now = time.time() if now is None else now
+    return (type(last) in (int, float) and math.isfinite(last)
+            and 0 <= now - last < 180 and group.get("ai_chat_silent_rounds", 0) < 3)
+
+
+def end_group_assistant_session(group_id, groups, chats):
+    """Call under DB_LOCK. Natural exits notify once without another inference."""
+    group = groups.get(group_id)
+    if not group or not group.get("ai_chat_active"):
+        return False
+    name = group_assistant_name(group)
+    group["ai_chat_active"] = False
+    chats.setdefault(f"group:{group_id}", []).append({"id": uuid.uuid4().hex,
+        "sender": "__system__", "sender_name": "系统", "type": "system",
+        "msg": f"{name}先走啦，再次 @{name} 可以继续聊天", "mentions": [],
+        "media_url": "", "share_data": None, "time": time.strftime("%H:%M:%S", time.localtime()),
+        "created_at": int(time.time() * 1000)})
+    save_db(GROUP_DB, groups)
+    save_db(CHAT_DB, chats)
+    return True
+
+
+def notify_group_ai_failure(group_id, name, event_id, sources, chats):
+    """Explicit preflight failures remain visible after send_msg already succeeded."""
+    room = chats.setdefault(f"group:{group_id}", [])
+    if (any(item.get("ai_error_notified") == event_id for item in sources)
+            or any(item.get("ai_error_event_id") == event_id for item in room)):
+        return
+    for source in sources:
+        source["ai_error_notified"] = event_id
+    room.append({"id": uuid.uuid4().hex, "sender": "__system__", "sender_name": "系统",
+        "type": "system", "msg": f"{name}暂时无法回答：AI服务未开放或群主体验次数不足，请联系群主",
+        "ai_error_event_id": event_id, "mentions": [], "media_url": "", "share_data": None,
+        "time": time.strftime("%H:%M:%S", time.localtime()), "created_at": int(time.time() * 1000)})
+    save_db(CHAT_DB, chats)
+
+
+def reserve_group_ai_usage(owner, event_id, explicit, profile):
+    """Reserve one durable event; membership usage never becomes trial debt."""
+    store = load_plus_store()
+    account = dict(store["users"].get(owner) or {"enabled": False})
+    windows = dict(account.get("group_usage", {}))
+    for record in windows.values():
+        if event_id in record["events"]:
+            return False
+    status = plus_status_for(owner)
+    window, _ = ai_runtime.quota_window(status, status["server_time"])
+    units = group_ai_runtime.EXPLICIT_QUESTION_COST if explicit else group_ai_runtime.AUTO_QUESTION_COST
+    trial = units if not status["enabled"] and profile and profile.get("plus_only") else 0
+    if trial and (status["free_question_limit"] is None
+                  or status["used"] + trial > status["free_question_limit"]):
+        raise AIServiceUnavailable("群主的Plus模型体验次数不足，请联系群主")
+    record = windows.setdefault(window, {"units": 0, "trial_units": 0, "events": {}})
+    record["units"] += units
+    record["trial_units"] += trial
+    record["events"][event_id] = {"units": units, "trial_units": trial, "outcome": "running"}
+    while len(record["events"]) > 2048:
+        del record["events"][next(iter(record["events"]))]
+    windows = {key: value for key, value in list(windows.items())[-4:] if key != window} | {window: record}
+    account["group_usage"] = windows
+    store["users"][owner] = account
+    save_db(PLUS_DB, store)
+    return True
+
+
+def finish_group_ai_usage(owner, event_id, outcome):
+    store = load_plus_store()
+    account = store["users"].get(owner, {})
+    for record in account.get("group_usage", {}).values():
+        event = record["events"].get(event_id)
+        if event is not None:
+            event["outcome"] = outcome
+            save_db(PLUS_DB, store)
+            return
+
+
+def group_ai_existing_result(messages, event_id):
+    message = next((dict(item) for item in messages if item.get("sender") == JIMI_AI_ID
+                    and item.get("ai_event_id") == event_id), None)
+    if message and message.get("type") == "text" and not message.get("ai_cancelled"):
+        return {"status": "success", "message_id": message["id"],
+                "answer": message["msg"], "message": message}, 200
+    return {"status": "success", "group_ai_handled": True, "answer": "",
+            "pending": bool(message and message.get("type") == "ai_typing")}, 200
+
+
+def run_group_assistant(group_id, message_ids, explicit=False, *, requester="", prompt="", nonce=""):
+    """Snapshot/charge under the DB lock, perform inference outside it, recheck before commit."""
+    # Fixed lock stripes also serialize legacy synchronous calls without an unbounded lock registry.
+    with DB_LOCK:
+        lock = _GROUP_ASSISTANT_LOCKS.setdefault(hash(group_id) % 64, threading.RLock())
+    with lock:
+        room_id = f"group:{group_id}"
+        message_ids = tuple(dict.fromkeys(message_ids))
+        with DB_LOCK:
+            groups, chats = load_db(GROUP_DB), load_db(CHAT_DB)
+            group, room = groups.get(group_id), chats.get(room_id, [])
+            if not group or group.get("ai_enabled", True) is False:
+                return {"status": "error", "msg": "群助手已关闭或群聊已解散"}, 403
+            owner, name = group.get("owner", ""), group_assistant_name(group)
+            mode, revision = group.get("ai_mode", "single"), group.get("ai_revision", "")
+            if not group_ai_actor_allowed(owner, group):
+                return {"status": "error", "msg": "群主账号暂不能使用聊天功能"}, 403
+            status = plus_status_for(owner)
+            if mode == "chat" and not status["enabled"]:
+                if group.get("ai_chat_active"):
+                    group["ai_chat_active"] = False
+                    group["ai_revision"] = uuid.uuid4().hex
+                    save_db(GROUP_DB, groups)
+                return {"status": "error", "code": "PLUS_REQUIRED", "msg": "该功能仅限plus用户"}, 403
+            if not explicit and (mode != "chat" or not group_ai_chat_live(group)):
+                end_group_assistant_session(group_id, groups, chats)
+                return {"status": "error", "msg": "群助手尚未被唤醒"}, 409
+            sources = [item for item in room if item.get("id") in message_ids]
+            if message_ids and (len(sources) != len(message_ids)
+                    or any(item.get("sender") == JIMI_AI_ID or item.get("type") != "text"
+                           or not group_ai_actor_allowed(item.get("sender"), group)
+                           or item.get("ai_queued_revision", revision) != revision for item in sources)):
+                return {"status": "error", "msg": "原消息已撤回或本次回答已取消"}, 409
+            if not sources and not (explicit and requester and prompt and group_ai_actor_allowed(requester, group)):
+                return {"status": "error", "msg": "没有可处理的群聊消息"}, 400
+            if explicit and sources and (len(sources) != 1 or not group_ai_mentioned(sources[0], name)):
+                return {"status": "error", "msg": "原消息没有提及群助手"}, 400
+            previous = next((item.get("ai_event_id") for item in sources if item.get("ai_event_id")), None)
+            if previous:
+                return group_ai_existing_result(room, previous)
+            if mode == "chat" and explicit:
+                group.update(ai_chat_active=True, ai_chat_last_interaction=time.time(), ai_chat_silent_rounds=0)
+                save_db(GROUP_DB, groups)
+            cutoff = max((index for index, item in enumerate(room) if item.get("id") in message_ids), default=len(room) - 1)
+            context = group_ai_runtime.prepare_group_context(room[:cutoff + 1], assistant_id=JIMI_AI_ID)
+            if not sources:
+                context.append({"role": "user", "content": prompt})
+            question = str(sources[-1].get("msg") if sources else prompt)
+            event_id = hashlib.sha256(json.dumps([group_id, explicit, sorted(message_ids),
+                requester if not sources else "", nonce if not sources else ""], ensure_ascii=False).encode()).hexdigest()
+            if not sources:
+                # Older clients can ask without a visible source row; their prompt must
+                # still pass the same server moderation before inference is reserved.
+                try:
+                    rejection = moderate_chat_message(requester, room_id, "ai_" + event_id,
+                        {"id": event_id, "sender": requester, "type": "text", "msg": prompt})
+                except (OSError, ValueError, TypeError, KeyError):
+                    return {"status": "error", "code": "MODERATION_UNAVAILABLE",
+                            "msg": "服务端暂时无法完成内容检查"}, 503
+                if rejection:
+                    return rejection, 403
+            try:
+                published = load_ai_service_store()["published"]
+                profile = ai_runtime.select_profile(published)
+                if published is not None and profile is None:
+                    raise AIServiceUnavailable("暂未开放 AI 模型，请联系管理员")
+                if not reserve_group_ai_usage(owner, event_id, explicit, profile):
+                    return group_ai_existing_result(room, event_id)
+            except (AIServiceUnavailable, OSError, ValueError, TypeError):
+                if explicit and sources:
+                    notify_group_ai_failure(group_id, name, event_id, sources, chats)
+                return {"status": "error", "msg": "AI服务未开放或群主体验次数不足，请联系群主"}, 503
+            for source in sources:
+                source["ai_event_id"] = event_id
+            placeholder = None
+            if explicit:
+                placeholder = {"id": uuid.uuid4().hex, "sender": JIMI_AI_ID, "sender_name": name,
+                    "msg": "正在哈气中…", "type": "ai_typing", "media_url": "", "share_data": None,
+                    "mentions": [], "time": time.strftime("%H:%M:%S", time.localtime()),
+                    "created_at": int(time.time() * 1000), "ai_event_id": event_id}
+                room.append(placeholder)
+            chats[room_id] = room
+            save_db(CHAT_DB, chats)
+            signature = owner, name, mode, revision
+        answer, failed, end_session = None, False, False
+        try:
+            system = group_jimi_system_prompt(name)
+            if mode == "chat":
+                system += "\n" + group_ai_runtime.conversation_system_prompt(name, automatic=not explicit)
+            raw, _ = run_configured_ai_chat(system, context, question,
+                                           published_snapshot=published, use_snapshot=True)
+            if mode == "chat":
+                answer, end_session = group_ai_runtime.parse_conversation_decision(raw)
+                if end_session:
+                    answer = None
+            else:
+                answer = str(raw).strip()[:16000]
+        except Exception:
+            # Provider exceptions can contain keys/URLs. Never expose them to group members.
+            failed = True
+        with DB_LOCK:
+            groups, chats = load_db(GROUP_DB), load_db(CHAT_DB)
+            current, room = groups.get(group_id), chats.get(room_id, [])
+            valid = bool(current and current.get("ai_enabled", True) is not False
+                and signature == (current.get("owner", ""), group_assistant_name(current),
+                                  current.get("ai_mode", "single"), current.get("ai_revision", "")))
+            if valid:
+                valid = group_ai_actor_allowed(owner, current)
+                if mode == "chat":
+                    valid = valid and group_ai_chat_live(current) and plus_status_for(owner)["enabled"]
+                if sources:
+                    latest = [item for item in room if item.get("id") in message_ids]
+                    valid = valid and len(latest) == len(message_ids) and all(
+                        item.get("type") == "text" and item.get("ai_event_id") == event_id
+                        and group_ai_actor_allowed(item.get("sender"), current) for item in latest)
+                else:
+                    valid = valid and group_ai_actor_allowed(requester, current)
+            item = next((item for item in room if item.get("sender") == JIMI_AI_ID
+                         and item.get("ai_event_id") == event_id), None)
+            valid = valid and not (item and item.get("ai_cancelled"))
+            if not valid:
+                if item and item.get("type") == "ai_typing":
+                    item.update(type="recalled", msg="本次回答已取消", ai_cancelled=True,
+                                recalled_at=int(time.time() * 1000))
+                    save_db(CHAT_DB, chats)
+                finish_group_ai_usage(owner, event_id, "cancelled")
+                return {"status": "error", "msg": "本次回答已取消"}, 409
+            if failed:
+                if item:
+                    item.update(type="text", msg=f"{name}这次没有成功回答，请稍后再试喵",
+                                completed_at=int(time.time() * 1000), ai_failed=True)
+                    save_db(CHAT_DB, chats)
+                finish_group_ai_usage(owner, event_id, "error")
+                return {"status": "error", "msg": "群助手暂时无法回答，请稍后再试"}, 502
+            if answer:
+                if item is None:
+                    item = {"id": uuid.uuid4().hex, "sender": JIMI_AI_ID, "sender_name": name,
+                            "media_url": "", "share_data": None, "mentions": [],
+                            "time": time.strftime("%H:%M:%S", time.localtime()),
+                            "created_at": int(time.time() * 1000), "ai_event_id": event_id}
+                    chats.setdefault(room_id, []).append(item)
+                item.update(type="text", msg=answer, completed_at=int(time.time() * 1000))
+                save_db(CHAT_DB, chats)
+            elif item:
+                item.update(type="recalled", msg="本次未接话", ai_cancelled=True,
+                            recalled_at=int(time.time() * 1000))
+                save_db(CHAT_DB, chats)
+            if mode == "chat":
+                if answer:
+                    current.update(ai_chat_last_interaction=time.time(), ai_chat_silent_rounds=0)
+                elif not explicit:
+                    current["ai_chat_silent_rounds"] = int(current.get("ai_chat_silent_rounds", 0)) + 1
+                if end_session or current.get("ai_chat_silent_rounds", 0) >= 3:
+                    end_group_assistant_session(group_id, groups, chats)
+                save_db(GROUP_DB, groups)
+            finish_group_ai_usage(owner, event_id, "complete" if answer else "no_reply")
+            return group_ai_existing_result(chats.get(room_id, []), event_id)
+
+
+def process_group_assistant(group_id, message_ids, explicit):
+    try:
+        return run_group_assistant(group_id, message_ids, explicit)
+    except Exception:
+        # Keep the engine alive without logging provider responses or credentials.
+        app.logger.error("群助手处理失败，未重试已保留的计费事件")
+
+
+def group_assistant_engine():
+    global _GROUP_ASSISTANT_ENGINE
+    with DB_LOCK:
+        if _GROUP_ASSISTANT_ENGINE is None:
+            _GROUP_ASSISTANT_ENGINE = group_ai_runtime.GroupAssistantEngine(process_group_assistant)
+            atexit.register(_GROUP_ASSISTANT_ENGINE.close, wait=False)
+        return _GROUP_ASSISTANT_ENGINE
+
+
+def queue_group_assistant(group_id, message_id):
+    with DB_LOCK:
+        groups, chats = load_db(GROUP_DB), load_db(CHAT_DB)
+        group = groups.get(group_id)
+        if not group or group.get("ai_enabled", True) is False:
+            return False
+        message = next((item for item in chats.get(f"group:{group_id}", []) if item.get("id") == message_id), None)
+        if not message or message.get("sender") == JIMI_AI_ID or message.get("type") != "text":
+            return False
+        explicit = group_ai_mentioned(message, group_assistant_name(group))
+        if group.get("ai_mode") == "chat":
+            if not plus_status_for(group.get("owner", ""))["enabled"]:
+                if group.get("ai_chat_active"):
+                    group["ai_chat_active"] = False
+                    group["ai_revision"] = uuid.uuid4().hex
+                    save_db(GROUP_DB, groups)
+                return False
+            if explicit:
+                group.update(ai_chat_active=True, ai_chat_last_interaction=time.time(), ai_chat_silent_rounds=0)
+                save_db(GROUP_DB, groups)
+            elif not group_ai_chat_live(group):
+                end_group_assistant_session(group_id, groups, chats)
+                return False
+        elif not explicit:
+            return False
+        message["ai_queued_revision"] = group.get("ai_revision", "")
+        save_db(CHAT_DB, chats)
+    return group_assistant_engine().submit(group_id, message_id, explicit)
+
+
 @app.route('/api/send_msg', methods=['POST'])
 def send_msg():
     data = request.json or {}
@@ -1958,7 +2303,7 @@ def send_msg():
         if not group or sender not in group.get('members', []):
             return jsonify({"status": "error", "msg": "你不在该群聊中"})
         room_id = f"group:{receiver}"
-        allowed_mentions = set(group.get('members', []))
+        allowed_mentions = set(group.get('members', [])) | {JIMI_AI_ID}
     else:
         if receiver not in load_db(USER_DB):
             return jsonify({"status": "error", "msg": "接收账号不存在"})
@@ -1997,6 +2342,7 @@ def send_msg():
                              and m.get('client_message_id') == client_message_id), None)
             if existing:
                 return jsonify({"status": "success", "message": existing,
+                                "group_ai_handled": target_type == 'group',
                                 "recipient_ban": public_account_ban(receiver) if target_type != 'group' else None})
         try:
             rejection = moderate_chat_message(sender, room_id, client_message_id, message)
@@ -2008,7 +2354,12 @@ def send_msg():
             return jsonify(rejection), 403
         chats[room_id].append(message)
         save_db(CHAT_DB, chats)
-    return jsonify({"status": "success", "message": message})
+    if target_type == 'group':
+        try:
+            queue_group_assistant(receiver, message["id"])
+        except Exception:
+            app.logger.error("群消息已发送，但群助手暂时未能加入队列")
+    return jsonify({"status": "success", "message": message, "group_ai_handled": target_type == 'group'})
 
 
 @app.route('/api/recall_message', methods=['POST'])
@@ -2057,12 +2408,19 @@ def get_msg():
         room_id = f"group:{p2}"
         profiles = load_db(PROFILE_DB)
         with DB_LOCK:
+            groups = load_db(GROUP_DB)
+            group = groups.get(p2)
+            if not group or p1 not in group.get('members', []):
+                return jsonify({"status": "error", "msg": "你不在该群聊中", "messages": []}), 403
             chats = load_db(CHAT_DB)
+            if (group.get("ai_mode") == "chat" and group.get("ai_chat_active")
+                    and not group_ai_chat_live(group)):
+                end_group_assistant_session(p2, groups, chats)
             messages = chats.get(room_id, [])
             if finalize_stale_ai_typing(messages):
                 save_db(CHAT_DB, chats)
         for item in messages:
-            item["sender_name"] = (JIMI_AI_NAME if item.get("sender") == JIMI_AI_ID
+            item["sender_name"] = (group_assistant_name(group) if item.get("sender") == JIMI_AI_ID
                                    else profiles.get(item.get("sender"), item.get("sender")))
         if incremental_requested:
             try:
@@ -2128,6 +2486,7 @@ def create_group():
         while group_id in registry["groups"]:
             group_id = uuid.uuid4().hex[:16]
         groups[group_id] = {"name": name, "owner": owner, "members": members,
+                            "ai_name": JIMI_AI_NAME, "ai_mode": "single", "ai_chat_active": False,
                             "created_at": int(time.time())}
         ensure_group_numbers(groups)
         save_db(GROUP_DB, groups)
@@ -2275,7 +2634,12 @@ def set_group_ai_enabled():
         group = groups.get(group_id)
         if not phone or not group or group.get('owner') != phone:
             return jsonify({"status": "error", "msg": "只有群主可以开启或关闭小基米"}), 403
+        if group.get('ai_enabled', True) is not enabled:
+            group['ai_revision'] = uuid.uuid4().hex
         group['ai_enabled'] = enabled
+        if not enabled:
+            group['ai_chat_active'] = False
+            group['ai_chat_last_interaction'], group['ai_chat_silent_rounds'] = 0, 0
         save_db(GROUP_DB, groups)
         if not enabled:
             chats = load_db(CHAT_DB)
@@ -2291,6 +2655,40 @@ def set_group_ai_enabled():
     return jsonify({"status": "success", "group": updated})
 
 
+@app.route('/api/set_group_ai_settings', methods=['POST'])
+def set_group_ai_settings():
+    data = request.get_json(silent=True) or {}
+    phone, group_id = str(data.get("phone") or ""), str(data.get("group_id") or "")
+    if not any(key in data for key in ("ai_name", "ai_mode")):
+        return jsonify({"status": "error", "msg": "请填写需要修改的群助手设置"}), 400
+    name, mode = data.get("ai_name"), data.get("ai_mode")
+    if "ai_name" in data and (not isinstance(name, str) or not 1 <= len(name.strip()) <= 20
+            or "@" in name or any(unicodedata.category(char).startswith("C")
+                                   or unicodedata.category(char) in {"Zl", "Zp"} for char in name)):
+        return jsonify({"status": "error", "msg": "群助手名称应为1至20个字，不能含@、换行或控制字符"}), 400
+    if "ai_mode" in data and mode not in ("single", "chat"):
+        return jsonify({"status": "error", "msg": "请选择单次询问或聊天模式"}), 400
+    with DB_LOCK:
+        groups = load_db(GROUP_DB)
+        group = groups.get(group_id)
+        if not group or group.get("owner") != phone:
+            return jsonify({"status": "error", "msg": "只有群主可以修改群助手设置"}), 403
+        if mode == "chat" and not plus_status_for(phone)["enabled"]:
+            return jsonify({"status": "error", "code": "PLUS_REQUIRED", "msg": "该功能仅限plus用户"}), 403
+        changed = (("ai_name" in data and name.strip() != group_assistant_name(group))
+                   or ("ai_mode" in data and mode != group.get("ai_mode", "single")))
+        if "ai_name" in data:
+            group["ai_name"] = name.strip()
+        if "ai_mode" in data:
+            group["ai_mode"] = mode
+        if changed:
+            group["ai_revision"], group["ai_chat_active"] = uuid.uuid4().hex, False
+            group["ai_chat_last_interaction"], group["ai_chat_silent_rounds"] = 0, 0
+        save_db(GROUP_DB, groups)
+        updated = group_summary(group_id, group)
+    return jsonify({"status": "success", "group": updated})
+
+
 @app.route('/api/group_ai_begin', methods=['POST'])
 def group_ai_begin():
     data = request.json or {}
@@ -2299,29 +2697,8 @@ def group_ai_begin():
     group = load_db(GROUP_DB).get(group_id)
     if not group or requester not in group.get('members', []):
         return jsonify({"status": "error", "msg": "你不在该群聊中"})
-    message = {
-        "id": uuid.uuid4().hex,
-        "sender": JIMI_AI_ID,
-        "sender_name": JIMI_AI_NAME,
-        "msg": "正在哈气中…",
-        "type": "ai_typing",
-        "media_url": "",
-        "share_data": None,
-        "mentions": [],
-        "time": time.strftime("%H:%M:%S", time.localtime()),
-        "created_at": int(time.time() * 1000)
-    }
-    room_id = f"group:{group_id}"
-    with DB_LOCK:
-        group = load_db(GROUP_DB).get(group_id)
-        if not group or requester not in group.get('members', []):
-            return jsonify({"status": "error", "msg": "你不在该群聊中"}), 403
-        if group.get('ai_enabled', True) is False:
-            return jsonify({"status": "error", "msg": "群主已关闭小基米"}), 403
-        chats = load_db(CHAT_DB)
-        chats.setdefault(room_id, []).append(message)
-        save_db(CHAT_DB, chats)
-    return jsonify({"status": "success", "message_id": message["id"]})
+    return jsonify({"status": "error", "code": "GROUP_AI_MANAGED",
+                    "msg": "群助手已由服务端处理，请更新客户端"}), 409
 
 
 @app.route('/api/group_ai_complete', methods=['POST'])
@@ -2329,36 +2706,11 @@ def group_ai_complete():
     data = request.json or {}
     requester = str(data.get('requester') or '').strip()
     group_id = str(data.get('group_id') or '').strip()
-    message_id = str(data.get('message_id') or '').strip()
-    answer = str(data.get('answer') or '').strip()[:16000]
     group = load_db(GROUP_DB).get(group_id)
     if not group or requester not in group.get('members', []):
         return jsonify({"status": "error", "msg": "你不在该群聊中"})
-    if not answer:
-        answer = "小基米刚刚睡着了，请再叫我一次喵"
-    room_id = f"group:{group_id}"
-    updated = False
-    with DB_LOCK:
-        group = load_db(GROUP_DB).get(group_id)
-        if not group or requester not in group.get('members', []):
-            return jsonify({"status": "error", "msg": "你不在该群聊中"}), 403
-        if group.get('ai_enabled', True) is False:
-            return jsonify({"status": "error", "msg": "群主已关闭小基米"}), 403
-        chats = load_db(CHAT_DB)
-        for message in chats.get(room_id, []):
-            if message.get("id") == message_id and message.get("sender") == JIMI_AI_ID:
-                if message.get('ai_cancelled'):
-                    return jsonify({"status": "error", "msg": "本次回答已停止"}), 409
-                message["type"] = "text"
-                message["msg"] = answer
-                message["completed_at"] = int(time.time() * 1000)
-                updated = True
-                break
-        if updated:
-            save_db(CHAT_DB, chats)
-    if not updated:
-        return jsonify({"status": "error", "msg": "AI 临时消息已不存在"})
-    return jsonify({"status": "success"})
+    return jsonify({"status": "error", "code": "GROUP_AI_MANAGED",
+                    "msg": "群助手已由服务端处理，请更新客户端"}), 409
 
 
 @app.route('/api/ai/search', methods=['POST'])
@@ -2396,93 +2748,34 @@ def mobile_group_ai_ask():
     data = request.get_json(silent=True) or {}
     requester = str(data.get("requester") or "").strip()
     group_id = str(data.get("group_id") or "").strip()
-    prompt = re.sub(r"@小基米\s*", "", str(data.get("prompt") or ""), count=1).strip()[:12000]
     group = load_db(GROUP_DB).get(group_id)
     if not group or requester not in group.get("members", []):
         return jsonify({"status": "error", "msg": "你不在该群聊中"}), 403
-    if group.get('ai_enabled', True) is False:
-        return jsonify({"status": "error", "msg": "群主已关闭小基米"}), 403
+    prompt = re.sub(r"@" + re.escape(group_assistant_name(group)) + r"\s*", "",
+                    str(data.get("prompt") or ""), count=1).strip()[:12000]
     if not prompt:
         return jsonify({"status": "error", "msg": "@小基米 后面还要写上想问的内容"}), 400
 
-    try:
-        published = load_ai_service_store()["published"]
-        if published is not None and not ai_runtime.release_profiles(published):
-            raise AIServiceUnavailable("暂未开放 AI 模型，请联系管理员")
-        client = create_zhipu_client() if published is None else None
-    except (AIServiceUnavailable, OSError, ValueError):
-        return jsonify({"status": "error", "msg": "AI 服务暂时不可用，请联系管理员检查配置"}), 503
-
-    message = {
-        "id": uuid.uuid4().hex,
-        "sender": JIMI_AI_ID,
-        "sender_name": JIMI_AI_NAME,
-        "msg": "正在哈气中…",
-        "type": "ai_typing",
-        "media_url": "",
-        "share_data": None,
-        "mentions": [],
-        "time": time.strftime("%H:%M:%S", time.localtime()),
-        "created_at": int(time.time() * 1000)
-    }
-    room_id = f"group:{group_id}"
+    source_id = str(data.get("source_message_id") or "")
     with DB_LOCK:
-        group = load_db(GROUP_DB).get(group_id)
-        if not group or requester not in group.get('members', []) or group.get('ai_enabled', True) is False:
-            return jsonify({"status": "error", "msg": "小基米已关闭或你已离开该群"}), 403
-        chats = load_db(CHAT_DB)
-        room_messages = chats.setdefault(room_id, [])
-        finalize_stale_ai_typing(room_messages)
-        room_messages.append(message)
-        save_db(CHAT_DB, chats)
-
+        room = load_db(CHAT_DB).get(f"group:{group_id}", [])
+        sources = [item for item in room[-50:] if item.get("sender") == requester
+                   and item.get("type") == "text" and group_ai_mentioned(item, group_assistant_name(group))
+                   and (item.get("id") == source_id if source_id else
+                        re.sub(r"@" + re.escape(group_assistant_name(group)) + r"\s*", "",
+                               str(item.get("msg") or ""), count=1).strip() == prompt
+                        and int(item.get("created_at") or 0) >= (time.time() - 120) * 1000)]
+    if source_id and not sources:
+        return jsonify({"status": "error", "msg": "原消息不存在或已撤回"}), 409
+    nonce = str(data.get("request_id") or uuid.uuid4().hex)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", nonce):
+        return jsonify({"status": "error", "msg": "请求编号无效"}), 400
     try:
-        answer, _model = run_configured_ai_chat(
-            group_jimi_system_prompt(),
-            [{"role": "user", "content": prompt}],
-            prompt,
-            legacy_client=client,
-        )
-        if not answer:
-            answer = "小基米刚刚走神了，请主人再问一次喵"
-    except Exception as exc:
-        answer = "小基米这次没有成功回答，请稍后再试喵"
-        with DB_LOCK:
-            chats = load_db(CHAT_DB)
-            for item in chats.get(room_id, []):
-                if item.get("id") == message["id"] and item.get("sender") == JIMI_AI_ID and not item.get('ai_cancelled'):
-                    item["type"] = "text"
-                    item["msg"] = answer
-                    item["completed_at"] = int(time.time() * 1000)
-                    break
-            save_db(CHAT_DB, chats)
-        return jsonify({
-            "status": "error",
-            "msg": f"群聊 AI 请求失败：{exc}",
-            "message_id": message["id"],
-            "answer": answer
-        }), 502
-
-    completed_message = None
-    with DB_LOCK:
-        chats = load_db(CHAT_DB)
-        for item in chats.get(room_id, []):
-            if item.get("id") == message["id"] and item.get("sender") == JIMI_AI_ID and not item.get('ai_cancelled'):
-                item["type"] = "text"
-                item["msg"] = answer[:16000]
-                item["completed_at"] = int(time.time() * 1000)
-                completed_message = dict(item)
-                break
-        if completed_message is not None:
-            save_db(CHAT_DB, chats)
-    if completed_message is None:
-        return jsonify({"status": "error", "msg": "AI 临时消息已不存在"}), 409
-    return jsonify({
-        "status": "success",
-        "message_id": message["id"],
-        "answer": answer,
-        "message": completed_message
-    })
+        result, status = run_group_assistant(group_id, (sources[-1]["id"],) if sources else (), True,
+                                             requester=requester, prompt=prompt, nonce=nonce)
+    except (OSError, ValueError, TypeError):
+        return jsonify({"status": "error", "msg": "群助手状态暂时无法读取"}), 503
+    return jsonify(result), status
 
 
 @app.route('/api/announcement', methods=['GET', 'POST'])
@@ -2996,6 +3289,9 @@ def build_plus_status_tab(parent):
                 text += f"未开通Plus · 本期已用 {item['used']} 次"
             if expiry is not None:
                 text += "\n到期时间：" + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(expiry))
+            window, _ = ai_runtime.quota_window(item, item["server_time"])
+            group_units = account.get("group_usage", {}).get(window, {}).get("units", 0)
+            text += f"\n本期群助手用量：{group_units} 次标准询问（计群主；自动判断每轮3次）"
             customtkinter.CTkLabel(row, text=text, anchor="w", justify="left", wraplength=420).pack(
                 side="left", fill="x", expand=True, padx=12, pady=10)
             controls = customtkinter.CTkFrame(row, fg_color="transparent")
