@@ -364,12 +364,12 @@ def new_mine_page(ui: Any, version: str = "") -> ft.Control:
                       lambda _: ui.page.run_task(ui.check_mobile_update, False)),
     ]
     return ft.Container(
-        expand=True, bgcolor=p.bg, padding=ft.Padding(0, 0, 0, 108),
+        expand=True, bgcolor=p.bg,
         content=ft.Column(expand=True, spacing=0, controls=[
             ui_header(ui, "我的"),
-            ft.Container(expand=True, padding=ft.Padding(20, 4, 20, 20),
-                content=ft.Column(expand=True, scroll=ft.ScrollMode.AUTO, spacing=18,
-                    horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            ft.Container(expand=True,
+                content=ft.ListView(expand=True, spacing=18,
+                    padding=ft.Padding(20, 4, 20, ui._primary_navigation_clearance() + 20),
                     controls=[
                         profile, _group(ui, menus), ui.plus_menu_card(),
                         ft.Container(alignment=ft.Alignment.CENTER, padding=ft.Padding(0, 8, 0, 0),
@@ -446,11 +446,12 @@ def new_search_page(ui: Any) -> ft.Control:
     ]), padding=18, radius=20)
     ui.search_result_host = ft.Container(
         expand=True, alignment=ft.Alignment.TOP_CENTER,
-        content=ft.ListView(expand=True, spacing=0, padding=ft.Padding(20, 4, 20, 18),
+        content=ft.ListView(expand=True, spacing=0,
+                            padding=ft.Padding(20, 4, 20, ui._primary_navigation_clearance() + 18),
                             controls=[announcement]),
     )
     return ft.Container(
-        expand=True, bgcolor=p.bg, padding=ft.Padding(0, 0, 0, 108),
+        expand=True, bgcolor=p.bg,
         content=ft.Column(expand=True, spacing=0, controls=[
             ui_header(ui, "搜索"), new_search_box(ui),
             ft.Container(padding=ft.Padding(20, 0, 20, 20), content=ft.Row(spacing=10, controls=[

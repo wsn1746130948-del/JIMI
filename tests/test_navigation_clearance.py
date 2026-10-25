@@ -1,4 +1,4 @@
-"""Offline regressions for primary scroll viewports above floating navigation.
+"""Offline regressions for full-height scroll viewports under floating navigation.
 
 Temporary storage is created beside the repository (D: in the local checkout).
 These tests inspect real Flet controls and navigation paint geometry; native
@@ -42,9 +42,10 @@ class NavigationClearanceTests(unittest.TestCase):
         self.connect = guard.start()
         self.addCleanup(guard.stop)
 
-    def make_ui(self, navigation="orb", width=390, height=844, bottom_inset=0):
+    def make_ui(self, navigation="orb", width=390, height=844, bottom_inset=0,
+                version="legacy", floating=False):
         store = app.LocalStore()
-        store.settings.update(ui_version="legacy", navigation_style=navigation,
+        store.settings.update(ui_version=version, navigation_style=navigation,
                               server_url="http://127.0.0.1:1")
         store.save_settings()
         page = FakePage(width)
@@ -55,6 +56,7 @@ class NavigationClearanceTests(unittest.TestCase):
             view_insets=ft.Padding(0, 0, 0, 0), device_pixel_ratio=1,
             orientation=ft.Orientation.LANDSCAPE if width > height else ft.Orientation.PORTRAIT)
         ui = app.MobileUI(page)
+        ui._floating_chat_ready = floating
         ui.bottom_nav = ui.build_bottom_navigation()
         ui.root_stack.controls[1] = ui.bottom_nav
         ui._mount_scene_host()
@@ -76,23 +78,48 @@ class NavigationClearanceTests(unittest.TestCase):
             occupied -= min(0, notch_top)
         return occupied
 
+    def seed_contacts(self, ui):
+        # show_primary has already restored this fixture's empty cache scope.
+        # Populate only in-memory records; never touch a real user or server.
+        ui.friends = [{"phone": "fixture-friend", "nickname": "测试好友"}]
+        ui.groups = [{"id": "fixture-group", "name": "测试群聊"}]
+
+    def assert_full_viewport(self, view):
+        self.assertTrue(view.expand)
+        self.assertTrue(view.content.expand)
+        self.assertTrue(view.padding is None or not view.padding.bottom,
+                        "Navigation clearance must not clip the outer viewport")
+
+    def assert_scroll_tail_clears_navigation(self, ui, viewport):
+        self.assertIsInstance(viewport, ft.ListView)
+        self.assertTrue(viewport.expand)
+        self.assertIsNotNone(viewport.padding)
+        self.assertGreaterEqual(viewport.padding.bottom,
+                                self.occupied_navigation_height(ui) + 12)
+
     def test_all_primary_viewports_clear_the_actual_raised_navigation(self):
         for navigation in ("orb", "dock"):
             for width, height in ((320, 640), (390, 844), (844, 390)):
                 ui = self.make_ui(navigation, width, height, bottom_inset=34)
+                self.seed_contacts(ui)
                 for selected_tab in ("chat", "search", "mine"):
                     ui._set_navigation_selection(selected_tab)
-                    occupied = self.occupied_navigation_height(ui)
                     for builder in (ui.build_chat_page, ui.build_search_page, ui.build_mine_page):
                         with self.subTest(navigation=navigation, size=(width, height),
                                           selected=selected_tab, page=builder.__name__):
                             view = builder()
-                            self.assertTrue(view.expand)
-                            self.assertTrue(view.content.expand)
-                            self.assertGreaterEqual(view.padding.bottom, occupied + 12)
+                            self.assert_full_viewport(view)
+                            if builder == ui.build_chat_page:
+                                viewports = [ui.friends_list_host.content, ui.groups_list_host.content]
+                            elif builder == ui.build_search_page:
+                                viewports = [ui.search_result_host.content]
+                            else:
+                                viewports = [view.content.controls[-1]]
+                            for viewport in viewports:
+                                self.assert_scroll_tail_clears_navigation(ui, viewport)
                             # System bottom padding is removed by the common
                             # SafeArea, before either sibling is positioned.
-                            self.assertGreater(height - 24 - 34 - view.padding.bottom, 0)
+                            self.assertGreater(height - 24 - 34, 0)
                 self.assert_offline(ui)
 
     def test_system_bottom_inset_is_applied_once_by_the_common_safe_area(self):
@@ -104,7 +131,9 @@ class NavigationClearanceTests(unittest.TestCase):
             self.assertIs(safe_areas[0].content, ui.root_stack)
             self.assertIn(ui.screen_host, ui.root_stack.controls)
             self.assertIn(ui.bottom_nav, ui.root_stack.controls)
-            clearances.append(ui.build_mine_page().padding.bottom)
+            view = ui.build_mine_page()
+            self.assert_full_viewport(view)
+            clearances.append(view.content.controls[-1].padding.bottom)
             self.assert_offline(ui)
         self.assertEqual(len(set(clearances)), 1)
 
@@ -121,7 +150,8 @@ class NavigationClearanceTests(unittest.TestCase):
                     self.assertFalse(viewport.expand_loose)
                     self.assertIsNone(viewport.item_extent)
                     self.assertIsNone(viewport.height)
-                    self.assertGreaterEqual(viewport.padding.bottom, 18)
+                    self.assert_full_viewport(view)
+                    self.assert_scroll_tail_clears_navigation(ui, viewport)
                     self.assertFalse(any(isinstance(control, ft.Column) and control.scroll
                                          for control in walk(viewport)))
                     for control in walk(viewport):
@@ -161,6 +191,8 @@ class NavigationClearanceTests(unittest.TestCase):
             view = ui.build_search_page()
             ui.page.add(view)
             viewport = ui.search_result_host.content
+            self.assert_full_viewport(view)
+            self.assert_scroll_tail_clears_navigation(ui, viewport)
             self.assertIsInstance(viewport, ft.ListView)
             self.assertTrue(viewport.expand)
             self.assertFalse(viewport.expand_loose)
@@ -174,6 +206,7 @@ class NavigationClearanceTests(unittest.TestCase):
                 for index in range(40)
             ])
             viewport = ui.search_result_host.content
+            self.assert_scroll_tail_clears_navigation(ui, viewport)
             self.assertIsInstance(viewport, ft.ListView)
             self.assertTrue(viewport.expand)
             # The pending browser feature adds one explicit opt-in footer, not
@@ -181,7 +214,77 @@ class NavigationClearanceTests(unittest.TestCase):
             self.assertEqual(len(viewport.controls), 41)
             self.assertIn("打开", labels(viewport.controls[-2]))
             self.assertIn("联网搜索", labels(viewport.controls[-1]))
+            failed = ui._normal_search_error_content("本地结果", "离线")
+            self.assert_scroll_tail_clears_navigation(ui, failed)
+            self.assertIn("联网搜索", labels(failed.controls[-1]))
             self.assert_offline(ui)
+
+    def test_nonliquid_native_contacts_float_above_auto_inset_lists(self):
+        for version in ("legacy", "new", "millennium"):
+            with self.subTest(version=version):
+                ui = self.make_ui(version=version, floating=True, bottom_inset=34)
+                self.seed_contacts(ui)
+                view = ui.build_chat_page()
+                self.assert_full_viewport(view)
+                self.assertIs(view.content, ui.contacts_tabs)
+                chrome = ui.contacts_tabs.content
+                self.assertIsInstance(chrome, app.liquid_design.floating_chat_type())
+                self.assertIsInstance(chrome.content, ft.TabBarView)
+                self.assertEqual(chrome.content.controls,
+                                 [ui.friends_list_host, ui.groups_list_host])
+                self.assertIn("聊天", labels(chrome.header))
+                self.assertIn("好友", labels(chrome.header))
+                self.assertIn("群聊", labels(chrome.header))
+                self.assertEqual(chrome.horizontal_padding, 16)
+                self.assertEqual(chrome.content_top_padding, 0)
+                self.assertEqual(chrome.content_bottom_padding, 16)
+                self.assertGreaterEqual(chrome.composer.height,
+                                        self.occupied_navigation_height(ui) + 12)
+                self.assertIsNone(chrome.composer.content)
+                viewports = [ui.friends_list_host.content, ui.groups_list_host.content]
+                for viewport in viewports:
+                    self.assertIsInstance(viewport, ft.ListView)
+                    self.assertTrue(viewport.expand)
+                    self.assertIsNone(viewport.height)
+                    # None is essential: explicit ListView padding suppresses
+                    # the native host's measured MediaQuery top/bottom insets.
+                    self.assertIsNone(viewport.padding)
+                ui.friends[0]["nickname"] = "更新后的好友"
+                ui.groups[0]["name"] = "更新后的群聊"
+                ui.render_contact_list()
+                for host, viewport in zip((ui.friends_list_host, ui.groups_list_host), viewports):
+                    self.assertIs(host.content, viewport)
+                    self.assertIsNone(viewport.padding)
+                self.assert_offline(ui)
+
+    def test_nonliquid_fallback_keeps_navigation_clearance_inside_lists(self):
+        for version in ("legacy", "new", "millennium"):
+            with self.subTest(version=version):
+                ui = self.make_ui(version=version, floating=False)
+                self.seed_contacts(ui)
+                view = ui.build_chat_page()
+                self.assert_full_viewport(view)
+                self.assertFalse(ui._floating_contact_lists)
+                self.assertFalse(any(isinstance(control, app.liquid_design.floating_chat_type())
+                                     for control in walk(view)))
+                for host in (ui.friends_list_host, ui.groups_list_host):
+                    self.assert_scroll_tail_clears_navigation(ui, host.content)
+                self.assert_offline(ui)
+
+    def test_modern_mine_and_search_clear_navigation_with_scrollable_tail(self):
+        ui = self.make_ui(version="new")
+        mine = ui.build_mine_page()
+        self.assert_full_viewport(mine)
+        viewport = mine.content.controls[-1].content
+        self.assert_scroll_tail_clears_navigation(ui, viewport)
+        self.assertIn("用户协议与隐私政策", labels(viewport.controls[-1]))
+        search = ui.build_search_page()
+        ui.page.add(search)
+        self.assert_full_viewport(search)
+        self.assert_scroll_tail_clears_navigation(ui, ui.search_result_host.content)
+        ui.render_normal_search_results("本地结果", [{"title": "测试", "url": "https://example.invalid"}])
+        self.assert_scroll_tail_clears_navigation(ui, ui.search_result_host.content)
+        self.assert_offline(ui)
 
     def test_landscape_search_controls_and_results_each_get_an_expanded_viewport(self):
         ui = self.make_ui(width=844, height=390, bottom_inset=24)

@@ -190,6 +190,71 @@ class ThemeEdgeCleanupTests(unittest.TestCase):
             self.assertEqual(frame.background_colors,
                              app.liquid_design.wallpaper_colors(ui))
 
+    def test_wallpaper_frame_tracks_personal_photo_and_live_replacement_in_all_themes(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            for native in (False, True):
+                with self.subTest(style=style, native=native):
+                    ui = self.make_ui(style)
+                    ui._native_scene_motion = native
+                    ui._liquid_native_page_motion = native
+                    friend = ui.friends[0]
+                    phone = friend["phone"]
+                    paths = {None: "home.jpg", phone: "friend.jpg"}
+                    def art(path, *, chat=False):
+                        return ft.Container(data=(path, chat), bgcolor="#182838")
+                    def frame_art(entry):
+                        return (entry["surface"].background if entry.get("native_frame")
+                                else entry["frame_backdrop"].content)
+                    with patch.object(ui, "_wallpaper_path", side_effect=lambda key=None: paths.get(key, "")), \
+                         patch.object(ui, "_wallpaper_art", side_effect=art), \
+                         patch.object(ui.store, "read_cache", return_value={"messages": []}):
+                        ui.open_account_page()
+                        account = ui._secondary_stack[-1]
+                        self.assertEqual(frame_art(account).content.data, ("home.jpg", False))
+                        ui._pop_secondary_now()
+                        ui.open_chat(friend, False)
+                        chat = ui._secondary_stack[-1]
+                        ui.open_user_profile(friend)
+                        profile = ui._secondary_stack[-1]
+                        for entry in (chat, profile):
+                            self.assertEqual(frame_art(entry).content.data, ("friend.jpg", True))
+                            self.assertEqual(frame_art(entry).bgcolor, ui.palette.bg)
+                        paths[phone] = "new-friend.jpg"
+                        ui._refresh_wallpaper_ui(phone)
+                        for entry in (chat, profile):
+                            self.assertEqual(frame_art(entry).content.data, ("new-friend.jpg", True))
+                        paths[phone] = ""
+                        ui._refresh_wallpaper_ui(phone)
+                        for entry in (chat, profile):
+                            self.assertIsNone(frame_art(entry))
+
+    def test_detail_scrollbars_are_hidden_without_disabling_scroll_or_callbacks(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            ui = self.make_ui(style)
+            callback = lambda _: None
+            items = ft.ListView(controls=[ft.Text(str(i)) for i in range(40)],
+                                on_scroll=callback)
+            nested = ft.Column(scroll=ft.ScrollMode.AUTO, controls=[ft.Text("Nested")])
+            ui.show_secondary(ft.Column(controls=[items, nested]), kind="account", animate=False)
+            self.assertEqual(items.scroll, ft.ScrollMode.HIDDEN)
+            self.assertEqual(nested.scroll, ft.ScrollMode.HIDDEN)
+            self.assertIs(items.on_scroll, callback)
+            self.assertEqual(len(items.controls), 40)
+            content = ft.Column(scroll=ft.ScrollMode.AUTO, controls=[ft.Text("Dialog")])
+            ui.show_dialog("Dialog", content)
+            self.assertEqual(content.scroll, ft.ScrollMode.HIDDEN)
+
+    def test_liquid_scroll_scope_follows_theme_without_enabling_it_for_other_themes(self):
+        ui = self.make_ui("legacy")
+        ui._native_scene_motion = True
+        ui._mount_scene_host()
+        self.assertEqual(ui._scene_host._c, "JimiSceneStack")
+        for style in ("liquid", "new", "legacy", "millennium", "liquid"):
+            ui.ui_version = style
+            ui.palette = ui._make_palette()
+            ui._sync_global_wallpaper(sync_compose=False)
+            self.assertEqual(ui._scene_host.liquid_scroll, style == "liquid")
+
     def test_all_theme_status_bars_reveal_the_same_canvas_without_contrast_scrim(self):
         for style in ("legacy", "new", "millennium", "liquid"):
             for dark in (False, True):

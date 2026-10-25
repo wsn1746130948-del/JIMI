@@ -4,6 +4,7 @@ import android.content.res.Configuration
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -114,7 +115,11 @@ internal fun JimiComposePrimary(model: JSONObject,
                 (if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO)
         }
     }
-    CompositionLocalProvider(LocalConfiguration provides configuration) {
+    // Android's stretch edge effect deforms a separate RenderNode after
+    // Backdrop captured its coordinates. Keep the live wallpaper/lenses in
+    // the same space, including while a finger keeps pulling at a list edge.
+    CompositionLocalProvider(LocalConfiguration provides configuration,
+        LocalOverscrollFactory provides null) {
     MaterialTheme(colorScheme = colors) {
         key(generation) {
             // Navigation acknowledgements must not rebuild every list/card mid-spring.

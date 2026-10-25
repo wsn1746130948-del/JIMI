@@ -63,6 +63,149 @@ class _Pattern extends CustomPainter {
 }
 
 void main() {
+  testWidgets('toggling liquid scroll keeps retained list state and position', (
+    tester,
+  ) async {
+    final scroll = ScrollController();
+    Widget host(bool enabled) => MaterialApp(
+      theme: ThemeData(platform: TargetPlatform.android),
+      home: LiquidScrollScope(
+        enabled: enabled,
+        child: StatefulBuilder(
+          builder: (context, setState) => ListView(
+            controller: scroll,
+            children: List.generate(
+              30,
+              (index) => SizedBox(height: 64, child: Text('row $index')),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpWidget(host(true));
+    await tester.pumpAndSettle();
+    scroll.jumpTo(360);
+    await tester.pumpAndSettle();
+    final listState = tester.state(find.byType(StatefulBuilder));
+    final scrollState = tester.state<ScrollableState>(find.byType(Scrollable));
+    for (final enabled in [false, true, false, true]) {
+      await tester.pumpWidget(host(enabled));
+      await tester.pumpAndSettle();
+      expect(tester.state(find.byType(StatefulBuilder)), same(listState));
+      expect(tester.state(find.byType(Scrollable)), same(scrollState));
+      expect(
+        tester.widget<ListView>(find.byType(ListView)).controller,
+        same(scroll),
+      );
+      expect(scroll.offset, 360);
+      expect(
+        find.byType(StretchingOverscrollIndicator),
+        enabled ? findsNothing : findsOneWidget,
+        reason: 'only liquid mode overrides the inherited scroll behavior',
+      );
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+    scroll.dispose();
+    expect(tester.binding.transientCallbackCount, 0);
+  });
+  for (final advanced in [false, true]) {
+    testWidgets('scroll edge holds live wallpaper material advanced=$advanced', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(400, 600);
+      addTearDown(tester.view.reset);
+      final capability = await tester.runAsync(LiquidProgram.capabilities);
+      expect(capability?['shader_ready'], isTrue, reason: '$capability');
+      final capture = GlobalKey();
+      final scroll = ScrollController();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RepaintBoundary(
+            key: capture,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                const CustomPaint(painter: _Pattern()),
+                LiquidScrollScope(
+                  child: ListView(
+                    controller: scroll,
+                    physics: const ClampingScrollPhysics(),
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    children: List.generate(
+                      18,
+                      (index) => Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: LiquidSurface(
+                          advancedMaterial: advanced,
+                          settings: const LiquidSettings(
+                            surfaceColor: Color(0x60ffffff),
+                          ),
+                          child: SizedBox(
+                            height: 72,
+                            child: Center(child: Text('row $index')),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(StretchingOverscrollIndicator), findsNothing);
+      for (final end in [false, true]) {
+        scroll.jumpTo(end ? scroll.position.maxScrollExtent : 0);
+        await tester.pumpAndSettle();
+        final before = await _capture(
+          tester,
+          capture,
+          'scroll-rest-$advanced-$end',
+        );
+        final originalOffset = scroll.offset;
+        final gesture = await tester.startGesture(const Offset(200, 300));
+        for (var frame = 0; frame < 5; frame++) {
+          await gesture.moveBy(Offset(0, end ? -24 : 24));
+          await tester.pump(const Duration(milliseconds: 16));
+          expect(scroll.offset, originalOffset);
+          final held = await _capture(
+            tester,
+            capture,
+            'scroll-held-$advanced-$end-$frame',
+          );
+          expect(
+            held,
+            orderedEquals(before),
+            reason:
+                'edge pull must not isolate, flatten or displace the glass input',
+          );
+        }
+        await gesture.up();
+        await tester.pumpAndSettle();
+        final released = await _capture(
+          tester,
+          capture,
+          'scroll-release-$advanced-$end',
+        );
+        expect(released, orderedEquals(before));
+      }
+      scroll.jumpTo(200);
+      await tester.pump();
+      await tester.dragFrom(const Offset(200, 300), const Offset(0, -100));
+      await tester.pumpAndSettle();
+      expect(
+        scroll.offset,
+        greaterThan(200),
+        reason: 'normal scrolling remains enabled',
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+      scroll.dispose();
+      expect(tester.binding.transientCallbackCount, 0);
+    });
+  }
   for (final dpr in [1.0, 3.0]) {
     testWidgets(
       'moving patterned panes match freshly placed live optics dpr=$dpr',

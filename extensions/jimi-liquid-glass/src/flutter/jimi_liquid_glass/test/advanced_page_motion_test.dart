@@ -202,7 +202,7 @@ void main() {
           .whereType<RenderLiquidPageFrame>()
           .toSet()
           .single;
-      expect(render.child!.size, const Size(320, 200));
+      expect(render.pageChild!.size, const Size(320, 200));
       final layouts = render.debugLayoutCount;
       for (var i = 0; i < 60; i++) {
         await tester.pump(const Duration(microseconds: 8333));

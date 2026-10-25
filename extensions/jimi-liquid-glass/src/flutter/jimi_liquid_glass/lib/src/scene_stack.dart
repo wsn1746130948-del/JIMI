@@ -2,6 +2,7 @@ import 'package:flet/flet.dart';
 import 'package:flutter/widgets.dart';
 
 import 'scene_snapshot.dart';
+import 'liquid_surface.dart' show LiquidScrollScope;
 
 class SceneStackControl extends StatelessWidget {
   const SceneStackControl({super.key, required this.control});
@@ -10,19 +11,25 @@ class SceneStackControl extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scenes = control.children('controls');
+    final scene = NativeSceneStack(
+      advancedMaterial: control.getBool('advanced_material', false)!,
+      platformPrimary: control.getBool('platform_primary', false)!,
+      ids: scenes.map((scene) => scene.id).toList(),
+      children: [
+        for (final scene in scenes)
+          Stack(
+            fit: StackFit.expand,
+            children: [ControlWidget(control: scene)],
+          ),
+      ],
+    );
     return LayoutControl(
       control: control,
-      child: NativeSceneStack(
-        advancedMaterial: control.getBool('advanced_material', false)!,
-        platformPrimary: control.getBool('platform_primary', false)!,
-        ids: scenes.map((scene) => scene.id).toList(),
-        children: [
-          for (final scene in scenes)
-            Stack(
-              fit: StackFit.expand,
-              children: [ControlWidget(control: scene)],
-            ),
-        ],
+      // Keep this wrapper mounted when changing themes so retained lists and
+      // native page snapshots are not recreated by a different widget ancestry.
+      child: LiquidScrollScope(
+        enabled: control.getBool('liquid_scroll', false)!,
+        child: scene,
       ),
     );
   }

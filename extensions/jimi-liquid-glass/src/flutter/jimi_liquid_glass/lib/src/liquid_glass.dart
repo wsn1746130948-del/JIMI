@@ -3,6 +3,7 @@ import 'package:flet/flet.dart';
 // ink, padding, alignment, content and event behavior without changing Flet.
 import 'package:flet/src/controls/container.dart' show ContainerControl;
 import 'package:flutter/physics.dart';
+import 'package:flutter/gestures.dart' show PointerMoveEvent, kTouchSlop;
 import 'package:flutter/widgets.dart';
 
 import 'liquid_surface.dart';
@@ -23,6 +24,7 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
   );
   final _pointer = ValueNotifier<Offset>(Offset.zero);
   int? _pressedPointer;
+  Offset _pressedOrigin = Offset.zero;
   final _budget = LiquidMotionBudget();
   late final Listenable _motion = Listenable.merge([_press, _pointer]);
   final _advancedHitKey = GlobalKey();
@@ -85,6 +87,21 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
     if (_press.value != 0) _press.value = 0;
     if (_pointer.value != Offset.zero) _pointer.value = Offset.zero;
     _budget.setActive(false);
+  }
+
+  bool _cancelScrolledPress(PointerMoveEvent event) {
+    if (_pressedPointer != event.pointer ||
+        Scrollable.maybeOf(context) == null ||
+        (event.position - _pressedOrigin).distance <= kTouchSlop) {
+      return false;
+    }
+    // A raw Listener also receives the pointer after its enclosing Scrollable
+    // wins the gesture. Stop the card's press/light updates at that point;
+    // scrolling must not keep a glass button held/deformed until finger-up.
+    _pressedPointer = null;
+    _advancedPressTarget = 0;
+    _spring(0);
+    return true;
   }
 
   @override
@@ -193,10 +210,12 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
             onPointerDown: (event) {
               if (_pressedPointer != null) return;
               _pressedPointer = event.pointer;
+              _pressedOrigin = event.position;
               _pointer.value = event.localPosition;
               _spring(1);
             },
             onPointerMove: (event) {
+              if (_cancelScrolledPress(event)) return;
               if (_pressedPointer == event.pointer) {
                 _pointer.value = event.localPosition;
               }
@@ -281,12 +300,14 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
       onPointerDown: (event) {
         if (_pressedPointer != null) return;
         _pressedPointer = event.pointer;
+        _pressedOrigin = event.position;
         _advancedPressTarget = 1;
         _pointer.value = event.localPosition;
         _spring(1);
       },
       onPointerMove: (event) {
         if (_pressedPointer != event.pointer) return;
+        if (_cancelScrolledPress(event)) return;
         _pointer.value = event.localPosition;
         final size = _advancedHitKey.currentContext?.size;
         final inside =

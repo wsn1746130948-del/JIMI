@@ -57,6 +57,9 @@ class LiquidPageFrame(ft.LayoutControl):
     # Optional four-stop theme fill for the morph's uncovered letterbox/veil.
     # An empty list retains the existing flat-color behavior for other themes.
     background_colors: list[str] = field(default_factory=list)
+    # Actual route wallpaper, used for the morph's uncovered area and veil.
+    # Plain routes retain their existing color/gradient fill.
+    background: Optional[ft.Control] = None
     dark: bool = False
     advanced_material: bool = False
     # Android platform views cannot be copied into a Flutter image texture.
@@ -75,6 +78,7 @@ class SceneStack(ft.Stack):
 
     advanced_material: bool = False
     platform_primary: bool = False
+    liquid_scroll: bool = False
 
 
 @ft.control("JimiPrimaryPages")
@@ -103,6 +107,9 @@ class FloatingChat(ft.LayoutControl):
     content: ft.Control
     header: ft.Control
     composer: ft.Control
+    horizontal_padding: float = 12.0
+    content_top_padding: float = 10.0
+    content_bottom_padding: float = 12.0
 
 
 @ft.control("JimiKeyboardFixedViewport")

@@ -1575,6 +1575,9 @@ class MobileUI:
         root = getattr(self, "_root_scene", None)
         if root is not None:
             root.bgcolor = self.palette.bg
+        scene = getattr(self, "_scene_host", None)
+        if getattr(scene, "_c", "") == "JimiSceneStack":
+            scene.liquid_scroll = self.liquid_ui
         path = self._wallpaper_path()
         layer = getattr(self, "_global_wallpaper_layer", None)
         if layer is not None:
@@ -1607,7 +1610,23 @@ class MobileUI:
             profile_background = getattr(self, "_profile_chat_wallpaper", None)
             if profile_background and profile_background[:2] == (self._cache_scope(), friend_id):
                 profile_background[2].content = self._wallpaper_art(self._wallpaper_path(friend_id), chat=True)
+        for entry in self._secondary_stack:
+            if entry.get("wallpaper_friend_id") != friend_id or entry["kind"] == "image":
+                continue
+            background = self._secondary_wallpaper_background(self._wallpaper_path(friend_id), entry["kind"])
+            if entry.get("native_frame"):
+                entry["surface"].background = background
+                entry["surface"].background_colors = (
+                    liquid_design.wallpaper_colors(self) if self.liquid_ui and background is None else [])
+            elif entry.get("frame_backdrop") is not None:
+                entry["frame_backdrop"].content = background
         self.page.update()
+
+    def _secondary_wallpaper_background(self, path: str, kind: str) -> ft.Control | None:
+        if not path or kind == "image":
+            return None
+        return ft.Container(expand=True, bgcolor=self.palette.bg, ignore_interactions=True,
+            content=self._wallpaper_art(path, chat=kind in {"chat", "profile"}))
 
     def wallpaper_settings_card(self, friend_id: str | None = None) -> ft.Control:
         if self.millennium_ui:
@@ -2521,6 +2540,7 @@ class MobileUI:
         )
         if self._native_scene_motion:
             self._scene_host.advanced_material = self.advanced_material_active
+            self._scene_host.liquid_scroll = self.liquid_ui
         self.page.add(self._scene_host)
 
     async def _allow_system_orientation(self) -> None:
@@ -2556,6 +2576,7 @@ class MobileUI:
         actions: list[ft.Control] | None = None,
         scrollable: bool = False,
     ) -> ft.AlertDialog:
+        self._hide_detail_scrollbars(content)
         dialog_class = liquid_design.dialog_type() if self.liquid_ui else ft.AlertDialog
         dialog = dialog_class(
             modal=True,
@@ -5356,6 +5377,28 @@ class MobileUI:
         control = source.get("control") if valid_source else None
         return (left, top, width - left - sw, height - top - sh), radius, control
 
+    @staticmethod
+    def _hide_detail_scrollbars(root: ft.Control) -> None:
+        """Keep touch scrolling and its callbacks, without painting a rail."""
+        pending, seen = [root], set()
+        while pending:
+            control = pending.pop()
+            if not isinstance(control, ft.BaseControl) or id(control) in seen:
+                continue
+            seen.add(id(control))
+            if (isinstance(control, (ft.ListView, ft.GridView))
+                    or isinstance(control, (ft.Column, ft.Row)) and control.scroll is not None):
+                control.scroll = ft.ScrollMode.HIDDEN
+            for field in fields(control):
+                if (not field.init or field.name.startswith(("_", "on_"))
+                        or field.name in {"data", "key", "ref"}):
+                    continue
+                value = getattr(control, field.name, None)
+                if isinstance(value, ft.BaseControl):
+                    pending.append(value)
+                elif isinstance(value, (list, tuple)):
+                    pending.extend(item for item in value if isinstance(item, ft.BaseControl))
+
     def show_secondary(
         self, view: ft.Control, *, origin: ft.Alignment = ft.Alignment.CENTER,
         kind: str = "secondary", replace: bool = False,
@@ -5375,6 +5418,7 @@ class MobileUI:
             # Validate/consume the press before traversing a heavy settings tree.
             # Material preparation must not age a real card into the fallback.
             source_geometry = self._transition_source(origin, fullscreen)
+        self._hide_detail_scrollbars(view)
         if self.liquid_ui and kind != "image":
             view = liquid_design.normalize_tree(self, view)
             liquid_design.track_motion(view, animate and not replace
@@ -5383,7 +5427,9 @@ class MobileUI:
             modern_design.normalize_tree(self, view)
         elif self.millennium_ui and kind != "image":
             millennium_design.normalize_tree(self, view)
-        wallpaper = self._wallpaper_path()
+        wallpaper = getattr(view, "_scene_wallpaper_path", self._wallpaper_path())
+        wallpaper_friend_id = getattr(view, "_scene_wallpaper_friend_id", None)
+        frame_background = self._secondary_wallpaper_background(wallpaper, kind)
         # Chat/profile already inset their foreground over a full-window
         # personal wallpaper. Insetting that whole canvas cuts off its photo
         # at the status bar and exposes the frame's flat fallback colour.
@@ -5394,16 +5440,23 @@ class MobileUI:
             # Wallpaper covers status/camera and gesture safe areas as well.
             # Only the foreground is inset, avoiding a flat white outer band.
             wrapped = ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[
-                ft.Container(ignore_interactions=True, content=self._wallpaper_art(wallpaper)), wrapped,
+                ft.Container(bgcolor=self.palette.bg, ignore_interactions=True,
+                             content=self._wallpaper_art(wallpaper)), wrapped,
             ])
         if replace and self._secondary_stack:
             # 换肤、AI 回答和资料加载都只更新原页面，不再重复播放入场。
             entry = self._secondary_stack[-1]
+            entry["wallpaper_friend_id"] = wallpaper_friend_id
             entry["body"].content = wrapped
             entry["surface"].bgcolor = self.palette.bg
             if entry.get("native_frame"):
                 entry["surface"].dark = self.dark
                 entry["surface"].advanced_material = self.advanced_material_active
+                entry["surface"].background = frame_background
+                entry["surface"].background_colors = (
+                    liquid_design.wallpaper_colors(self) if self.liquid_ui and frame_background is None else [])
+            elif entry.get("frame_backdrop") is not None:
+                entry["frame_backdrop"].content = frame_background
             self._update_transition_layer(entry["wrapper"])
             return
         if self._secondary_closing:
@@ -5411,7 +5464,9 @@ class MobileUI:
             return
         if (self._native_scene_motion or (self.liquid_ui and self._liquid_native_page_motion)) and kind != "image":
             self._show_native_liquid_secondary(wrapped, origin=origin, kind=kind,
-                fullscreen=fullscreen, animate=animate, source_geometry=source_geometry)
+                fullscreen=fullscreen, animate=animate, source_geometry=source_geometry,
+                background=frame_background)
+            self._secondary_stack[-1]["wallpaper_friend_id"] = wallpaper_friend_id
             return
         self._secondary_serial += 1
         width, height = float(self.page.width or 390), float(self.page.height or 844)
@@ -5473,6 +5528,8 @@ class MobileUI:
             opacity=0.0, ignore_interactions=True,
             animate_opacity=None if photo_transition else ft.Animation(420, ft.AnimationCurve.EASE_IN_CUBIC),
         )
+        frame_backdrop = ft.Container(left=0, top=0, right=0, bottom=0,
+                                     ignore_interactions=True, content=frame_background)
         surface = ft.Container(
             left=bounds[0] if animate else 0, top=bounds[1] if animate else 0,
             right=bounds[2] if animate else 0, bottom=bounds[3] if animate else 0,
@@ -5490,7 +5547,7 @@ class MobileUI:
             animate_scale=None if photo_transition else ft.Animation(
                 reveal_ms, ft.AnimationCurve.EASE_OUT_QUART if self.modern_ui else ft.AnimationCurve.EASE_OUT_BACK),
             content=ft.Stack(expand=True, clip_behavior=ft.ClipBehavior.NONE,
-                             controls=[body, frost]),
+                             controls=[frame_backdrop, body, frost]),
         )
         chat_landing = None
         if chat_transition and source_control is not None:
@@ -5525,7 +5582,8 @@ class MobileUI:
             content=ft.Stack(expand=True, controls=[scrim, surface]),
         )
         entry = dict(
-            kind=kind, origin=origin, wrapper=host,
+            kind=kind, origin=origin, wrapper=host, frame_backdrop=frame_backdrop,
+            wallpaper_friend_id=wallpaper_friend_id,
             fullscreen=fullscreen, surface=surface, body=body, frost=frost,
             reveal_ms=reveal_ms, reveal_anchor=reveal_anchor,
             content_anchor=content_anchor, miniature_entry=miniature_entry,
@@ -5548,7 +5606,8 @@ class MobileUI:
 
     def _show_native_liquid_secondary(self, wrapped: ft.Control, *, origin: ft.Alignment,
                                      kind: str, fullscreen: bool, animate: bool,
-                                     source_geometry: tuple[Any, ...] | None = None) -> None:
+                                     source_geometry: tuple[Any, ...] | None = None,
+                                     background: ft.Control | None = None) -> None:
         """One native clock owns layout-independent entry, reversal and completion."""
         bounds, radius, source = source_geometry or self._transition_source(origin, fullscreen)
         width, height = float(self.page.width or 390), float(self.page.height or 844)
@@ -5570,11 +5629,11 @@ class MobileUI:
                 self._pop_secondary_now()
 
         frame = liquid_design.page_frame(
-            content=body, left=0, top=0, right=0, bottom=0,
+            content=body, background=background, left=0, top=0, right=0, bottom=0,
             source_left=bounds[0] / width, source_top=bounds[1] / height,
             source_right=bounds[2] / width, source_bottom=bounds[3] / height,
             source_radius=radius, bgcolor=self.palette.bg, dark=self.dark,
-            background_colors=liquid_design.wallpaper_colors(self) if self.liquid_ui else [],
+            background_colors=liquid_design.wallpaper_colors(self) if self.liquid_ui and background is None else [],
             animate_entry=animate, on_settled=settled,
             advanced_material=self.advanced_material_active,
             platform_content=kind == "web_search",
@@ -5697,6 +5756,7 @@ class MobileUI:
         compose_design.sync(self)
 
     def build_chat_page(self) -> ft.Control:
+        self._floating_contact_lists = bool(not self.liquid_ui and self._floating_chat_ready)
         self._restore_contacts_cache()
         self._contacts_status = self._sync_status()
         if self._cache_scope() in self._contacts_spinner_scopes:
@@ -5755,31 +5815,32 @@ class MobileUI:
             tabs.on_change = changed
             self.contacts_tabs = tabs
         else:
+            segment = self.build_contact_segment()
+            pager = ft.TabBarView(expand=True, clip_behavior=ft.ClipBehavior.HARD_EDGE,
+                                  controls=[self.friends_list_host, self.groups_list_host])
+            if self._floating_contact_lists:
+                contact_layout = liquid_design.floating_chat_type()(expand=True,
+                    content=pager,
+                    header=ft.Column(tight=True, spacing=0,
+                        controls=[header, *([] if inline_status else [self._contacts_status]), segment]),
+                    composer=ft.Container(height=self._primary_navigation_clearance()),
+                    horizontal_padding=16, content_top_padding=0, content_bottom_padding=16)
+            else:
+                contact_layout = ft.Column(expand=True, spacing=0, controls=[segment, pager])
             self.contacts_tabs = ft.Tabs(
                 expand=True,
                 length=2,
                 selected_index=0 if self.contact_mode == "friends" else 1,
                 animation_duration=ft.Duration(milliseconds=330),
                 on_change=self._contact_tab_changed,
-                content=ft.Column(
-                    expand=True,
-                    spacing=0,
-                    controls=[
-                        self.build_contact_segment(),
-                        ft.TabBarView(
-                            expand=True,
-                            clip_behavior=ft.ClipBehavior.HARD_EDGE,
-                            controls=[self.friends_list_host, self.groups_list_host],
-                        ),
-                    ],
-                ),
+                content=contact_layout,
             )
         self.render_contact_list()
         return ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
-            padding=ft.Padding(0, 0, 0, self._primary_navigation_clearance()),
-            content=ft.Column(
+            padding=ft.Padding(0, 0, 0, self._primary_navigation_clearance()) if self.liquid_ui else None,
+            content=self.contacts_tabs if self._floating_contact_lists else ft.Column(
                 expand=True,
                 spacing=0,
                 controls=[header, *([] if inline_status else [self._contacts_status]), self.contacts_tabs],
@@ -6045,7 +6106,8 @@ class MobileUI:
             return ft.ListView(
                 expand=True,
                 spacing=9,
-                padding=ft.Padding(16, 0, 16, 16),
+                padding=(None if getattr(self, "_floating_contact_lists", False) else
+                    ft.Padding(16, 0, 16, 16 + (0 if self.liquid_ui else self._primary_navigation_clearance()))),
                 controls=controls,
             )
 
@@ -6687,9 +6749,12 @@ class MobileUI:
         )
         self._profile_chat_wallpaper = (profile_scope, phone, profile_background)
         view.bgcolor = "#00000000"
+        profile_canvas = ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[
+            profile_background, ft.SafeArea(content=view, expand=True)])
+        profile_canvas._scene_wallpaper_path = self._wallpaper_path(phone) if phone else ""
+        profile_canvas._scene_wallpaper_friend_id = phone or ""
         self.show_secondary(
-            ft.Stack(expand=True, fit=ft.StackFit.EXPAND, controls=[
-                profile_background, ft.SafeArea(content=view, expand=True)]),
+            profile_canvas,
             origin=ft.Alignment(0.78, -0.88),
             kind="profile",
         )
@@ -6941,7 +7006,7 @@ class MobileUI:
             # existing usable input/history while they wait for a rebuilt APK.
             foreground = ft.SafeArea(expand=True,
                 content=ft.Column(expand=True, spacing=0, controls=[header, self.chat_list, composer]))
-        return ft.Container(
+        view = ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
             # One retained wallpaper spans the gaps around the floating bars.
@@ -6952,6 +7017,9 @@ class MobileUI:
                 foreground,
             ]),
         )
+        view._scene_wallpaper_path = "" if is_group else self._wallpaper_path(str(chat.get("id") or ""))
+        view._scene_wallpaper_friend_id = "" if is_group else str(chat.get("id") or "")
+        return view
 
     async def _load_chat_cache(self, epoch: int, loading: dict[str, Any]) -> bool:
         scope, name, host = loading["scope"], loading["name"], loading["host"]
@@ -9591,7 +9659,7 @@ class MobileUI:
             alignment=ft.Alignment.TOP_CENTER,
             content=ft.ListView(
                 expand=True,
-                padding=ft.Padding(16, 6, 16, 18),
+                padding=ft.Padding(16, 6, 16, 18 + (0 if self.liquid_ui else self._primary_navigation_clearance())),
                 controls=[announcement],
             ),
         )
@@ -9630,7 +9698,7 @@ class MobileUI:
         return ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
-            padding=ft.Padding(0, 0, 0, self._primary_navigation_clearance()),
+            padding=ft.Padding(0, 0, 0, self._primary_navigation_clearance()) if self.liquid_ui else None,
             content=self._legacy_search_column,
         )
 
@@ -9788,7 +9856,8 @@ class MobileUI:
         await self._refresh_normal_search(query, generation, scope, host)
 
     def _normal_search_error_content(self, query: str, message: str) -> ft.Control:
-        return ft.ListView(expand=True, spacing=10, padding=ft.Padding(16, 2, 16, 18),
+        return ft.ListView(expand=True, spacing=10,
+            padding=ft.Padding(16, 2, 16, 18 + (0 if self.liquid_ui else self._primary_navigation_clearance())),
             controls=[self.empty_state(ft.Icons.CLOUD_OFF_ROUNDED, "搜索失败",
                 message, expand=False), browser_design.footer(self, query)])
 
@@ -9900,7 +9969,7 @@ class MobileUI:
         content = ft.ListView(
             expand=True,
             spacing=10,
-            padding=ft.Padding(16, 2, 16, 18),
+            padding=ft.Padding(16, 2, 16, 18 + (0 if self.liquid_ui else self._primary_navigation_clearance())),
             controls=cards,
         )
         self.search_result_host.content = content
@@ -10563,7 +10632,6 @@ class MobileUI:
         return ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
-            padding=ft.Padding(0, 0, 0, self._primary_navigation_clearance()),
             content=ft.Column(
                 expand=True,
                 spacing=0,
@@ -10571,7 +10639,7 @@ class MobileUI:
                     self.page_header("我的"),
                     ft.ListView(
                         expand=True,
-                        padding=ft.Padding(16, 4, 16, 18),
+                        padding=ft.Padding(16, 4, 16, 18 + self._primary_navigation_clearance()),
                         spacing=10,
                         controls=[
                             profile,

@@ -349,6 +349,30 @@ class LiquidMotionScope extends InheritedWidget {
       oldWidget.motion != motion;
 }
 
+/// A viewport-wide stretch image filter isolates its descendants from the
+/// wallpaper painted outside it. Backdrop lenses then sample an empty layer,
+/// changing their material while dragging and reusing misaligned optics at the
+/// scroll edge. Keep the normal scroll physics; omit only that extra filter.
+class LiquidScrollScope extends StatelessWidget {
+  const LiquidScrollScope({
+    super.key,
+    required this.child,
+    this.enabled = true,
+  });
+  final Widget child;
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) => ScrollConfiguration(
+    behavior: enabled
+        ? ScrollConfiguration.of(
+            context,
+          ).copyWith(overscroll: false, scrollbars: false)
+        : ScrollConfiguration.of(context),
+    child: child,
+  );
+}
+
 /// One display-frame callback serves all mounted transform-tracking surfaces.
 /// It stops as soon as the final tracked surface leaves the transition.
 class LiquidTransformClock {

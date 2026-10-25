@@ -10,6 +10,86 @@ import 'performance_test.dart' show sample;
 
 void main() {
   testWidgets(
+    'custom wallpaper fills entry gaps and return veil without theme flashes',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.reset);
+      final capture = GlobalKey();
+      final page = GlobalKey<NativeLiquidPageFrameState>();
+      Widget scene(bool opened) => MaterialApp(
+        home: RepaintBoundary(
+          key: capture,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              const ColoredBox(color: Color(0xff2040c0)),
+              NativeLiquidPageFrame(
+                key: page,
+                opened: opened,
+                source: const EdgeInsets.fromLTRB(.05, .2, .05, .7),
+                color: Colors.white,
+                backgroundColors: const [
+                  Colors.white,
+                  Colors.white,
+                  Colors.white,
+                  Colors.white,
+                ],
+                background: const ColoredBox(color: Color(0xff20b060)),
+                onSettled: (_) {},
+                child: const ColoredBox(color: Color(0xffc02020)),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpWidget(scene(true));
+      await tester.pump();
+      final render = tester.allRenderObjects
+          .whereType<RenderLiquidPageFrame>()
+          .toSet()
+          .single;
+      expect(render.hasBackground, true);
+      expect(
+        await sample(tester, capture, 45, 190),
+        [32, 176, 96, 255],
+        reason:
+            'entry gap uses the actual target wallpaper, never the default gradient',
+      );
+      final layouts = render.debugLayoutCount;
+      for (var frame = 0; frame < 8; frame++) {
+        await tester.pump(const Duration(microseconds: 8333));
+        expect(render.debugLayoutCount, layouts);
+      }
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(scene(false));
+      await tester.pump(const Duration(milliseconds: 260));
+      expect(render.returnVeil, greaterThan(.8));
+      final point = render.frame.center;
+      final closing = await sample(
+        tester,
+        capture,
+        point.dx.round(),
+        point.dy.round(),
+      );
+      expect(
+        closing[1],
+        greaterThan(closing[0] * 2),
+        reason:
+            'the same return clock reveals wallpaper instead of a white or default-color veil',
+      );
+      expect(closing.take(3).every((channel) => channel > 220), false);
+      await tester.pumpAndSettle();
+      expect(
+        await sample(tester, capture, 45, 190),
+        [32, 64, 192, 255],
+        reason: 'completed return reveals the original source page normally',
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
     'early wide source frame fills its letterbox with the viewport theme gradient',
     (tester) async {
       tester.view.devicePixelRatio = 1;

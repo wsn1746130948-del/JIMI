@@ -4,6 +4,8 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:jimi_liquid_glass/jimi_liquid_glass.dart';
+import 'package:jimi_liquid_glass/src/liquid_surface.dart'
+    show RenderLiquidSurface, LiquidScrollScope;
 
 class OfflineBackend extends FletBackend {
   OfflineBackend()
@@ -27,6 +29,193 @@ class OfflineBackend extends FletBackend {
 }
 
 void main() {
+  testWidgets(
+    'floating chat keeps a full-height list with measured safe scroll padding',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.reset);
+      final backend = OfflineBackend();
+      final control = Control.fromMap({
+        '_c': 'JimiFloatingChat',
+        '_i': 1000,
+        'horizontal_padding': 18.0,
+        'content_top_padding': 6.0,
+        'content_bottom_padding': 9.0,
+        'header': {
+          '_c': 'SafeArea',
+          '_i': 1001,
+          'avoid_intrusions_bottom': false,
+          'content': {
+            '_c': 'Container',
+            '_i': 1002,
+            'height': 56.0,
+            '_internals': {
+              'skip_properties': ['height'],
+            },
+          },
+        },
+        'composer': {
+          '_c': 'SafeArea',
+          '_i': 1003,
+          'avoid_intrusions_top': false,
+          'content': {
+            '_c': 'Container',
+            '_i': 1004,
+            'height': 60.0,
+            '_internals': {
+              'skip_properties': ['height'],
+            },
+          },
+        },
+        'content': {
+          '_c': 'ListView',
+          '_i': 1005,
+          'spacing': 0.0,
+          'controls': List.generate(
+            30,
+            (index) => {
+              '_c': 'Container',
+              '_i': 1100 + index,
+              'height': 40.0,
+              '_internals': {
+                'skip_properties': ['height'],
+              },
+            },
+          ),
+        },
+      }, backend);
+      await tester.pumpWidget(
+        ChangeNotifierProvider<FletBackend>.value(
+          value: backend,
+          child: MaterialApp(
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(390, 844),
+                padding: EdgeInsets.fromLTRB(4, 48, 6, 34),
+              ),
+              child: ControlWidget(control: control),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final list = find.byType(ListView);
+      final scrollable = find.descendant(
+        of: list,
+        matching: find.byType(Scrollable),
+      );
+      final position = tester.state<ScrollableState>(scrollable).position;
+      Finder row(int id) => find.byWidgetPredicate(
+        (widget) => widget is ControlWidget && widget.control.id == id,
+      );
+      expect(tester.getRect(list), const Rect.fromLTRB(22, 0, 366, 844));
+      expect(position.viewportDimension, 844);
+      expect(
+        tester.getRect(row(1100)).top,
+        48 + 56 + 6,
+        reason: 'the header already includes the top safe area; count it once',
+      );
+      position.jumpTo(position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(
+        tester.getRect(row(1129)).bottom,
+        844 - 34 - 60 - 9,
+        reason:
+            'the final message can clear the floating composer and gesture area',
+      );
+      backend.controlsIndex
+          .get(1004)!
+          .updateProperties({'height': 100.0}, python: false, notify: true);
+      await tester.pumpAndSettle();
+      expect(
+        tester.state<ScrollableState>(scrollable).position,
+        same(position),
+      );
+      expect(position.viewportDimension, 844);
+      position.jumpTo(position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(row(1129)).bottom, 844 - 34 - 100 - 9);
+      position.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(row(1100)).top, 48 + 56 + 6);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      backend.dispose();
+    },
+  );
+  for (final advanced in [false, true]) {
+    testWidgets(
+      'scrolling releases a glass card press before finger-up advanced=$advanced',
+      (tester) async {
+        final capability = await tester.runAsync(LiquidProgram.capabilities);
+        expect(capability?['shader_ready'], isTrue, reason: '$capability');
+        final backend = OfflineBackend();
+        final button = Control(
+          id: 900,
+          type: 'JimiLiquidGlass',
+          properties: {
+            'height': 240.0,
+            'interactive': true,
+            'on_click': true,
+            'advanced_material': advanced,
+            'bgcolor': '#80FFFFFF',
+          },
+          backend: backend,
+        );
+        final scroll = ScrollController();
+        await tester.pumpWidget(
+          ChangeNotifierProvider<FletBackend>.value(
+            value: backend,
+            child: MaterialApp(
+              home: LiquidScrollScope(
+                child: ListView(
+                  controller: scroll,
+                  children: [
+                    ControlWidget(control: button),
+                    const SizedBox(height: 1400),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final press = await tester.startGesture(const Offset(100, 160));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 100));
+        final surface = tester.renderObject<RenderLiquidSurface>(
+          find.byType(LiquidSurface),
+        );
+        expect(surface.debugSettings.press, greaterThan(0));
+        await press.moveBy(const Offset(0, -80));
+        await tester.pump(const Duration(milliseconds: 16));
+        await press.moveBy(const Offset(0, -40));
+        await tester.pumpAndSettle();
+        expect(
+          surface.debugSettings.press,
+          0,
+          reason:
+              'a scrolling finger must not hold the card material in a pressed state',
+        );
+        expect(scroll.offset, greaterThan(0));
+        expect(backend.events, isEmpty);
+        final paints = surface.debugPaintCount;
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(
+          surface.debugPaintCount,
+          paints,
+          reason: 'no idle glass pointer-frame loop',
+        );
+        await press.up();
+        await tester.pumpAndSettle();
+        expect(backend.events, isEmpty);
+        await tester.pumpWidget(const SizedBox.shrink());
+        scroll.dispose();
+        backend.dispose();
+      },
+    );
+  }
   testWidgets('passive parent stays unpressed around an active glass button', (
     tester,
   ) async {

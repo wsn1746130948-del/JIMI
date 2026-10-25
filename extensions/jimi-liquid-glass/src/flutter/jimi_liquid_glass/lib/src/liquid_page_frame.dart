@@ -54,6 +54,7 @@ class LiquidPageFrameControl extends StatelessWidget {
             const Color(0xfffafafa),
         backgroundColors: _backgroundColors(control),
         dark: control.getBool('dark', false)!,
+        background: control.buildWidget('background'),
         onSettled: (opened) => control.triggerEvent('settled', {
           'opened': opened,
           'motion_epoch': epoch,
@@ -83,6 +84,7 @@ class NativeLiquidPageFrame extends StatefulWidget {
     this.target = EdgeInsets.zero,
     this.targetRadius = 0,
     this.backgroundColors = const [],
+    this.background,
   });
   final Widget child;
   final EdgeInsets source;
@@ -96,6 +98,7 @@ class NativeLiquidPageFrame extends StatefulWidget {
   final EdgeInsets target;
   final double targetRadius;
   final List<Color> backgroundColors;
+  final Widget? background;
 
   @override
   State<NativeLiquidPageFrame> createState() => NativeLiquidPageFrameState();
@@ -243,6 +246,9 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     dark: widget.dark,
     retired: _retired,
     closing: !widget.opened,
+    background: widget.background == null
+        ? null
+        : SceneSnapshot(frozen: _snapshotting, child: widget.background!),
     child: SceneSnapshot(
       frozen:
           _snapshotting && !widget.advancedMaterial && !widget.platformContent,
@@ -250,14 +256,19 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
         motion: widget.advancedMaterial
             ? _motion
             : const AlwaysStoppedAnimation<double>(1),
-        child: ColoredBox(color: widget.color, child: widget.child),
+        child: ColoredBox(
+          color: widget.background == null
+              ? widget.color
+              : const Color(0x00000000),
+          child: widget.child,
+        ),
       ),
     ),
   );
 }
 
-class _PagePaint extends SingleChildRenderObjectWidget {
-  const _PagePaint({
+class _PagePaint extends MultiChildRenderObjectWidget {
+  _PagePaint({
     required this.motion,
     required this.source,
     required this.radius,
@@ -269,8 +280,10 @@ class _PagePaint extends SingleChildRenderObjectWidget {
     required this.targetRadius,
     required this.advancedMaterial,
     required this.backgroundColors,
-    required super.child,
-  });
+    required Widget child,
+    Widget? background,
+  }) : hasBackground = background != null,
+       super(children: [background ?? const SizedBox.shrink(), child]);
   final Animation<double> motion;
   final EdgeInsets source;
   final double radius;
@@ -282,6 +295,7 @@ class _PagePaint extends SingleChildRenderObjectWidget {
   final double targetRadius;
   final bool advancedMaterial;
   final List<Color> backgroundColors;
+  final bool hasBackground;
 
   @override
   RenderLiquidPageFrame createRenderObject(BuildContext context) =>
@@ -297,6 +311,7 @@ class _PagePaint extends SingleChildRenderObjectWidget {
         targetRadius,
         advancedMaterial,
         backgroundColors,
+        hasBackground,
       );
 
   @override
@@ -312,11 +327,19 @@ class _PagePaint extends SingleChildRenderObjectWidget {
       targetRadius,
       advancedMaterial,
       backgroundColors,
+      hasBackground,
     );
   }
 }
 
-class RenderLiquidPageFrame extends RenderProxyBox {
+class _PageParentData extends ContainerBoxParentData<RenderBox> {}
+
+class RenderLiquidPageFrame extends RenderBox
+    with
+        ContainerRenderObjectMixin<
+          RenderBox,
+          ContainerBoxParentData<RenderBox>
+        > {
   RenderLiquidPageFrame(
     this.motion,
     this.source,
@@ -329,6 +352,7 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     this.targetRadius,
     this.advancedMaterial,
     this.backgroundColors,
+    this.hasBackground,
   );
   final Animation<double> motion;
   EdgeInsets source;
@@ -341,11 +365,15 @@ class RenderLiquidPageFrame extends RenderProxyBox {
   double targetRadius;
   bool advancedMaterial;
   List<Color> backgroundColors;
+  bool hasBackground;
+  RenderBox? get pageChild => lastChild;
+  RenderBox? get backgroundChild => hasBackground ? firstChild : null;
   int debugLayoutCount = 0;
   final _clip = LayerHandle<ClipRRectLayer>();
   final _transform = LayerHandle<TransformLayer>();
   final _returnOpacity = LayerHandle<OpacityLayer>();
   final _returnBlur = LayerHandle<ImageFilterLayer>();
+  final _contentVeil = LayerHandle<OpacityLayer>();
   ui.Shader? _backgroundShader;
   Rect? _backgroundShaderBounds;
 
@@ -360,6 +388,7 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     double nextTargetRadius,
     bool nextAdvanced,
     List<Color> nextBackgroundColors,
+    bool nextHasBackground,
   ) {
     if (source == next &&
         radius == nextRadius &&
@@ -370,7 +399,8 @@ class RenderLiquidPageFrame extends RenderProxyBox {
         target == nextTarget &&
         targetRadius == nextTargetRadius &&
         advancedMaterial == nextAdvanced &&
-        _sameBackgroundColors(backgroundColors, nextBackgroundColors))
+        _sameBackgroundColors(backgroundColors, nextBackgroundColors) &&
+        hasBackground == nextHasBackground)
       return;
     source = next;
     radius = nextRadius;
@@ -382,6 +412,7 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     target = nextTarget;
     targetRadius = nextTargetRadius;
     advancedMaterial = nextAdvanced;
+    hasBackground = nextHasBackground;
     if (!_sameBackgroundColors(backgroundColors, nextBackgroundColors)) {
       _backgroundShader = null;
       backgroundColors = nextBackgroundColors;
@@ -414,6 +445,7 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     _transform.layer = null;
     _returnOpacity.layer = null;
     _returnBlur.layer = null;
+    _contentVeil.layer = null;
     super.dispose();
   }
 
@@ -421,7 +453,18 @@ class RenderLiquidPageFrame extends RenderProxyBox {
   void performLayout() {
     debugLayoutCount++;
     size = constraints.biggest;
-    child?.layout(BoxConstraints.tight(targetRect.size));
+    var child = firstChild;
+    while (child != null) {
+      child.layout(BoxConstraints.tight(targetRect.size));
+      child = childAfter(child);
+    }
+  }
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! ContainerBoxParentData<RenderBox>) {
+      child.parentData = _PageParentData();
+    }
   }
 
   double get progress => motion.value.clamp(0.0, 1.0);
@@ -543,22 +586,49 @@ class RenderLiquidPageFrame extends RenderProxyBox {
         final backdropBounds = frameOffset & size;
         // A uniformly scaled full page does not fill a wide source card yet.
         // Fill that letterbox with the same theme material, not a white slab.
-        frameContext.canvas.drawRect(
-          paintedFrame,
-          _backgroundPaint(backdropBounds),
-        );
+        if (backgroundChild != null) {
+          // A real wallpaper stays at the destination viewport coordinates.
+          // It owns the letterbox instead of exposing the old flat theme fill.
+          frameContext.paintChild(
+            backgroundChild!,
+            frameOffset + targetRect.topLeft,
+          );
+        } else {
+          frameContext.canvas.drawRect(
+            paintedFrame,
+            _backgroundPaint(backdropBounds),
+          );
+        }
         void paintContents(
           PaintingContext contentsContext,
           Offset contentsOffset,
         ) {
-          if (child == null) return;
+          if (pageChild == null) return;
           _transform.layer = contentsContext.pushTransform(
             true,
             contentsOffset,
             pageTransform,
-            (inner, childOffset) => inner.paintChild(child!, childOffset),
+            (inner, childOffset) => inner.paintChild(pageChild!, childOffset),
             oldLayer: _transform.layer,
           );
+        }
+
+        void paintVisibleContents(
+          PaintingContext visibleContext,
+          Offset visibleOffset,
+        ) {
+          final alpha = hasBackground ? ((1 - returnVeil) * 255).round() : 255;
+          if (alpha < 255) {
+            _contentVeil.layer = visibleContext.pushOpacity(
+              visibleOffset,
+              alpha,
+              paintContents,
+              oldLayer: _contentVeil.layer,
+            );
+          } else {
+            _contentVeil.layer = null;
+            paintContents(visibleContext, visibleOffset);
+          }
         }
 
         final blur = returnBlur;
@@ -575,17 +645,17 @@ class RenderLiquidPageFrame extends RenderProxyBox {
           );
           frameContext.pushLayer(
             layer,
-            paintContents,
+            paintVisibleContents,
             frameOffset,
             childPaintBounds: frame.shift(frameOffset),
           );
         } else {
           _returnBlur.layer = null;
-          paintContents(frameContext, frameOffset);
+          paintVisibleContents(frameContext, frameOffset);
         }
         // A gradually denser theme-colored veil covers outgoing text before
         // the actual retained source card becomes visible through the frame.
-        if (returnVeil > 0) {
+        if (returnVeil > 0 && !hasBackground) {
           frameContext.canvas.drawRect(
             paintedFrame,
             _backgroundPaint(backdropBounds, opacity: returnVeil, veil: true),
@@ -614,11 +684,11 @@ class RenderLiquidPageFrame extends RenderProxyBox {
     // Anchored menus share the overlay with an outside-dismiss barrier. Only
     // their real moving footprint owns hits; full-screen pages keep blocking.
     if (target != EdgeInsets.zero && !frame.contains(position)) return false;
-    if (progress > 0.999 && child != null) {
+    if (progress > 0.999 && pageChild != null) {
       result.addWithPaintTransform(
         transform: pageTransform,
         position: position,
-        hitTest: (r, p) => child!.hitTest(r, position: p),
+        hitTest: (r, p) => pageChild!.hitTest(r, position: p),
       );
     }
     result.add(BoxHitTestEntry(this, position));
@@ -627,10 +697,15 @@ class RenderLiquidPageFrame extends RenderProxyBox {
 
   @override
   void visitChildrenForSemantics(RenderObjectVisitor visitor) {
-    if (!retired) super.visitChildrenForSemantics(visitor);
+    if (!retired && pageChild != null) visitor(pageChild!);
   }
 
   @override
-  void applyPaintTransform(RenderBox child, Matrix4 transform) =>
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    if (child == pageChild) {
       transform.multiply(pageTransform);
+    } else {
+      transform.translateByDouble(targetRect.left, targetRect.top, 0, 1);
+    }
+  }
 }

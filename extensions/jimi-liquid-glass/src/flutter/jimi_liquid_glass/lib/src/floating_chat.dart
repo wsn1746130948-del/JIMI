@@ -33,6 +33,9 @@ class _FloatingChatControlState extends State<FloatingChatControl> {
     final media = MediaQuery.of(context);
     final top = _headerHeight ?? media.padding.top + 70;
     final bottom = _composerHeight ?? media.padding.bottom + 70;
+    final side = widget.control.getDouble('horizontal_padding', 12)!;
+    final topGap = widget.control.getDouble('content_top_padding', 10)!;
+    final bottomGap = widget.control.getDouble('content_bottom_padding', 12)!;
     return LayoutControl(
       control: widget.control,
       child: Stack(
@@ -42,14 +45,17 @@ class _FloatingChatControlState extends State<FloatingChatControl> {
           Positioned.fill(
             child: Padding(
               padding: EdgeInsets.only(
-                left: media.padding.left + 12,
-                right: media.padding.right + 12,
+                left: media.padding.left + side,
+                right: media.padding.right + side,
               ),
               child: MediaQuery(
                 data: media.copyWith(
                   // ListView's automatic SliverPadding preserves a full viewport.
                   // Its padding property is deliberately null on the Python side.
-                  padding: EdgeInsets.only(top: top + 10, bottom: bottom + 12),
+                  padding: EdgeInsets.only(
+                    top: top + topGap,
+                    bottom: bottom + bottomGap,
+                  ),
                 ),
                 child: widget.control.buildWidget('content')!,
               ),
