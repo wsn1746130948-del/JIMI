@@ -67,14 +67,22 @@ class HybridPublisher:
     artifact names can be served. The private key must remain outside this root.
     """
 
-    def __init__(self, root, private_key_path=None, public_key=None):
+    def __init__(self, root, private_key_path=None, public_key=None, *, portable=False):
         self.root = Path(root).resolve()
         self.directory = self.root / "hybrid"
         self.state_path = self.directory / "state.json"
-        self.private_key_path = Path(
+        self.portable = bool(portable)
+        configured_path = Path(
             private_key_path or os.environ.get("JIMI_UPDATE_SIGNING_KEY")
             or (self.root.parent / "update-signing-private.pem")
-        ).resolve()
+        )
+        if self.portable and not configured_path.is_absolute():
+            configured_path = self.root.parent / configured_path
+        self._configured_private_key_path = configured_path.resolve()
+        self.private_key_path = (
+            self.root.parent / "update-signing-private.pem"
+            if self.portable else self._configured_private_key_path
+        )
         self._public_key = _public_numbers(public_key) if public_key is not None else None
         with _LOCKS_GUARD:
             self._lock = _LOCKS.setdefault(str(self.directory), threading.RLock())
@@ -90,14 +98,73 @@ class HybridPublisher:
                 "缺少固定更新公钥 jimi_update_trust.json，请使用与手机安装包相同的公钥配置。"
             ) from None
 
+    def prepare_portable_signing_identity(self):
+        """Validate the original identity and retain it beside the server EXE.
+
+        Startup callers may report a configuration error without stopping chat.
+        No key is generated, no public trust is changed, and an existing local
+        private key is never replaced by a configured path from another PC.
+        """
+        self._signing_key()
+        return {"private_key_path": str(self.private_key_path), "key_id": key_id(self._trust())}
+
     def _signing_key(self):
+        if self.portable:
+            if self.private_key_path.is_symlink():
+                raise UpdatePublicationError(
+                    "服务端目录中的签名私钥不能使用外部文件链接，请放入原私钥文件以便整目录迁移。"
+                )
+            if not self.private_key_path.exists():
+                private_key = self._load_signing_key(self._configured_private_key_path)
+                self._retain_portable_private_key(private_key)
+        return self._load_signing_key(self.private_key_path)
+
+    def _retain_portable_private_key(self, private_key):
+        """Atomic, exclusive creation; never overwrite even during two starts."""
+        from cryptography.hazmat.primitives import serialization
+        encoded = private_key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        temporary = None
         try:
-            self.private_key_path.relative_to(self.root)
+            fd, temporary = tempfile.mkstemp(
+                prefix=".jimi-signing-", suffix=".tmp", dir=self.root.parent,
+            )
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if os.name == "nt":
+                # Windows rename is exclusive; replace would silently rotate a
+                # concurrently restored administrator key and is forbidden.
+                try:
+                    os.rename(temporary, self.private_key_path)
+                except FileExistsError:
+                    pass
+            else:
+                try:
+                    os.link(temporary, self.private_key_path)
+                except FileExistsError:
+                    pass
+        except OSError:
+            raise UpdatePublicationError(
+                "无法将原更新私钥保存到服务端目录，请检查目录写入权限；没有更换签名密钥。"
+            ) from None
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                os.remove(temporary)
+
+    def _load_signing_key(self, path):
+        path = path.resolve()
+        try:
+            path.relative_to(self.root)
         except ValueError:
             pass
         else:
             raise UpdatePublicationError("签名私钥必须放在 updates 下载目录之外。")
         try:
+            from cryptography.exceptions import UnsupportedAlgorithm
             from cryptography.hazmat.primitives import serialization
             from cryptography.hazmat.primitives.asymmetric import rsa
         except ImportError:
@@ -106,9 +173,9 @@ class HybridPublisher:
             ) from None
         try:
             private_key = serialization.load_pem_private_key(
-                self.private_key_path.read_bytes(), password=None
+                path.read_bytes(), password=None
             )
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, UnsupportedAlgorithm):
             raise UpdatePublicationError(
                 "未找到可用的更新签名私钥。请将与 jimi_update_trust.json 匹配的私钥复制到 "
                 "update-signing-private.pem，或配置 JIMI_UPDATE_SIGNING_KEY 指向私钥；"
@@ -193,27 +260,37 @@ class HybridPublisher:
         Existing releases are immutable; walk their signed metadata to migrate
         old three-base states without copying or downloading any APK.
         """
-        records, seen = [], set()
+        records, seen, native_order, anchors = [], set(), [], {}
+
+        def retain(record):
+            payload = record[1]
+            digest = payload["apk"]["sha256"]
+            if digest in seen:
+                return
+            seen.add(digest)
+            # A release can describe thousands of files. Keep only enough
+            # recent candidates and lineage anchors, not every full manifest.
+            if len(records) < _MAX_BASES:
+                records.append(record)
+            native = payload["native_id"]
+            if native not in native_order and len(native_order) < 4:
+                native_order.append(native)
+            if native in native_order:
+                # Traversal is newest first, so the last match is the oldest
+                # unique APK of each recent native lineage, as before.
+                anchors[native] = record
+
         if newest is not None:
-            records.append(newest)
-            seen.add(newest[1]["apk"]["sha256"])
+            retain(newest)
         for release_id in reversed(state["releases"]):
             payload = self._read_release(release_id)["payload"]
             if not payload.get("enabled") or not payload.get("apk"):
                 continue
-            digest = payload["apk"]["sha256"]
-            if digest not in seen:
-                records.append((release_id, payload))
-                seen.add(digest)
+            retain((release_id, payload))
         if not records:
             return []
         # Reserve at most half the slots for native-lineage anchors; remaining
         # slots cover the latest APKs installed directly by users.
-        native_order = list(dict.fromkeys(payload["native_id"] for _, payload in records))[:4]
-        anchors = {}
-        for item in records:
-            if item[1]["native_id"] in native_order:
-                anchors[item[1]["native_id"]] = item
         chosen = [records[0]]
         chosen_ids = {records[0][0]}
         for item in [anchors[native] for native in native_order] + records[1:]:

@@ -91,7 +91,7 @@ class PackagingTests(unittest.TestCase):
             (self.root / name).touch()
         excluded = build_apk.packaging_exclusions(self.root)
         for name in ("extensions", "previews", "signing.pem", ".env.local", "serve plus.spec",
-                     "jimitalk(refresh).before-test.py", ".git", "tests"):
+                     "jimitalk(refresh).before-test.py", ".git", "tests", "jimi_server_runtime.py", "logs"):
             self.assertIn(name, excluded)
         self.assertNotIn("jimi_update_trust.json", excluded)
         self.assertFalse(any("*" in name for name in excluded))

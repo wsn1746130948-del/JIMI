@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 from urllib.parse import unquote, urlparse
 from flask import Flask, request, jsonify, send_from_directory, send_file, redirect
 from jimi_update_server import HybridPublisher, install_update_routes
+import jimi_server_runtime as server_runtime
 import jimi_ai as ai_runtime
 import jimi_group_assistant as group_ai_runtime
 import customtkinter
@@ -38,6 +39,11 @@ if getattr(sys, 'frozen', False):
     BASE_DIR = os.path.dirname(sys.executable)
 else:
     BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+runtime_logger = server_runtime.configure_runtime_logging(BASE_DIR, app=app)
+server_runtime.install_exception_hooks(runtime_logger)
+# Bound request-body memory; an 8 MB multipart chat image still fits.
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
 
 USER_DB = os.path.join(BASE_DIR, "users_db.json")
 UID_DB = os.path.join(BASE_DIR, "uids_db.json")
@@ -61,7 +67,13 @@ VERSION_FILE = os.path.join(BASE_DIR, "version.json")
 mobile_update_publisher = HybridPublisher(
     UPDATE_DIR,
     os.environ.get("JIMI_UPDATE_SIGNING_KEY") or os.path.join(BASE_DIR, "update-signing-private.pem"),
+    portable=True,
 )
+try:
+    mobile_update_publisher.prepare_portable_signing_identity()
+except (ValueError, OSError):
+    # Chat remains usable before the administrator configures update signing.
+    runtime_logger.warning("update_signing_not_ready", extra={"jimi_event": "update_signing_not_ready"})
 install_update_routes(app, mobile_update_publisher)
 COMPLIANCE_DIR = os.path.join(BASE_DIR, "uploads", "compliance")
 MEDIA_DIR = os.path.join(BASE_DIR, "uploads", "media")
@@ -109,6 +121,7 @@ PLUS_PAYMENT_MAX_PIXELS = 16_000_000
 _GROUP_ASSISTANT_ENGINE = None
 _GROUP_ASSISTANT_LOCKS = {}
 AI_TYPING_TIMEOUT_MS = 120000
+server_http_state = "starting"
 
 
 def finalize_stale_ai_typing(messages, now_ms=None):
@@ -2992,7 +3005,12 @@ def upload_photo():
 
 
 def run_flask():
-    app.run(host='0.0.0.0', port=5000, use_reloader=False)
+    global server_http_state
+    try:
+        server_http_state = "running"
+        server_runtime.serve(app, host='0.0.0.0', port=5000, logger=runtime_logger)
+    finally:
+        server_http_state = "stopped"
 
 
 def build_ai_services_tab(parent):
@@ -3440,10 +3458,28 @@ def build_plus_status_tab(parent):
 customtkinter.set_appearance_mode("dark")
 customtkinter.set_default_color_theme("blue")
 root = customtkinter.CTk()
+server_runtime.install_exception_hooks(runtime_logger, root=root)
 root.title("⚙️ 基米talk - 中央控制台")
 root.geometry("850x680")
 
 threading.Thread(target=run_flask, daemon=True).start()
+
+
+def schedule_server_refresh(callback, interval):
+    """One Tk callback chain; a failed refresh must not permanently stop it."""
+    def tick():
+        try:
+            callback()
+        except Exception:
+            runtime_logger.error("gui_refresh_failed", exc_info=True, extra={"jimi_event": "gui_refresh_failed"})
+        finally:
+            try:
+                if root.winfo_exists():
+                    root.after(interval, tick)
+            except Exception:
+                # The root interpreter can already be gone during shutdown.
+                pass
+    tick()
 
 tabview = customtkinter.CTkTabview(root, width=810, height=630)
 tabview.pack(pady=10, padx=10, fill="both", expand=True)
@@ -3462,8 +3498,11 @@ build_plus_status_tab(tab_plus_status)
 # -----------------------------------------------------------
 # 🌐 面板一：服务器总览 (带地理位置树状展示)
 # -----------------------------------------------------------
-customtkinter.CTkLabel(tab_dashboard, text="✅ 服务器正在健康运行 (端口: 5000)", font=("Arial", 18, "bold"),
-                       text_color="#34C759").pack(pady=(20, 10))
+server_status_label = customtkinter.CTkLabel(tab_dashboard, text="服务器正在启动 (端口: 5000)",
+                                            font=("Arial", 18, "bold"), text_color="#34C759")
+server_status_label.pack(pady=(20, 10))
+customtkinter.CTkLabel(tab_dashboard, text=f"数据与更新密钥目录：{BASE_DIR}",
+                       text_color="gray", wraplength=760).pack(pady=(0, 5))
 stat_frame = customtkinter.CTkFrame(tab_dashboard, fg_color="transparent")
 stat_frame.pack(pady=10)
 
@@ -3823,14 +3862,23 @@ online_users_textbox = customtkinter.CTkTextbox(stat_frame, width=720, height=22
                                                 fg_color="#1E1E1E", text_color="#34C759")
 online_users_textbox.pack(pady=5)
 online_users_textbox.configure(state="disabled")
+dashboard_chat_count = 0
 
 
 def refresh_dashboard():
-    users, chats = load_db(USER_DB), load_db(CHAT_DB)
+    server_status_label.configure(
+        text="✅ 服务器正在运行 (端口: 5000)" if server_http_state == "running"
+        else "服务器已停止，请检查 logs/server.log 后重启",
+        text_color="#34C759" if server_http_state == "running" else "#FF453A",
+    )
+    users = load_db(USER_DB)
     lbl_user_count.configure(text=f"注册用户总数：{len(users)} 人")
-    lbl_chat_count.configure(text=f"活跃聊天室数：{len(chats)} 个")
+    lbl_chat_count.configure(text=f"活跃聊天室数：{dashboard_chat_count} 个")
     current_time = time.time()
     with DB_LOCK:
+        for phone, last_time in tuple(online_users_map.items()):
+            if current_time - last_time > 300:
+                online_users_map.pop(phone, None)
         active_list = [phone for phone, last_time in online_users_map.items() if current_time - last_time < ONLINE_TIMEOUT]
     lbl_online_count.configure(text=f"🟢 当前在线活跃：{len(active_list)} 人")
 
@@ -3857,10 +3905,9 @@ def refresh_dashboard():
     else:
         online_users_textbox.insert("end", "暂无活跃用户")
     online_users_textbox.configure(state="disabled")
-    root.after(2000, refresh_dashboard)
 
 
-refresh_dashboard()
+schedule_server_refresh(refresh_dashboard, 2000)
 
 # -----------------------------------------------------------
 # 👁️ 面板二：实时审查中心 (满血恢复)
@@ -3883,14 +3930,22 @@ monitor_textbox.configure(state="disabled")
 active_monitor_room = None
 last_monitor_count = 0
 monitor_image_refs = []
+monitor_rendered_count = 0
+monitor_hidden_before = 0
+room_widgets = {}
+room_empty_label = None
+MONITOR_MESSAGE_LIMIT = 200
+MONITOR_IMAGE_LIMIT = 24
+MONITOR_IMAGE_MAX_PIXELS = 16_000_000
 
 
-def monitor_room_title(room_id):
+def monitor_room_title(room_id, profiles=None, groups=None):
     """把数据库房间编号转换为管理员可读的群名或双方昵称。"""
-    profiles = load_db(PROFILE_DB)
+    profiles = profiles if profiles is not None else load_db(PROFILE_DB)
     if str(room_id).startswith("group:"):
         group_id = str(room_id).split(":", 1)[1]
-        group = load_db(GROUP_DB).get(group_id, {})
+        groups = groups if groups is not None else load_db(GROUP_DB)
+        group = groups.get(group_id, {})
         group_name = str(group.get("name") or "群聊")
         return f"👥 {group_name}（{len(group.get('members', []))} 人）"
     try:
@@ -3938,9 +3993,14 @@ def insert_monitor_image(message):
         return
     try:
         with Image.open(image_path) as opened:
-            preview = ImageOps.exif_transpose(opened).convert("RGB")
-            preview.thumbnail((360, 240), Image.Resampling.LANCZOS)
-        photo = ImageTk.PhotoImage(preview)
+            if opened.width * opened.height > MONITOR_IMAGE_MAX_PIXELS:
+                monitor_textbox.insert("end", "🖼️ [大尺寸图片，预览已跳过，原图仍保留]\n\n")
+                return
+            opened.draft("RGB", (360, 240))
+            opened.thumbnail((360, 240), Image.Resampling.LANCZOS)
+            with ImageOps.exif_transpose(opened) as oriented:
+                with oriented.convert("RGB") as preview:
+                    photo = ImageTk.PhotoImage(preview)
         monitor_image_refs.append(photo)
         monitor_textbox.insert("end", "🖼️ 图片消息\n")
         monitor_textbox._textbox.image_create("end", image=photo, padx=4, pady=6)
@@ -3949,7 +4009,7 @@ def insert_monitor_image(message):
         monitor_textbox.insert("end", f"🖼️ [图片读取失败] {exc}\n\n")
 
 
-def insert_monitor_message(message, profiles=None):
+def insert_monitor_message(message, profiles=None, *, allow_image=True):
     sender_name = monitor_sender_name(message, profiles)
     sender_phone = str(message.get("sender") or "")
     account_suffix = "" if sender_phone == JIMI_AI_ID else f" · {sender_phone}"
@@ -3958,20 +4018,54 @@ def insert_monitor_message(message, profiles=None):
     )
     content_type = str(message.get("type") or message.get("content_type") or "text")
     if content_type == "image":
-        insert_monitor_image(message)
+        if allow_image:
+            insert_monitor_image(message)
+        else:
+            monitor_textbox.insert("end", "🖼️ [图片消息，原图保留在服务端]\n\n")
     elif content_type == "share" and isinstance(message.get("share_data"), dict):
         shared = message["share_data"]
         title = str(shared.get("title") or "分享内容")
         content = str(shared.get("content") or message.get("msg") or "")
+        title = title[:200]
+        if len(content) > 12000:
+            content = content[:12000] + "\n[预览已截断，完整内容可导出]"
         monitor_textbox.insert("end", f"📎 {title}\n> {content}\n\n")
     else:
-        monitor_textbox.insert("end", f"> {message.get('msg', '')}\n\n")
+        content = str(message.get("msg") or "")
+        if len(content) > 12000:
+            content = content[:12000] + "\n[预览已截断，完整内容可导出]"
+        monitor_textbox.insert("end", f"> {content}\n\n")
+
+
+def render_monitor_window(messages, start=0):
+    """Bound only the Tk view; never remove records or images from storage."""
+    global monitor_rendered_count
+    start = max(int(start), monitor_hidden_before, len(messages) - MONITOR_MESSAGE_LIMIT, 0)
+    visible = messages[start:]
+    image_indexes = [i for i, message in enumerate(visible)
+                     if str(message.get("type") or message.get("content_type") or "text") == "image"]
+    preview_indexes = set(image_indexes[-MONITOR_IMAGE_LIMIT:])
+    monitor_textbox.configure(state="normal")
+    try:
+        monitor_textbox.delete("0.0", "end")
+        monitor_image_refs.clear()
+        monitor_textbox.insert("end", f"=== 正在监听：{monitor_room_title(active_monitor_room)} ===\n"
+                               f"[显示最近 {len(visible)} 条；完整记录可导出]\n\n")
+        profiles = load_db(PROFILE_DB)
+        for index, message in enumerate(visible):
+            insert_monitor_message(message, profiles, allow_image=index in preview_indexes)
+        monitor_rendered_count = len(visible)
+        monitor_textbox.see("end")
+    finally:
+        monitor_textbox.configure(state="disabled")
 
 
 def select_room_to_monitor(room_id):
-    global active_monitor_room, last_monitor_count
+    global active_monitor_room, last_monitor_count, monitor_rendered_count, monitor_hidden_before
     active_monitor_room = room_id
     last_monitor_count = 0
+    monitor_rendered_count = 0
+    monitor_hidden_before = 0
     monitor_image_refs.clear()
     monitor_textbox.configure(state="normal")
     monitor_textbox.delete("0.0", "end")
@@ -3980,7 +4074,7 @@ def select_room_to_monitor(room_id):
 
 
 def clear_monitor_view():
-    global last_monitor_count
+    global last_monitor_count, monitor_rendered_count, monitor_hidden_before
     if active_monitor_room:
         monitor_image_refs.clear()
         monitor_textbox.configure(state="normal")
@@ -3990,10 +4084,12 @@ def clear_monitor_view():
         monitor_textbox.configure(state="disabled")
         messages = load_db(CHAT_DB).get(active_monitor_room, [])
         last_monitor_count = len(messages)
+        monitor_rendered_count = 0
+        monitor_hidden_before = len(messages)
 
 
 def restore_monitor_view():
-    global last_monitor_count
+    global last_monitor_count, monitor_rendered_count, monitor_hidden_before
     if active_monitor_room:
         monitor_image_refs.clear()
         monitor_textbox.configure(state="normal")
@@ -4002,6 +4098,8 @@ def restore_monitor_view():
                                f"=== 正在监听加密频道：{active_monitor_room} ===\n[系统提示] 正在重新下载记录...\n\n")
         monitor_textbox.configure(state="disabled")
         last_monitor_count = 0
+        monitor_rendered_count = 0
+        monitor_hidden_before = 0
 
 
 clear_btn = customtkinter.CTkButton(monitor_header, text="🗑️ 清空屏幕", width=100, height=30, fg_color="#FF3B30",
@@ -4013,36 +4111,66 @@ restore_btn.pack(side="right", padx=5)
 
 
 def refresh_room_list():
+    global room_empty_label, dashboard_chat_count
     chats = load_db(CHAT_DB)
-    for widget in room_list_frame.winfo_children()[1:]: widget.destroy()
-    if not chats: customtkinter.CTkLabel(room_list_frame, text="暂无会话", text_color="gray").pack(pady=20)
+    dashboard_chat_count = len(chats)
+    profiles, groups = load_db(PROFILE_DB), load_db(GROUP_DB)
+    for room_id in set(room_widgets) - set(chats):
+        room_widgets.pop(room_id).destroy()
+    if chats and room_empty_label is not None:
+        room_empty_label.destroy()
+        room_empty_label = None
+    elif not chats and room_empty_label is None:
+        room_empty_label = customtkinter.CTkLabel(room_list_frame, text="暂无会话", text_color="gray")
+        room_empty_label.pack(pady=20)
     for room_id in chats.keys():
-        btn_text = monitor_room_title(room_id)
-        customtkinter.CTkButton(room_list_frame, text=btn_text, fg_color="#333333", hover_color="#555555",
-                                command=lambda r=room_id: select_room_to_monitor(r)).pack(pady=5, padx=5, fill="x")
-    root.after(5000, refresh_room_list)
+        btn_text = monitor_room_title(room_id, profiles, groups)
+        if room_id not in room_widgets:
+            button = customtkinter.CTkButton(room_list_frame, text=btn_text, fg_color="#333333", hover_color="#555555",
+                                           command=lambda r=room_id: select_room_to_monitor(r))
+            button.pack(pady=5, padx=5, fill="x")
+            room_widgets[room_id] = button
+        elif room_widgets[room_id].cget("text") != btn_text:
+            room_widgets[room_id].configure(text=btn_text)
 
 
 def fetch_live_chat():
-    global last_monitor_count
+    global last_monitor_count, monitor_rendered_count, monitor_hidden_before
     if active_monitor_room:
         try:
             messages = load_db(CHAT_DB).get(active_monitor_room, [])
-            if len(messages) > last_monitor_count:
+            if len(messages) < last_monitor_count:
+                # A room can be administratively cleared while being viewed.
+                if monitor_hidden_before > len(messages):
+                    monitor_hidden_before = len(messages)
+                render_monitor_window(messages)
+                last_monitor_count = len(messages)
+            elif len(messages) > last_monitor_count:
+                incoming = messages[last_monitor_count:]
+                image_count = sum(str(m.get("type") or m.get("content_type") or "text") == "image"
+                                  for m in incoming)
+                if (monitor_rendered_count + len(incoming) > MONITOR_MESSAGE_LIMIT
+                        or len(monitor_image_refs) + image_count > MONITOR_IMAGE_LIMIT):
+                    render_monitor_window(messages)
+                    last_monitor_count = len(messages)
+                    return
                 profiles = load_db(PROFILE_DB)
                 monitor_textbox.configure(state="normal")
-                for m in messages[last_monitor_count:]:
+                for m in incoming:
                     insert_monitor_message(m, profiles)
                 monitor_textbox.see("end")
                 monitor_textbox.configure(state="disabled")
                 last_monitor_count = len(messages)
+                monitor_rendered_count += len(incoming)
         except Exception:
-            pass
-    root.after(1000, fetch_live_chat)
+            runtime_logger.error("monitor_refresh_failed", exc_info=True,
+                                 extra={"jimi_event": "monitor_refresh_failed"})
+        finally:
+            monitor_textbox.configure(state="disabled")
 
 
-refresh_room_list()
-fetch_live_chat()
+schedule_server_refresh(refresh_room_list, 5000)
+schedule_server_refresh(fetch_live_chat, 1000)
 
 # -----------------------------------------------------------
 # 📢 面板三：强推全网公告 (满血恢复)
@@ -4540,6 +4668,9 @@ def refresh_compliance_list():
     profiles = load_db(PROFILE_DB)
     current_time = time.time()
 
+    for phone in set(compliance_row_widgets) - set(users):
+        compliance_row_widgets.pop(phone)["row_frame"].destroy()
+
     for phone in users.keys():
         if phone not in compliance_row_widgets:
             row_frame = customtkinter.CTkFrame(compliance_list_frame, corner_radius=8, fg_color="#2B2B2B")
@@ -4565,7 +4696,8 @@ def refresh_compliance_list():
                                               command=lambda p=phone: trigger_location_cmd(p))
             loc_btn.pack(side="right", padx=5)
 
-            compliance_row_widgets[phone] = {"status_lbl": status_lbl, "loc_btn": loc_btn, "audit_btn": audit_btn}
+            compliance_row_widgets[phone] = {"row_frame": row_frame, "status_lbl": status_lbl,
+                                             "loc_btn": loc_btn, "audit_btn": audit_btn}
 
     for phone, widgets in compliance_row_widgets.items():
         last_active = online_users_map.get(phone, 0)
@@ -4580,9 +4712,20 @@ def refresh_compliance_list():
             widgets["loc_btn"].configure(state="disabled", fg_color="gray")
             widgets["audit_btn"].configure(state="disabled", fg_color="gray")
 
-    root.after(3000, refresh_compliance_list)
 
 
-refresh_compliance_list()
+schedule_server_refresh(refresh_compliance_list, 3000)
+
+
+def record_server_resources():
+    server_runtime.record_resource_snapshot(runtime_logger, {
+        "monitor_images": len(monitor_image_refs),
+        "monitor_messages": monitor_rendered_count,
+        "online_entries": len(online_users_map),
+        "chat_db_bytes": os.path.getsize(CHAT_DB) if os.path.isfile(CHAT_DB) else 0,
+    })
+
+
+schedule_server_refresh(record_server_resources, 60000)
 
 root.mainloop()

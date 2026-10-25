@@ -8,12 +8,14 @@ import io
 import json
 from pathlib import Path
 import random
+import shutil
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.parse
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 import zipfile
@@ -156,6 +158,144 @@ class HybridServerTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/mobile_update/manifest").json, envelope)
         self.assertEqual(self.client.get(payload["apk"]["url"]).data, (self.directory / "one.apk").read_bytes())
         self.assertEqual(list(self.update_dir.iterdir()), [self.update_dir / "hybrid"])
+
+    def portable_publisher(self, private=None, directory=None):
+        directory = directory or self.directory
+        (directory / "jimi_update_trust.json").write_bytes(canonical_json(self.public_key))
+        return server.HybridPublisher(directory / "updates", private or self.private, portable=True)
+
+    def test_portable_setup_retains_matching_original_key_beside_server(self):
+        publisher = self.portable_publisher()
+        public_before = (self.directory / "jimi_update_trust.json").read_bytes()
+        status = publisher.prepare_portable_signing_identity()
+        local = self.directory / "update-signing-private.pem"
+        self.assertEqual(publisher.private_key_path, local)
+        self.assertEqual(status["private_key_path"], str(local))
+        retained = serialization.load_pem_private_key(local.read_bytes(), password=None)
+        self.assertEqual(retained.public_key().public_numbers(), self.key.public_key().public_numbers())
+        self.assertEqual((self.directory / "jimi_update_trust.json").read_bytes(), public_before)
+        self.assertEqual(self.private.read_bytes(), self.private_bytes)
+        self.assertFalse(list(self.directory.glob(".jimi-signing-*.tmp")))
+
+    def test_copied_server_folder_keeps_signing_identity_history_and_next_sequence(self):
+        publisher = self.portable_publisher()
+        original = publisher.publish(self.make_apk("before-move.apk"), "before move")
+        moved = self.directory / "other-computer"
+        moved.mkdir()
+        for name in ("update-signing-private.pem", "jimi_update_trust.json"):
+            shutil.copy2(self.directory / name, moved / name)
+        shutil.copytree(self.update_dir, moved / "updates")
+        # The original configured drive/path is unavailable on the new machine.
+        with patch.dict("os.environ", {"JIMI_UPDATE_SIGNING_KEY": str(moved / "old-drive" / "gone.pem")}):
+            restarted = server.HybridPublisher(moved / "updates", portable=True)
+        restarted.prepare_portable_signing_identity()
+        self.assertEqual(restarted.latest_manifest(), original)
+        changed = restarted.publish(self.make_apk("after-move.apk", code=b"print('moved')\n"), "after move")
+        payload = verify_envelope(changed, self.public_key)
+        self.assertEqual(payload["sequence"], original["payload"]["sequence"] + 1)
+        self.assertEqual(publisher.latest_manifest(), original)
+        artifact = payload["apk"]["url"].rsplit("/", 1)[-1]
+        self.assertTrue(restarted.artifact_path(payload["release_id"], artifact).is_file())
+
+    def test_existing_portable_key_ignores_unrelated_external_key(self):
+        publisher = self.portable_publisher()
+        publisher.prepare_portable_signing_identity()
+        local_before = publisher.private_key_path.read_bytes()
+        unrelated = self.directory / "unrelated.pem"
+        unrelated.write_bytes(b"not a valid signing key")
+        restarted = server.HybridPublisher(self.update_dir, unrelated, portable=True)
+        restarted.prepare_portable_signing_identity()
+        self.assertEqual(restarted.private_key_path.read_bytes(), local_before)
+
+    def test_existing_wrong_local_key_is_not_overwritten_with_configured_key(self):
+        publisher = self.portable_publisher()
+        another = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        wrong = another.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                      serialization.NoEncryption())
+        publisher.private_key_path.write_bytes(wrong)
+        with self.assertRaisesRegex(server.UpdatePublicationError, "不匹配"):
+            publisher.prepare_portable_signing_identity()
+        self.assertEqual(publisher.private_key_path.read_bytes(), wrong)
+
+    def test_missing_public_trust_never_creates_private_copy_or_replaces_release(self):
+        original = self.publish()
+        publisher = server.HybridPublisher(self.update_dir, self.private, portable=True)
+        with self.assertRaisesRegex(server.UpdatePublicationError, "缺少固定更新公钥"):
+            publisher.prepare_portable_signing_identity()
+        self.assertFalse(publisher.private_key_path.exists())
+        self.assertEqual(self.publisher.latest_manifest(), original)
+
+    def test_portable_relative_configured_key_is_relative_to_server_not_working_directory(self):
+        publisher = self.portable_publisher(private="private.pem")
+        self.assertEqual(publisher._configured_private_key_path, self.private)
+        publisher.prepare_portable_signing_identity()
+        self.assertTrue(publisher.private_key_path.is_file())
+
+    def test_portable_setup_refuses_key_from_download_directory(self):
+        publisher = self.portable_publisher(private=self.update_dir / "private.pem")
+        self.update_dir.mkdir()
+        (self.update_dir / "private.pem").write_bytes(self.private_bytes)
+        with self.assertRaisesRegex(server.UpdatePublicationError, "下载目录之外"):
+            publisher.prepare_portable_signing_identity()
+        self.assertFalse(publisher.private_key_path.exists())
+
+    def test_unsupported_private_key_format_fails_safely_without_changing_identity(self):
+        from cryptography.exceptions import UnsupportedAlgorithm
+        original = self.publish()
+        publisher = self.portable_publisher()
+        with patch.object(serialization, "load_pem_private_key",
+                          side_effect=UnsupportedAlgorithm("fixture-private-key-must-not-leak")):
+            with self.assertRaises(server.UpdatePublicationError) as error:
+                publisher.prepare_portable_signing_identity()
+        self.assertIn("未找到可用的更新签名私钥", str(error.exception))
+        self.assertNotIn("fixture-private-key", str(error.exception))
+        self.assertFalse(publisher.private_key_path.exists())
+        self.assertEqual(self.publisher.latest_manifest(), original)
+
+    def test_portable_copy_failure_cleans_temporary_key_without_altering_source(self):
+        publisher = self.portable_publisher()
+        operation = "rename" if server.os.name == "nt" else "link"
+        with patch.object(server.os, operation, side_effect=PermissionError("fixture denied")):
+            with self.assertRaisesRegex(server.UpdatePublicationError, "目录写入权限"):
+                publisher.prepare_portable_signing_identity()
+        self.assertEqual(self.private.read_bytes(), self.private_bytes)
+        self.assertFalse(publisher.private_key_path.exists())
+        self.assertFalse(list(self.directory.glob(".jimi-signing-*.tmp")))
+
+    def test_two_portable_initializations_do_not_overwrite_or_read_partial_keys(self):
+        from concurrent.futures import ThreadPoolExecutor
+        publishers = [self.portable_publisher() for _ in range(4)]
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            statuses = list(executor.map(lambda p: p.prepare_portable_signing_identity(), publishers))
+        self.assertEqual(len({status["key_id"] for status in statuses}), 1)
+        self.assertFalse(list(self.directory.glob(".jimi-signing-*.tmp")))
+
+    def test_many_release_manifests_are_not_retained_in_memory_during_base_selection(self):
+        class TrackedPayload(dict):
+            pass
+
+        live = weakref.WeakValueDictionary()
+        peak = 0
+        releases = [f"{number:032x}" for number in range(200)]
+
+        def read_release(release_id):
+            nonlocal peak
+            number = int(release_id, 16)
+            payload = TrackedPayload(
+                enabled=True, apk={"sha256": f"{number:064x}"},
+                native_id=f"native-{number % 4}", hot={"fixture": "x" * 65536},
+            )
+            live[release_id] = payload
+            peak = max(peak, len(live))
+            return {"payload": payload}
+
+        with patch.object(self.publisher, "_read_release", side_effect=read_release):
+            selected = self.publisher._base_releases({"releases": releases})
+        # Old code retained all 200 large descriptors until it returned.
+        self.assertLessEqual(peak, 16)
+        self.assertEqual(len(selected), 8)
+        self.assertEqual(selected[0][0], releases[-1])
+        self.assertTrue(set(releases[:4]).issubset({item[0] for item in selected}))
 
     def test_first_publication_can_hot_update_an_already_compatible_installed_phone(self):
         installed = self.make_apk("already-installed.apk", code=b"print('installed')\n")

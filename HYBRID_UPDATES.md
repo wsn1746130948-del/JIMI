@@ -14,7 +14,7 @@
 
 ## 服务端迁移（另一台电脑）
 
-复制更新后的 `123.py`、`jimi_update_server.py`、`jimi_update_protocol.py`、`jimi_update_trust.json`、`requirements-server.txt` 到服务端目录；不要覆盖原用户数据库。安装服务端依赖：
+复制更新后的 `123.py`、`jimi_server_runtime.py`、`jimi_update_server.py`、`jimi_update_protocol.py`、`requirements-server.txt` 到服务端目录；保留原有 `jimi_update_trust.json` 和私钥，不要覆盖原用户数据库。安装服务端依赖：
 
 ```powershell
 python -m pip install -r requirements-server.txt
@@ -91,8 +91,34 @@ python '123.py'
 建议在原打包命令的 `--exclude` 列表继续排除 `.git`、`build`、测试、服务端源码、数据库、密钥和备份，避免把开发文件装进手机。不要排除本地扩展源码或公钥：
 
 ```text
-".git" ".venv" ".idea" ".flet" "build" "dist" "__pycache__" "tests" "123.py" "serve plus.py" "jimi_update_server.py" "jimi_update_setup.py" "requirements-server.txt" "jimitalk(refresh)*" "*.md" "*.spec" "*before*" "*_db.json" "*.pem" "*.key" "*.jks" "*.keystore"
+".git" ".venv" ".idea" ".flet" "build" "dist" "__pycache__" "tests" "logs" "123.py" "serve plus.py" "jimi_server_runtime.py" "jimi_update_server.py" "jimi_update_setup.py" "requirements-server.txt" "jimitalk(refresh)*" "*.md" "*.spec" "*before*" "*_db.json" "*.pem" "*.key" "*.jks" "*.keystore"
 ```
+
+### 服务端换电脑与替换 EXE
+
+正式数据保存在服务端 EXE 所在目录；直接运行源码时保存在 `123.py` 所在目录，
+不使用当前命令行目录或 PyInstaller 的临时解压目录作为数据目录。控制台总览会显示此路径。
+用户、UID、好友、群聊、聊天记录、封禁、协议、AI 服务配置、Plus 设置、公告、版本信息等文件，
+以及 `uploads/` 媒体与 `updates/` 已发布更新都在这里。`logs/server.log` 保存限量轮转的错误和资源计数，
+不记录密码、API Key、聊天正文或请求参数。
+
+换电脑时，先正常关闭服务端，复制**整个服务端文件夹**到新电脑，再启动其中的 EXE。
+必须包含原来的 `update-signing-private.pem`、`jimi_update_trust.json` 和 `updates/`；
+仅复制 EXE 不会带走账号数据、媒体、更新序列或签名身份。
+内网穿透工具的端口/域名配置由该工具管理，需要另行迁移；JIMI 不会修改手机已保存的服务端地址。
+
+如果旧私钥通过 `JIMI_UPDATE_SIGNING_KEY` 指向外部目录，先在旧电脑运行一次新版服务端：
+它只会在验证与原固定公钥匹配后，将原私钥原子保存到 EXE 同级的上述文件，
+不会生成新密钥，也不会覆盖已有本地私钥。之后原路径失效也优先使用本地原私钥。
+缺失或不匹配时，更新发布会明确拒绝；聊天服务仍可启动。
+
+升级服务端本身时，先关闭旧程序，再仅替换 EXE 后启动；保留原有所有数据目录和两份密钥文件。
+EXE 打包不应内置或覆盖用户运行时私钥，服务端换版本也不需要重新生成更新签名身份。
+相同密钥及原发布状态保证原手机继续验证更新，历史已签名文件和发布序列也能连续使用。
+
+监控窗口只显示最近 200 条消息并保留最多 24 张缩略图，完整聊天数据库和原图不因此删除；
+需要完整文字记录可使用现有导出功能。HTTP 请求并发上限为 16，超载时快速返回可重试的 503，
+请求体上限为 16 MiB；此限制用于防止慢请求无限堆积，并不代替后续实机长时间验证。
 
 APK 必须保持相同包名与 Android 签名证书，`--build-number` 继续递增。更新私钥用于发布签名，与 Android APK 签名密钥是两回事，不要混淆。真正原生变更仍需要你打包新版 APK 并发布；本机制节省用户下载量，不免除构建步骤。
 
