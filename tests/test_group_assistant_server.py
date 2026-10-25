@@ -1,6 +1,7 @@
 """Group AI routes/worker use only memory DBs, fake queues, and fake inference."""
 import copy
 import json
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -23,7 +24,10 @@ class GroupAssistantServerTests(unittest.TestCase):
     def settings(self, **changes):
         return self.client.post("/api/set_group_ai_settings", json={"phone": "fixture", "group_id": "group", **changes})
 
-    def plus(self):
+    def plus(self, limit=100):
+        store = self.s["load_plus_store"]()
+        self.s["save_plus_policy"](store["free_question_limit"] or 0, store["reset_seconds"], store["reset_anchor"],
+                                   plus_question_limit=limit)
         self.s["set_user_plus"]("fixture", True, 3600)
 
     def chat(self):
@@ -85,6 +89,28 @@ class GroupAssistantServerTests(unittest.TestCase):
         self.assertEqual(self.inference.call_count, 1)
         self.assertEqual(self.usage()["units"], 1)
 
+    def test_friend_recall_returns_success_and_looks_up_the_correct_recipient(self):
+        room = self.s["get_room_id"]("fixture", "friend")
+        self.db["chats"][room] = [{"id": "private-message", "sender": "fixture", "type": "text", "msg": "私聊消息"}]
+        self.s["public_account_ban"].return_value = {"message": "对方状态"}
+        result = self.client.post("/api/recall_message", json={"phone": "fixture", "target_id": "friend",
+            "target_type": "friend", "message_id": "private-message"})
+        self.assertEqual((result.status_code, result.json["status"]), (200, "success"))
+        self.assertEqual(result.json["message"]["type"], "recalled")
+        self.assertEqual(self.db["chats"][room][0]["type"], "recalled")
+        self.assertEqual(result.json["recipient_ban"], {"message": "对方状态"})
+        self.s["public_account_ban"].assert_called_once_with("friend")
+
+    def test_group_recall_returns_success_without_a_recipient_ban_lookup(self):
+        sent = self.send("普通群消息")
+        result = self.client.post("/api/recall_message", json={"phone": "friend", "target_id": "group",
+            "target_type": "group", "message_id": sent.json["message"]["id"]})
+        self.assertEqual((result.status_code, result.json["status"]), (200, "success"))
+        self.assertEqual(result.json["message"]["type"], "recalled")
+        self.assertEqual(self.db["chats"]["group:group"][0]["type"], "recalled")
+        self.assertIsNone(result.json["recipient_ban"])
+        self.s["public_account_ban"].assert_not_called()
+
     def test_moderation_rejection_and_queue_failure_preserve_chat_semantics(self):
         self.s["moderate_chat_message"].return_value = {"status": "error", "msg": "违禁"}
         self.assertEqual(self.send().status_code, 403)
@@ -140,6 +166,79 @@ class GroupAssistantServerTests(unittest.TestCase):
         self.s["publish_ai_service"]("deepseek")
         self.assertEqual(self.process(self.send())[1], 200)
         self.assertEqual(self.usage()["units"], 2)
+
+    def test_plus_owner_uses_paid_bucket_even_on_free_group_model_and_merges_personal_usage(self):
+        self.plus(limit=5)
+        state = self.s["plus_status_for"]("fixture")
+        window, _ = jimi_ai.quota_window(state, state["server_time"])
+        report = {"device_id": "a" * 32, "window_id": window, "used": 0, "plus_used": 2}
+        self.s["merge_plus_usage"]("fixture", report)
+        self.process(self.send())
+        self.assertEqual((self.usage()["plus_units"], self.usage()["trial_units"]), (1, 0))
+        state = self.s["merge_plus_usage"]("fixture", report)
+        self.assertEqual((state["plus_used"], state["plus_device_used"], state["used"]), (3, 2, 0))
+        self.assertEqual(self.s["plus_status_for"]("friend")["plus_used"], 0)
+
+    def test_missing_paid_limit_never_grants_unlimited_or_retroactively_charges_old_group_units(self):
+        self.s["set_user_plus"]("fixture", True, 3600)
+        result, status = self.process(self.send())
+        self.assertEqual((status, result["code"]), (403, "PLUS_QUOTA_EXHAUSTED"))
+        self.inference.assert_not_called()
+        self.assertEqual(self.usage()["units"], 0)
+        self.plus(limit=8)
+        store = self.s["load_plus_store"]()
+        state = self.s["plus_status_for"]("fixture")
+        window, _ = jimi_ai.quota_window(state, state["server_time"])
+        store["users"]["fixture"]["group_usage"] = {window: {"units": 100, "trial_units": 0,
+            "events": {"a" * 64: {"units": 1, "trial_units": 0, "outcome": "complete"}}}}
+        self.files["plus"] = json.dumps(store)
+        self.assertEqual(self.s["plus_status_for"]("fixture")["plus_used"], 0)
+        self.process(self.send())
+        self.assertEqual((self.usage()["units"], self.usage()["plus_units"]), (101, 1))
+
+    def test_automatic_paid_quota_exhaustion_stops_listening_with_one_safe_notice(self):
+        self.chat()
+        self.s["save_plus_policy"](0, plus_question_limit=3)
+        self.inference.return_value = ('{"reply":"已激活"}', "fixture")
+        self.process(self.send())
+        self.inference.reset_mock()
+        self.queue.reset_mock()
+        result, status = self.process(self.send("普通人聊天"), False)
+        self.assertEqual((status, result["code"]), (403, "PLUS_QUOTA_EXHAUSTED"))
+        self.assertFalse(self.db["groups"]["group"]["ai_chat_active"])
+        self.inference.assert_not_called()
+        self.assertEqual(self.s["plus_status_for"]("fixture")["plus_used"], 1)
+        self.queue.reset_mock()
+        self.send("后续不再循环请求AI")
+        self.queue.assert_not_called()
+        self.process(self.send())
+        notices = [item for item in self.db["chats"]["group:group"] if item["type"] == "system"]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("Plus额度", notices[0]["msg"])
+        self.assertFalse(any(item["type"] == "ai_typing" for item in self.db["chats"]["group:group"]))
+
+    def test_atomic_paid_reservation_across_groups_and_event_retry_cannot_overspend(self):
+        self.plus(limit=1)
+        outcomes = []
+        start = threading.Barrier(3)
+        def reserve(event):
+            start.wait()
+            try:
+                outcomes.append(self.s["reserve_group_ai_usage"]("fixture", event, True, profile()))
+            except self.s["GroupAIQuotaUnavailable"]:
+                outcomes.append("exhausted")
+        threads = [threading.Thread(target=reserve, args=(char * 64,)) for char in ("a", "b")]
+        for worker in threads:
+            worker.start()
+        start.wait()
+        for worker in threads:
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+        self.assertCountEqual(outcomes, [True, "exhausted"])
+        record = self.usage()
+        paid_event = next(iter(record["events"]))
+        self.assertFalse(self.s["reserve_group_ai_usage"]("fixture", paid_event, True, profile()))
+        self.assertEqual(self.s["plus_status_for"]("fixture")["plus_used"], 1)
 
     def test_explicit_preflight_error_posts_one_safe_system_notice_without_charge(self):
         self.s["save_plus_policy"](0)

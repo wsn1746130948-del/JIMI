@@ -227,7 +227,7 @@ class PlusPaymentServerTests(unittest.TestCase):
         self.server["messagebox"].askyesno.return_value = True
         self.server["build_plus_status_tab"](object())
         buttons = {item.options["text"]: item.options["command"] for item in widgets if item.kind == "CTkButton"}
-        self.assertEqual(len([item for item in widgets if item.kind == "CTkEntry"]), 3)
+        self.assertEqual(len([item for item in widgets if item.kind == "CTkEntry"]), 4)
         buttons["设置价格"]()
         price = [item for item in widgets if not item.destroyed and item.kind == "CTkEntry"][-1]
         self.assertEqual(price.get(), "")

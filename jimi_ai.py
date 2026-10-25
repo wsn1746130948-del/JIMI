@@ -129,6 +129,20 @@ def validate_plus_status(raw: Any) -> dict[str, Any]:
     result = {"schema": 1, "phone": phone, "enabled": enabled, "free_question_limit": limit,
             "policy_id": policy_id, "reset_seconds": period, "reset_anchor": anchor,
             "server_time": server_time, "used": used, "device_used": device_used}
+    # Old cached memberships have no paid allowance. Keep them readable so the
+    # client can request the new policy, never interpret absence as unlimited.
+    paid_fields = {"plus_question_limit", "plus_used", "plus_device_used"}
+    if paid_fields.intersection(raw):
+        if not paid_fields.issubset(raw):
+            raise ValueError("Plus 会员额度信息不完整")
+        paid_limit, paid_used, paid_device = (raw[key] for key in
+            ("plus_question_limit", "plus_used", "plus_device_used"))
+        if paid_limit is not None and (type(paid_limit) is not int or not 0 <= paid_limit <= 1_000_000_000):
+            raise ValueError("Plus 会员总提问次数无效")
+        if (type(paid_used) is not int or paid_used < 0 or type(paid_device) is not int
+                or paid_device < 0 or paid_used < paid_device):
+            raise ValueError("Plus 会员用量无效")
+        result.update(plus_question_limit=paid_limit, plus_used=paid_used, plus_device_used=paid_device)
     expires_at = raw.get("expires_at")
     if expires_at is not None:
         if not timestamp(expires_at) or expires_at <= 0:
@@ -138,7 +152,7 @@ def validate_plus_status(raw: Any) -> dict[str, Any]:
 
 
 def is_plus_active(status: dict[str, Any], now: float) -> bool:
-    """An enabled legacy record without an expiry is never unlimited Plus."""
+    """Membership requires a valid expiry; allowance is checked separately."""
     status = validate_plus_status(status)
     try:
         valid_now = type(now) in (int, float) and math.isfinite(now) and now >= 0
@@ -150,16 +164,19 @@ def is_plus_active(status: dict[str, Any], now: float) -> bool:
     return status["enabled"] and expires_at is not None and now < expires_at
 
 
-def quota_window(status: dict[str, Any], now: float) -> tuple[str, float | None]:
+def quota_window(status: dict[str, Any], now: float, *, plus: bool = False) -> tuple[str, float | None]:
     status = validate_plus_status(status)
     if type(now) not in (int, float) or not math.isfinite(now) or now < 0:
         raise ValueError("当前时间无效")
+    if type(plus) is not bool:
+        raise ValueError("会员额度标记必须为布尔值")
+    suffix = ":plus" if plus else ""
     period = status["reset_seconds"]
     if not period:
-        return status["policy_id"] + ":0", None
+        return status["policy_id"] + ":0" + suffix, None
     anchor = status["reset_anchor"]
     index = max(0, math.floor((now - anchor) / period) + 1)
-    return f"{status['policy_id']}:{index}", anchor + index * period
+    return f"{status['policy_id']}:{index}{suffix}", anchor + index * period
 
 
 def validate_release(document: Any) -> dict[str, Any]:
@@ -342,7 +359,7 @@ class QuestionCounter:
             windows = self._load(path, scope)
             current = self._usage(windows.get(identifier, 0), limit, server_used, server_device_used)
             if current["remaining"] == 0:
-                raise AIError("Plus 专享模型的体验提问次数已用完，请联系管理员开通 Plus。",
+                raise AIError("本周期提问次数已用完，请等待重置或联系管理员调整额度。",
                               "PLUS_LIMIT_REACHED")
             local = max(current["local_used"], server_device_used) + 1
             windows.pop(identifier, None)

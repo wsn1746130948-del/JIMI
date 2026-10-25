@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 import threading
 import time
 import unittest
@@ -321,6 +322,55 @@ class ConversationFormattingTests(unittest.TestCase):
         for options in ({"max_messages": 0}, {"max_chars": True}, {"assistant_id": ""}):
             with self.assertRaises(ValueError):
                 prepare_group_context([], **options)
+
+    def test_large_sequence_reads_only_latest_twelve_valid_records_before_cutoff(self):
+        class History(Sequence):
+            def __init__(self):
+                self.accesses = []
+
+            def __len__(self):
+                return 50000
+
+            def __getitem__(self, index):
+                if isinstance(index, slice):
+                    raise AssertionError("Do not copy the full conversation")
+                self.accesses.append(index)
+                return {"sender": "fixture", "type": "text", "msg": f"message-{index}"}
+
+        history = History()
+        result = prepare_group_context(history, end_index=49950)
+        self.assertEqual(history.accesses, list(range(49949, 49937, -1)))
+        self.assertEqual([item["content"] for item in result],
+                         [f"message-{index}" for index in range(49938, 49950)])
+        history.accesses.clear()
+        self.assertEqual(len(prepare_group_context(history)), 12)
+        self.assertEqual(history.accesses, list(range(49999, 49987, -1)))
+
+    def test_exclusive_cutoff_preserves_filtering_order_and_generic_iterable_boundary(self):
+        records = [{"msg": "old"}, {"type": "image", "msg": "ignore"},
+                   {"msg": "last valid"}, {"type": "recalled", "msg": "ignore"},
+                   {"msg": "future message"}]
+        expected = [{"role": "user", "content": "old"},
+                    {"role": "user", "content": "last valid"}]
+        for source in (records, tuple(records), iter(records)):
+            self.assertEqual(prepare_group_context(source, end_index=4), expected)
+        self.assertEqual(prepare_group_context(records, end_index=0), [])
+        self.assertEqual(prepare_group_context(iter(records), end_index=0), [])
+        self.assertEqual(prepare_group_context(records, end_index=500),
+                         prepare_group_context(iter(records), end_index=500))
+        reads = []
+
+        def source():
+            for index in range(10):
+                reads.append(index)
+                yield {"msg": str(index)}
+
+        self.assertEqual([item["content"] for item in prepare_group_context(source(), end_index=3)],
+                         ["0", "1", "2"])
+        self.assertEqual(reads, [0, 1, 2])
+        for end_index in (-1, True, 1.5, "3"):
+            with self.assertRaises(ValueError):
+                prepare_group_context(records, end_index=end_index)
 
     def test_prompt_requires_one_json_reply_and_distinguishes_automatic_from_mentions(self):
         auto = conversation_system_prompt("小基米")

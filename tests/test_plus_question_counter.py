@@ -41,6 +41,33 @@ def status(**changes):
 
 
 class PlusStatusTests(unittest.TestCase):
+    def test_paid_allowance_preserves_valid_fields_and_requires_complete_nonnegative_baselines(self):
+        original = status(plus_question_limit=30, plus_used=8, plus_device_used=3)
+        self.assertEqual(ai.validate_plus_status(original), original)
+        self.assertIsNone(ai.validate_plus_status(dict(original, plus_question_limit=None))["plus_question_limit"])
+        for field in ("plus_question_limit", "plus_used", "plus_device_used"):
+            incomplete = dict(original)
+            incomplete.pop(field)
+            with self.subTest(missing=field), self.assertRaises(ValueError):
+                ai.validate_plus_status(incomplete)
+        for changes in ({"plus_question_limit": True}, {"plus_question_limit": -1},
+                        {"plus_question_limit": 1_000_000_001}, {"plus_used": -1},
+                        {"plus_used": False}, {"plus_device_used": 9}, {"plus_device_used": "3"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                ai.validate_plus_status(dict(original, **changes))
+
+    def test_paid_windows_share_reset_schedule_but_never_share_trial_counter_keys(self):
+        for now in (999, 1000, 1060, 1181):
+            free_id, free_reset = ai.quota_window(status(), now)
+            paid_id, paid_reset = ai.quota_window(status(), now, plus=True)
+            self.assertEqual(paid_id, free_id + ":plus")
+            self.assertEqual(paid_reset, free_reset)
+        lifetime = status(reset_seconds=0, reset_anchor=None)
+        self.assertEqual(ai.quota_window(lifetime, 1000, plus=True), ("fixture-policy:0:plus", None))
+        for flag in (1, None, "yes"):
+            with self.assertRaises(ValueError):
+                ai.quota_window(status(), 1000, plus=flag)
+
     def test_plus_model_flag_keeps_old_profile_structure_when_disabled(self):
         original = {"id": "fixture", "provider": "deepseek", "api_key": "offline-fixture-key",
                     **ai.PROVIDER_PRESETS["deepseek"]}
@@ -143,6 +170,20 @@ class QuestionCounterTests(unittest.TestCase):
     def test_zero_limit_blocks_without_creating_a_new_record(self):
         self.assert_failure("PLUS_LIMIT_REACHED", lambda: self.counter.consume(self.scope, 0))
         self.assertFalse(self.path().exists())
+
+    def test_paid_and_trial_counts_stay_separate_through_membership_changes_and_restart(self):
+        free, _ = ai.quota_window(status(), 990)
+        paid, _ = ai.quota_window(status(), 990, plus=True)
+        self.counter.consume(self.scope, 2, free)
+        for _ in range(4):
+            self.counter.consume(self.scope, 4, paid)
+        restored = ai.QuestionCounter(self.counter.directory, self.key, atomic_write)
+        self.assertEqual(restored.snapshot(self.scope, 2, free)["remaining"], 1)
+        self.assertEqual(restored.snapshot(self.scope, 4, paid)["remaining"], 0)
+        self.assert_failure("PLUS_LIMIT_REACHED", lambda: restored.consume(self.scope, 4, paid))
+        self.assertEqual(restored.snapshot(self.scope, 6, paid)["remaining"], 2)
+        next_paid, _ = ai.quota_window(status(), 1000, plus=True)
+        self.assertEqual(restored.snapshot(self.scope, 4, next_paid)["used"], 0)
 
     def test_concurrent_last_questions_cannot_overdraw_even_across_instances(self):
         counters = [ai.QuestionCounter(self.counter.directory, self.key, atomic_write) for _ in range(4)]

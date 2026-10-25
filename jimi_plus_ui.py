@@ -42,14 +42,18 @@ def menu_card(ui: Any) -> ft.Control:
     )
 
 
-def refresh_membership(ui: Any) -> None:
+def refresh_membership(ui: Any, *, state: dict[str, Any] | None = None) -> bool:
+    if getattr(ui, "_stopped", False):
+        return False
+    visible = bool((state if state is not None else ui._plus_quota_state()).get("is_plus"))
+    display_state = (ui._cache_scope(), visible)
+    changed = getattr(ui, "_plus_membership_display_state", None) != display_state
+    ui._plus_membership_display_state = display_state
     marker = getattr(ui, "_mine_plus_badge", None)
-    if marker is None or getattr(ui, "_stopped", False):
-        return
-    visible = bool(ui._plus_quota_state().get("is_plus"))
-    if marker.visible != visible:
+    if marker is not None and marker.visible != visible:
         marker.visible = visible
         _paint(marker)
+    return changed
 
 
 def _paint(control: ft.Control) -> None:

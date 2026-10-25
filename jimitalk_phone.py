@@ -2273,6 +2273,8 @@ class MobileUI:
             scope = self._cache_scope()
             document = {"status": status, "clock_offset": status["server_time"] - time.time()}
             previous = self._current_plus_state(scope)
+            if previous is not None and status["server_time"] < previous["status"]["server_time"]:
+                return  # An older heartbeat cannot undo a newer sync/admin change.
             # A heartbeat's time alone does not cause another flash write.
             comparable = lambda item: {key: value for key, value in item["status"].items() if key != "server_time"}
             if previous is None or comparable(previous) != comparable(document):
@@ -2289,24 +2291,25 @@ class MobileUI:
         status = document["status"] if document else None
         now = max(0.0, time.time() + document["clock_offset"]) if document else time.time()
         is_plus = bool(status and jimi_ai.is_plus_active(status, now))
-        limited = bool(profile and profile.get("plus_only") and not is_plus)
+        limited = bool(profile and profile.get("plus_only"))
         result = {"limited": limited, "is_plus": is_plus, "remaining": None, "total": None,
                   "used": 0, "reset_at": None, "needs_sync": False, "error": None,
                   "expires_at": status.get("expires_at") if status else None}
         if not limited:
             return result
-        if status is None or status["free_question_limit"] is None:
+        limit = status.get("plus_question_limit" if is_plus else "free_question_limit") if status else None
+        if limit is None:
             result["needs_sync"] = True
             return result
-        window_id, reset_at = jimi_ai.quota_window(status, now)
-        observed_window, _ = jimi_ai.quota_window(status, status["server_time"])
-        server_used = status["used"] if window_id == observed_window else 0
-        device_used = status["device_used"] if window_id == observed_window else 0
-        result.update(total=status["free_question_limit"], reset_at=reset_at, window_id=window_id,
+        window_id, reset_at = jimi_ai.quota_window(status, now, plus=is_plus)
+        observed_window, _ = jimi_ai.quota_window(status, status["server_time"], plus=is_plus)
+        server_used = status.get("plus_used" if is_plus else "used", 0) if window_id == observed_window else 0
+        device_used = status.get("plus_device_used" if is_plus else "device_used", 0) if window_id == observed_window else 0
+        result.update(total=limit, reset_at=reset_at, window_id=window_id,
                       server_used=server_used, server_device_used=device_used)
         try:
             result.update(self.store.question_counter().snapshot(
-                scope, status["free_question_limit"], window_id,
+                scope, limit, window_id,
                 server_used=server_used, server_device_used=device_used))
         except jimi_ai.AIError as exc:
             result["error"] = str(exc)
@@ -2324,18 +2327,23 @@ class MobileUI:
         if state["error"]:
             raise ApiError(state["error"], code="PLUS_COUNTER_UNAVAILABLE")
         if state["needs_sync"]:
-            raise ApiError("请联网同步 Plus 体验次数后再试", code="PLUS_STATUS_UNAVAILABLE")
+            raise ApiError("请联网同步提问额度，或联系管理员设置后再试", code="PLUS_STATUS_UNAVAILABLE")
         if state["remaining"] <= 0:
-            raise ApiError("本周期体验提问次数已用完，请等待重置或联系管理员开通 Plus", code="PLUS_LIMIT_REACHED")
+            raise ApiError("本周期提问次数已用完，请等待重置或联系管理员调整额度", code="PLUS_LIMIT_REACHED")
 
     def _plus_usage_report(self) -> dict[str, Any] | None:
         document = self._current_plus_state()
-        if not self.phone or document is None or document["status"]["policy_id"] == "unconfigured":
+        if (not self.phone or document is None or
+                (document["status"].get("free_question_limit") is None
+                 and document["status"].get("plus_question_limit") is None)):
             return None
         status = document["status"]
-        window_id, _ = jimi_ai.quota_window(status, max(0.0, time.time() + document["clock_offset"]))
+        now = max(0.0, time.time() + document["clock_offset"])
+        window_id, _ = jimi_ai.quota_window(status, now)
+        plus_window_id, _ = jimi_ai.quota_window(status, now, plus=True)
+        counter, scope = self.store.question_counter(), self._cache_scope()
         return {"device_id": self._plus_device_id(create=True), "window_id": window_id,
-                "used": self.store.question_counter().used(self._cache_scope(), window_id)}
+                "used": counter.used(scope, window_id), "plus_used": counter.used(scope, plus_window_id)}
 
     def _queue_plus_sync(self) -> None:
         if self._stopped or not self.phone:
@@ -2372,25 +2380,45 @@ class MobileUI:
             self._refresh_plus_quota_ui()
             self._queue_plus_sync()
 
-    def _run_ai(self, query: str, messages: list[dict[str, str]] | None = None,
-                system_prompt: str = JIMI_SYSTEM_PROMPT) -> dict[str, Any]:
+    def _ai_request_context(self) -> dict[str, Any]:
+        scope, phone, server = self._cache_scope(), self.phone, self.api.base_url
         release = self._current_ai_release()
         # Resolve the selected ID against this one release snapshot so a
         # concurrent configuration update never mixes a model with another Key.
         choices = self.store.settings.get("ai_model_choices", {})
-        selected_id = choices.get(self._cache_scope(), "") if isinstance(choices, dict) else ""
+        selected_id = choices.get(scope, "") if isinstance(choices, dict) else ""
         profile = jimi_ai.select_profile(release, selected_id) if release is not None else None
         if release is not None and profile is None:
             raise ApiError("暂无可用的 AI 模型，请联系管理员", code="AI_CONFIG_UNAVAILABLE")
+        quota = self._quota_state_for_profile(profile, scope)
+        device_id = self._plus_device_id(create=bool(quota["limited"] and not quota["needs_sync"]
+            and not quota["error"] and quota["remaining"] > 0))
+        if scope != self._cache_scope() or phone != self.phone or server != self.api.base_url:
+            raise ApiError("账号或服务器已切换，请重新提问", code="AI_CONTEXT_CHANGED")
+        return {"scope": scope, "phone": phone, "server": server, "release": release,
+                "profile": profile, "quota": quota, "device_id": device_id,
+                "counter": self.store.question_counter() if quota["limited"] else None}
+
+    def _run_ai(self, query: str, messages: list[dict[str, str]] | None = None,
+                system_prompt: str = JIMI_SYSTEM_PROMPT, *,
+                _context: dict[str, Any] | None = None) -> dict[str, Any]:
         if not str(query or "").strip():
             raise ApiError("请输入要询问小基米的内容")
-        scope = self._cache_scope()
+        context = _context if _context is not None else self._ai_request_context()
+        scope, profile = context["scope"], context["profile"]
+        if (scope != self._cache_scope() or context["phone"] != self.phone
+                or context["server"] != self.api.base_url or self._stopped):
+            raise ApiError("账号或服务器已切换，请重新提问", code="AI_CONTEXT_CHANGED")
+        # Keep account/model identity frozen, but re-evaluate expiry and newer
+        # admin rules after time spent waiting for an available worker.
         quota = self._quota_state_for_profile(profile, scope)
+        if (scope != self._cache_scope() or context["phone"] != self.phone
+                or context["server"] != self.api.base_url):
+            raise ApiError("账号或服务器已切换，请重新提问", code="AI_CONTEXT_CHANGED")
         self._assert_plus_quota(quota)
         if quota["limited"]:
-            self._plus_device_id(create=True)
             try:
-                self.store.question_counter().consume(
+                context["counter"].consume(
                     scope, quota["total"], quota["window_id"],
                     server_used=quota["server_used"], server_device_used=quota["server_device_used"])
             except jimi_ai.AIError as exc:
@@ -2800,16 +2828,28 @@ class MobileUI:
         phone = self.phone
         scope = self._cache_scope()
         server_request = getattr(function, "__self__", None) is self.api
-        self.api.account_phone = phone
-        self.api.plus_device_id = self._plus_device_id()
-        if name == "heartbeat":
-            try:
-                self.api.plus_usage = self._plus_usage_report()
-                self.api.plus_device_id = self._plus_device_id()
-            except (ApiError, jimi_ai.AIError, OSError, ValueError):
-                self.api.plus_usage = None
+        if server_request:
+            # Headers and usage belong to this request, never a shared mutable
+            # ApiClient later reused by another account while a worker is queued.
+            request_client = ApiClient(self.api.base_url)
+            request_client.timeout = self.api.timeout
+            request_client.registration_policy_version = self.api.registration_policy_version
+            request_client.account_phone = phone
+            request_client.plus_device_id = self._plus_device_id()
+            if name == "heartbeat":
+                try:
+                    request_client.plus_usage = self._plus_usage_report()
+                    request_client.plus_device_id = self._plus_device_id()
+                except (ApiError, jimi_ai.AIError, OSError, ValueError):
+                    request_client.plus_usage = None
+            function = function.__func__.__get__(request_client, ApiClient)
         try:
-            if server_request:
+            if name == "_run_ai" and getattr(function, "__self__", None) is self:
+                # Freeze the initiating account/model before an executor queue
+                # can outlive a logout, server switch or model selection.
+                context = self._ai_request_context()
+                result = await asyncio.to_thread(function, *args, _context=context)
+            elif server_request:
                 # Do not queue heartbeat/API behind 90s AI, image downloads or
                 # update extraction in asyncio's shared default executor.
                 lane = "heartbeat" if name == "heartbeat" else "requests"
@@ -8217,7 +8257,7 @@ class MobileUI:
                     except ApiError as exc:
                         if exc.code in {"PLUS_LIMIT_REACHED", "PLUS_STATUS_UNAVAILABLE", "PLUS_COUNTER_UNAVAILABLE"}:
                             self.show_chat_error(exc)
-                            answer = "本周期体验提问次数已用完，请等待重置或联系管理员开通 Plus 喵"
+                            answer = "本周期提问次数已用完，请等待重置或联系管理员调整额度喵"
                         else:
                             answer = "小基米这次没有成功回答，请稍后再试喵"
                     except Exception:
@@ -9895,16 +9935,17 @@ class MobileUI:
         self.stop_thinking_strip_animation()
         self.go_back()
 
-    def _build_ai_quota_notice(self, *, register: bool = True) -> ft.Container:
-        state = self._plus_quota_state()
-        visible = bool(state.get("limited") and not state.get("is_plus"))
+    def _build_ai_quota_notice(self, *, register: bool = True,
+                               state: dict[str, Any] | None = None) -> ft.Container:
+        state = self._plus_quota_state() if state is None else state
+        visible = bool(state.get("limited"))
         known_count = type(state.get("remaining")) is int and type(state.get("total")) is int
         if not visible:
             message = ""
         elif state.get("error"):
             message = str(state["error"])
         elif state.get("needs_sync") or not known_count:
-            message = "请联网同步体验次数"
+            message = "请联网同步额度或联系管理员设置"
         else:
             message = f"剩余 {state.get('remaining', 0)} / {state.get('total', 0)} 次"
             reset_at = state.get("reset_at")
@@ -9923,21 +9964,34 @@ class MobileUI:
         if self._stopped:
             return
         from jimi_plus_ui import refresh_membership
-        refresh_membership(self)
-        compose_design.sync(self)
+        state = self._plus_quota_state()
+        if refresh_membership(self, state=state):
+            compose_design.sync(self)
         refresh = getattr(self, "_search_preferences_ai_refresh", None)
         if callable(refresh):
             refresh()
         dialog = getattr(self, "_plus_quota_dialog", None)
         if (dialog is not None and getattr(dialog, "open", False)
                 and getattr(self, "_plus_quota_dialog_scope", None) == self._cache_scope()):
-            state = self._plus_quota_state()
-            if not state.get("limited") or state.get("is_plus"):
+            if not state.get("limited"):
                 dialog.open = False
                 try:
                     dialog.update()
                 except (RuntimeError, AssertionError):
                     pass
+            else:
+                values = self._plus_quota_hint_values(state)
+                if values != getattr(self, "_plus_quota_dialog_values", None):
+                    title = getattr(dialog, "title", None)
+                    if isinstance(title, ft.Text):
+                        title.value = values[0]
+                    for control, value in zip(getattr(self, "_plus_quota_dialog_fields", ()), values[1:]):
+                        control.value, control.visible = value, bool(value)
+                    self._plus_quota_dialog_values = values
+                    try:
+                        dialog.update()
+                    except (RuntimeError, AssertionError):
+                        pass
         label = getattr(self, "_ai_quota_label", None)
         entry = getattr(self, "_ai_quota_entry", None)
         if (label is None or entry is None or self._secondary_closing
@@ -9945,7 +9999,10 @@ class MobileUI:
                 or not self._secondary_stack or self._secondary_stack[-1] is not entry
                 or entry.get("closing") or self._full_account_ban or self._policy_pending()):
             return
-        fresh = self._build_ai_quota_notice(register=False)
+        fresh = self._build_ai_quota_notice(register=False, state=state)
+        if (label.value == fresh.content.value and label.visible == fresh.visible
+                and self._ai_quota_notice.visible == fresh.visible):
+            return
         label.value = fresh.content.value
         label.visible = fresh.visible
         notice = self._ai_quota_notice
@@ -9955,35 +10012,41 @@ class MobileUI:
         except (RuntimeError, AssertionError):
             pass  # A view can unmount between checking its entry and updating it.
 
+    def _plus_quota_hint_values(self, state: dict[str, Any]) -> tuple[str, ...]:
+        known_count = type(state.get("remaining")) is int and type(state.get("total")) is int
+        count, caption, reset = "", "", ""
+        if state.get("error"):
+            detail = str(state["error"])
+        elif state.get("needs_sync") or not known_count:
+            detail = "请联网同步额度或联系管理员设置"
+        else:
+            count = f"{state['remaining']} / {state['total']}"
+            caption = "剩余提问次数"
+            detail = ("本周期提问次数已用完" if state["remaining"] <= 0 else
+                      "每次提问消耗1次，所有Plus专享模型共用。")
+            reset_at = state.get("reset_at")
+            if isinstance(reset_at, (int, float)) and reset_at > 0:
+                reset = "下次重置：" + time.strftime("%m月%d日 %H:%M", time.localtime(reset_at))
+        return ("Plus 额度" if state.get("is_plus") else "Plus 专享", count, caption, detail, reset,
+                "Plus提问额度由管理员设置，可联系管理员调整。" if state.get("is_plus") else
+                "联系管理员开通Plus，使用单独的Plus提问额度。")
+
     def _show_plus_quota_hint(self) -> None:
         if self._stopped or self._full_account_ban or self._policy_pending():
             return
         state = self._plus_quota_state()
-        if not state.get("limited") or state.get("is_plus"):
+        if not state.get("limited"):
             return
-        controls: list[ft.Control] = []
-        known_count = type(state.get("remaining")) is int and type(state.get("total")) is int
-        if state.get("error"):
-            controls.append(ft.Text(str(state["error"]), size=15, color=self.palette.text))
-        elif state.get("needs_sync") or not known_count:
-            controls.append(ft.Text("请联网同步体验次数", size=17, color=self.palette.text))
-        else:
-            controls.extend([
-                ft.Text(f"{state.get('remaining', 0)} / {state.get('total', 0)}", size=36,
-                        weight=ft.FontWeight.W_700, color=self.palette.text),
-                ft.Text("剩余提问次数", size=14, color=self.palette.subtext),
-                ft.Text("本周期体验次数已用完" if state.get("remaining", 0) <= 0 else
-                        "每次提问消耗1次，所有Plus专享模型共用。", size=14, color=self.palette.text),
-            ])
-            reset_at = state.get("reset_at")
-            if isinstance(reset_at, (int, float)) and reset_at > 0:
-                controls.append(ft.Text("下次重置：" + time.strftime("%m月%d日 %H:%M", time.localtime(reset_at)),
-                                        size=13, color=self.palette.subtext))
-        controls.append(ft.Text("联系管理员开通Plus，有效期内可不限次数使用。", size=13, color=self.palette.subtext))
+        values = self._plus_quota_hint_values(state)
+        controls = [ft.Text(value, size=size, color=self.palette.text if index in {0, 2} else self.palette.subtext,
+                            weight=ft.FontWeight.W_700 if index == 0 else None, visible=bool(value))
+                    for index, (value, size) in enumerate(zip(values[1:], (36, 14, 14, 13, 13)))]
         self._plus_quota_dialog = self.show_dialog(
-            "Plus 专享", ft.Column(tight=True, spacing=12, controls=controls),
+            values[0], ft.Column(tight=True, spacing=12, controls=controls),
             [ft.TextButton("知道了", on_click=lambda _: self.close_dialog())], scrollable=True)
         self._plus_quota_dialog_scope = self._cache_scope()
+        self._plus_quota_dialog_fields = controls
+        self._plus_quota_dialog_values = values
 
     def show_ai_loading(self, query: str) -> None:
         thinking_host, thinking_strip = self.build_thinking_strip(False)
@@ -10512,28 +10575,38 @@ class MobileUI:
         quota_notice = self._build_ai_quota_notice(register=False)
         quota_notice.padding = 0
         plus_validity = ft.Text("", size=12, color=self.palette.subtext, visible=False)
+        painted_options: tuple[Any, ...] | None = None
 
         def current() -> bool:
             return not (self._stopped or self._secondary_closing or scope != self._cache_scope()
                         or not self._secondary_stack or self._secondary_stack[-1] is not entry
                         or entry.get("closing") or self._full_account_ban or self._policy_pending())
 
-        def paint_ai_choices() -> None:
+        def paint_ai_choices() -> tuple[bool, bool, bool]:
+            nonlocal painted_options
             options = self._ai_model_options()
-            ai_choices.value = self._selected_ai_model_id()
-            ai_choices.disabled = not options
-            ai_choices.content.controls = [
-                ft.Radio(value=option["id"], label=option["name"] + (" · Plus专享" if option.get("plus_only") else ""),
-                         active_color=self.palette.accent,
-                         label_style=ft.TextStyle(size=16, color=self.palette.text))
-                for option in options
-            ] if options else [ft.Text("暂无可用的AI模型", size=14, color=self.palette.subtext)]
-            fresh = self._build_ai_quota_notice(register=False)
+            option_key = tuple((item["id"], item["name"], bool(item.get("plus_only"))) for item in options)
+            selected = self._selected_ai_model_id()
+            choices_changed = (painted_options != option_key or ai_choices.value != selected
+                               or ai_choices.disabled != (not options))
+            if painted_options != option_key:
+                ai_choices.content.controls = [
+                    ft.Radio(value=option["id"], label=option["name"] + (" · Plus专享" if option.get("plus_only") else ""),
+                             active_color=self.palette.accent,
+                             label_style=ft.TextStyle(size=16, color=self.palette.text))
+                    for option in options
+                ] if options else [ft.Text("暂无可用的AI模型", size=14, color=self.palette.subtext)]
+                painted_options = option_key
+            ai_choices.value, ai_choices.disabled = selected, not options
+            state = self._plus_quota_state()
+            fresh = self._build_ai_quota_notice(register=False, state=state)
+            quota_changed = (quota_notice.visible != fresh.visible or quota_notice.content.value != fresh.content.value
+                             or quota_notice.content.visible != fresh.visible)
             quota_notice.visible = fresh.visible
             quota_notice.content.value = fresh.content.value
             quota_notice.content.visible = fresh.visible
-            state = self._plus_quota_state()
             expires_at = state.get("expires_at")
+            previous_validity = (plus_validity.value, plus_validity.visible)
             plus_validity.value = ""
             plus_validity.visible = False
             if state.get("is_plus") and type(expires_at) in (int, float) and expires_at > 0:
@@ -10543,13 +10616,20 @@ class MobileUI:
                     plus_validity.visible = True
                 except (OverflowError, OSError, ValueError):
                     pass
+            return choices_changed, quota_changed, previous_validity != (plus_validity.value, plus_validity.visible)
+
+        def paint_updates() -> None:
+            changes = paint_ai_choices()
+            for control, changed in zip((ai_choices, quota_notice, plus_validity), changes):
+                if changed:
+                    try:
+                        control.update()
+                    except (AssertionError, RuntimeError):
+                        pass
 
         def refresh_ai_choices() -> None:
             if current():
-                paint_ai_choices()
-                ai_choices.update()
-                quota_notice.update()
-                plus_validity.update()
+                paint_updates()
 
         def select_ai(event: Any) -> None:
             if not current():
@@ -10564,10 +10644,7 @@ class MobileUI:
                 ai_choices.update()
                 self.show_snack("AI模型偏好保存失败，请检查存储空间", True)
                 return
-            paint_ai_choices()
-            ai_choices.update()
-            quota_notice.update()
-            plus_validity.update()
+            paint_updates()
             if self._plus_quota_state(value).get("limited"):
                 self._show_plus_quota_hint()
 

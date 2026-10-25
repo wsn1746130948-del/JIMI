@@ -38,7 +38,7 @@ def isolated_server():
              "get_published_ai_profile", "run_configured_ai_chat", "get_ai_config", "mobile_ai_search",
              "mobile_group_ai_ask", "normalize_ai_history", "jimi_system_prompt", "group_jimi_system_prompt",
              "web_search_tools", "enforce_account_ban", "enforce_policy_acceptance", "build_ai_services_tab",
-             "load_plus_store", "save_plus_policy", "set_user_plus", "plus_status_for", "merge_plus_usage",
+             "load_plus_store", "save_plus_policy", "set_user_plus", "plus_status_from_store", "plus_status_for", "merge_plus_usage",
              "plus_sync", "attach_plus_status", "build_plus_status_tab", "login", "heartbeat",
              "normalize_plus_offer_price", "current_plus_offer", "save_plus_offer_price", "validate_plus_payment_code",
              "save_plus_payment_code", "delete_plus_payment_code", "plus_payment_response_headers",
@@ -53,7 +53,7 @@ def isolated_server():
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     nodes = [node for node in tree.body if
              isinstance(node, ast.FunctionDef) and node.name in names or
-             isinstance(node, ast.ClassDef) and node.name == "AIServiceUnavailable"]
+             isinstance(node, ast.ClassDef) and node.name in {"AIServiceUnavailable", "GroupAIQuotaUnavailable"}]
     assert {node.name for node in nodes if isinstance(node, ast.FunctionDef)} == names
 
     def save(path, value):

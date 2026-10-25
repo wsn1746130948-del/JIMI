@@ -24,6 +24,7 @@ class PlusMineEntryTests(unittest.TestCase):
                        "free_question_limit": 5, "policy_id": "fixture-policy",
                        "reset_seconds": 0, "reset_anchor": None,
                        "server_time": 1900000000, "used": 0, "device_used": 0,
+                       "plus_question_limit": 0, "plus_used": 0, "plus_device_used": 0,
                        "expires_at": expires_at},
             "clock_offset": 0,
         }
@@ -84,6 +85,16 @@ class PlusMineEntryTests(unittest.TestCase):
                          if callable(getattr(control, "on_click", None)))
             click.on_click(SimpleNamespace(control=click))
             opened.assert_called_once_with()
+
+    def test_exhausting_plus_allowance_does_not_hide_a_valid_membership_badge(self):
+        with patch.object(app.time, "time", return_value=1900000000):
+            ui = self.make_ui()
+            self.membership(ui, expires_at=1900000100)
+            quota = ui._quota_state_for_profile({"plus_only": True})
+            self.assertTrue(quota["limited"])
+            self.assertEqual(quota["remaining"], 0)
+            ui.build_mine_page()
+            self.assertTrue(ui._mine_plus_badge.visible)
 
     def test_native_model_contains_only_membership_boolean_and_routes_plus_with_bounds(self):
         with patch.object(app.time, "time", return_value=1900000000):

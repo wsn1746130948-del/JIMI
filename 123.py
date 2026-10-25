@@ -982,6 +982,10 @@ class AIServiceUnavailable(RuntimeError):
     """服务端未安装 AI 依赖或未配置密钥。"""
 
 
+class GroupAIQuotaUnavailable(AIServiceUnavailable):
+    """The owner's finite Plus bucket cannot reserve this group request."""
+
+
 def jimi_system_prompt():
     return (
         "你叫小基米，是一只可爱、呆萌、友善又聪明的猫娘。"
@@ -1086,7 +1090,7 @@ def normalize_plus_offer_price(value):
 def load_plus_store():
     with DB_LOCK:
         if not os.path.exists(PLUS_DB):
-            return {"schema": 1, "free_question_limit": None, "policy_id": "unconfigured",
+            return {"schema": 1, "free_question_limit": None, "plus_question_limit": None, "policy_id": "unconfigured",
                     "reset_seconds": 0, "reset_anchor": None, "users": {}}
         with open(PLUS_DB, "r", encoding="utf-8") as stream:
             store = json.load(stream)
@@ -1098,6 +1102,7 @@ def load_plus_store():
         # Reuse the wire validator for policy types and timestamp boundaries.
         ai_runtime.validate_plus_status({"schema": 1, "phone": "validation", "enabled": False,
             "free_question_limit": store.get("free_question_limit"), "policy_id": store.get("policy_id"),
+            "plus_question_limit": store.get("plus_question_limit"), "plus_used": 0, "plus_device_used": 0,
             "reset_seconds": store.get("reset_seconds"), "reset_anchor": store.get("reset_anchor"),
             "server_time": time.time(), "used": 0, "device_used": 0})
         if "offer" in store:
@@ -1114,17 +1119,18 @@ def load_plus_store():
                 expiry = account["expires_at"]
                 if type(expiry) not in (int, float) or not math.isfinite(expiry) or expiry <= 0:
                     raise ValueError("Plus 到期时间格式错误，请恢复 plus_db.json")
-            usage = account.get("usage", {})
-            if len(usage) > 4:
-                raise ValueError("Plus 用量窗口记录过多")
-            for window, devices in usage.items():
-                if (not isinstance(window, str) or len(window) > 120
-                        or not isinstance(devices, dict) or len(devices) > 256):
-                    raise ValueError("Plus 用量格式错误")
-                for device, used in devices.items():
-                    if (not isinstance(device, str) or not re.fullmatch(r"[0-9a-f]{32}", device)
-                            or type(used) is not int or not 0 <= used <= 1_000_000_000):
-                        raise ValueError("Plus 设备用量格式错误")
+            for key in ("usage", "plus_usage"):
+                usage = account.get(key, {})
+                if not isinstance(usage, dict) or len(usage) > 4:
+                    raise ValueError("Plus 用量窗口格式错误")
+                for window, devices in usage.items():
+                    if (not isinstance(window, str) or len(window) > 120
+                            or not isinstance(devices, dict) or len(devices) > 256):
+                        raise ValueError("Plus 用量格式错误")
+                    for device, used in devices.items():
+                        if (not isinstance(device, str) or not re.fullmatch(r"[0-9a-f]{32}", device)
+                                or type(used) is not int or not 0 <= used <= 1_000_000_000):
+                            raise ValueError("Plus 设备用量格式错误")
             group_usage = account.get("group_usage", {})
             if not isinstance(group_usage, dict) or len(group_usage) > 4:
                 raise ValueError("群助手用量窗口格式错误")
@@ -1133,6 +1139,8 @@ def load_plus_store():
                         or type(record.get("units")) is not int or record["units"] < 0
                         or type(record.get("trial_units")) is not int
                         or not 0 <= record["trial_units"] <= record["units"]
+                        or type(record.get("plus_units", 0)) is not int
+                        or not 0 <= record.get("plus_units", 0) <= record["units"] - record["trial_units"]
                         or not isinstance(record.get("events"), dict) or len(record["events"]) > 2048):
                     raise ValueError("群助手用量格式错误")
                 for event_id, event in record["events"].items():
@@ -1140,14 +1148,21 @@ def load_plus_store():
                             or not isinstance(event, dict) or type(event.get("units")) is not int
                             or event["units"] not in (1, 3) or type(event.get("trial_units")) is not int
                             or event["trial_units"] not in (0, event["units"])
+                            or type(event.get("plus_units", 0)) is not int
+                            or event.get("plus_units", 0) not in (0, event["units"])
+                            or event["trial_units"] + event.get("plus_units", 0) > event["units"]
                             or event.get("outcome") not in {"running", "complete", "no_reply", "error", "cancelled"}):
                         raise ValueError("群助手计费事件格式错误")
+        store.setdefault("plus_question_limit", None)
         return store
 
 
-def save_plus_policy(limit, reset_seconds=0, reset_anchor=None):
+def save_plus_policy(limit, reset_seconds=0, reset_anchor=None, *, plus_question_limit=...):
     if type(limit) is not int or not 0 <= limit <= 1_000_000_000:
         raise ValueError("普通用户体验次数请填写 0 到 1000000000 的整数")
+    if (plus_question_limit is not ... and plus_question_limit is not None
+            and (type(plus_question_limit) is not int or not 0 <= plus_question_limit <= 1_000_000_000)):
+        raise ValueError("Plus总次数请填写0到1000000000的整数；未配置不开放Plus额度")
     if type(reset_seconds) is not int or not 0 <= reset_seconds <= 366 * 86400:
         raise ValueError("重置间隔应为 0 到 366 天；0 表示不自动重置")
     if not reset_seconds:
@@ -1157,13 +1172,15 @@ def save_plus_policy(limit, reset_seconds=0, reset_anchor=None):
         raise ValueError("请填写有效的首次重置时间")
     with DB_LOCK:
         store = load_plus_store()
-        changed_window = (store["policy_id"] == "unconfigured"
-                          or store["reset_seconds"] != reset_seconds or store["reset_anchor"] != reset_anchor)
+        changed_window = store["reset_seconds"] != reset_seconds or store["reset_anchor"] != reset_anchor
         store.update(free_question_limit=limit, reset_seconds=reset_seconds, reset_anchor=reset_anchor)
+        if plus_question_limit is not ...:
+            store["plus_question_limit"] = plus_question_limit
         if changed_window:
             store["policy_id"] = uuid.uuid4().hex
             for account in store["users"].values():
                 account["usage"] = {}
+                account["plus_usage"] = {}
         save_db(PLUS_DB, store)
         return store
 
@@ -1193,25 +1210,33 @@ def set_user_plus(phone, enabled, duration_seconds=None):
         save_db(PLUS_DB, store)
 
 
+def plus_status_from_store(phone, store, device_id="", now=None):
+    """Project an already-validated snapshot without rereading whole DBs per row."""
+    account = store["users"].get(phone, {})
+    now = time.time() if now is None else now
+    status = {"schema": 1, "phone": phone, "enabled": account.get("enabled", False),
+            "free_question_limit": store["free_question_limit"], "policy_id": store["policy_id"],
+            "plus_question_limit": store.get("plus_question_limit"), "plus_used": 0, "plus_device_used": 0,
+            "reset_seconds": store["reset_seconds"], "reset_anchor": store["reset_anchor"],
+            "server_time": now, "used": 0, "device_used": 0}
+    if "expires_at" in account:
+        status["expires_at"] = account["expires_at"]
+    status["enabled"] = ai_runtime.is_plus_active(status, now)
+    window, _ = ai_runtime.quota_window(status, now)
+    devices = account.get("usage", {}).get(window, {})
+    plus_devices = account.get("plus_usage", {}).get(window, {})
+    group = account.get("group_usage", {}).get(window, {})
+    status.update(used=sum(devices.values()) + group.get("trial_units", 0), device_used=devices.get(device_id, 0),
+                  plus_used=sum(plus_devices.values()) + group.get("plus_units", 0),
+                  plus_device_used=plus_devices.get(device_id, 0))
+    return ai_runtime.validate_plus_status(status)
+
+
 def plus_status_for(phone, device_id=""):
     with DB_LOCK:
         if phone not in load_db(USER_DB):
             raise ValueError("账号不存在")
-        store = load_plus_store()
-        account = store["users"].get(phone, {})
-        now = time.time()
-        status = {"schema": 1, "phone": phone, "enabled": account.get("enabled", False),
-            "free_question_limit": store["free_question_limit"], "policy_id": store["policy_id"],
-            "reset_seconds": store["reset_seconds"], "reset_anchor": store["reset_anchor"],
-            "server_time": now, "used": 0, "device_used": 0}
-        if "expires_at" in account:
-            status["expires_at"] = account["expires_at"]
-        status["enabled"] = ai_runtime.is_plus_active(status, now)
-        window, _ = ai_runtime.quota_window(status, now)
-        devices = account.get("usage", {}).get(window, {})
-        trial_units = account.get("group_usage", {}).get(window, {}).get("trial_units", 0)
-        status.update(used=sum(devices.values()) + trial_units, device_used=devices.get(device_id, 0))
-        return ai_runtime.validate_plus_status(status)
+        return plus_status_from_store(phone, load_plus_store(), device_id)
 
 
 def merge_plus_usage(phone, report):
@@ -1220,22 +1245,30 @@ def merge_plus_usage(phone, report):
             or not isinstance(report.get("window_id"), str) or len(report["window_id"]) > 120
             or type(report.get("used")) is not int or not 0 <= report["used"] <= 1_000_000_000):
         raise ValueError("本地提问次数上报格式无效")
+    if type(report.get("plus_used", 0)) is not int or not 0 <= report.get("plus_used", 0) <= 1_000_000_000:
+        raise ValueError("本地Plus提问次数上报格式无效")
     with DB_LOCK:
-        status = plus_status_for(phone, report["device_id"])
+        if phone not in load_db(USER_DB):
+            raise ValueError("账号不存在")
+        store = load_plus_store()
+        status = plus_status_from_store(phone, store, report["device_id"])
         window, _ = ai_runtime.quota_window(status, status["server_time"])
         if report["window_id"] != window:
             return status
-        store = load_plus_store()
         account = dict(store["users"].get(phone) or {"enabled": False})
-        previous = dict(account.get("usage", {}).get(window, {}))
-        if report["device_id"] not in previous and len(previous) >= 256:
-            raise ValueError("此账号的设备记录过多，请联系管理员")
-        if report["used"] > previous.get(report["device_id"], 0):
-            previous[report["device_id"]] = report["used"]
-            account["usage"] = {window: previous}
+        changed = False
+        for key, field in (("usage", "used"), ("plus_usage", "plus_used")):
+            previous = dict(account.get(key, {}).get(window, {}))
+            if report["device_id"] not in previous and len(previous) >= 256 and report.get(field, 0):
+                raise ValueError("此账号的设备记录过多，请联系管理员")
+            if report.get(field, 0) > previous.get(report["device_id"], 0):
+                previous[report["device_id"]] = report[field]
+                account[key] = {window: previous}
+                changed = True
+        if changed:
             store["users"][phone] = account
             save_db(PLUS_DB, store)
-        return plus_status_for(phone, report["device_id"])
+        return plus_status_from_store(phone, store, report["device_id"])
 
 
 def current_plus_offer():
@@ -2012,7 +2045,7 @@ def end_group_assistant_session(group_id, groups, chats):
     return True
 
 
-def notify_group_ai_failure(group_id, name, event_id, sources, chats):
+def notify_group_ai_failure(group_id, name, event_id, sources, chats, notice=None):
     """Explicit preflight failures remain visible after send_msg already succeeded."""
     room = chats.setdefault(f"group:{group_id}", [])
     if (any(item.get("ai_error_notified") == event_id for item in sources)
@@ -2021,38 +2054,44 @@ def notify_group_ai_failure(group_id, name, event_id, sources, chats):
     for source in sources:
         source["ai_error_notified"] = event_id
     room.append({"id": uuid.uuid4().hex, "sender": "__system__", "sender_name": "系统",
-        "type": "system", "msg": f"{name}暂时无法回答：AI服务未开放或群主体验次数不足，请联系群主",
+        "type": "system", "msg": notice or f"{name}暂时无法回答：AI服务未开放或群主体验次数不足，请联系群主",
         "ai_error_event_id": event_id, "mentions": [], "media_url": "", "share_data": None,
         "time": time.strftime("%H:%M:%S", time.localtime()), "created_at": int(time.time() * 1000)})
     save_db(CHAT_DB, chats)
 
 
 def reserve_group_ai_usage(owner, event_id, explicit, profile):
-    """Reserve one durable event; membership usage never becomes trial debt."""
-    store = load_plus_store()
-    account = dict(store["users"].get(owner) or {"enabled": False})
-    windows = dict(account.get("group_usage", {}))
-    for record in windows.values():
-        if event_id in record["events"]:
-            return False
-    status = plus_status_for(owner)
-    window, _ = ai_runtime.quota_window(status, status["server_time"])
-    units = group_ai_runtime.EXPLICIT_QUESTION_COST if explicit else group_ai_runtime.AUTO_QUESTION_COST
-    trial = units if not status["enabled"] and profile and profile.get("plus_only") else 0
-    if trial and (status["free_question_limit"] is None
-                  or status["used"] + trial > status["free_question_limit"]):
-        raise AIServiceUnavailable("群主的Plus模型体验次数不足，请联系群主")
-    record = windows.setdefault(window, {"units": 0, "trial_units": 0, "events": {}})
-    record["units"] += units
-    record["trial_units"] += trial
-    record["events"][event_id] = {"units": units, "trial_units": trial, "outcome": "running"}
-    while len(record["events"]) > 2048:
-        del record["events"][next(iter(record["events"]))]
-    windows = {key: value for key, value in list(windows.items())[-4:] if key != window} | {window: record}
-    account["group_usage"] = windows
-    store["users"][owner] = account
-    save_db(PLUS_DB, store)
-    return True
+    """Reserve atomically across every group owned by the same account."""
+    with DB_LOCK:
+        store = load_plus_store()
+        account = dict(store["users"].get(owner) or {"enabled": False})
+        windows = dict(account.get("group_usage", {}))
+        for record in windows.values():
+            if event_id in record["events"]:
+                return False
+        status = plus_status_from_store(owner, store)
+        window, _ = ai_runtime.quota_window(status, status["server_time"])
+        units = group_ai_runtime.EXPLICIT_QUESTION_COST if explicit else group_ai_runtime.AUTO_QUESTION_COST
+        paid = units if status["enabled"] else 0
+        trial = units if not paid and profile and profile.get("plus_only") else 0
+        if paid and (status["plus_question_limit"] is None
+                     or status["plus_used"] + paid > status["plus_question_limit"]):
+            raise GroupAIQuotaUnavailable("群主Plus额度未配置或已不足")
+        if trial and (status["free_question_limit"] is None
+                      or status["used"] + trial > status["free_question_limit"]):
+            raise AIServiceUnavailable("群主的Plus模型体验次数不足，请联系群主")
+        record = windows.setdefault(window, {"units": 0, "trial_units": 0, "plus_units": 0, "events": {}})
+        record["units"] += units
+        record["trial_units"] += trial
+        record["plus_units"] = record.get("plus_units", 0) + paid
+        record["events"][event_id] = {"units": units, "trial_units": trial, "plus_units": paid, "outcome": "running"}
+        while len(record["events"]) > 2048:
+            del record["events"][next(iter(record["events"]))]
+        windows = {key: value for key, value in list(windows.items())[-4:] if key != window} | {window: record}
+        account["group_usage"] = windows
+        store["users"][owner] = account
+        save_db(PLUS_DB, store)
+        return True
 
 
 def finish_group_ai_usage(owner, event_id, outcome):
@@ -2067,7 +2106,7 @@ def finish_group_ai_usage(owner, event_id, outcome):
 
 
 def group_ai_existing_result(messages, event_id):
-    message = next((dict(item) for item in messages if item.get("sender") == JIMI_AI_ID
+    message = next((dict(item) for item in reversed(messages) if item.get("sender") == JIMI_AI_ID
                     and item.get("ai_event_id") == event_id), None)
     if message and message.get("type") == "text" and not message.get("ai_cancelled"):
         return {"status": "success", "message_id": message["id"],
@@ -2103,7 +2142,15 @@ def run_group_assistant(group_id, message_ids, explicit=False, *, requester="", 
             if not explicit and (mode != "chat" or not group_ai_chat_live(group)):
                 end_group_assistant_session(group_id, groups, chats)
                 return {"status": "error", "msg": "群助手尚未被唤醒"}, 409
-            sources = [item for item in room if item.get("id") in message_ids]
+            wanted = set(message_ids)
+            positions = []
+            if wanted:
+                for index in range(len(room) - 1, -1, -1):
+                    if room[index].get("id") in wanted:
+                        positions.append(index)
+                        if len(positions) == len(wanted):
+                            break
+            sources = [room[index] for index in sorted(positions)]
             if message_ids and (len(sources) != len(message_ids)
                     or any(item.get("sender") == JIMI_AI_ID or item.get("type") != "text"
                            or not group_ai_actor_allowed(item.get("sender"), group)
@@ -2119,8 +2166,8 @@ def run_group_assistant(group_id, message_ids, explicit=False, *, requester="", 
             if mode == "chat" and explicit:
                 group.update(ai_chat_active=True, ai_chat_last_interaction=time.time(), ai_chat_silent_rounds=0)
                 save_db(GROUP_DB, groups)
-            cutoff = max((index for index, item in enumerate(room) if item.get("id") in message_ids), default=len(room) - 1)
-            context = group_ai_runtime.prepare_group_context(room[:cutoff + 1], assistant_id=JIMI_AI_ID)
+            cutoff = max(positions, default=len(room) - 1)
+            context = group_ai_runtime.prepare_group_context(room, assistant_id=JIMI_AI_ID, end_index=cutoff + 1)
             if not sources:
                 context.append({"role": "user", "content": prompt})
             question = str(sources[-1].get("msg") if sources else prompt)
@@ -2144,6 +2191,19 @@ def run_group_assistant(group_id, message_ids, explicit=False, *, requester="", 
                     raise AIServiceUnavailable("暂未开放 AI 模型，请联系管理员")
                 if not reserve_group_ai_usage(owner, event_id, explicit, profile):
                     return group_ai_existing_result(room, event_id)
+            except GroupAIQuotaUnavailable:
+                status = plus_status_for(owner)
+                window, _ = ai_runtime.quota_window(status, status["server_time"])
+                notice_id = hashlib.sha256(json.dumps([group_id, owner, window, "plus-quota",
+                    status["plus_question_limit"]]).encode()).hexdigest()
+                if mode == "chat" and group.get("ai_chat_active"):
+                    group["ai_chat_active"] = False
+                    group["ai_revision"] = uuid.uuid4().hex
+                    save_db(GROUP_DB, groups)
+                notify_group_ai_failure(group_id, name, notice_id, sources, chats,
+                    notice=f"{name}已暂停：群主的Plus额度未配置或剩余次数不足，请联系群主")
+                return {"status": "error", "code": "PLUS_QUOTA_EXHAUSTED",
+                        "msg": "群主的Plus额度未配置或剩余次数不足"}, 403
             except (AIServiceUnavailable, OSError, ValueError, TypeError):
                 if explicit and sources:
                     notify_group_ai_failure(group_id, name, event_id, sources, chats)
@@ -2187,7 +2247,12 @@ def run_group_assistant(group_id, message_ids, explicit=False, *, requester="", 
                 if mode == "chat":
                     valid = valid and group_ai_chat_live(current) and plus_status_for(owner)["enabled"]
                 if sources:
-                    latest = [item for item in room if item.get("id") in message_ids]
+                    latest = []
+                    for index in range(len(room) - 1, -1, -1):
+                        if room[index].get("id") in wanted:
+                            latest.append(room[index])
+                            if len(latest) == len(wanted):
+                                break
                     valid = valid and len(latest) == len(message_ids) and all(
                         item.get("type") == "text" and item.get("ai_event_id") == event_id
                         and group_ai_actor_allowed(item.get("sender"), current) for item in latest)
@@ -2391,7 +2456,7 @@ def recall_message():
                            share_data=None, mentions=[], recalled_at=int(time.time() * 1000))
             save_db(CHAT_DB, chats)
     return jsonify({"status": "success", "message": message,
-                    "recipient_ban": public_account_ban(receiver) if target_type != 'group' else None})
+                    "recipient_ban": public_account_ban(target) if target_type != 'group' else None})
 
 
 @app.route('/api/get_msg', methods=['POST'])
@@ -3121,17 +3186,21 @@ def build_plus_status_tab(parent):
     customtkinter.CTkLabel(policy, text="普通用户总提问次数", anchor="w").grid(row=0, column=0, padx=12, pady=8)
     limit = customtkinter.CTkEntry(policy, placeholder_text="填写非Plus用户的体验次数，0为无体验次数")
     limit.grid(row=0, column=1, columnspan=2, sticky="ew", padx=12, pady=8)
-    customtkinter.CTkLabel(policy, text="重置间隔", anchor="w").grid(row=1, column=0, padx=12, pady=8)
+    customtkinter.CTkLabel(policy, text="Plus用户总提问次数", anchor="w").grid(row=1, column=0, padx=12, pady=8)
+    plus_limit = customtkinter.CTkEntry(policy, placeholder_text="全体Plus用户统一额度；留空为未配置，0为无可用次数")
+    plus_limit.grid(row=1, column=1, columnspan=2, sticky="ew", padx=12, pady=8)
+    customtkinter.CTkLabel(policy, text="重置间隔", anchor="w").grid(row=2, column=0, padx=12, pady=8)
     interval = customtkinter.CTkEntry(policy, placeholder_text="填写正整数")
-    interval.grid(row=1, column=1, sticky="ew", padx=12, pady=8)
+    interval.grid(row=2, column=1, sticky="ew", padx=12, pady=8)
     units = {"不自动重置": 0, "秒": 1, "分钟": 60, "小时": 3600, "天": 86400}
     unit = customtkinter.CTkOptionMenu(policy, values=list(units), width=120)
-    unit.grid(row=1, column=2, padx=12, pady=8)
-    customtkinter.CTkLabel(policy, text="首次重置时间", anchor="w").grid(row=2, column=0, padx=12, pady=8)
+    unit.grid(row=2, column=2, padx=12, pady=8)
+    customtkinter.CTkLabel(policy, text="首次重置时间", anchor="w").grid(row=3, column=0, padx=12, pady=8)
     anchor = customtkinter.CTkEntry(policy, placeholder_text="YYYY-MM-DD HH:MM:SS；留空则按当前时间加间隔")
-    anchor.grid(row=2, column=1, columnspan=2, sticky="ew", padx=12, pady=8)
-    customtkinter.CTkLabel(panel, text="所有Plus专享模型共用体验次数，每次提交问题扣1次，普通模型不扣。\n"
-                          "Plus有效期内不受次数限制；到期或取消后恢复普通额度，保留原体验用量。\n"
+    anchor.grid(row=3, column=1, columnspan=2, sticky="ew", padx=12, pady=8)
+    customtkinter.CTkLabel(panel, text="个人使用Plus专享模型：普通用户扣体验额度，Plus用户扣Plus额度，每次1次；普通模型不扣。\n"
+                          "群主为Plus时，所有群助手模型都扣群主Plus额度：@提问1次，自动判断3次。\n"
+                          "Plus额度留空时不能使用；到期或取消后恢复普通额度，两类用量独立保留。\n"
                           "修改总次数不会清空用量；修改重置规则会开启新计数周期。\n"
                           "手机按本地规则离线计数，联网后上传用量；多设备离线仍属于软限额。",
                           wraplength=700, justify="left", text_color="gray").pack(fill="x", pady=(0, 10))
@@ -3259,9 +3328,11 @@ def build_plus_status_tab(parent):
 
     def refresh_users():
         try:
-            store = load_plus_store()
-            users, profiles = load_db(USER_DB), load_db(PROFILE_DB)
-            rows = [(phone, plus_status_for(phone)) for phone in users]
+            with DB_LOCK:
+                store = load_plus_store()
+                users, profiles = load_db(USER_DB), load_db(PROFILE_DB)
+                now = time.time()
+                rows = [(phone, plus_status_from_store(phone, store, now=now)) for phone in users]
         except (OSError, ValueError, TypeError):
             status.configure(text="Plus状态读取失败，请修复或恢复 plus_db.json；现有数据不会被覆盖。",
                              text_color="#FF9500")
@@ -3269,7 +3340,10 @@ def build_plus_status_tab(parent):
         for child in users_panel.winfo_children():
             child.destroy()
         total = store["free_question_limit"]
-        status.configure(text=f"普通用户每个周期：{total if total is not None else '尚未设置'} 次；共 {len(rows)} 个账号。",
+        paid_total = store.get("plus_question_limit")
+        status.configure(text=f"每个周期：普通体验 {total if total is not None else '尚未设置'} 次；"
+                              f"Plus统一额度 {paid_total if paid_total is not None else '尚未设置，请填写'} 次；"
+                              f"共 {len(rows)} 个账号。",
                          text_color="gray")
         for phone, item in rows:
             row = customtkinter.CTkFrame(users_panel)
@@ -3280,13 +3354,15 @@ def build_plus_status_tab(parent):
             expired = expiry is not None and expiry <= item["server_time"]
             text = f"{nickname}  ·  {phone}\n"
             if item["enabled"]:
-                text += "Plus已开通 · 不限次数"
+                text += (f"Plus已开通 · 剩余 {max(0, paid_total - item['plus_used'])}/{paid_total} 次"
+                         if paid_total is not None else "Plus已开通 · Plus额度尚未配置")
             elif expired:
                 text += f"Plus已到期 · 本期已用 {item['used']} 次"
             elif account.get("enabled") and expiry is None:
                 text += f"待设置Plus时长 · 本期已用 {item['used']} 次"
             else:
                 text += f"未开通Plus · 本期已用 {item['used']} 次"
+            text += f"\nPlus本期已用 {item['plus_used']} 次；普通体验已用 {item['used']} 次"
             if expiry is not None:
                 text += "\n到期时间：" + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(expiry))
             window, _ = ai_runtime.quota_window(item, item["server_time"])
@@ -3308,6 +3384,9 @@ def build_plus_status_tab(parent):
             limit.delete(0, "end")
             if store["free_question_limit"] is not None:
                 limit.insert(0, str(store["free_question_limit"]))
+            plus_limit.delete(0, "end")
+            if store.get("plus_question_limit") is not None:
+                plus_limit.insert(0, str(store["plus_question_limit"]))
             period = store["reset_seconds"]
             label = next((label for label in ("天", "小时", "分钟") if period and period % units[label] == 0),
                          "秒" if period else "不自动重置")
@@ -3327,6 +3406,9 @@ def build_plus_status_tab(parent):
             raw = limit.get().strip()
             if not raw.isascii() or not raw.isdigit():
                 raise ValueError("普通用户总次数请填写非负整数")
+            paid_raw = plus_limit.get().strip()
+            if paid_raw and (not paid_raw.isascii() or not paid_raw.isdigit()):
+                raise ValueError("Plus总次数请填写非负整数，留空为未配置")
             multiplier = units[unit.get()]
             if multiplier:
                 amount = interval.get().strip()
@@ -3338,9 +3420,9 @@ def build_plus_status_tab(parent):
                          if raw_anchor else int(time.time()) + period)
             else:
                 period, first = 0, None
-            save_plus_policy(int(raw), period, first)
+            save_plus_policy(int(raw), period, first, plus_question_limit=int(paid_raw) if paid_raw else None)
             reload()
-            messagebox.showinfo("已保存", "体验次数和重置规则已保存，手机联网后自动同步。", parent=parent)
+            messagebox.showinfo("已保存", "普通体验额度、Plus统一额度和重置规则已保存，手机联网后自动同步。", parent=parent)
         except (OSError, ValueError, TypeError, OverflowError) as exc:
             messagebox.showerror("规则保存失败", str(exc), parent=parent)
 

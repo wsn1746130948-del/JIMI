@@ -159,6 +159,105 @@ class PlusServerTests(unittest.TestCase):
         self.assertNotEqual(replacement["policy_id"], first["policy_id"])
         self.assertEqual(self.status()["used"], 0)
 
+    def test_plus_limit_defaults_to_unconfigured_and_old_usage_is_not_retroactively_billed(self):
+        self.policy()
+        self.server["set_user_plus"]("fixture", True, 3600)
+        legacy = self.server["load_plus_store"]()
+        legacy.pop("plus_question_limit", None)
+        self.files["plus"] = json.dumps(legacy)
+        status = self.status()
+        self.assertIsNone(status["plus_question_limit"])
+        self.assertEqual((status["plus_used"], status["plus_device_used"]), (0, 0))
+        self.assertTrue(status["enabled"])
+        self.assertEqual(json.loads(self.files["plus"]), legacy)
+
+    def test_initial_quota_configuration_alone_does_not_move_existing_base_window(self):
+        before = self.status()
+        self.server["merge_plus_usage"]("fixture", dict(self.report(1), plus_used=2))
+        self.server["save_plus_policy"](3, plus_question_limit=10)
+        after = self.status()
+        self.assertEqual(after["policy_id"], before["policy_id"])
+        self.assertEqual((after["used"], after["plus_used"]), (1, 2))
+
+    def test_paid_device_highwater_is_independent_and_legacy_reports_cannot_erase_it(self):
+        self.server["save_plus_policy"](8, plus_question_limit=20)
+        self.server["set_user_plus"]("fixture", True, 3600)
+        report = dict(self.report(2), plus_used=4)
+        merge = self.server["merge_plus_usage"]
+        for _ in range(2):
+            state = merge("fixture", report)
+        self.assertEqual((state["used"], state["device_used"], state["plus_used"], state["plus_device_used"]),
+                         (2, 2, 4, 4))
+        merge("fixture", dict(self.report(1, "b" * 32), plus_used=3))
+        merge("fixture", self.report(2))
+        self.assertEqual((self.status()["used"], self.status()["plus_used"]), (3, 7))
+        before = copy.deepcopy(self.files)
+        for value in (-1, True, "3", None, 1_000_000_001):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                merge("fixture", dict(self.report(2), plus_used=value))
+        self.assertEqual(self.files, before)
+
+    def test_plus_policy_edits_and_renewal_keep_usage_while_window_change_resets_both(self):
+        first = self.server["save_plus_policy"](3, 3600, self.now + 3600, plus_question_limit=10)
+        report = dict(self.report(2), plus_used=5)
+        self.server["merge_plus_usage"]("fixture", report)
+        self.server["set_user_plus"]("fixture", True, 3600)
+        self.server["set_user_plus"]("fixture", True, 3600)
+        changed = self.server["save_plus_policy"](5, 3600, first["reset_anchor"], plus_question_limit=4)
+        self.assertEqual(changed["policy_id"], first["policy_id"])
+        self.assertEqual((self.status()["used"], self.status()["plus_used"]), (2, 5))
+        self.server["set_user_plus"]("fixture", False)
+        self.assertEqual((self.status()["used"], self.status()["plus_used"]), (2, 5))
+        self.server["save_plus_policy"](5, 3600, first["reset_anchor"], plus_question_limit=None)
+        self.assertIsNone(self.status()["plus_question_limit"])
+        self.assertEqual(self.status()["plus_used"], 5)
+        self.server["save_plus_policy"](5, 7200, self.now + 7200, plus_question_limit=12)
+        self.assertEqual((self.status()["used"], self.status()["plus_used"]), (0, 0))
+        self.server["merge_plus_usage"]("fixture", report)
+        self.assertEqual(self.status()["plus_used"], 0)
+
+    def test_invalid_paid_limit_and_corrupt_paid_store_do_not_overwrite_good_data(self):
+        self.server["save_plus_policy"](3, plus_question_limit=8)
+        original = copy.deepcopy(self.files)
+        for value in (True, -1, 1.2, "10", 1_000_000_001):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.server["save_plus_policy"](3, plus_question_limit=value)
+        self.assertEqual(self.files, original)
+        damaged = json.loads(self.files["plus"])
+        damaged["users"]["fixture"] = {"enabled": False, "plus_usage": {"window": {"bad-device": 4}}}
+        self.files["plus"] = json.dumps(damaged)
+        before = self.files["plus"]
+        self.assertRaises(ValueError, self.server["load_plus_store"])
+        self.assertEqual(self.files["plus"], before)
+
+    def test_paid_sync_roundtrip_login_heartbeat_and_config_all_return_both_buckets(self):
+        self.server["save_plus_policy"](3, plus_question_limit=10)
+        payload = {"phone": "fixture", "device_id": self.device, "plus_usage": dict(self.report(1), plus_used=3)}
+        result = self.client.post("/api/plus_sync", json=payload)
+        self.assertEqual(result.json["plus_status"]["plus_used"], 3)
+        heartbeat = self.client.post("/api/heartbeat", json={"phone": "fixture", "plus_capable": True,
+            "plus_device_id": self.device, "plus_usage": dict(self.report(1), plus_used=4)})
+        self.assertEqual(heartbeat.json["plus_status"]["plus_device_used"], 4)
+        login = self.client.post("/api/login", json={"phone": "fixture", "password": "fixture-password",
+            "plus_capable": True, "plus_device_id": self.device})
+        self.assertEqual(login.json["plus_status"]["plus_question_limit"], 10)
+        config = self.client.get("/api/ai_config", query_string={"plus": "1", "device_id": self.device},
+            headers={"X-Jimi-Account": "fixture"})
+        self.assertEqual(config.json["plus_status"]["plus_used"], 4)
+
+    def test_admin_refresh_projects_single_validated_store_snapshot_for_all_users(self):
+        self.server["save_plus_policy"](3, plus_question_limit=12)
+        widgets = admin_widgets(self.server)
+        original = self.server["load_plus_store"]
+        store_loader = Mock(side_effect=original)
+        self.server["load_plus_store"] = store_loader
+        self.server["build_plus_status_tab"](object())
+        refresh = next(widget.options["command"] for widget in widgets
+                       if widget.kind == "CTkButton" and widget.options["text"] == "刷新用户列表")
+        store_loader.reset_mock()
+        refresh()
+        self.assertEqual(store_loader.call_count, 1)
+
     def test_invalid_or_corrupt_data_is_not_silently_reset(self):
         self.policy()
         original = copy.deepcopy(self.files)
@@ -244,11 +343,12 @@ class PlusServerTests(unittest.TestCase):
         self.now += 0.75
         widgets = admin_widgets(self.server)
         self.server["build_plus_status_tab"](object())
-        limit, interval, anchor = [item for item in widgets if item.kind == "CTkEntry"]
+        limit, plus_limit, interval, anchor = [item for item in widgets if item.kind == "CTkEntry"]
         unit = next(item for item in widgets if item.kind == "CTkOptionMenu")
         save = next(item.options["command"] for item in widgets
                     if item.kind == "CTkButton" and item.options["text"] == "保存次数与重置规则")
         limit.set("3")
+        plus_limit.set("20")
         interval.set("1")
         unit.set("小时")
         save()
@@ -278,7 +378,7 @@ class PlusServerTests(unittest.TestCase):
         confirm.options["command"]()
         self.assertTrue(self.status()["enabled"])
         self.assertEqual(self.status()["expires_at"], self.now + 2 * 86400)
-        self.assertTrue(any("Plus已开通 · 不限次数" in item.options.get("text", "")
+        self.assertTrue(any("Plus已开通 · 剩余 20/20 次" in item.options.get("text", "")
                             for item in widgets if not item.destroyed))
         self.assertTrue(any("到期时间：" in item.options.get("text", "")
                             for item in widgets if not item.destroyed))

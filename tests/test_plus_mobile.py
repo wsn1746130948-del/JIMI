@@ -4,6 +4,8 @@ import asyncio
 import io
 import json
 import time
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import MethodType
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -13,11 +15,12 @@ from test_ai_catalog_mobile import catalog
 import jimitalk_phone as app
 
 
-def status(phone, *, limit=3, enabled=False, **extra):
+def status(phone, *, limit=3, plus_limit=5, enabled=False, **extra):
     now = time.time()
     return {"schema": 1, "phone": phone, "enabled": enabled, "free_question_limit": limit,
             "policy_id": "offline-policy", "reset_seconds": 3600, "reset_anchor": now + 3600,
             "server_time": now, "used": 0, "device_used": 0,
+            "plus_question_limit": plus_limit, "plus_used": 0, "plus_device_used": 0,
             **({"expires_at": now + 3600} if enabled else {}), **extra}
 
 
@@ -25,13 +28,13 @@ class PlusMobileTests(unittest.IsolatedAsyncioTestCase):
     setUp = support.UIVersionTests.setUp
     make_ui = support.UIVersionTests.make_ui
 
-    def configured(self, limit=3, enabled=False):
+    def configured(self, limit=3, enabled=False, plus_limit=5):
         ui = self.make_ui("legacy", seeded=True)
         document = catalog()
         document["profiles"][1]["plus_only"] = True
         ui._ai_release = ui.store.save_ai_config(ui.api.base_url, document)
         self.assertTrue(ui._select_ai_model("deepseek-pro"))
-        state = status(ui.phone, limit=limit, enabled=enabled)
+        state = status(ui.phone, limit=limit, plus_limit=plus_limit, enabled=enabled)
         ui._apply_plus_status(state)
         return ui, state
 
@@ -52,8 +55,8 @@ class PlusMobileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.code, "PLUS_LIMIT_REACHED")
         infer.assert_not_called()
 
-    async def test_free_models_and_plus_users_are_unlimited_and_revocation_keeps_prior_usage(self):
-        ui, state = self.configured(limit=2)
+    async def test_free_models_are_unmetered_and_membership_selects_its_own_finite_bucket(self):
+        ui, state = self.configured(limit=2, plus_limit=3)
         await self.ask(ui)
         ui._select_ai_model("fixture-deepseek")
         for _ in range(3):
@@ -61,11 +64,19 @@ class PlusMobileTests(unittest.IsolatedAsyncioTestCase):
         ui._select_ai_model("deepseek-pro")
         self.assertEqual(ui._plus_quota_state()["remaining"], 1)
         ui._apply_plus_status(dict(state, enabled=True, expires_at=time.time() + 3600))
-        for _ in range(4):
+        for _ in range(3):
             await self.ask(ui)
-        self.assertFalse(ui._plus_quota_state()["limited"])
+        self.assertTrue(ui._plus_quota_state()["limited"])
+        self.assertTrue(ui._plus_quota_state()["is_plus"])
+        self.assertEqual(ui._plus_quota_state()["remaining"], 0)
+        with self.assertRaises(app.ApiError):
+            await self.ask(ui)
         ui._apply_plus_status(dict(state, enabled=False))
         self.assertEqual(ui._plus_quota_state()["remaining"], 1)
+        ui._apply_plus_status(dict(state, enabled=True, expires_at=time.time() + 3600))
+        self.assertEqual(ui._plus_quota_state()["remaining"], 0)
+        self.assertEqual(ui._plus_usage_report()["used"], 1)
+        self.assertEqual(ui._plus_usage_report()["plus_used"], 3)
 
     async def test_restart_offline_preserves_counts_and_cached_plus_rights(self):
         ui, state = self.configured()
@@ -256,6 +267,217 @@ class PlusMobileTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(app.ApiError) as caught:
             await self.ask(ui)
         self.assertEqual(caught.exception.code, "PLUS_COUNTER_UNAVAILABLE")
+
+    async def test_plus_requires_configured_finite_rules_and_membership_survives_exhaustion(self):
+        ui, state = self.configured(enabled=True, plus_limit=1)
+        await self.ask(ui)
+        self.assertTrue(ui._plus_quota_state()["is_plus"])
+        self.assertEqual(ui._plus_quota_state()["remaining"], 0)
+        with self.assertRaises(app.ApiError) as caught:
+            await self.ask(ui)
+        self.assertEqual(caught.exception.code, "PLUS_LIMIT_REACHED")
+        for key in ("plus_question_limit", "plus_used", "plus_device_used"):
+            state.pop(key)
+        ui._apply_plus_status(state)
+        self.assertTrue(ui._plus_quota_state()["needs_sync"])
+        with self.assertRaises(app.ApiError) as caught:
+            await self.ask(ui)
+        self.assertEqual(caught.exception.code, "PLUS_STATUS_UNAVAILABLE")
+        ui._select_ai_model("fixture-deepseek")
+        await self.ask(ui)
+
+    async def test_plus_baselines_reset_offline_and_both_ledgers_upload_after_expiry(self):
+        ui, state = self.configured(limit=3, plus_limit=5)
+        await self.ask(ui)
+        ui._apply_plus_status(dict(state, enabled=True, expires_at=time.time() + 300,
+                                   plus_used=2, plus_device_used=0))
+        self.assertEqual(ui._plus_quota_state()["remaining"], 3)
+        await self.ask(ui)
+        self.assertEqual(ui._plus_quota_state()["remaining"], 2)
+        report = ui._plus_usage_report()
+        self.assertEqual((report["used"], report["plus_used"]), (1, 1))
+        # Repeated acknowledgements merge high-water marks, never re-consume.
+        acknowledgement = dict(state, enabled=False, used=1, device_used=1,
+                               plus_used=3, plus_device_used=1)
+        ui._apply_plus_status(acknowledgement)
+        ui._apply_plus_status(acknowledgement)
+        self.assertEqual(ui._plus_quota_state()["remaining"], 2)
+        self.assertEqual(ui._plus_usage_report()["plus_used"], 1)
+        ui._apply_plus_status(dict(acknowledgement, enabled=True, expires_at=time.time() + 7200))
+        with patch.object(app.time, "time", return_value=time.time() + 3601):
+            quota = ui._plus_quota_state()
+            self.assertEqual(quota["remaining"], 5)
+            self.assertTrue(quota["window_id"].endswith(":plus"))
+            await self.ask(ui)
+            self.assertEqual(ui._plus_quota_state()["remaining"], 4)
+
+    async def test_concurrent_plus_questions_share_the_finite_plus_bucket(self):
+        ui, _ = self.configured(limit=0, enabled=True, plus_limit=2)
+        with patch.object(app, "run_desktop_ai", return_value={"answer": "喵"}) as infer:
+            results = await asyncio.gather(*(ui.call_api(ui._run_ai, "会员并发问题") for _ in range(6)),
+                                           return_exceptions=True)
+        self.assertEqual(sum(isinstance(item, dict) for item in results), 2)
+        self.assertEqual(infer.call_count, 2)
+        self.assertEqual(ui._plus_usage_report()["used"], 0)
+        self.assertEqual(ui._plus_usage_report()["plus_used"], 2)
+
+    def test_stale_heartbeat_cannot_undo_newer_membership_policy_or_admin_limit(self):
+        ui, state = self.configured(enabled=True)
+        base = state["server_time"]
+        newer = dict(state, server_time=base + 10, enabled=False, free_question_limit=1,
+                     plus_question_limit=2, policy_id="new-policy")
+        ui._apply_plus_status(newer)
+        ui._apply_plus_status(dict(state, server_time=base + 5, plus_question_limit=999))
+        self.assertEqual(ui._current_plus_state()["status"]["policy_id"], "new-policy")
+        self.assertFalse(ui._plus_quota_state()["is_plus"])
+        self.assertEqual(ui._plus_quota_state()["total"], 1)
+        ui._apply_plus_status(dict(newer, server_time=base + 20, free_question_limit=0))
+        self.assertEqual(ui._plus_quota_state()["total"], 0)
+
+    async def test_queued_ai_request_is_cancelled_before_it_can_charge_another_account(self):
+        ui, _ = self.configured(enabled=True, plus_limit=2)
+        initiating_scope = ui._cache_scope()
+        captured = asyncio.Event()
+        release = threading.Event()
+        original_context = ui._ai_request_context
+
+        def capture():
+            context = original_context()
+            captured.set()
+            return context
+
+        executor = ThreadPoolExecutor(max_workers=1)
+        asyncio.get_running_loop().set_default_executor(executor)
+        blocker = asyncio.get_running_loop().run_in_executor(None, release.wait)
+        with patch.object(ui, "_ai_request_context", side_effect=capture), \
+                patch.object(app, "run_desktop_ai") as infer:
+            task = asyncio.create_task(ui.call_api(ui._run_ai, "来自A账号的问题"))
+            try:
+                await asyncio.wait_for(captured.wait(), 2)
+                ui.session["phone"] = "13911111111"
+                ui._apply_plus_status(status(ui.phone, enabled=True, plus_limit=20))
+                release.set()
+                await blocker
+                with self.assertRaises(app.ApiError) as caught:
+                    await task
+                self.assertEqual(caught.exception.code, "AI_CONTEXT_CHANGED")
+                infer.assert_not_called()
+                self.assertEqual(ui._plus_usage_report()["plus_used"], 0)
+                original = ui._current_plus_state(initiating_scope)
+                window, _ = app.jimi_ai.quota_window(original["status"], time.time(), plus=True)
+                self.assertEqual(ui.store.question_counter().used(initiating_scope, window), 0)
+            finally:
+                release.set()
+
+    def test_model_and_counter_stay_bound_to_the_initiating_request_during_execution(self):
+        ui, _ = self.configured(enabled=True, plus_limit=2)
+        context = ui._ai_request_context()
+        ui._select_ai_model("fixture-deepseek")
+        with patch.object(app, "run_desktop_ai", return_value={"answer": "喵"}) as infer:
+            ui._run_ai("已经提交的问题", _context=context)
+        self.assertEqual(infer.call_args.args[3]["id"], "deepseek-pro")
+        self.assertEqual(ui._plus_usage_report()["plus_used"], 1)
+        self.assertFalse(ui._plus_quota_state()["limited"])
+
+    def test_queued_context_reevaluates_expiry_and_admin_reduction_before_consuming(self):
+        ui, state = self.configured(limit=1, enabled=True, plus_limit=2)
+        now = state["server_time"]
+        with patch.object(app.time, "time", return_value=now):
+            ui._apply_plus_status(dict(state, expires_at=now + 1))
+            context = ui._ai_request_context()
+        with patch.object(app.time, "time", return_value=now + 2), \
+                patch.object(app, "run_desktop_ai", return_value={"answer": "喵"}):
+            ui._run_ai("排队期间到期", _context=context)
+            self.assertFalse(ui._plus_quota_state()["is_plus"])
+            self.assertEqual(ui._plus_usage_report()["used"], 1)
+            self.assertEqual(ui._plus_usage_report()["plus_used"], 0)
+        ui._apply_plus_status(dict(state, server_time=now + 3, expires_at=now + 3600))
+        context = ui._ai_request_context()
+        ui._apply_plus_status(dict(state, server_time=now + 4, expires_at=now + 3600,
+                                   plus_question_limit=0))
+        with patch.object(app, "run_desktop_ai") as infer, self.assertRaises(app.ApiError):
+            ui._run_ai("排队期间被降额", _context=context)
+        infer.assert_not_called()
+        self.assertEqual(ui._plus_usage_report()["plus_used"], 0)
+
+    async def test_default_no_reset_policy_syncs_free_and_paid_high_water_marks_without_double_counting(self):
+        from test_ai_provider_server import isolated_server
+
+        ui, _ = self.configured()
+        server, _, databases, client = isolated_server()
+        databases["users"][ui.phone] = "offline-fixture"
+        initial_policy_id = server["load_plus_store"]()["policy_id"]
+        server["save_plus_policy"](3, plus_question_limit=5)
+        self.assertEqual(server["load_plus_store"]()["policy_id"], initial_policy_id)
+        ui._apply_plus_status(server["plus_status_for"](ui.phone))
+        await self.ask(ui)
+        server["set_user_plus"](ui.phone, True, 3600)
+        ui._apply_plus_status(server["plus_status_for"](ui.phone))
+        await self.ask(ui)
+        await self.ask(ui)
+        server["set_user_plus"](ui.phone, False)
+        ui._apply_plus_status(server["plus_status_for"](ui.phone))
+        self.assertEqual((ui._plus_usage_report()["used"], ui._plus_usage_report()["plus_used"]), (1, 2))
+
+        def route(request, **kwargs):
+            path = app.urllib.parse.urlsplit(request.full_url).path
+            self.assertEqual(path, "/api/plus_sync")
+            response = client.post(path, json=json.loads(request.data))
+            self.assertEqual(response.status_code, 200)
+            return io.BytesIO(response.data)
+
+        with patch.object(app.urllib.request, "urlopen", side_effect=route):
+            await ui._sync_plus_usage()
+            ui._queue_plus_sync()
+            await ui._sync_plus_usage()
+        merged = server["plus_status_for"](ui.phone)
+        self.assertEqual((merged["used"], merged["plus_used"]), (1, 2))
+        self.assertEqual(ui._plus_quota_state()["remaining"], 2)
+
+    async def test_queued_heartbeats_keep_headers_device_and_both_usage_counts_with_their_account(self):
+        ui, _ = self.configured(enabled=True, plus_limit=10)
+        await self.ask(ui)
+        first_phone = ui.phone
+        captured = []
+        release = threading.Event()
+        first_ready, second_ready = asyncio.Event(), asyncio.Event()
+        calls = 0
+        executor = ThreadPoolExecutor(max_workers=1)
+        blocker = asyncio.get_running_loop().run_in_executor(executor, release.wait)
+
+        def lane(_):
+            nonlocal calls
+            calls += 1
+            (first_ready if calls == 1 else second_ready).set()
+            return executor
+
+        def response(request, **_):
+            captured.append((request.get_header("X-jimi-account"), json.loads(request.data)))
+            return io.BytesIO(b'{"status":"success"}')
+
+        with patch.object(ui, "_request_executor", side_effect=lane), \
+                patch.object(ui, "_plus_device_id", side_effect=lambda **_: "a" * 32 if ui.phone == first_phone else "b" * 32), \
+                patch.object(app.urllib.request, "urlopen", side_effect=response):
+            first = asyncio.create_task(ui.call_api(ui.api.heartbeat, first_phone))
+            try:
+                await asyncio.wait_for(first_ready.wait(), 2)
+                ui.session["phone"] = "13911111111"
+                ui._apply_plus_status(status(ui.phone, enabled=True, plus_limit=10))
+                quota = ui._quota_state_for_profile({"plus_only": True})
+                for _ in range(7):
+                    ui.store.question_counter().consume(ui._cache_scope(), 10, quota["window_id"])
+                second = asyncio.create_task(ui.call_api(ui.api.heartbeat, ui.phone))
+                await asyncio.wait_for(second_ready.wait(), 2)
+                release.set()
+                await blocker
+                await asyncio.gather(first, second)
+            finally:
+                release.set()
+                executor.shutdown(wait=False)
+        self.assertEqual([item[0] for item in captured], [first_phone, ui.phone])
+        self.assertEqual([item[1]["phone"] for item in captured], [first_phone, ui.phone])
+        self.assertEqual([item[1]["plus_device_id"] for item in captured], ["a" * 32, "b" * 32])
+        self.assertEqual([item[1]["plus_usage"]["plus_used"] for item in captured], [1, 7])
 
 
 if __name__ == "__main__":

@@ -6,9 +6,10 @@ bounded-I/O callback and owns authorization, persistent event IDs, and billing.
 from __future__ import annotations
 
 from collections import OrderedDict, deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
+from itertools import islice
 import math
 import re
 import threading
@@ -218,31 +219,54 @@ class GroupAssistantEngine:
 
 
 def prepare_group_context(records: Iterable[Mapping[str, Any]], assistant_id: str = "__jimi_ai__",
-                          max_messages: int = 12, max_chars: int = 6000) -> list[dict[str, str]]:
+                          max_messages: int = 12, max_chars: int = 6000, *,
+                          end_index: int | None = None) -> list[dict[str, str]]:
     """Format only the supplied cutoff snapshot, retaining its latest text.
 
-    The caller defines which messages are before the event's cutoff. This helper
-    never fetches newer records, opens storage, or guesses timestamps/order.
+    end_index is an exclusive cutoff in the supplied history, not a timestamp.
+    Sequences scan backward and stop after the latest usable messages. Generic
+    iterables stream only through that cutoff, keeping a bounded deque. Nothing
+    fetches newer records, opens storage, or guesses timestamps/order.
     """
     assistant_id = _identifier(assistant_id)
     _positive_int(max_messages, "上下文消息上限")
     _positive_int(max_chars, "上下文字数上限")
     if isinstance(records, (str, bytes, Mapping)) or not isinstance(records, Iterable):
         raise ValueError("聊天上下文必须为消息序列")
-    latest: deque[dict[str, str]] = deque(maxlen=max_messages)
-    for record in records:
+    if end_index is not None and (type(end_index) is not int or end_index < 0):
+        raise ValueError("上下文截止位置必须是非负整数")
+
+    def message(record):
         if not isinstance(record, Mapping) or record.get("type", "text") != "text":
-            continue
+            return None
         state = record.get("_send_state") or record.get("send_state") or record.get("status")
         if record.get("failed") is True or state in ("failed", "error", "rejected", "sending", "cancelled"):
-            continue
+            return None
         text = record.get("msg")
         if not isinstance(text, str):
             text = record.get("content")
         if not isinstance(text, str) or not text.strip():
-            continue
-        latest.append({"role": "assistant" if record.get("sender") == assistant_id else "user",
-                       "content": text.strip()})
+            return None
+        return {"role": "assistant" if record.get("sender") == assistant_id else "user",
+                "content": text.strip()}
+
+    if isinstance(records, Sequence):
+        stop = len(records) if end_index is None else min(end_index, len(records))
+        reverse = []
+        for index in range(stop - 1, -1, -1):
+            value = message(records[index])
+            if value is not None:
+                reverse.append(value)
+                if len(reverse) >= max_messages:
+                    break
+        latest = list(reversed(reverse))
+    else:
+        latest = deque(maxlen=max_messages)
+        source = records if end_index is None else islice(records, end_index)
+        for record in source:
+            value = message(record)
+            if value is not None:
+                latest.append(value)
     result = []
     remaining = max_chars
     for message in reversed(latest):

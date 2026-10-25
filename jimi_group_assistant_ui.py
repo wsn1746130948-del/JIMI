@@ -13,8 +13,8 @@ from jimi_ui_picker import StylePicker
 
 MODE_CHOICES = (("single", "单次询问"), ("chat", "聊天模式"))
 PLUS_ONLY_TIP = "该功能仅限plus用户"
-COST_TEXT = "聊天模式每轮自动判断计3次标准问询，不接话也计；@提问计1次，记入群主用量。"
-WAKE_TEXT = "先@唤醒；话题结束或3分钟无互动后停止监听，再次@可唤醒。Plus有效期内不限次数。"
+COST_TEXT = "聊天模式每轮自动判断计3次标准问询，不接话也计；@提问计1次，记入群主提问额度。"
+WAKE_TEXT = "先@唤醒；话题结束或3分钟无互动后停止监听，再次@可唤醒。使用群主的提问额度。"
 
 
 def group_name(group: dict[str, Any]) -> str:
