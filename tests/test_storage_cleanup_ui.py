@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import marshal
+import os
+from pathlib import Path
+import tempfile
 import threading
 import time
 import unittest
@@ -31,6 +34,13 @@ class StorageCleanupUITests(unittest.TestCase):
         cleanup = ui._storage_cleanup_ui
         cleanup.dialog.actions[-1].on_click(None)
         return cleanup
+
+    @staticmethod
+    def cache_info(ui, total_bytes=1024, failed_files=0, roots=None):
+        if roots is None:
+            roots = [str(ui.store.root.parent / (ui.store.root.name + "-native-cache"))]
+        return {"available": True, "cache_roots": roots,
+                "total_bytes": total_bytes, "failed_files": failed_files}
 
     def test_menu_present_once_in_every_theme_and_waits_for_explicit_start(self):
         for theme in ("legacy", "new", "millennium", "liquid"):
@@ -227,6 +237,217 @@ class StorageCleanupUITests(unittest.TestCase):
         self.assertEqual(cleanup.browser_cache_status, "requested")
         self.assertIn("网页资源缓存，其释放空间未计入", cleanup._status.value)
 
+    def test_native_cache_roots_are_merged_and_totals_are_read_after_file_and_browser_cleanup(self):
+        ui = self.make_ui()
+        cleanup = self.open_started(ui)
+        internal = str(ui.store.root.parent / (ui.store.root.name + "-internal-cache"))
+        external = str(ui.store.root.parent / (ui.store.root.name + "-external-cache"))
+        temporary = str(ui.store.root.parent / (ui.store.root.name + "-flet-temp"))
+        order = []
+
+        async def info():
+            order.append("stats")
+            return self.cache_info(ui, 8 * 1024 ** 2 if len(order) == 1 else 2 * 1024 ** 2,
+                                   roots=[internal, external, internal])
+
+        def clean(progress):
+            order.append("files")
+            return CleanupResult(reclaimed_bytes=4096, deleted_files=2)
+
+        async def clear():
+            order.append("browser")
+            return {"available": True, "cache_cleared": True,
+                    "bytes_measured": False, "reclaimed_bytes": 0}
+
+        native = SimpleNamespace(cache_storage_info=AsyncMock(side_effect=info),
+                                 clear_browser_cache=AsyncMock(side_effect=clear))
+        with patch("jimi_storage_cleanup.StorageCleaner") as cleaner, \
+                patch.object(ui, "_app_icon_service", return_value=native), \
+                patch.dict("os.environ", {"FLET_APP_STORAGE_CACHE": internal,
+                                           "FLET_APP_STORAGE_TEMP": temporary}):
+            cleaner.return_value.clean.side_effect = clean
+            asyncio.run(cleanup._run())
+        self.assertEqual(order, ["stats", "files", "browser", "stats"])
+        self.assertEqual(cleaner.call_args.kwargs["cache_roots"], (internal, temporary, external))
+        self.assertEqual(cleanup.app_cache_status, "available")
+        self.assertEqual(cleanup.remaining_cache_bytes, 2 * 1024 ** 2)
+        self.assertEqual(cleanup.reclaimed_bytes, 4096)
+        self.assertEqual(cleanup.browser_cache_status, "requested")
+        self.assertIn("已释放 4.0 KB", cleanup._status.value)
+        self.assertIn("剩余应用缓存约 2.0 MB（包括正在使用或由系统管理的缓存）", cleanup._status.value)
+        self.assertIn("已请求清理网页资源缓存，其释放空间未计入", cleanup._status.value)
+        self.assertNotIn("6.0 MB", cleanup._status.value)
+
+    def test_native_extra_cache_root_is_cleaned_without_removing_active_media_or_durable_data(self):
+        ui = self.make_ui()
+        cleanup = self.open_started(ui)
+        tasktemp = tempfile.TemporaryDirectory(prefix="jimi-ui-cache-", dir=ui.store.root.parent)
+        self.addCleanup(tasktemp.cleanup)
+        cache = Path(tasktemp.name)
+
+        def old_file(relative, content):
+            path = cache / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+            os.utime(path, (time.time() - 2 * 86400, time.time() - 2 * 86400))
+            return path
+
+        obsolete = old_file("jimi-update-old.apk", b"obsolete")
+        idle_picker = old_file("file_picker/123/idle.jpg", b"idle")
+        active_picker = old_file("file_picker/123/active.jpg", b"active")
+        unknown = old_file("user-document.bin", b"keep user file")
+        browser = old_file("WebView/Default/Cache/index", b"keep web data")
+        ui._outgoing_records = {("scope", "friend"): {"pending": {"local_path": str(active_picker)}}}
+        settings = ui.store.root / "settings.json"
+        saved_settings = settings.read_bytes()
+        native = SimpleNamespace(cache_storage_info=AsyncMock(
+            return_value=self.cache_info(ui, roots=[str(cache)])), clear_browser_cache=AsyncMock(
+                return_value={"available": True, "cache_cleared": True,
+                              "bytes_measured": False, "reclaimed_bytes": 0}))
+        with patch.object(ui, "_app_icon_service", return_value=native), \
+                patch.dict("os.environ", {"FLET_APP_STORAGE_CACHE": "", "FLET_APP_STORAGE_TEMP": ""}):
+            asyncio.run(cleanup._run())
+        self.assertFalse(obsolete.exists())
+        self.assertFalse(idle_picker.exists())
+        self.assertTrue(all(path.exists() for path in (active_picker, unknown, browser)))
+        self.assertEqual(settings.read_bytes(), saved_settings)
+        self.assertEqual(cleanup.reclaimed_bytes, len(b"obsolete") + len(b"idle"))
+        self.assertEqual(cleanup.deleted_files, 2)
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
+
+    def test_cache_statistics_failure_and_old_native_client_keep_honest_file_results(self):
+        cases = (SimpleNamespace(),
+                 SimpleNamespace(cache_storage_info=AsyncMock(side_effect=TimeoutError)),
+                 SimpleNamespace(cache_storage_info=AsyncMock(return_value={"available": False})))
+        for native in cases:
+            with self.subTest(native=native):
+                ui = self.make_ui()
+                cleanup = self.open_started(ui)
+                with patch("jimi_storage_cleanup.StorageCleaner") as cleaner, \
+                        patch.object(ui, "_app_icon_service", return_value=native):
+                    cleaner.return_value.clean.return_value = CleanupResult(reclaimed_bytes=123, deleted_files=1)
+                    asyncio.run(cleanup._run())
+                self.assertNotIn("cache_roots", cleaner.call_args.kwargs)
+                self.assertFalse(cleanup.running)
+                self.assertEqual(cleanup.phase, "complete")
+                self.assertEqual(cleanup.app_cache_status, "unavailable")
+                self.assertIsNone(cleanup.remaining_cache_bytes)
+                self.assertEqual(cleanup.reclaimed_bytes, 123)
+                self.assertIn("已释放 123 B", cleanup._status.value)
+                self.assertIn("应用缓存统计暂不可用", cleanup._status.value)
+                self.assertNotIn("剩余应用缓存约", cleanup._status.value)
+
+    def test_failed_final_cache_statistics_do_not_reuse_precleanup_total(self):
+        ui = self.make_ui()
+        cleanup = self.open_started(ui)
+        native = SimpleNamespace(cache_storage_info=AsyncMock(side_effect=[
+            self.cache_info(ui, 1024 ** 2), TimeoutError()]))
+        with patch("jimi_storage_cleanup.StorageCleaner") as cleaner, \
+                patch.object(ui, "_app_icon_service", return_value=native):
+            cleaner.return_value.clean.return_value = CleanupResult(reclaimed_bytes=10, deleted_files=1)
+            asyncio.run(cleanup._run())
+        self.assertEqual(native.cache_storage_info.await_count, 2)
+        self.assertEqual(cleanup.app_cache_status, "unavailable")
+        self.assertIsNone(cleanup.remaining_cache_bytes)
+        self.assertEqual(cleanup.reclaimed_bytes, 10)
+        self.assertNotIn("剩余应用缓存约", cleanup._status.value)
+        self.assertIn("应用缓存统计暂不可用", cleanup._status.value)
+
+    def test_partial_cache_scan_reports_unknown_coverage_without_claiming_an_exact_total(self):
+        ui = self.make_ui()
+        cleanup = self.open_started(ui)
+        native = SimpleNamespace(cache_storage_info=AsyncMock(
+            return_value=self.cache_info(ui, 1024 ** 2, failed_files=2)))
+        with patch("jimi_storage_cleanup.StorageCleaner") as cleaner, \
+                patch.object(ui, "_app_icon_service", return_value=native):
+            cleaner.return_value.clean.return_value = CleanupResult()
+            asyncio.run(cleanup._run())
+        self.assertEqual(cleanup.app_cache_status, "available")
+        self.assertEqual(cleanup.cache_scan_failed_files, 2)
+        self.assertEqual(cleanup.failed_files, 0)
+        self.assertEqual(cleanup.reclaimed_bytes, 0)
+        self.assertIn("部分应用缓存暂时无法统计", cleanup._status.value)
+        self.assertNotIn("剩余应用缓存约", cleanup._status.value)
+
+    def test_cache_info_rejects_unsafe_roots_and_invalid_numbers_without_starting_disk_work(self):
+        ui = self.make_ui()
+        cleanup = StorageCleanupUI(ui)
+        valid = self.cache_info(ui)
+        invalid = [dict(valid, cache_roots=roots) for roots in (
+            [], ["relative/cache"], [str(ui.store.root.anchor)], [str(ui.store.root)],
+            [str(ui.store.root / "cache")], [str(ui.store.root.parent)], ["bad\x00path"],
+            [valid["cache_roots"][0], str(ui.store.root)])]
+        invalid += [dict(valid, total_bytes=value) for value in (-1, True, 1.5, "1024")]
+        invalid += [dict(valid, failed_files=value) for value in (-1, True, None)]
+        for reply in invalid:
+            with self.subTest(reply=reply):
+                native = SimpleNamespace(cache_storage_info=AsyncMock(return_value=reply))
+                with patch.object(ui, "_app_icon_service", return_value=native), \
+                        patch("jimi_storage_cleanup.StorageCleaner") as cleaner:
+                    roots = asyncio.run(cleanup._read_app_cache_info())
+                self.assertEqual(roots, ())
+                self.assertEqual(cleanup.app_cache_status, "unavailable")
+                self.assertIsNone(cleanup.remaining_cache_bytes)
+                cleaner.assert_not_called()
+
+    def test_non_android_cleanup_never_requests_native_cache_information(self):
+        ui = self.make_ui()
+        ui.page.platform = ft.PagePlatform.WINDOWS
+        cleanup = self.open_started(ui)
+        native = SimpleNamespace(cache_storage_info=AsyncMock(), clear_browser_cache=AsyncMock())
+        with patch("jimi_storage_cleanup.StorageCleaner") as cleaner, \
+                patch.object(ui, "_app_icon_service", return_value=native) as service:
+            cleaner.return_value.clean.return_value = CleanupResult()
+            asyncio.run(cleanup._run())
+        service.assert_not_called()
+        native.cache_storage_info.assert_not_awaited()
+        native.clear_browser_cache.assert_not_awaited()
+        self.assertEqual(cleanup.app_cache_status, "not_applicable")
+        self.assertEqual(cleanup.browser_cache_status, "not_applicable")
+        self.assertNotIn("cache_roots", cleaner.call_args.kwargs)
+        self.assertNotIn("应用缓存统计暂不可用", cleanup._status.value)
+
+    def test_background_progress_remains_visible_while_final_native_statistics_are_pending(self):
+        ui = self.make_ui()
+        cleanup = self.open_started(ui)
+        calls = 0
+
+        async def scenario():
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def info():
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    entered.set()
+                    await release.wait()
+                return self.cache_info(ui, 2048)
+
+            native = SimpleNamespace(cache_storage_info=AsyncMock(side_effect=info))
+            with patch("jimi_storage_cleanup.StorageCleaner") as cleaner, \
+                    patch.object(ui, "_app_icon_service", return_value=native), \
+                    patch.object(ui, "show_snack") as snack:
+                cleaner.return_value.clean.return_value = CleanupResult(reclaimed_bytes=512, deleted_files=1)
+                worker = asyncio.create_task(cleanup._run())
+                await asyncio.wait_for(entered.wait(), 2)
+                self.assertFalse(worker.done())
+                self.assertEqual(cleanup.phase, "finishing")
+                cleanup.to_background()
+                self.assertFalse(cleanup.dialog.open)
+                self.assertTrue(cleanup.indicator.visible)
+                self.assertIsNone(cleanup._indicator_ring.value)
+                self.assertEqual(labels(cleanup.indicator), [])
+                release.set()
+                await worker
+                snack.assert_called_once()
+                self.assertIn("剩余应用缓存约 2.0 KB", snack.call_args.args[0])
+            self.assertFalse(cleanup.dialog.open)
+            self.assertFalse(cleanup.indicator.visible)
+            self.assertFalse(cleanup.running)
+
+        asyncio.run(scenario())
+
     def test_delayed_worker_keeps_the_account_that_confirmed_download_removal(self):
         ui = self.make_ui()
         ui.open_storage_cleanup()
@@ -304,7 +525,8 @@ class StorageCleanupUITests(unittest.TestCase):
         self.assertEqual(cleanup._percent.value, "100%")
         self.assertIn("清理完成", cleanup._status.value)
         self.assertIn("已释放 0 B", cleanup._status.value)
-        self.assertIn("当前无需清理", cleanup._status.value)
+        self.assertIn("未发现可安全删除的闲置文件", cleanup._status.value)
+        self.assertNotIn("当前无需清理", cleanup._status.value)
         self.assertEqual(sum(item[0] == cleanup._run for item in ui.page.scheduled), 1)
         cleanup.dialog.actions[0].on_click(None)
         cleanup.open()
@@ -472,6 +694,20 @@ class StorageCleanupUITests(unittest.TestCase):
                 patch("jimi_storage_ui.asyncio.sleep", new=AsyncMock()):
             asyncio.run(automatic.automatic_once())
         self.assertEqual(maintain.call_args.kwargs["protected_media_scopes"], (original_scope,))
+
+    def test_manual_and_automatic_cleanup_snapshot_picker_busy_state(self):
+        ui = self.make_ui()
+        ui._chat_image_picker_busy = True
+        cleanup = self.open_started(ui)
+        with patch("jimi_storage_cleanup.StorageCleaner") as cleaner:
+            cleaner.return_value.clean.return_value = CleanupResult()
+            asyncio.run(cleanup._run())
+        self.assertTrue(cleaner.call_args.kwargs["picker_busy"])
+        automatic = StorageCleanupUI(ui)
+        with patch("jimi_storage_cleanup.maintain_storage") as maintain, \
+                patch("jimi_storage_ui.asyncio.sleep", new=AsyncMock()):
+            asyncio.run(automatic.automatic_once())
+        self.assertTrue(maintain.call_args.kwargs["picker_busy"])
 
     def test_size_labels_never_overstate_small_or_negative_sizes(self):
         self.assertEqual(format_bytes(-1), "0 B")

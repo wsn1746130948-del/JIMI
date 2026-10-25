@@ -276,7 +276,8 @@ class PlusPackagingTests(unittest.TestCase):
                     path = folder / ("a" * 64 + ".json")
                     path.write_bytes(b"sealed persistent fixture")
                     saved.append(path)
-                cache = root / "private_cache"
+                # Android cacheDir is separate from durable app data.
+                cache = self.root / f"private_cache-{manual}"
                 cache.mkdir()
                 disposable = cache / "jimi-update-fixture.apk"
                 disposable.write_bytes(b"old update")

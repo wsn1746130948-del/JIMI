@@ -127,7 +127,7 @@ class StorageCleaner:
     def __init__(self, storage_root, protected_paths=(), update_client=None, *,
                  server_url="", cache_roots=None, manual=True, native_installing=False,
                  clear_downloaded_chat_media=False, downloaded_media_scope="",
-                 protected_media_scopes=()):
+                 protected_media_scopes=(), picker_busy=False):
         self.root = Path(storage_root).resolve()
         self.protected = set()
         for path in protected_paths:
@@ -139,6 +139,7 @@ class StorageCleaner:
         self.server_url = server_url.rstrip("/")
         self.manual = manual
         self.native_installing = native_installing
+        self.picker_busy = bool(picker_busy)
         # Only the explicit manual option may remove URL-backed image copies.
         # Pin the initiating account so an account switch cannot broaden it.
         self.clear_downloaded_chat_media = bool(clear_downloaded_chat_media and manual)
@@ -166,6 +167,11 @@ class StorageCleaner:
                 # Canonicalize that root once; reject links *within* it below.
                 path = path.resolve()
             except OSError:
+                continue
+            # App cache roots supplied by Android are siblings of durable
+            # storage, never parents/children of it. An alias or mistaken
+            # root must not turn saved app data into plugin-owned cache.
+            if path == self.root or path.is_relative_to(self.root) or self.root.is_relative_to(path):
                 continue
             if _safe_stat(path, path) and path not in self.cache_roots:
                 self.cache_roots.append(path)
@@ -388,12 +394,22 @@ class StorageCleaner:
                            and path.name == "console.log")
                     if not (picker or image or (apk and not self.native_installing) or log):
                         continue
-                    if str(path) in paths or now - info.st_mtime < _DAY:
+                    if (picker or image) and self.picker_busy:
+                        continue
+                    # Explicit cleanup can remove old import/compression
+                    # copies after five minutes; quiet maintenance keeps a
+                    # full day for pending selections. Logs retain the older
+                    # threshold and their independent live-writer protection.
+                    if str(path) in paths or now - info.st_mtime < (_DAY if log else grace):
                         continue
                     if log and self._console_log_in_use(path, info):
                         continue
                     result.append(_Candidate(path, root, _stamp(info), info.st_size,
                                              console_log=log))
+        # Android cache/temp aliases and confirmed external cache roots may
+        # overlap. Count and process each physical pathname once; separate
+        # hard links remain separate entries and retain the st_nlink rule.
+        result = list({str(candidate.path): candidate for candidate in result}.values())
         return result, before, valid
 
     def _updater(self):

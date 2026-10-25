@@ -4,6 +4,21 @@ Local Flet 0.86.5 / Flutter 3.44.8 extension. Python uses `UpdateNative(ft.Servi
 with `installed_package()`, `install_apk(path, expected_sha256)` and
 `install_status()`. The client service is registered as `JimiUpdateNative`.
 
+## Read-only Android cache inspection
+
+`cache_storage_info()` inspects only `Context.getCacheDir()` and
+`getExternalCacheDirs()` on a separate worker queue. The successful result is
+`{available: true, cache_roots: [...], total_bytes: int, failed_files: int}`.
+The result has 1–32 canonical absolute directory paths, deduplicated; traversal below
+them rejects symbolic links and overlapping roots are not counted twice.
+Only directory entries and file lengths are read. No file contents are opened
+and no files are deleted. Application data/files and `codeCacheDir` are not
+queried. `total_bytes` is a changing size snapshot, not reclaimed space.
+Scanning is bounded to 100000 metadata entries or five seconds; a partial
+snapshot increments `failed_files` instead of claiming a complete result.
+Python and Dart validate the result and degrade gracefully when an older APK
+does not support the method. `CacheStorageInfoTest.java` uses synthetic roots.
+
 ## Selectable Android launcher icons
 
 The same bridge exposes `launcher_icon_state()` and

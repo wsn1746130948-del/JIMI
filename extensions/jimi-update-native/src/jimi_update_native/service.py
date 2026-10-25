@@ -75,6 +75,30 @@ class UpdateNative(ft.Service):
             return {"available": False, "reason": "invalid_native_result"}
         return result
 
+    async def cache_storage_info(self) -> dict[str, Any]:
+        """Inspect Android's private cache roots without reading or deleting data.
+
+        File lengths are a changing snapshot, not measured reclaimed space.
+        Older installed APKs can lack this optional method after a Python update.
+        """
+        try:
+            result = await self._invoke_method("cache_storage_info", timeout=15)
+        except Exception:
+            return {"available": False, "reason": "native_cache_unavailable"}
+        if not isinstance(result, dict) or type(result.get("available")) is not bool:
+            return {"available": False, "reason": "invalid_native_result"}
+        if result["available"]:
+            roots = result.get("cache_roots")
+            valid_roots = (isinstance(roots, list) and 1 <= len(roots) <= 32 and all(
+                isinstance(root, str) and root.startswith("/") and "\\" not in root
+                and "\0" not in root and all(part not in {"", ".", ".."} for part in root.split("/")[1:])
+                for root in roots))
+            if (not valid_roots or len(set(roots)) != len(roots)
+                    or type(result.get("total_bytes")) is not int or result["total_bytes"] < 0
+                    or type(result.get("failed_files")) is not int or result["failed_files"] < 0):
+                return {"available": False, "reason": "invalid_native_result"}
+        return result
+
     async def set_launcher_icon(self, icon: str) -> dict[str, Any]:
         """Select ``classic`` or ``cat`` without restarting the application."""
         if not isinstance(icon, str) or icon not in {"classic", "cat"}:

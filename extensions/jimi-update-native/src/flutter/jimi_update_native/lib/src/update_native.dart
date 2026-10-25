@@ -34,6 +34,9 @@ class UpdateNativeBridge {
   Future<Map<String, dynamic>> clearBrowserCache() =>
       _invoke('clear_browser_cache');
 
+  Future<Map<String, dynamic>> cacheStorageInfo() =>
+      _invoke('cache_storage_info');
+
   Future<Map<String, dynamic>> launcherIconState() =>
       _invoke('launcher_icon_state');
 
@@ -86,12 +89,44 @@ class UpdateNativeBridge {
                       value['reclaimed_bytes'] != 0)))) {
         return unavailable('invalid_native_result');
       }
+      if (method == 'cache_storage_info' && !_validCacheStorage(value)) {
+        return unavailable('invalid_native_result');
+      }
       return value;
     } on MissingPluginException {
       return unavailable('native_plugin_missing');
     } on PlatformException catch (error) {
       return unavailable(error.code);
+    } on TypeError {
+      return unavailable('invalid_native_result');
     }
+  }
+
+  static bool _validCacheStorage(Map<String, dynamic> value) {
+    if (value['available'] is! bool) return false;
+    if (value['available'] == false) return true;
+    final roots = value['cache_roots'];
+    if (roots is! List ||
+        roots.isEmpty ||
+        roots.length > 32 ||
+        roots.any(
+          (root) =>
+              root is! String ||
+              !root.startsWith('/') ||
+              root.contains('\\') ||
+              root.contains('\u0000') ||
+              root
+                  .split('/')
+                  .skip(1)
+                  .any((part) => part.isEmpty || part == '.' || part == '..'),
+        ) ||
+        roots.toSet().length != roots.length) {
+      return false;
+    }
+    return value['total_bytes'] is int &&
+        value['total_bytes'] >= 0 &&
+        value['failed_files'] is int &&
+        value['failed_files'] >= 0;
   }
 }
 
@@ -127,6 +162,8 @@ class UpdateNativeService extends FletService {
         return _bridge.installStatus();
       case 'clear_browser_cache':
         return _bridge.clearBrowserCache();
+      case 'cache_storage_info':
+        return _bridge.cacheStorageInfo();
       case 'launcher_icon_state':
         return _bridge.launcherIconState();
       case 'set_launcher_icon':

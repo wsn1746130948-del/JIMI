@@ -206,6 +206,143 @@ class StorageCleanupTests(unittest.TestCase):
         self.assertTrue(all(not path.exists() for path in doomed))
         self.assertTrue(all(path.exists() for path in keep))
 
+    def test_manual_plugin_cleanup_uses_five_minutes_but_automatic_keeps_a_day(self):
+        for manual in (False, True):
+            with self.subTest(manual=manual):
+                tag = "manual" if manual else "automatic"
+                cache = self.cache / tag
+                names = [f"file_picker/1234567890000/{tag}.jpg",
+                         f"IMAGE_20261016_160000_{tag}.jpeg",
+                         f"jimi-update-{tag}.apk"]
+                recent = [self.file(name, root=cache, age=600) for name in names]
+                fresh = [self.file(name.replace(tag, tag + "-new"), root=cache, age=299)
+                         for name in names]
+                stale = [self.file(name.replace(tag, tag + "-old"), root=cache,
+                                   age=86401) for name in names]
+                result = StorageCleaner(self.root, cache_roots=[cache], manual=manual).clean()
+                self.assertEqual(result.deleted_files, 6 if manual else 3)
+                self.assertTrue(all(path.exists() for path in fresh))
+                self.assertTrue(all(not path.exists() for path in stale))
+                self.assertEqual([path.exists() for path in recent], [not manual] * 3)
+
+    def test_recent_manual_plugin_cleanup_preserves_references_leases_and_installer(self):
+        selected = self.file("file_picker/123/selected.jpg", root=self.cache, age=600)
+        displayed = self.file("IMAGE_20261016_160000_displayed.png", root=self.cache, age=600)
+        leased = self.file("file_picker/124/leased.jpg", root=self.cache, age=600)
+        snapshot = self.file("jimi-update-live.apk", root=self.cache, age=600)
+        unused = self.file("file_picker/125/unused.jpg", root=self.cache, age=600)
+        self.record({"_local_image": str(selected)})
+        protect_cache_path(leased)
+        result = self.cleaner(native_installing=True, protected_paths=[displayed]).clean()
+        self.assertEqual(result.deleted_files, 1)
+        self.assertFalse(unused.exists())
+        self.assertTrue(all(path.exists() for path in (selected, displayed, leased, snapshot)))
+
+    def test_busy_picker_preserves_all_import_sources_without_blocking_other_cleanup(self):
+        for manual in (True, False):
+            with self.subTest(manual=manual):
+                cache = self.cache / str(manual)
+                selected = self.file("file_picker/123/selected.jpg", root=cache)
+                compressed = self.file("IMAGE_20261016_160000_compressed.png", root=cache)
+                snapshot = self.file("jimi-update-unused.apk", root=cache)
+                result = StorageCleaner(self.root, cache_roots=[cache], manual=manual,
+                                        picker_busy=True).clean()
+                self.assertEqual(result.deleted_files, 1)
+                self.assertTrue(selected.exists())
+                self.assertTrue(compressed.exists())
+                self.assertFalse(snapshot.exists())
+                self.assertEqual(StorageCleaner(self.root, cache_roots=[cache], manual=manual,
+                                               picker_busy=False).clean().deleted_files, 2)
+
+    def test_confirmed_internal_external_and_overlapping_cache_roots_count_once(self):
+        external = self.cache.parent / "external-app-cache"
+        external.mkdir()
+        nested = self.cache / "file_picker" / "123"
+        internal_copy = self.file("file_picker/123/IMAGE_20261016_160000_copy.jpg",
+                                  b"internal", root=self.cache, age=600)
+        external_copy = self.file("IMAGE_20261016_160000_external.png", b"external",
+                                  root=external, age=600)
+        events = []
+        result = StorageCleaner(self.root, cache_roots=[nested, self.cache, external,
+                                                       self.cache / ".", external]).clean(events.append)
+        self.assertEqual(result.deleted_files, 2)
+        self.assertEqual(result.reclaimed_bytes, len(b"internalexternal"))
+        self.assertEqual(result.skipped_files, 0)
+        self.assertFalse(internal_copy.exists())
+        self.assertFalse(external_copy.exists())
+        self.assertEqual([event.fraction for event in events], sorted(event.fraction for event in events))
+
+    def test_unproven_image_directories_databases_web_data_and_runtime_are_preserved(self):
+        # Directory names alone do not establish an owner or prove that all
+        # files beneath them are disposable in this installed client.
+        names = [f"{name}/preview.jpg" for name in (
+            "image_picker", "image_cropper", "flutter_image_compress", "thumbnails",
+            "thumbnail_cache", "image_cache", "libCachedImageData")]
+        names += ["image_cache/index.sqlite", "thumbnails/index.db-wal",
+                  "app_webview/Default/Cookies", "app_webview/Default/Cache/data_0",
+                  "runtime/python.so", "flutter_engine/shader_cache", "code_cache/gpu.bin",
+                  "unknown/IMAGE_20261016_160000_keep.png"]
+        keep = [self.file(name, root=self.cache) for name in names]
+        disposable = self.file("file_picker/123/copy.jpg", root=self.cache, age=600)
+        result = self.cleaner().clean()
+        self.assertEqual(result.deleted_files, 1)
+        self.assertFalse(disposable.exists())
+        self.assertTrue(all(path.exists() for path in keep))
+
+    def test_cache_roots_must_not_overlap_durable_storage(self):
+        image = self.file("IMAGE_20261016_160000_saved.png")
+        nested = self.root / "saved"
+        nested_image = self.file("IMAGE_20261016_160000_nested.png", root=nested)
+        cleaner = StorageCleaner(self.root, cache_roots=[self.root, nested, self.root.parent])
+        self.assertEqual(cleaner.cache_roots, [])
+        self.assertEqual(cleaner.clean().deleted_files, 0)
+        self.assertTrue(image.exists())
+        self.assertTrue(nested_image.exists())
+
+    def test_cache_symlink_and_changed_import_are_preserved(self):
+        outside = self.cache.parent / "outside-picker"
+        outside.mkdir()
+        victim = self.file("saved.jpg", root=outside)
+        link = self.cache / "file_picker" / "123"
+        link.parent.mkdir()
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("Symlink creation unavailable on this host")
+        changed = self.file("IMAGE_20261016_160000_changed.png", root=self.cache, age=600)
+        cleaner = self.cleaner()
+        original = cleaner._plan
+
+        def plan():
+            result = original()
+            changed.write_bytes(b"replacement still in use")
+            return result
+
+        with patch.object(cleaner, "_plan", side_effect=plan):
+            result = cleaner.clean()
+        self.assertEqual(result.deleted_files, 0)
+        self.assertEqual(result.skipped_files, 1)
+        self.assertEqual(victim.read_bytes(), b"disposable")
+        self.assertEqual(changed.read_bytes(), b"replacement still in use")
+
+    def test_plugin_unlink_permission_failure_is_reported_without_claiming_bytes(self):
+        blocked = self.file("file_picker/123/locked.jpg", root=self.cache, age=600)
+        removed = self.file("IMAGE_20261016_160000_unused.png", root=self.cache, age=600)
+        original = Path.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path == blocked:
+                raise PermissionError("fixture locked")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", unlink):
+            result = self.cleaner().clean()
+        self.assertEqual(result.failed_files, 1)
+        self.assertEqual(result.deleted_files, 1)
+        self.assertEqual(result.reclaimed_bytes, len(b"disposable"))
+        self.assertTrue(blocked.exists())
+        self.assertFalse(removed.exists())
+
     def test_only_stale_inactive_launcher_log_in_private_cache_is_removed(self):
         old_log = self.file("console.log", b"old diagnostic output", root=self.cache)
         keep = [self.file("console.log", root=self.root),

@@ -6,6 +6,35 @@ from jimi_update_native import UpdateNative
 
 
 class UpdateNativeContractTests(unittest.TestCase):
+    def test_cache_info_is_read_only_and_validates_android_roots_and_counts(self):
+        service = UpdateNative()
+        valid = {"available": True, "cache_roots": ["/data/user/0/com.jimi/cache", "/storage/emulated/0/Android/data/com.jimi/cache"],
+                 "total_bytes": 12345, "failed_files": 0}
+        with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:
+            invoke.return_value = valid
+            self.assertEqual(asyncio.run(service.cache_storage_info()), valid)
+            self.assertEqual(invoke.call_args.args, ("cache_storage_info",))
+            self.assertEqual(invoke.call_args.kwargs, {"timeout": 15})
+            invalid = [None, {}, {"available": 1}, {"available": True},
+                       {**valid, "cache_roots": ["/"]}, {**valid, "cache_roots": ["relative/cache"]},
+                       {**valid, "cache_roots": ["/cache/../files"]}, {**valid, "cache_roots": ["/cache/./images"]},
+                       {**valid, "cache_roots": ["/cache\\images"]}, {**valid, "cache_roots": ["/cache\0bad"]},
+                       {**valid, "cache_roots": ["/cache/"]}, {**valid, "cache_roots": ["//cache"]},
+                       {**valid, "cache_roots": ["/cache", "/cache"]}, {**valid, "cache_roots": [None]},
+                       {**valid, "cache_roots": "/cache"}, {**valid, "cache_roots": []},
+                       {**valid, "cache_roots": [f"/cache/{n}" for n in range(33)]}, {**valid, "total_bytes": -1},
+                       {**valid, "total_bytes": True}, {**valid, "total_bytes": 1.5},
+                       {**valid, "failed_files": False}, {**valid, "failed_files": -1}]
+            for value in invalid:
+                with self.subTest(value=value):
+                    invoke.return_value = value
+                    self.assertEqual(asyncio.run(service.cache_storage_info()),
+                                     {"available": False, "reason": "invalid_native_result"})
+            invoke.return_value = {"available": False, "reason": "native_plugin_missing"}
+            self.assertEqual(asyncio.run(service.cache_storage_info()), invoke.return_value)
+            invoke.side_effect = RuntimeError("older Flutter service has no method")
+            self.assertFalse(asyncio.run(service.cache_storage_info())["available"])
+
     def test_welcome_is_local_optional_and_validates_native_success(self):
         with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:
             invoke.return_value = {"available": True, "shown": True}

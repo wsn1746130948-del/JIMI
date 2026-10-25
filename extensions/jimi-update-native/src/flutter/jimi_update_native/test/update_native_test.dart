@@ -216,6 +216,103 @@ void main() {
   );
 
   test(
+    'cache storage inspection validates roots, counts and older clients',
+    () async {
+      final calls = <MethodCall>[];
+      final valid = <String, dynamic>{
+        'available': true,
+        'cache_roots': [
+          '/data/user/0/com.jimi/cache',
+          '/storage/emulated/0/Android/data/com.jimi/cache',
+        ],
+        'total_bytes': 4321,
+        'failed_files': 0,
+      };
+      Object? value = valid;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return value;
+      });
+      final bridge = UpdateNativeBridge(isAndroid: true);
+      expect(await bridge.cacheStorageInfo(), valid);
+      expect(calls.single.method, 'cache_storage_info');
+      expect(calls.single.arguments, isNull);
+      for (final invalid in <Object?>[
+        null,
+        [],
+        'invalid',
+        {},
+        {'available': 1},
+        {'available': true},
+        {
+          ...valid,
+          'cache_roots': ['/'],
+        },
+        {
+          ...valid,
+          'cache_roots': ['relative/cache'],
+        },
+        {
+          ...valid,
+          'cache_roots': ['/cache/../files'],
+        },
+        {
+          ...valid,
+          'cache_roots': ['/cache/./images'],
+        },
+        {
+          ...valid,
+          'cache_roots': ['/cache\\images'],
+        },
+        {
+          ...valid,
+          'cache_roots': ['/cache\u0000bad'],
+        },
+        {
+          ...valid,
+          'cache_roots': ['/cache/'],
+        },
+        {
+          ...valid,
+          'cache_roots': ['//cache'],
+        },
+        {
+          ...valid,
+          'cache_roots': ['/cache', '/cache'],
+        },
+        {
+          ...valid,
+          'cache_roots': [null],
+        },
+        {...valid, 'cache_roots': '/cache'},
+        {...valid, 'cache_roots': []},
+        {...valid, 'cache_roots': List.generate(33, (i) => '/cache/$i')},
+        {...valid, 'total_bytes': -1},
+        {...valid, 'total_bytes': true},
+        {...valid, 'total_bytes': 1.5},
+        {...valid, 'failed_files': false},
+        {...valid, 'failed_files': -1},
+      ]) {
+        value = invalid;
+        expect(await bridge.cacheStorageInfo(), {
+          'available': false,
+          'reason': 'invalid_native_result',
+        });
+      }
+      value = {'available': false, 'reason': 'engine_detached'};
+      expect(await bridge.cacheStorageInfo(), value);
+      messenger.setMockMethodCallHandler(
+        channel,
+        (_) async => throw MissingPluginException(),
+      );
+      expect(await bridge.cacheStorageInfo(), {
+        'available': false,
+        'reason': 'native_plugin_missing',
+      });
+    },
+  );
+
+  test(
     'browser resource cleanup forwards once and never invents reclaimed bytes',
     () async {
       final calls = <MethodCall>[];
@@ -269,6 +366,10 @@ void main() {
         'reason': 'android_only',
       });
       expect(await bridge.clearBrowserCache(), {
+        'available': false,
+        'reason': 'android_only',
+      });
+      expect(await bridge.cacheStorageInfo(), {
         'available': false,
         'reason': 'android_only',
       });
@@ -361,6 +462,24 @@ void main() {
             )
             as Map)['cache_cleared'],
         true,
+      );
+      messenger.setMockMethodCallHandler(
+        channel,
+        (value) async => {
+          'available': true,
+          'cache_roots': ['/data/user/0/com.jimi/cache'],
+          'total_bytes': 512,
+          'failed_files': 0,
+        },
+      );
+      expect(
+        (await control.invokeMethod(
+              'cache_storage_info',
+              null,
+              const Duration(seconds: 2),
+            )
+            as Map)['total_bytes'],
+        512,
       );
       service.dispose();
       backend.dispose();

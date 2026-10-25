@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import marshal
 import math
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -130,6 +131,9 @@ class StorageCleanupUI:
         self.phase = "idle"
         self.error: str | None = None
         self.browser_cache_status = "idle"
+        self.app_cache_status = "idle"
+        self.remaining_cache_bytes: int | None = None
+        self.cache_scan_failed_files = 0
         self._remove_downloaded_media = False
         self._downloaded_media_scope = ""
         self._downloaded_media_option: Any = None
@@ -187,6 +191,9 @@ class StorageCleanupUI:
             self.reclaimed_bytes = self.deleted_files = self.failed_files = self.skipped_files = 0
             self.error = None
             self.browser_cache_status = "idle"
+            self.app_cache_status = "idle"
+            self.remaining_cache_bytes = None
+            self.cache_scan_failed_files = 0
             self._remove_downloaded_media = False
             self._completion_pending = False
         self._show_dialog()
@@ -207,6 +214,9 @@ class StorageCleanupUI:
             self.reclaimed_bytes = self.deleted_files = self.failed_files = self.skipped_files = 0
             self.error = None
             self.browser_cache_status = "idle"
+            self.app_cache_status = "idle"
+            self.remaining_cache_bytes = None
+            self.cache_scan_failed_files = 0
             self._remove_downloaded_media = bool(self._downloaded_media_option.value)
             self._downloaded_media_scope = self.ui._cache_scope()
             self._completion_pending = False
@@ -257,7 +267,7 @@ class StorageCleanupUI:
             if self.deleted_files:
                 text += f"，已清理 {self.deleted_files} 个文件"
             elif not self.failed_files and not self.skipped_files:
-                text += "；当前无需清理"
+                text += "；未发现可安全删除的闲置文件"
             if self.failed_files:
                 text += f"，{self.failed_files} 个文件暂未能清理"
             if self.skipped_files:
@@ -266,6 +276,13 @@ class StorageCleanupUI:
                 text += "；已请求清理网页资源缓存，其释放空间未计入"
             elif self.browser_cache_status == "unavailable":
                 text += "；网页资源缓存暂未能清理（需客户端支持）"
+            if self.app_cache_status == "available":
+                if self.cache_scan_failed_files:
+                    text += "；部分应用缓存暂时无法统计"
+                elif self.remaining_cache_bytes:
+                    text += f"；剩余应用缓存约 {format_bytes(self.remaining_cache_bytes)}（包括正在使用或由系统管理的缓存）"
+            elif self.app_cache_status == "unavailable":
+                text += "；应用缓存统计暂不可用，已完成支持范围内的清理"
             return text
         if self.phase == "scanning":
             return "正在查找可清理文件…"
@@ -302,7 +319,7 @@ class StorageCleanupUI:
                 ft.Container(width=138, height=138, content=ft.Stack(
                     alignment=ft.Alignment.CENTER, controls=[self._ring, self._percent])),
                 self._status,
-                ft.Text("清理旧更新文件、无用缓存、闲置日志和网页资源缓存，保留聊天记录、账号、收藏、网页数据及已设置的背景。",
+                ft.Text("清理旧更新文件、闲置的图片导入副本、日志和网页资源缓存，保留聊天记录、账号、收藏、网页数据及已设置的背景。",
                         size=12, color=palette.subtext, text_align=ft.TextAlign.CENTER),
                 self._downloaded_media_option,
                 ft.Text("聊天图片默认保留。勾选后，再次查看需联网；服务器已失效的图片可能无法恢复。收藏、本地附件及当前聊天图片仍保留。",
@@ -392,6 +409,7 @@ class StorageCleanupUI:
                 except Exception:
                     pass  # A failed quiet pass must not block manual retry.
             root = self.ui.store.root
+            native_cache_roots = await self._read_app_cache_info()
             options = dict(protected_paths=protected_media_paths(self.ui),
                 protected_media_scopes=protected_media_scopes(self.ui),
                 update_client=getattr(self.ui, "_hybrid_updater", None),
@@ -399,7 +417,14 @@ class StorageCleanupUI:
                 native_installing=bool(getattr(self.ui, "_installing_mobile_update", False)),
                 clear_downloaded_chat_media=self._remove_downloaded_media,
                 downloaded_media_scope=self._downloaded_media_scope,
+                picker_busy=bool(getattr(self.ui, "_chat_image_picker_busy", False)),
             )
+            if native_cache_roots:
+                options["cache_roots"] = tuple(dict.fromkeys((
+                    *(value for value in (os.environ.get("FLET_APP_STORAGE_CACHE"),
+                                         os.environ.get("FLET_APP_STORAGE_TEMP")) if value),
+                    *native_cache_roots,
+                )))
 
             def clean() -> Any:
                 # Construction also resolves filesystem boundaries, so it too
@@ -419,6 +444,9 @@ class StorageCleanupUI:
             self.phase = "browser_cache"
             self._refresh_progress()
             await self._clear_browser_cache()
+            self.phase = "finishing"
+            self._refresh_progress()
+            await self._read_app_cache_info()
             remaining = self.minimum_feedback_seconds - (asyncio.get_running_loop().time() - started)
             if remaining > 0:
                 self.phase = "finishing"
@@ -433,6 +461,41 @@ class StorageCleanupUI:
         finally:
             self.running = False
             self._finish_dialog()
+
+    async def _read_app_cache_info(self) -> tuple[str, ...]:
+        """Native Android roots only; metadata totals never inflate freed bytes."""
+        self.remaining_cache_bytes = None
+        self.cache_scan_failed_files = 0
+        if "android" not in str(self.ui.page.platform or "").lower():
+            self.app_cache_status = "not_applicable"
+            return ()
+        self.app_cache_status = "unavailable"
+        try:
+            service = self.ui._app_icon_service()
+            result = await asyncio.wait_for(service.cache_storage_info(), timeout=8)
+            if (not isinstance(result, dict) or result.get("available") is not True
+                    or type(result.get("total_bytes")) is not int or result["total_bytes"] < 0
+                    or type(result.get("failed_files")) is not int or result["failed_files"] < 0
+                    or not isinstance(result.get("cache_roots"), list)
+                    or not 1 <= len(result["cache_roots"]) <= 32):
+                return ()
+            roots = []
+            data_root = Path(os.path.abspath(self.ui.store.root))
+            for value in result["cache_roots"]:
+                if not isinstance(value, str) or not value or "\x00" in value:
+                    return ()
+                path = Path(value)
+                if (not path.is_absolute() or path == Path(path.anchor)
+                        or path.is_relative_to(data_root) or data_root.is_relative_to(path)):
+                    return ()
+                roots.append(value)
+            self.remaining_cache_bytes = result["total_bytes"]
+            self.cache_scan_failed_files = result["failed_files"]
+            self.app_cache_status = "available"
+            return tuple(dict.fromkeys(roots))
+        except Exception:
+            # A Python hot update can run on an APK without the new native method.
+            return ()
 
     async def _clear_browser_cache(self) -> None:
         # Android owns the cache. Never remove provider/profile directories or
@@ -470,6 +533,7 @@ class StorageCleanupUI:
             update_client=getattr(self.ui, "_hybrid_updater", None),
             server_url=self.ui.api.base_url,
             native_installing=bool(getattr(self.ui, "_installing_mobile_update", False)),
+            picker_busy=bool(getattr(self.ui, "_chat_image_picker_busy", False)),
         ))
         try:
             await self._maintenance_worker
