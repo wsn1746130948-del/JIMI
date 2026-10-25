@@ -1,0 +1,363 @@
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
+import 'package:flet/flet.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/widgets.dart';
+import 'scene_snapshot.dart';
+
+class HeaderViewportControl extends StatelessWidget {
+  const HeaderViewportControl({super.key, required this.control});
+  final Control control;
+
+  @override
+  Widget build(BuildContext context) => LayoutControl(
+    control: control,
+    child: NativeHeaderViewport(
+      header: control.buildWidget('header')!,
+      toolbar: control.buildWidget('toolbar'),
+      content: control.buildWidget('content')!,
+      horizontalPadding: control.getDouble('horizontal_padding', 0)!,
+      bottomPadding: control.getDouble('bottom_padding', 0)!,
+      topGap: control.getDouble('top_gap', 0)!,
+      fadeExtent: control.getDouble('fade_extent', 28)!,
+      blurSigma: control.getDouble('blur_sigma', 12)!,
+    ),
+  );
+}
+
+/// The list owns the complete viewport. Fixed controls are painted after a
+/// small, position-dependent backdrop blur and remain sharp and interactive.
+class NativeHeaderViewport extends StatefulWidget {
+  const NativeHeaderViewport({
+    super.key,
+    required this.header,
+    this.toolbar,
+    required this.content,
+    this.horizontalPadding = 0,
+    this.bottomPadding = 0,
+    this.topGap = 0,
+    this.fadeExtent = 28,
+    this.blurSigma = 12,
+  });
+  final Widget header;
+  final Widget? toolbar;
+  final Widget content;
+  final double horizontalPadding, bottomPadding, topGap, fadeExtent, blurSigma;
+
+  @override
+  State<NativeHeaderViewport> createState() => _NativeHeaderViewportState();
+}
+
+class _NativeHeaderViewportState extends State<NativeHeaderViewport> {
+  double _headerHeight = 64, _toolbarHeight = 0;
+  void _measured(bool header, Size size) {
+    if (!mounted ||
+        ((header ? _headerHeight : _toolbarHeight) - size.height).abs() < .5)
+      return;
+    setState(() {
+      if (header) {
+        _headerHeight = size.height;
+      } else {
+        _toolbarHeight = size.height;
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final toolbarMax =
+            math.max(0.0, constraints.maxHeight - _headerHeight) * .45;
+        return Stack(
+          fit: StackFit.expand,
+          clipBehavior: Clip.hardEdge,
+          children: [
+            Positioned.fill(
+              child: Padding(
+                padding: EdgeInsets.only(
+                  left: media.padding.left + widget.horizontalPadding,
+                  right: media.padding.right + widget.horizontalPadding,
+                ),
+                child: MediaQuery(
+                  data: media.copyWith(
+                    padding: EdgeInsets.only(
+                      top:
+                          _headerHeight +
+                          (widget.toolbar == null ? 0 : _toolbarHeight) +
+                          widget.topGap,
+                      bottom: media.padding.bottom + widget.bottomPadding,
+                    ),
+                  ),
+                  child: widget.content,
+                ),
+              ),
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              top: 0,
+              height: math.min(
+                constraints.maxHeight,
+                _headerHeight + widget.fadeExtent,
+              ),
+              child: IgnorePointer(
+                child: ProgressiveHeaderBlur(
+                  boundary: _headerHeight,
+                  fadeExtent: widget.fadeExtent,
+                  sigma: widget.blurSigma,
+                ),
+              ),
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              top: 0,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _MeasuredSize(
+                    onSize: (size) => _measured(true, size),
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: () {},
+                      child: widget.header,
+                    ),
+                  ),
+                  if (widget.toolbar != null)
+                    _MeasuredSize(
+                      onSize: (size) => _measured(false, size),
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(maxHeight: toolbarMax),
+                        child: SingleChildScrollView(
+                          primary: false,
+                          child: widget.toolbar,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class ProgressiveHeaderBlur extends StatefulWidget {
+  const ProgressiveHeaderBlur({
+    super.key,
+    required this.boundary,
+    this.fadeExtent = 28,
+    this.sigma = 12,
+  });
+  final double boundary, fadeExtent, sigma;
+  @override
+  State<ProgressiveHeaderBlur> createState() => _ProgressiveHeaderBlurState();
+}
+
+class _ProgressiveHeaderBlurState extends State<ProgressiveHeaderBlur> {
+  static Future<ui.FragmentProgram>? _program;
+  ui.FragmentShader? _shader;
+  @override
+  void initState() {
+    super.initState();
+    if (ui.ImageFilter.isShaderFilterSupported) {
+      (_program ??= ui.FragmentProgram.fromAsset(
+        'packages/jimi_liquid_glass/shaders/header_blur.frag',
+      )).then(
+        (program) {
+          if (mounted) setState(() => _shader = program.fragmentShader());
+        },
+        onError: (Object error) {
+          _program = null;
+        },
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _shader?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_shader != null)
+      return _ShaderBlur(
+        shader: _shader!,
+        boundary: widget.boundary,
+        fadeExtent: widget.fadeExtent,
+        sigma: widget.sigma,
+        dpr: MediaQuery.devicePixelRatioOf(context),
+        snapshotOrigin: SnapshotSpace.of(context),
+      );
+    // Non-shader previews retain a bounded gradient of blur without a white
+    // paint layer. Android uses the continuous single-pass shader above.
+    return LayoutBuilder(
+      builder: (context, constraints) => Stack(
+        children: [
+          for (var i = 0; i < 8; i++)
+            Positioned(
+              left: 0,
+              right: 0,
+              top: constraints.maxHeight * i / 8,
+              height: constraints.maxHeight / 8,
+              child: ClipRect(
+                child: BackdropFilter(
+                  filter: ui.ImageFilter.blur(
+                    sigmaX: widget.sigma * (1 - (i + .5) / 8),
+                    sigmaY: widget.sigma * (1 - (i + .5) / 8),
+                  ),
+                  child: const SizedBox.expand(),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ShaderBlur extends LeafRenderObjectWidget {
+  const _ShaderBlur({
+    required this.shader,
+    required this.boundary,
+    required this.fadeExtent,
+    required this.sigma,
+    required this.dpr,
+    required this.snapshotOrigin,
+  });
+  final ui.FragmentShader shader;
+  final double boundary, fadeExtent, sigma, dpr;
+  final GlobalKey? snapshotOrigin;
+  @override
+  RenderProgressiveHeaderBlur createRenderObject(BuildContext context) =>
+      RenderProgressiveHeaderBlur(
+        shader,
+        boundary,
+        fadeExtent,
+        sigma,
+        dpr,
+        snapshotOrigin,
+      );
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    RenderProgressiveHeaderBlur box,
+  ) => box.update(shader, boundary, fadeExtent, sigma, dpr, snapshotOrigin);
+}
+
+class RenderProgressiveHeaderBlur extends RenderBox {
+  RenderProgressiveHeaderBlur(
+    this.shader,
+    this.boundary,
+    this.fadeExtent,
+    this.sigma,
+    this.dpr,
+    this.snapshotOrigin,
+  );
+  ui.FragmentShader shader;
+  double boundary, fadeExtent, sigma, dpr;
+  GlobalKey? snapshotOrigin;
+  final _clip = LayerHandle<ClipRectLayer>();
+  final _filter = LayerHandle<BackdropFilterLayer>();
+  @override
+  bool get alwaysNeedsCompositing => true;
+  void update(
+    ui.FragmentShader next,
+    double b,
+    double f,
+    double s,
+    double p,
+    GlobalKey? origin,
+  ) {
+    shader = next;
+    boundary = b;
+    fadeExtent = f;
+    sigma = s;
+    dpr = p;
+    snapshotOrigin = origin;
+    markNeedsPaint();
+  }
+
+  @override
+  void performLayout() {
+    size = constraints.biggest;
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (size.isEmpty) return;
+    final matrix = getTransformTo(
+      snapshotOrigin?.currentContext?.findRenderObject(),
+    );
+    final origin = MatrixUtils.transformPoint(matrix, Offset.zero);
+    final a = matrix.entry(0, 0), b = matrix.entry(1, 0);
+    final c = matrix.entry(0, 1), d = matrix.entry(1, 1);
+    final determinant = a * d - b * c;
+    if (determinant.abs() < .00001) return;
+    shader.setFloat(2, origin.dx * dpr);
+    shader.setFloat(3, origin.dy * dpr);
+    shader.setFloat(4, -b / determinant);
+    shader.setFloat(5, a / determinant);
+    shader.setFloat(6, boundary * dpr);
+    shader.setFloat(7, math.max(1, fadeExtent * dpr));
+    final radius = sigma.clamp(0, 24) * dpr;
+    final filter = _filter.layer ??= BackdropFilterLayer();
+    filter.filter = ui.ImageFilter.compose(
+      outer: ui.ImageFilter.shader(shader),
+      inner: ui.ImageFilter.blur(
+        sigmaX: radius,
+        sigmaY: radius,
+        tileMode: ui.TileMode.clamp,
+      ),
+    );
+    filter.blendMode = ui.BlendMode.srcOver;
+    _clip.layer = context.pushClipRect(
+      true,
+      offset,
+      Offset.zero & size,
+      (context, offset) => context.pushLayer(filter, (_, _) {}, offset),
+      oldLayer: _clip.layer,
+    );
+  }
+
+  @override
+  void dispose() {
+    _clip.layer = null;
+    _filter.layer = null;
+    super.dispose();
+  }
+}
+
+class _MeasuredSize extends SingleChildRenderObjectWidget {
+  const _MeasuredSize({required this.onSize, required super.child});
+  final ValueChanged<Size> onSize;
+  @override
+  _MeasuredBox createRenderObject(BuildContext context) => _MeasuredBox(onSize);
+  @override
+  void updateRenderObject(BuildContext context, _MeasuredBox box) {
+    box.onSize = onSize;
+  }
+}
+
+class _MeasuredBox extends RenderProxyBox {
+  _MeasuredBox(this.onSize);
+  ValueChanged<Size> onSize;
+  Size? previous;
+  @override
+  void performLayout() {
+    super.performLayout();
+    if (previous == size) return;
+    previous = size;
+    final measured = size;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (attached && size == measured) onSize(measured);
+    });
+  }
+}

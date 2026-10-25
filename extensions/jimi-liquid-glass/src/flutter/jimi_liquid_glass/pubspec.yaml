@@ -19,5 +19,6 @@ flutter:
         package: com.jimi.liquidglass
         pluginClass: JimiLiquidGlassPlugin
   shaders:
+    - shaders/header_blur.frag
     - shaders/liquid.frag
     - shaders/highlight.frag

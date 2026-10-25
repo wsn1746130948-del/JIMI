@@ -63,6 +63,11 @@ def floating_chat_type() -> type:
     return importlib.import_module("jimi_liquid_glass").FloatingChat
 
 
+def header_viewport_type() -> type:
+    native_controls()
+    return importlib.import_module("jimi_liquid_glass").HeaderViewport
+
+
 def keyboard_fixed_viewport_type() -> type:
     native_controls()
     return importlib.import_module("jimi_liquid_glass").KeyboardFixedViewport
@@ -362,12 +367,14 @@ def mine_page(ui: Any, version: str = "") -> ft.Control:
         content=ft.Text("用户协议与隐私政策", size=11, color=p.accent),
         on_click=ui.open_policies_page,
         style=ft.ButtonStyle(padding=ft.Padding(4, 0, 4, 0))))
-    return ft.Container(expand=True, bgcolor=_CLEAR,
+    view = ft.Container(expand=True, bgcolor=_CLEAR,
         padding=ft.Padding(0, 0, 0, ui._primary_navigation_clearance()),
         content=ft.Column(expand=True, spacing=0, controls=[header(ui, "我的"),
             ft.Container(expand=True, padding=ft.Padding(18, 4, 18, 20),
                 content=ft.ListView(expand=True, spacing=11,
                     controls=[profile, *menus, ui.plus_menu_card(), footer, policies]))]))
+    return (ui._float_mine_header(view, horizontal_padding=18, bottom_gap=20)
+            if getattr(ui, "_header_viewport_ready", False) else view)
 
 
 def decorate_search_box(ui: Any, box: ft.Container) -> ft.Container:
@@ -469,6 +476,7 @@ def set_search_focus(ui: Any, active: bool) -> None:
 
 def search_page(ui: Any) -> ft.Control:
     p = ui.palette
+    ui._primary_search_viewport = None
     # These resets match the existing search-page entry behavior.
     ui.ai_context, ui.current_ai_record = [], None
     ui.announcement_text = ft.Text(ui._announcement_display_text(), size=13.5,
@@ -492,9 +500,11 @@ def search_page(ui: Any) -> ft.Control:
     ui._legacy_search_column = ft.Column(expand=True, spacing=0)
     ui._legacy_search_compact = None
     ui._sync_legacy_search_layout(update=False)
-    return ft.Container(expand=True, bgcolor=_CLEAR,
+    view = ft.Container(expand=True, bgcolor=_CLEAR,
         padding=ft.Padding(0, 0, 0, ui._primary_navigation_clearance()),
         content=ui._legacy_search_column)
+    return (ui._float_search_header(view, controls, horizontal_padding=18)
+            if getattr(ui, "_header_viewport_ready", False) else view)
 
 
 def appearance_page(ui: Any, *, replace: bool = False,

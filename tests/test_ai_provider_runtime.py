@@ -53,6 +53,22 @@ class BrokenBody:
 
 
 class ProviderValidationTests(unittest.TestCase):
+    def test_admin_model_ids_are_distinct_from_display_names(self):
+        value = profile(name="DeepSeek V4.1 Flash 1017", model="deepseek-v4.1 flash 1017")
+        saved = ai.profile_for_publication(value)
+        self.assertEqual(saved["model"], "deepseek-flash")
+        self.assertEqual(saved["name"], value["name"])
+        self.assertEqual(value["model"], "deepseek-v4.1 flash 1017")
+        for unknown in ("deepseek-future-model", "deepseek-v4.1 flash 9999", "some-secret-as-model"):
+            with self.subTest(model=unknown), self.assertRaises(ValueError) as caught:
+                ai.profile_for_publication(profile(model=unknown))
+            self.assertNotIn(unknown, str(caught.exception))
+            self.assertIn("API 模型 ID", str(caught.exception))
+        gateway = profile(base_url="https://gateway.invalid/v1", model="deepseek-v4.1 flash 1017")
+        self.assertEqual(ai.profile_for_publication(gateway)["model"], gateway["model"])
+        reasoner = ai.profile_for_publication(profile(model="deepseek-reasoner"))
+        self.assertEqual(ai._deepseek_model(reasoner), ("deepseek-flash", True))
+
     def test_presets_and_full_endpoint_normalization(self):
         for provider in ai.PROVIDER_PRESETS:
             with self.subTest(provider=provider):
@@ -232,6 +248,30 @@ class ProviderRuntimeTests(unittest.TestCase):
                     self.assertEqual(result["model"], "deepseek-flash")
                     self.assertEqual(selected, original)
                     self.urlopen.assert_called_once()
+
+    def test_official_flash_release_display_names_use_the_real_api_id_from_cached_config(self):
+        for model in ("deepseek-v4.1 flash 1017", "DeepSeek-V4.1-Flash-1017",
+                      "DeepSeek V4.1 Flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"):
+            with self.subTest(model=model):
+                self.urlopen.reset_mock(side_effect=True)
+                self.urlopen.return_value = reply(completion())
+                selected = profile(model=model, web_search=False)
+                original = copy.deepcopy(selected)
+                result = self.run_ai(selected)
+                sent = json.loads(self.urlopen.call_args.args[0].data)
+                self.assertEqual(sent["model"], "deepseek-flash")
+                self.assertEqual(result["model"], "deepseek-flash")
+                self.assertEqual(selected, original)
+                self.urlopen.assert_called_once()
+
+    def test_display_name_correction_never_applies_to_third_party_gateways(self):
+        for base in ("https://gateway.invalid/v1", "https://api.deepseek.com.other.invalid",
+                     "https://api.deepseek.com:8443", "https://api.deepseek.com/custom"):
+            self.urlopen.reset_mock(side_effect=True)
+            self.urlopen.return_value = reply(completion())
+            selected = profile(base_url=base, model="deepseek-v4.1 flash 1017", web_search=False)
+            self.run_ai(selected)
+            self.assertEqual(json.loads(self.urlopen.call_args.args[0].data)["model"], selected["model"])
 
     def test_custom_model_names_and_gateway_aliases_are_never_substituted(self):
         for base, model in (("https://api.deepseek.com", "custom-model"),

@@ -123,6 +123,20 @@ class KeyboardFixedViewport(ft.LayoutControl):
     content: ft.Control
 
 
+@ft.control("JimiHeaderViewport")
+class HeaderViewport(ft.LayoutControl):
+    """Full-height scrolling beneath a measured, progressively blurred heading."""
+
+    header: ft.Control
+    content: ft.Control
+    toolbar: Optional[ft.Control] = None
+    horizontal_padding: float = 0.0
+    bottom_padding: float = 0.0
+    top_gap: float = 0.0
+    fade_extent: float = 28.0
+    blur_sigma: float = 12.0
+
+
 @ft.control("JimiLiquidTabs")
 class LiquidTabs(ft.LayoutControl):
     """Three-layer glass tabs; pointer tracking and springs run inside Flutter."""
@@ -195,6 +209,8 @@ class LiquidContacts(ft.LayoutControl):
 
     friend_content: ft.Control
     group_content: ft.Control
+    header: Optional[ft.Control] = None
+    scroll_bottom_padding: float = 0.0
     selected_index: int = 0
     dark: bool = False
     accent: str = "#0088FF"

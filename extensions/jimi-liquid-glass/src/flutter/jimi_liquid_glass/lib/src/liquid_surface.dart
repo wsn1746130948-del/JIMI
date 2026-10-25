@@ -352,7 +352,9 @@ class LiquidMotionScope extends InheritedWidget {
 /// A viewport-wide stretch image filter isolates its descendants from the
 /// wallpaper painted outside it. Backdrop lenses then sample an empty layer,
 /// changing their material while dragging and reusing misaligned optics at the
-/// scroll edge. Keep the normal scroll physics; omit only that extra filter.
+/// scroll edge. Elastic scrolling moves the actual viewport offset instead:
+/// the wallpaper remains fixed, while every glass surface observes the same
+/// position updates during finger tracking and the spring back to the edge.
 class LiquidScrollScope extends StatelessWidget {
   const LiquidScrollScope({
     super.key,
@@ -365,12 +367,55 @@ class LiquidScrollScope extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ScrollConfiguration(
     behavior: enabled
-        ? ScrollConfiguration.of(
-            context,
-          ).copyWith(overscroll: false, scrollbars: false)
+        ? ScrollConfiguration.of(context).copyWith(
+            overscroll: false,
+            scrollbars: false,
+            physics: LiquidVerticalScrollPhysics(
+              parent: ScrollConfiguration.of(context).getScrollPhysics(context),
+            ),
+          )
         : ScrollConfiguration.of(context),
     child: child,
   );
+}
+
+/// Only vertical lists gain elastic offsets. PageView, horizontal tab swipes
+/// and horizontal inputs keep the inherited platform physics unchanged.
+class LiquidVerticalScrollPhysics extends ScrollPhysics {
+  const LiquidVerticalScrollPhysics({super.parent});
+  static const _elastic = BouncingScrollPhysics(
+    parent: AlwaysScrollableScrollPhysics(),
+  );
+
+  @override
+  LiquidVerticalScrollPhysics applyTo(ScrollPhysics? ancestor) =>
+      LiquidVerticalScrollPhysics(parent: buildParent(ancestor));
+
+  @override
+  bool shouldAcceptUserOffset(ScrollMetrics position) =>
+      position.axis == Axis.vertical
+      ? _elastic.shouldAcceptUserOffset(position)
+      : super.shouldAcceptUserOffset(position);
+
+  @override
+  double applyPhysicsToUserOffset(ScrollMetrics position, double offset) =>
+      position.axis == Axis.vertical
+      ? _elastic.applyPhysicsToUserOffset(position, offset)
+      : super.applyPhysicsToUserOffset(position, offset);
+
+  @override
+  double applyBoundaryConditions(ScrollMetrics position, double value) =>
+      position.axis == Axis.vertical
+      ? _elastic.applyBoundaryConditions(position, value)
+      : super.applyBoundaryConditions(position, value);
+
+  @override
+  Simulation? createBallisticSimulation(
+    ScrollMetrics position,
+    double velocity,
+  ) => position.axis == Axis.vertical
+      ? _elastic.createBallisticSimulation(position, velocity)
+      : super.createBallisticSimulation(position, velocity);
 }
 
 /// One display-frame callback serves all mounted transform-tracking surfaces.

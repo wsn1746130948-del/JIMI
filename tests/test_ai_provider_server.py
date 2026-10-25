@@ -117,6 +117,42 @@ class AIProviderServerTests(unittest.TestCase):
         self.assertFalse(after.json["configured"])
         self.assertNotIn("offline-test-key", after.get_data(as_text=True))
 
+    def test_display_name_is_canonicalized_before_saving_and_unknown_id_does_not_write(self):
+        value = dict(profile(), model="deepseek-v4.1 flash 1017", name="DeepSeek V4.1 Flash 1017")
+        saved = self.save(value)
+        self.assertEqual(saved["model"], "deepseek-flash")
+        self.assertEqual(saved["name"], value["name"])
+        release = self.publish()
+        self.assertEqual(release["profile"]["model"], "deepseek-flash")
+        original = copy.deepcopy(self.files)
+        with self.assertRaisesRegex(ValueError, "API 模型 ID"):
+            self.save(dict(value, model="deepseek-v4.1 flash 9999"))
+        self.assertEqual(self.files, original)
+
+    def test_existing_bad_draft_is_readable_but_cannot_be_published(self):
+        self.save()
+        first = self.publish()
+        stored = json.loads(self.files["config"])
+        stored["profiles"][0]["model"] = "deepseek-misspelled-model"
+        self.files["config"] = json.dumps(stored)
+        original = copy.deepcopy(self.files)
+        self.assertEqual(self.server["load_ai_service_store"]()["published"], first)
+        for publish in (lambda: self.publish(), lambda: self.server["publish_ai_services"](["deepseek"])):
+            with self.assertRaisesRegex(ValueError, "API 模型 ID"):
+                publish()
+            self.assertEqual(self.files, original)
+
+    def test_publishing_an_existing_display_label_draft_fixes_the_released_id(self):
+        self.save()
+        stored = json.loads(self.files["config"])
+        stored["profiles"][0]["model"] = "deepseek-v4.1 flash 1017"
+        self.files["config"] = json.dumps(stored)
+        for publish in (lambda: self.publish(), lambda: self.server["publish_ai_services"](["deepseek"])):
+            release = publish()
+            published = jimi_ai.release_profiles(release)
+            self.assertEqual(published[0]["model"], "deepseek-flash")
+            self.assertEqual(published[0]["name"], profile()["name"])
+
     def test_publication_only_returns_active_key_and_unchanged_revision_has_no_key(self):
         self.save()
         self.save(profile("backup", "never-distribute-this-key", "zhipu"))

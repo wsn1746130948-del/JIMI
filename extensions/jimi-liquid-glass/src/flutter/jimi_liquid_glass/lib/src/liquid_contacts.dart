@@ -7,6 +7,7 @@ import 'package:flutter/scheduler.dart';
 import 'liquid_surface.dart';
 import 'liquid_motion_budget.dart';
 import 'advanced_motion.dart';
+import 'header_viewport.dart';
 
 class LiquidContactsControl extends StatefulWidget {
   const LiquidContactsControl({super.key, required this.control});
@@ -60,6 +61,11 @@ class _LiquidContactsControlState extends State<LiquidContactsControl> {
     control: widget.control,
     child: NativeLiquidContacts(
       key: _pager,
+      header: widget.control.buildWidget('header'),
+      scrollBottomPadding: widget.control.getDouble(
+        'scroll_bottom_padding',
+        0,
+      )!,
       selectedIndex: widget.control.getInt('selected_index', 0)!,
       friend:
           widget.control.buildWidget('friend_content') ??
@@ -106,7 +112,11 @@ class NativeLiquidContacts extends StatefulWidget {
     this.trackTransform = false,
     this.advancedMaterial = false,
     this.duration = const Duration(milliseconds: 330),
+    this.header,
+    this.scrollBottomPadding = 0,
   });
+  final Widget? header;
+  final double scrollBottomPadding;
   final Widget friend, group;
   final ValueChanged<int> onChange;
   final int selectedIndex;
@@ -349,68 +359,76 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
   }
 
   @override
-  Widget build(BuildContext context) => Column(
-    children: [
-      Padding(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-        child: NativeLiquidContactSegment(
-          progress: _progress,
-          dark: widget.dark,
-          accent: widget.accent,
-          enabled: _interactive,
-          trackTransform: widget.trackTransform,
-          transitionCopy: widget.transitionCopy,
-          advancedMaterial: widget.advancedMaterial,
-          onSelect: moveTo,
-          onDragStart: _startSegmentDrag,
-          onDragProgress: _dragSegment,
-          onDragEnd: _endSegmentDrag,
-          onDragRelease: widget.advancedMaterial
-              ? _releaseAdvancedSegment
-              : null,
-          onDragCancel: widget.advancedMaterial ? _cancelAdvancedSegment : null,
-        ),
+  Widget build(BuildContext context) {
+    final segment = Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+      child: NativeLiquidContactSegment(
+        progress: _progress,
+        dark: widget.dark,
+        accent: widget.accent,
+        enabled: _interactive,
+        trackTransform: widget.trackTransform,
+        transitionCopy: widget.transitionCopy,
+        advancedMaterial: widget.advancedMaterial,
+        onSelect: moveTo,
+        onDragStart: _startSegmentDrag,
+        onDragProgress: _dragSegment,
+        onDragEnd: _endSegmentDrag,
+        onDragRelease: widget.advancedMaterial ? _releaseAdvancedSegment : null,
+        onDragCancel: widget.advancedMaterial ? _cancelAdvancedSegment : null,
       ),
-      Expanded(
-        child: NotificationListener<ScrollNotification>(
-          onNotification: (notice) {
-            if (widget.advancedMaterial &&
-                notice.depth == 0 &&
-                notice is ScrollStartNotification &&
-                notice.dragDetails != null) {
-              _advancedTarget = null;
-              _generation++;
-            }
-            // Vertical child list scrolls must never select a different contact page.
-            if (notice.depth == 0 && notice is ScrollEndNotification)
-              _finalSelection();
-            return false;
-          },
-          child: PageView(
-            controller: _pages,
-            pageSnapping: !widget.advancedMaterial,
-            physics: _interactive
-                ? widget.advancedMaterial
-                      ? _AdvancedContactPhysics(
-                          target: () => _advancedTarget,
-                          reducedMotion: () => _reducedMotion,
-                        )
-                      : const PageScrollPhysics()
-                : const NeverScrollableScrollPhysics(),
-            clipBehavior: Clip.hardEdge,
-            children: [widget.friend, widget.group]
-                .map(
-                  (page) => LiquidMotionScope(
-                    motion: _surfaceMotion,
-                    child: _ContactPage(child: page),
-                  ),
-                )
-                .toList(),
-          ),
-        ),
+    );
+    final pages = NotificationListener<ScrollNotification>(
+      onNotification: (notice) {
+        if (widget.advancedMaterial &&
+            notice.depth == 0 &&
+            notice is ScrollStartNotification &&
+            notice.dragDetails != null) {
+          _advancedTarget = null;
+          _generation++;
+        }
+        // Vertical child list scrolls must never select a different contact page.
+        if (notice.depth == 0 && notice is ScrollEndNotification)
+          _finalSelection();
+        return false;
+      },
+      child: PageView(
+        controller: _pages,
+        pageSnapping: !widget.advancedMaterial,
+        physics: _interactive
+            ? widget.advancedMaterial
+                  ? _AdvancedContactPhysics(
+                      target: () => _advancedTarget,
+                      reducedMotion: () => _reducedMotion,
+                    )
+                  : const PageScrollPhysics()
+            : const NeverScrollableScrollPhysics(),
+        clipBehavior: Clip.hardEdge,
+        children: [widget.friend, widget.group]
+            .map(
+              (page) => LiquidMotionScope(
+                motion: _surfaceMotion,
+                child: _ContactPage(child: page),
+              ),
+            )
+            .toList(),
       ),
-    ],
-  );
+    );
+    if (widget.header != null)
+      return NativeHeaderViewport(
+        header: widget.header!,
+        toolbar: segment,
+        content: pages,
+        horizontalPadding: 16,
+        bottomPadding: widget.scrollBottomPadding,
+      );
+    return Column(
+      children: [
+        segment,
+        Expanded(child: pages),
+      ],
+    );
+  }
 }
 
 /// Native ballistic activity owns one interruptible spring. Direct drags use

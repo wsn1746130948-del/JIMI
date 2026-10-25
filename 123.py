@@ -1370,7 +1370,7 @@ def load_ai_service_store():
 
 
 def save_ai_service_profile(profile):
-    normalized = ai_runtime.validate_profile(profile)
+    normalized = ai_runtime.profile_for_publication(profile)
     with DB_LOCK:
         store = load_ai_service_store()
         previous = next((item for item in store["profiles"] if item["id"] == normalized["id"]), None)
@@ -1389,6 +1389,7 @@ def publish_ai_service(profile_id):
         profile = next((item for item in store["profiles"] if item["id"] == profile_id), None)
         if profile is None:
             raise ValueError("请先保存要启用的 AI 服务")
+        profile = ai_runtime.profile_for_publication(profile)
         if profile.get("plus_only") and load_plus_store()["free_question_limit"] is None:
             raise ValueError("请先在 Plus开通状况 中设置普通用户体验次数")
         if (store["published"] and store["published"]["schema"] == 1
@@ -1412,7 +1413,7 @@ def publish_ai_services(profile_ids, default_id=None):
         available = {profile["id"]: profile for profile in store["profiles"]}
         if any(identifier not in available for identifier in profile_ids):
             raise ValueError("选中的 AI 服务已不存在，请刷新后重新选择")
-        profiles = [dict(available[identifier]) for identifier in profile_ids]
+        profiles = [ai_runtime.profile_for_publication(available[identifier]) for identifier in profile_ids]
         if any(profile.get("plus_only") for profile in profiles) and load_plus_store()["free_question_limit"] is None:
             raise ValueError("请先在 Plus开通状况 中设置普通用户体验次数")
         previous = store["published"]
@@ -3061,7 +3062,7 @@ def build_ai_services_tab(parent):
     form.grid_columnconfigure(1, weight=1)
     fields = {}
     for row, (key, label) in enumerate((("name", "展示名称"), ("provider", "服务商"),
-                                       ("base_url", "API 地址"), ("model", "模型名称"), ("api_key", "API Key"))):
+                                       ("base_url", "API 地址"), ("model", "API 模型 ID"), ("api_key", "API Key"))):
         customtkinter.CTkLabel(form, text=label, width=100, anchor="w").grid(row=row, column=0, padx=(0, 14), pady=7)
         if key == "provider":
             field = customtkinter.CTkOptionMenu(form, values=list(providers))
@@ -3075,6 +3076,7 @@ def build_ai_services_tab(parent):
     plus_var = customtkinter.BooleanVar(value=False)
     customtkinter.CTkSwitch(panel, text="Plus专享", variable=plus_var).pack(anchor="w", pady=(4, 6))
     customtkinter.CTkLabel(panel, text="展示名称会显示在手机的 AI模型列表中。保存资料后，勾选一个或多个服务，再点击“发布勾选服务”。\n"
+                          "DeepSeek 官方模型 ID：deepseek-flash 或 deepseek-v4-pro；V4.1 Flash 1017 是展示名称，API ID 仍是 deepseek-flash。\n"
                           "手机下次打开时同步；取消所有勾选并发布会停用全部模型，离线时沿用上次同步的配置。\n"
                           "智谱使用内置联网工具，DeepSeek 使用其 Search API；兼容服务不发送专用联网参数。\n"
                           "发布后会向手机下发该 Key 用于直连 AI，请使用专用并设置额度的 Key。",
@@ -3182,7 +3184,8 @@ def build_ai_services_tab(parent):
             messagebox.showerror("保存失败", str(exc), parent=parent)
             return None
         if show_notice:
-            messagebox.showinfo("已保存", "服务资料已保存，勾选后点击“发布勾选服务”让手机同步。", parent=parent)
+            messagebox.showinfo("已保存", f"服务资料已保存，API 模型 ID：{profile['model']}。\n"
+                                "勾选后点击“发布勾选服务”让手机同步。", parent=parent)
         return profile
 
     def publish_selected():

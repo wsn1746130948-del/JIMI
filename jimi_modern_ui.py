@@ -363,7 +363,7 @@ def new_mine_page(ui: Any, version: str = "") -> ft.Control:
         new_mine_menu(ui, "软件更新", "", ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
                       lambda _: ui.page.run_task(ui.check_mobile_update, False)),
     ]
-    return ft.Container(
+    view = ft.Container(
         expand=True, bgcolor=p.bg,
         content=ft.Column(expand=True, spacing=0, controls=[
             ui_header(ui, "我的"),
@@ -383,6 +383,8 @@ def new_mine_page(ui: Any, version: str = "") -> ft.Control:
                     ])),
         ]),
     )
+    return (ui._float_mine_header(view, horizontal_padding=20, bottom_gap=20)
+            if getattr(ui, "_header_viewport_ready", False) else view)
 
 
 def new_search_box(ui: Any) -> ft.Container:
@@ -431,6 +433,7 @@ def _secondary_button(ui: Any, label: str, action: Callable[..., Any], icon: Any
 
 def new_search_page(ui: Any) -> ft.Control:
     p = ui.palette
+    ui._primary_search_viewport = None
     ui.ai_context = []
     ui.current_ai_record = None
     ui.announcement_text = ft.Text(
@@ -450,7 +453,7 @@ def new_search_page(ui: Any) -> ft.Control:
                             padding=ft.Padding(20, 4, 20, ui._primary_navigation_clearance() + 18),
                             controls=[announcement]),
     )
-    return ft.Container(
+    view = ft.Container(
         expand=True, bgcolor=p.bg,
         content=ft.Column(expand=True, spacing=0, controls=[
             ui_header(ui, "搜索"), new_search_box(ui),
@@ -463,6 +466,8 @@ def new_search_page(ui: Any) -> ft.Control:
             ui.search_result_host,
         ]),
     )
+    return (ui._float_search_header(view, list(view.content.controls[:-1]), horizontal_padding=20)
+            if getattr(ui, "_header_viewport_ready", False) else view)
 
 
 def ui_version_selector(ui: Any) -> ft.Container:

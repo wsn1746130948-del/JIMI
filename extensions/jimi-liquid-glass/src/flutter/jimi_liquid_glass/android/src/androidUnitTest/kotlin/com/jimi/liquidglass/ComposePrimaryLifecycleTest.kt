@@ -12,6 +12,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -29,6 +30,8 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
@@ -345,6 +348,49 @@ class ComposePrimaryLifecycleTest {
         val actual = requireNotNull(state)
         assertTrue(actual.firstVisibleItemIndex > 0 || actual.firstVisibleItemScrollOffset > 0)
         assertEquals(1, taps)
+    }
+
+    @Test
+    fun opticalRubberBandMovesShortListsAndReturnsWithoutMovingWallpaper() {
+        var displacement: State<Float>? = null
+        var wallpaper = Rect.Zero
+        var content = Rect.Zero
+        compose.setContent {
+            CompositionLocalProvider(LocalOverscrollFactory provides null) {
+                Box(Modifier.fillMaxSize().onGloballyPositioned { wallpaper = it.boundsInRoot() }) {
+                    OpticalScrollContent { elastic ->
+                        val offset = LocalOpticalDisplacement.current
+                        SideEffect { displacement = offset }
+                        LazyColumn(Modifier.fillMaxSize().then(elastic)
+                            .onGloballyPositioned { content = it.boundsInRoot() }) {
+                            item { Box(Modifier.fillMaxWidth().height(80.dp)) }
+                        }
+                    }
+                }
+            }
+        }
+        attachAndMeasure()
+        val density = controller.get().resources.displayMetrics.density
+        val originalWallpaper = wallpaper
+        fun event(action: Int, y: Float, down: Long) {
+            val input = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action,
+                60f * density, y * density, 0)
+            try { root.dispatchTouchEvent(input) } finally { input.recycle() }
+            advanceFrames()
+        }
+        for (direction in listOf(1f, -1f)) {
+            val down = SystemClock.uptimeMillis()
+            event(MotionEvent.ACTION_DOWN, 180f, down)
+            event(MotionEvent.ACTION_MOVE, 180f + 40f * direction, down)
+            event(MotionEvent.ACTION_MOVE, 180f + 80f * direction, down)
+            assertTrue("The short list must rubber-band in both directions", requireNotNull(displacement).value * direction > 1f)
+            assertTrue("Placement follows the current optical displacement", content.top * direction > 1f)
+            assertEquals(originalWallpaper, wallpaper)
+            event(MotionEvent.ACTION_UP, 180f + 80f * direction, down)
+            repeat(20) { advanceFrames() }
+            assertEquals(0f, requireNotNull(displacement).value, .1f)
+            assertEquals(originalWallpaper, wallpaper)
+        }
     }
 
     @Test

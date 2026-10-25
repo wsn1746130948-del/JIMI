@@ -116,8 +116,9 @@ internal fun JimiComposePrimary(model: JSONObject,
         }
     }
     // Android's stretch edge effect deforms a separate RenderNode after
-    // Backdrop captured its coordinates. Keep the live wallpaper/lenses in
-    // the same space, including while a finger keeps pulling at a list edge.
+    // Backdrop captured its coordinates. OpticalScrollContent replaces it
+    // with placement-only rubber banding, keeping live wallpaper/lenses in
+    // the same space while a finger keeps pulling at a list edge.
     CompositionLocalProvider(LocalConfiguration provides configuration,
         LocalOverscrollFactory provides null) {
     MaterialTheme(colorScheme = colors) {
@@ -167,7 +168,7 @@ internal fun JimiComposePrimary(model: JSONObject,
                         preparationActive = preparationActive, canPrepare = canPrepare) { tab ->
                         when (tab) {
                             0 -> Contacts(contentModel, wallpaper, cardMaterial.prepared, scrollTail, dispatch)
-                            1 -> Search(contentModel, cardMaterial.prepared, scrollTail, selected == 1, dispatch)
+                            1 -> Search(contentModel, wallpaper, cardMaterial.prepared, scrollTail, selected == 1, dispatch)
                             else -> Mine(contentModel, wallpaper, cardMaterial.prepared, scrollTail, dispatch)
                         }
                     }
@@ -210,6 +211,7 @@ private fun Wallpaper(model: JSONObject, dark: Boolean) {
 @Composable
 private fun Glass(backdrop: Backdrop, modifier: Modifier = Modifier,
                   onClick: (() -> Unit)? = null, content: @Composable ColumnScope.() -> Unit) {
+    val opticalDisplacement = LocalOpticalDisplacement.current
     val surface = MaterialTheme.colorScheme.surface.copy(alpha = .4f)
     val shape = RoundedCornerShape(22.dp)
     val interaction = if (onClick == null) Modifier else Modifier.clip(shape).clickable(onClick = onClick)
@@ -218,7 +220,12 @@ private fun Glass(backdrop: Backdrop, modifier: Modifier = Modifier,
     Column(modifier.drawBackdrop(backdrop = backdrop, shape = { shape },
         // Every card samples one live, shared vibrancy/blur pass. Only the
         // position-dependent optical lens belongs to each moving card.
-        effects = { lens(24.dp.toPx(), 24.dp.toPx()) },
+        effects = {
+            // Observe placement-only bounce in the draw/effect phase: a
+            // retained card must resample wallpaper at its new coordinates.
+            opticalDisplacement.value
+            lens(24.dp.toPx(), 24.dp.toPx())
+        },
         shadow = { PrimaryCardShadow },
         onDrawSurface = { drawRect(surface) }).then(interaction).padding(16.dp), content = content)
 }
@@ -253,8 +260,7 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdr
     LaunchedEffect(pager) {
         snapshotFlow { pager.settledPage }.collect { dispatch("contact_tab", JSONObject().put("index", it)) }
     }
-    ContactHeaderLayout(backdrop = backdrop, header = { headerBackdrop ->
-      Column(Modifier.fillMaxWidth()) {
+    PrimaryHeaderViewport(backdrop = backdrop, header = { headerBackdrop ->
         Header("聊天", busy = model.optBoolean("contacts_loading"),
             status = if (model.optBoolean("contacts_loading")) "" else model.optString("contacts_error")) {
             BadgedBox(badge = { val count = model.optInt("requests"); if (count > 0) Badge { Text(if (count > 99) "99+" else "$count") } }) {
@@ -264,6 +270,8 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdr
             ContactActionButton(headerBackdrop, group = true,
                 onClick = { dispatch("create_group", null) })
         }
+    }, toolbar = { headerBackdrop ->
+      Column(Modifier.fillMaxWidth()) {
         FlatContactTabs(pager = pager, backdrop = headerBackdrop,
             modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp),
             icon = { index, tint -> Glyph(if (index == 0) 2 else 4, Modifier.size(18.dp), tint) })
@@ -272,9 +280,10 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdr
     }) { headerHeight ->
         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1) { page ->
             val rows = model.rows(if (page == 0) "friends" else "groups")
+            OpticalScrollContent { elastic ->
             LazyColumn(contentPadding = PaddingValues(18.dp, headerHeight + 12.dp, 18.dp, scrollTail + 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.fillMaxSize()) {
+                modifier = Modifier.fillMaxSize().then(elastic)) {
                 if (rows.isEmpty()) item { Text(if (page == 0) "还没有好友" else "还没有群聊", modifier = Modifier.padding(24.dp)) }
                 itemsIndexed(rows, key = { index, row -> "${row.optString("id")}:$index" }) { _, row ->
                     var bounds by remember { mutableStateOf(Rect.Zero) }
@@ -296,6 +305,7 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdr
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -367,7 +377,7 @@ private fun imageRequest(path: String): ImageRequest {
 }
 
 @Composable
-private fun Search(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, active: Boolean, dispatch: (String, JSONObject?) -> Unit) {
+private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, scrollTail: Dp, active: Boolean, dispatch: (String, JSONObject?) -> Unit) {
     var query by rememberSaveable { mutableStateOf(model.optString("query")) }
     var focused by remember { mutableStateOf(false) }
     val focusAmount = animateFloatAsState(if (focused && active) 1f else 0f, spring(dampingRatio = 1f, stiffness = 400f), label = "focus")
@@ -394,10 +404,9 @@ private fun Search(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, active
     }
     // The scene/dock remain full-height behind the IME. Only search content
     // avoids it, preserving a usable result viewport without recropping glass.
-    Column(Modifier.fillMaxSize().imePadding().pointerInput(Unit) {
+    PrimaryHeaderViewport(wallpaper, Modifier.fillMaxSize().imePadding().pointerInput(Unit) {
         detectTapGestures { focus.clearFocus() }
-    }) {
-        Header("搜索")
+    }, header = { Header("搜索") }, toolbar = { Column {
         Glass(backdrop, Modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
             Box(Modifier.fillMaxWidth().graphicsLayer { translationY = -3.dp.toPx() * focusAmount.value }) {
             if (!model.optBoolean("advanced")) Canvas(Modifier.matchParentSize()
@@ -422,7 +431,9 @@ private fun Search(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, active
             }
         }
         if (model.optBoolean("search_loading")) LinearProgressIndicator(Modifier.fillMaxWidth().padding(18.dp))
-        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(18.dp, 16.dp, 18.dp, scrollTail + 16.dp),
+    } }) { headerHeight ->
+      OpticalScrollContent { elastic ->
+        LazyColumn(Modifier.fillMaxSize().then(elastic), contentPadding = PaddingValues(18.dp, headerHeight + 16.dp, 18.dp, scrollTail + 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             val searched = model.optBoolean("searched")
             val error = model.optString("search_error")
@@ -464,6 +475,7 @@ private fun Search(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, active
                 }
             }
         }
+      }
     }
 }
 
@@ -498,7 +510,8 @@ private class SearchRingRenderer {
 private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                  scrollTail: Dp, dispatch: (String, JSONObject?) -> Unit) {
     MinePageLayout(backdrop, header = { Header("我的") }) { headerHeight ->
-        LazyColumn(modifier = Modifier.fillMaxSize(),
+      OpticalScrollContent { elastic ->
+        LazyColumn(modifier = Modifier.fillMaxSize().then(elastic),
             contentPadding = PaddingValues(18.dp, headerHeight + 4.dp, 18.dp, scrollTail + 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
@@ -572,6 +585,7 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                 }
             }
         }
+      }
     }
 }
 
@@ -583,10 +597,8 @@ internal fun PlusBadge(modifier: Modifier = Modifier) {
         fontSize = 13.sp, lineHeight = 16.sp, maxLines = 1)
 }
 
-/** A card shadow must fade through the header, not be clipped at its bottom.
- * Keep the list's viewport full-height and restore only the wallpaper beneath
- * the fixed heading. This copies the shared, globally positioned wallpaper;
- * it does not restart a local gradient or add another blur/refraction pass.
+/** Keep the list full-height while the shared viewport progressively softens
+ * scrolling cards beneath the fixed heading, preserving the live wallpaper.
  */
 @Composable
 internal fun MinePageLayout(
@@ -594,38 +606,7 @@ internal fun MinePageLayout(
     modifier: Modifier = Modifier,
     header: @Composable () -> Unit,
     content: @Composable (Dp) -> Unit,
-) {
-    SubcomposeLayout(modifier.fillMaxSize()) { constraints ->
-        val headerConstraints = constraints.copy(minHeight = 0)
-        val headings = subcompose("heading", header).map { it.measure(headerConstraints) }
-        val headingHeight = headings.maxOfOrNull { it.height } ?: 0
-        val pages = subcompose("pages") { content(headingHeight.toDp()) }
-            .map { it.measure(constraints) }
-        val curtain = subcompose("wallpaper") {
-            Box(Modifier.fillMaxWidth().height(headingHeight.toDp())
-                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                .drawWithContent {
-                    drawContent()
-                    val fadeStart = ((size.height - 20.dp.toPx()) /
-                        size.height.coerceAtLeast(1f)).coerceIn(0f, .999f)
-                    drawRect(Brush.verticalGradient(0f to Color.White,
-                        fadeStart to Color.White, 1f to Color.Transparent),
-                        blendMode = BlendMode.DstIn)
-                }
-                .drawBackdrop(backdrop = backdrop, shape = { RectangleShape },
-                    effects = {}, highlight = null, shadow = null)
-                // Only the heading-sized curtain owns these hits. Cards can
-                // scroll behind it, but a hidden card must not open when the
-                // user touches the fixed title; the list below stays intact.
-                .pointerInput(Unit) { detectTapGestures { } })
-        }.map { it.measure(headerConstraints) }
-        layout(constraints.maxWidth, constraints.maxHeight) {
-            pages.forEach { it.placeRelative(0, 0) }
-            curtain.forEach { it.placeRelative(0, 0) }
-            headings.forEach { it.placeRelative(0, 0) }
-        }
-    }
-}
+) = PrimaryHeaderViewport(backdrop, modifier, header = { header() }, content = content)
 
 /** Recognisable paint palette silhouette, rather than a dotted circular disc. */
 internal fun appearancePaletteOutline(w: Float, h: Float): Path = Path().apply {

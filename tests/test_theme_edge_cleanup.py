@@ -255,6 +255,72 @@ class ThemeEdgeCleanupTests(unittest.TestCase):
             ui._sync_global_wallpaper(sync_compose=False)
             self.assertEqual(ui._scene_host.liquid_scroll, style == "liquid")
 
+    def test_measured_header_viewports_cover_all_main_tabs_and_themes(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                ui._header_viewport_ready = True
+                view = ui.build_chat_page()
+                self.assertIsNone(view.padding)
+                if style == "liquid":
+                    self.assertEqual(view.content._c, "JimiLiquidContacts")
+                    self.assertIn("聊天", labels(view.content.header))
+                    self.assertGreaterEqual(view.content.scroll_bottom_padding,
+                                            ui._primary_navigation_clearance())
+                else:
+                    frame = view.content.content
+                    self.assertEqual(frame._c, "JimiHeaderViewport")
+                    self.assertIn("聊天", labels(frame.header))
+                    self.assertIn("好友", labels(frame.toolbar))
+                    self.assertIsInstance(frame.content, ft.TabBarView)
+                for host in (ui.friends_list_host, ui.groups_list_host):
+                    self.assertIsNone(host.content.padding)
+                mine = ui.build_mine_page()
+                self.assertEqual(mine.content._c, "JimiHeaderViewport")
+                self.assertIn("我的", labels(mine.content.header))
+                self.assertIsNone(mine.content.content.padding)
+                self.assertGreaterEqual(mine.content.bottom_padding,
+                                        ui._primary_navigation_clearance() + 18)
+                self.assertIn("用户协议与隐私政策", labels(mine.content.content))
+                search = ui.build_search_page()
+                self.assertEqual(search.content._c, "JimiHeaderViewport")
+                self.assertIn("搜索", labels(search.content.header))
+                self.assertIn(ui.aurora_input, list(walk(search.content.toolbar)))
+                self.assertIs(search.content.content, ui.search_result_host)
+                self.assertIsNone(ui.search_result_host.content.padding)
+        self.urlopen.assert_not_called()
+
+    def test_search_header_keeps_input_results_and_auto_padding_through_rotation(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            ui = self.make_ui(style)
+            ui._header_viewport_ready = True
+            view = ui.build_search_page()
+            frame, field, host = view.content, ui.aurora_input, ui.search_result_host
+            ui.page.add(view)
+            field.value = "保留输入"
+            ui.render_normal_search_results("结果", [{"title": "测试", "url": "https://example.invalid"}])
+            viewport = host.content
+            self.assertIsNone(viewport.padding)
+            for height in (390, 844, 320, 844):
+                ui._sync_legacy_search_layout(height=height)
+                self.assertIs(view.content, frame)
+                self.assertIs(ui.aurora_input, field)
+                self.assertEqual(field.value, "保留输入")
+                self.assertIs(host.content, viewport)
+            failed = ui._normal_search_error_content("结果", "离线")
+            self.assertIsNone(failed.padding)
+            self.assertIn("联网搜索", labels(failed))
+
+    def test_header_viewport_requires_explicit_packaged_capability(self):
+        for supported in (None, False, 1, "true", True):
+            ui = self.make_ui("legacy")
+            ui._liquid_capability_service = SimpleNamespace(motion_capabilities=AsyncMock(return_value={
+                "scene_snapshot_motion": True, "header_viewport": supported}))
+            asyncio.run(ui.prepare_page_motion())
+            self.assertIs(ui._header_viewport_ready, supported is True)
+            view = ui.build_mine_page()
+            self.assertEqual(view.content._c == "JimiHeaderViewport", supported is True)
+
     def test_all_theme_status_bars_reveal_the_same_canvas_without_contrast_scrim(self):
         for style in ("legacy", "new", "millennium", "liquid"):
             for dark in (False, True):

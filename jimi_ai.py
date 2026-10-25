@@ -529,19 +529,48 @@ def _search_sources(response: dict[str, Any]) -> list[dict[str, str]]:
     return sources
 
 
-def _deepseek_model(profile: dict[str, Any]) -> tuple[str, bool]:
-    """Resolve only retired official aliases, without rewriting saved settings.
-
-    DeepSeek retired chat/reasoner on 2026-07-24; flash is the current successor.
-    Third-party gateways can still serve those names, so their models are opaque.
-    """
+def _official_deepseek(profile: dict[str, Any]) -> bool:
     endpoint = urllib.parse.urlsplit(profile["base_url"])
+    return (profile["provider"] == "deepseek" and endpoint.hostname == "api.deepseek.com"
+            and endpoint.port in (None, 443) and endpoint.path.rstrip("/") in ("", "/v1", "/beta"))
+
+
+def _deepseek_model(profile: dict[str, Any]) -> tuple[str, bool]:
+    """Resolve known official display names; never guess a gateway's model ID.
+
+    The 2026-10-17 official release is titled DeepSeek-V4.1-Flash-1017, but
+    https://api-docs.deepseek.com/updates/ still specifies deepseek-flash as
+    its API ID. Whitespace/case variants occur in old administrator entries.
+    Unknown identifiers stay intact rather than silently selecting a model.
+    """
     model = profile["model"]
-    if (endpoint.hostname == "api.deepseek.com" and endpoint.port in (None, 443)
-            and endpoint.path.rstrip("/") in ("", "/v1", "/beta")
-            and model in {"deepseek-chat", "deepseek-reasoner"}):
-        return "deepseek-flash", model == "deepseek-reasoner"
+    if _official_deepseek(profile):
+        label = re.sub(r"[\s_]+", "-", model.casefold())
+        if label in {"deepseek-chat", "deepseek-reasoner", "deepseek-flash",
+                     "deepseek-v4-flash", "deepseek-v4-flash-vision-exp",
+                     "deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"}:
+            return "deepseek-flash", label == "deepseek-reasoner"
+        if label == "deepseek-v4-pro":
+            return "deepseek-v4-pro", False
     return model, False
+
+
+def profile_for_publication(profile: Any) -> dict[str, Any]:
+    """Validate an admin edit before saving/publishing, without network calls.
+
+    Existing releases remain readable through validate_profile, so an invalid
+    draft cannot make all other configured providers disappear on startup.
+    """
+    result = validate_profile(profile)
+    if _official_deepseek(result):
+        model, thinking = _deepseek_model(result)
+        if model not in {"deepseek-flash", "deepseek-v4-pro"}:
+            raise ValueError("DeepSeek 官方接口的 API 模型 ID 请填写 deepseek-flash 或 deepseek-v4-pro。"
+                             "产品名称或版本日期请填写到“展示名称”，不要作为 API 模型 ID。")
+        # The legacy reasoner selection also enables thinking. Keep its alias
+        # until the profile schema has a separate persisted thinking setting.
+        result["model"] = "deepseek-reasoner" if thinking else model
+    return result
 
 
 def request_completion(profile: dict[str, Any], payload: dict[str, Any], *,

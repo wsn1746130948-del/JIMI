@@ -1197,6 +1197,7 @@ class MobileUI:
         self._liquid_native_page_motion = False
         self._native_scene_motion = False
         self._floating_chat_ready = False
+        self._header_viewport_ready = False
         self._keyboard_fixed_viewport_ready = False
         self._native_primary_motion_scope = False
         self._native_direct_primary_motion = False
@@ -1374,6 +1375,7 @@ class MobileUI:
             result = await self._motion_service().motion_capabilities(timeout=1.0)
             self._native_scene_motion = result.get("scene_snapshot_motion") is True
             self._floating_chat_ready = result.get("floating_chat") is True
+            self._header_viewport_ready = result.get("header_viewport") is True
             self._keyboard_fixed_viewport_ready = result.get("keyboard_fixed_viewport") is True
             self._native_primary_motion_scope = (result.get("primary_motion_scope") is True
                 and liquid_design.supports_primary_motion_scope())
@@ -1385,6 +1387,7 @@ class MobileUI:
             # Stock previews and older APKs keep their compatible controls.
             self._native_scene_motion = False
             self._floating_chat_ready = False
+            self._header_viewport_ready = False
             self._keyboard_fixed_viewport_ready = False
             self._native_primary_motion_scope = False
             self._advanced_material_ready = False
@@ -1431,6 +1434,7 @@ class MobileUI:
             self._native_scene_motion = bool(isinstance(result, dict)
                 and result.get("scene_snapshot_motion") is True)
             self._floating_chat_ready = result.get("floating_chat") is True
+            self._header_viewport_ready = result.get("header_viewport") is True
             self._keyboard_fixed_viewport_ready = result.get("keyboard_fixed_viewport") is True
             self._native_primary_motion_scope = bool(isinstance(result, dict)
                 and result.get("primary_motion_scope") is True
@@ -1440,6 +1444,7 @@ class MobileUI:
                     "液态玻璃组件未能完成初始化，请重试或重新安装完整安装包")[:240]
         except Exception as exc:
             self._floating_chat_ready = False
+            self._header_viewport_ready = False
             self._compose_primary_ready = False
             self._compose_edge_to_edge_ready = False
             self._liquid_ready = False
@@ -1969,6 +1974,10 @@ class MobileUI:
 
     def _sync_legacy_search_layout(self, *, height: float | None = None, update: bool = True) -> None:
         """Rearrange the existing search controls when its viewport rotates."""
+        if self._header_viewport_ready and getattr(self, "_primary_search_viewport", None) is not None:
+            # The native viewport measures/clamps the toolbar locally, retaining
+            # the input and result scroll state during rotation and IME frames.
+            return
         column = getattr(self, "_legacy_search_column", None)
         if (column is None or self.modern_ui or self._stopped
                 or (update and compose_design.enabled(self))):
@@ -3644,6 +3653,40 @@ class MobileUI:
     ) -> ft.Container:
         return self._ui_components.header(title, back=back, actions=actions,
             subtitle=subtitle, title_control=title_control)
+
+    def _primary_header_viewport(self, header: ft.Control, content: ft.Control, *,
+                                 toolbar: ft.Control | None = None,
+                                 horizontal_padding: float = 16, top_gap: float = 4,
+                                 bottom_gap: float = 18) -> ft.Control:
+        return liquid_design.header_viewport_type()(expand=True, header=header,
+            toolbar=toolbar, content=content, horizontal_padding=horizontal_padding,
+            top_gap=top_gap, bottom_padding=self._primary_navigation_clearance() + bottom_gap)
+
+    def _float_mine_header(self, view: ft.Container, *, horizontal_padding: float = 16,
+                           bottom_gap: float = 18) -> ft.Container:
+        if not self._header_viewport_ready:
+            return view
+        header, content = view.content.controls
+        viewport = content.content if isinstance(content, ft.Container) else content
+        viewport.padding = None  # Native measured MediaQuery owns scroll padding.
+        view.padding = None
+        view.content = self._primary_header_viewport(header, viewport,
+            horizontal_padding=horizontal_padding, bottom_gap=bottom_gap)
+        return view
+
+    def _float_search_header(self, view: ft.Container, controls: list[ft.Control], *,
+                             horizontal_padding: float = 16) -> ft.Container:
+        self._primary_search_viewport = None
+        if not self._header_viewport_ready:
+            return view
+        if isinstance(self.search_result_host.content, ft.ListView):
+            self.search_result_host.content.padding = None
+        view.padding = None
+        view.content = self._primary_header_viewport(controls[0], self.search_result_host,
+            toolbar=ft.Column(tight=True, spacing=0, controls=controls[1:]),
+            horizontal_padding=horizontal_padding, top_gap=6)
+        self._primary_search_viewport = view.content
+        return view
 
     def empty_state(
         self, icon: Any, title: str, subtitle: str, *, expand: bool = True,
@@ -5756,7 +5799,8 @@ class MobileUI:
         compose_design.sync(self)
 
     def build_chat_page(self) -> ft.Control:
-        self._floating_contact_lists = bool(not self.liquid_ui and self._floating_chat_ready)
+        self._floating_contact_lists = bool(self._header_viewport_ready
+            or (not self.liquid_ui and self._floating_chat_ready))
         self._restore_contacts_cache()
         self._contacts_status = self._sync_status()
         if self._cache_scope() in self._contacts_spinner_scopes:
@@ -5802,6 +5846,9 @@ class MobileUI:
                 selected_index=0 if self.contact_mode == "friends" else 1,
                 advanced_material=self.advanced_material_active,
                 dark=self.dark, accent=self.palette.accent)
+            if self._header_viewport_ready:
+                tabs.header = header
+                tabs.scroll_bottom_padding = self._primary_navigation_clearance() + 16
 
             def changed(event: Any) -> None:
                 index = getattr(event, "data", None)
@@ -5818,7 +5865,10 @@ class MobileUI:
             segment = self.build_contact_segment()
             pager = ft.TabBarView(expand=True, clip_behavior=ft.ClipBehavior.HARD_EDGE,
                                   controls=[self.friends_list_host, self.groups_list_host])
-            if self._floating_contact_lists:
+            if self._header_viewport_ready:
+                contact_layout = self._primary_header_viewport(header, pager,
+                    toolbar=segment, horizontal_padding=16, top_gap=0, bottom_gap=16)
+            elif self._floating_contact_lists:
                 contact_layout = liquid_design.floating_chat_type()(expand=True,
                     content=pager,
                     header=ft.Column(tight=True, spacing=0,
@@ -5839,7 +5889,8 @@ class MobileUI:
         return ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
-            padding=ft.Padding(0, 0, 0, self._primary_navigation_clearance()) if self.liquid_ui else None,
+            padding=(ft.Padding(0, 0, 0, self._primary_navigation_clearance())
+                     if self.liquid_ui and not self._header_viewport_ready else None),
             content=self.contacts_tabs if self._floating_contact_lists else ft.Column(
                 expand=True,
                 spacing=0,
@@ -9615,6 +9666,7 @@ class MobileUI:
                 await asyncio.sleep(frame_delay)
 
     def build_search_page(self) -> ft.Control:
+        self._primary_search_viewport = None
         if self.modern_ui:
             return modern_design.new_search_page(self)
         self.ai_context = []
@@ -9695,12 +9747,13 @@ class MobileUI:
         self._legacy_search_column = ft.Column(expand=True, spacing=0)
         self._legacy_search_compact = None
         self._sync_legacy_search_layout(update=False)
-        return ft.Container(
+        view = ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
             padding=ft.Padding(0, 0, 0, self._primary_navigation_clearance()) if self.liquid_ui else None,
             content=self._legacy_search_column,
         )
+        return self._float_search_header(view, search_controls)
 
     def search_query(self) -> str:
         return str(self.aurora_input.value if self.aurora_input else "").strip()
@@ -9857,7 +9910,8 @@ class MobileUI:
 
     def _normal_search_error_content(self, query: str, message: str) -> ft.Control:
         return ft.ListView(expand=True, spacing=10,
-            padding=ft.Padding(16, 2, 16, 18 + (0 if self.liquid_ui else self._primary_navigation_clearance())),
+            padding=(None if self._header_viewport_ready else
+                ft.Padding(16, 2, 16, 18 + (0 if self.liquid_ui else self._primary_navigation_clearance()))),
             controls=[self.empty_state(ft.Icons.CLOUD_OFF_ROUNDED, "搜索失败",
                 message, expand=False), browser_design.footer(self, query)])
 
@@ -9969,7 +10023,8 @@ class MobileUI:
         content = ft.ListView(
             expand=True,
             spacing=10,
-            padding=ft.Padding(16, 2, 16, 18 + (0 if self.liquid_ui else self._primary_navigation_clearance())),
+            padding=(None if self._header_viewport_ready else
+                ft.Padding(16, 2, 16, 18 + (0 if self.liquid_ui else self._primary_navigation_clearance()))),
             controls=cards,
         )
         self.search_result_host.content = content
@@ -10629,7 +10684,7 @@ class MobileUI:
             ),
             self.plus_menu_card(),
         ]
-        return ft.Container(
+        view = ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
             content=ft.Column(
@@ -10662,6 +10717,8 @@ class MobileUI:
                 ],
             ),
         )
+
+        return self._float_mine_header(view)
 
     def open_search_preferences_page(self) -> None:
         scope = self._cache_scope()
