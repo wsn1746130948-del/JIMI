@@ -284,13 +284,16 @@ def unseal_document(envelope: Any, key: bytes) -> dict[str, Any]:
 
 
 _QUESTION_LOCK = threading.RLock()
+# In-flight questions are not usage: heartbeats must only upload completed
+# answers. Shared across counter instances; a process exit drops failed work.
+_QUESTION_RESERVATIONS: dict[object, dict[str, Any]] = {}
 
 
 class QuestionCounter:
     """Durable local high-water marks, merged with server acknowledgements."""
 
     def __init__(self, directory: Path, key: bytes, write_json: Any) -> None:
-        self.directory = Path(directory)
+        self.directory = Path(directory).resolve()
         self.key = _key(key)
         if not callable(write_json):
             raise ValueError("次数保存器无效")
@@ -352,25 +355,70 @@ class QuestionCounter:
             local = self._load(path, scope).get(identifier, 0)
             return self._usage(local, limit, server_used, server_device_used)
 
-    def consume(self, scope: str, limit: int, window_id: str = "lifetime", *,
-                server_used: int = 0, server_device_used: int = 0) -> dict[str, int]:
+    def _save(self, path: Path, scope: str, windows: dict[str, int]) -> None:
+        envelope = seal_document({"schema": 1, "scope": scope, "windows": windows}, self.key)
+        try:
+            self.write_json(path, envelope)
+        except (OSError, ValueError, TypeError) as exc:
+            raise AIError("本地提问次数暂时无法保存，请稍后重试", "PLUS_COUNTER_UNAVAILABLE") from exc
+
+    def reserve(self, scope: str, limit: int, window_id: str = "lifetime", *,
+                server_used: int = 0, server_device_used: int = 0) -> object:
+        """Hold one slot without publishing a debit; commit only a usable answer."""
         path, identifier = self._path(scope), self._window(window_id)
+        identity = os.path.normcase(str(path))
         with _QUESTION_LOCK:
             windows = self._load(path, scope)
             current = self._usage(windows.get(identifier, 0), limit, server_used, server_device_used)
-            if current["remaining"] == 0:
+            pending = sum(item["identity"] == identity and item["window"] == identifier
+                          for item in _QUESTION_RESERVATIONS.values())
+            if current["remaining"] <= pending:
                 raise AIError("本周期提问次数已用完，请等待重置或联系管理员调整额度。",
                               "PLUS_LIMIT_REACHED")
-            local = max(current["local_used"], server_device_used) + 1
+            # Check durable storage before making a paid provider request, but
+            # leave its successful-question high-water mark unchanged.
+            self._save(path, scope, windows)
+            token = object()
+            _QUESTION_RESERVATIONS[token] = {"identity": identity, "scope": scope,
+                "window": identifier, "limit": limit, "server_used": server_used,
+                "server_device_used": server_device_used}
+            return token
+
+    def commit(self, token: object) -> dict[str, int] | None:
+        """Persist exactly one completed answer in its originally reserved bucket."""
+        with _QUESTION_LOCK:
+            item = _QUESTION_RESERVATIONS.get(token)
+            if item is None:
+                return None
+            scope, identifier = item["scope"], item["window"]
+            path = self._path(scope)
+            if os.path.normcase(str(path)) != item["identity"]:
+                raise ValueError("提问额度预约不属于此计数器")
+            windows = self._load(path, scope)
+            local = max(windows.get(identifier, 0), item["server_device_used"]) + 1
             windows.pop(identifier, None)
             windows[identifier] = local
             windows = dict(list(windows.items())[-8:])
-            envelope = seal_document({"schema": 1, "scope": scope, "windows": windows}, self.key)
-            try:
-                self.write_json(path, envelope)
-            except (OSError, ValueError, TypeError) as exc:
-                raise AIError("本地提问次数暂时无法保存，本次未提交，请稍后重试", "PLUS_COUNTER_UNAVAILABLE") from exc
-            return self._usage(local, limit, server_used, server_device_used)
+            self._save(path, scope, windows)
+            del _QUESTION_RESERVATIONS[token]
+            return self._usage(local, item["limit"], item["server_used"], item["server_device_used"])
+
+    def release(self, token: object) -> None:
+        """Cancel an uncommitted request; never decrement a synced high-water mark."""
+        with _QUESTION_LOCK:
+            item = _QUESTION_RESERVATIONS.get(token)
+            if item is not None and os.path.normcase(str(self._path(item["scope"]))) == item["identity"]:
+                del _QUESTION_RESERVATIONS[token]
+
+    def consume(self, scope: str, limit: int, window_id: str = "lifetime", *,
+                server_used: int = 0, server_device_used: int = 0) -> dict[str, int]:
+        """Compatibility helper for callers that already have a completed result."""
+        token = self.reserve(scope, limit, window_id,
+                             server_used=server_used, server_device_used=server_device_used)
+        try:
+            return self.commit(token)
+        finally:
+            self.release(token)
 
 
 def _base64_url(value: bytes) -> str:
@@ -439,7 +487,12 @@ def _post_json(url: str, payload: dict[str, Any], token: str, *, key: str,
         error = detail.get("error")
         text = error.get("message") if isinstance(error, dict) else detail.get("message")
         safe = _redact(str(text or ""), (key, token))
-        raise AIError(f"AI 接口请求失败（{exc.code}）" + (f"：{safe}" if safe else ""),
+        hint = ""
+        if exc.code == 400 and isinstance(payload.get("model"), str):
+            model = _redact(payload["model"], (key, token))[:160]
+            host = _redact(urllib.parse.urlsplit(url).hostname or "", (key, token))[:160]
+            hint = f"\n请管理员检查模型名称和 API 地址是否匹配（模型：{model}；服务：{host}）。"
+        raise AIError(f"AI 接口请求失败（{exc.code}）" + (f"：{safe}" if safe else "") + hint,
                       "AI_HTTP_ERROR") from None
     except urllib.error.URLError as exc:
         if isinstance(getattr(exc, "reason", None), TimeoutError):
@@ -476,6 +529,21 @@ def _search_sources(response: dict[str, Any]) -> list[dict[str, str]]:
     return sources
 
 
+def _deepseek_model(profile: dict[str, Any]) -> tuple[str, bool]:
+    """Resolve only retired official aliases, without rewriting saved settings.
+
+    DeepSeek retired chat/reasoner on 2026-07-24; flash is the current successor.
+    Third-party gateways can still serve those names, so their models are opaque.
+    """
+    endpoint = urllib.parse.urlsplit(profile["base_url"])
+    model = profile["model"]
+    if (endpoint.hostname == "api.deepseek.com" and endpoint.port in (None, 443)
+            and endpoint.path.rstrip("/") in ("", "/v1", "/beta")
+            and model in {"deepseek-chat", "deepseek-reasoner"}):
+        return "deepseek-flash", model == "deepseek-reasoner"
+    return model, False
+
+
 def request_completion(profile: dict[str, Any], payload: dict[str, Any], *,
                        user_agent: str, timeout: float = 90) -> dict[str, Any]:
     """One immutable profile per inference; no replay of paid POST requests."""
@@ -488,6 +556,9 @@ def request_completion(profile: dict[str, Any], payload: dict[str, Any], *,
     token = _token(profile)
     body["model"] = profile["model"]
     body["stream"] = False
+    # This transport reads one JSON response. DeepSeek rejects stream_options
+    # with stream=False, even when a caller retained it from an earlier request.
+    body.pop("stream_options", None)
     messages = body["messages"]
     query = next((str(item.get("content") or "").strip() for item in reversed(messages)
                   if isinstance(item, dict) and item.get("role") == "user"), "")
@@ -501,7 +572,12 @@ def request_completion(profile: dict[str, Any], payload: dict[str, Any], *,
         body["tool_choice"] = "auto"
         search_status = "native"
     elif profile["provider"] == "deepseek":
-        body["thinking"] = {"type": "disabled"}
+        model, thinking = _deepseek_model(profile)
+        body["model"] = model
+        body["thinking"] = {"type": "enabled" if thinking else "disabled"}
+        # Keep the explicit thinking toggle authoritative for this text-only
+        # flow rather than forwarding a contradictory setting from old history.
+        body.pop("reasoning_effort", None)
         maximum = body.get("max_tokens", 4096)
         body["max_tokens"] = min(8192, max(1, maximum)) if type(maximum) is int else 4096
         if profile["web_search"] and query:
@@ -536,7 +612,12 @@ def request_completion(profile: dict[str, Any], payload: dict[str, Any], *,
     if (not isinstance(choices, list) or not choices or not isinstance(choices[0], dict)
             or not isinstance(choices[0].get("message"), dict)):
         raise AIError("AI 接口响应中没有回答内容", "AI_INVALID_RESPONSE")
-    result.setdefault("model", profile["model"])
+    answer = choices[0]["message"].get("content")
+    if not isinstance(answer, str) or not answer.strip():
+        # An HTTP 200 with only reasoning, tool calls or blank content is not a
+        # delivered answer. Callers must not commit the user's quota for it.
+        raise AIError("AI 接口没有返回有效的回答内容，请稍后重试", "AI_INVALID_RESPONSE")
+    result.setdefault("model", body["model"])
     result["jimi_search_status"] = search_status
     result["jimi_sources"] = sources
     return result

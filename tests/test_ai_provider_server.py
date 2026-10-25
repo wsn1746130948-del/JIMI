@@ -66,6 +66,7 @@ def isolated_server():
            "DB_LOCK": threading.RLock(), "AI_SERVICES_DB": "config", "ai_runtime": jimi_ai,
            "group_ai_runtime": jimi_group_assistant, "hashlib": hashlib, "threading": threading,
            "unicodedata": unicodedata, "atexit": Mock(), "_GROUP_ASSISTANT_LOCKS": {},
+           "_GROUP_AI_RESERVATION_SESSION": uuid.uuid4().hex,
            "_GROUP_ASSISTANT_ENGINE": SimpleNamespace(submit=Mock(return_value=True)),
            "PLUS_DB": "plus", "USER_DB": "users", "PROFILE_DB": "profiles", "math": math, "datetime": datetime,
            "PLUS_PAYMENT_CODE": "payment-code", "PLUS_PAYMENT_MAX_BYTES": 2 * 1024 * 1024,

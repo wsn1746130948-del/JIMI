@@ -120,6 +120,7 @@ PLUS_PAYMENT_MAX_BYTES = 2 * 1024 * 1024
 PLUS_PAYMENT_MAX_PIXELS = 16_000_000
 _GROUP_ASSISTANT_ENGINE = None
 _GROUP_ASSISTANT_LOCKS = {}
+_GROUP_AI_RESERVATION_SESSION = uuid.uuid4().hex
 AI_TYPING_TIMEOUT_MS = 120000
 server_http_state = "starting"
 
@@ -1164,6 +1165,8 @@ def load_plus_store():
                             or type(event.get("plus_units", 0)) is not int
                             or event.get("plus_units", 0) not in (0, event["units"])
                             or event["trial_units"] + event.get("plus_units", 0) > event["units"]
+                            or ("reservation_session" in event and (not isinstance(event["reservation_session"], str)
+                                or not re.fullmatch(r"[0-9a-f]{32}", event["reservation_session"])))
                             or event.get("outcome") not in {"running", "complete", "no_reply", "error", "cancelled"}):
                         raise ValueError("群助手计费事件格式错误")
         store.setdefault("plus_question_limit", None)
@@ -2087,19 +2090,29 @@ def reserve_group_ai_usage(owner, event_id, explicit, profile):
         units = group_ai_runtime.EXPLICIT_QUESTION_COST if explicit else group_ai_runtime.AUTO_QUESTION_COST
         paid = units if status["enabled"] else 0
         trial = units if not paid and profile and profile.get("plus_only") else 0
+        # Only completed inference is usage. Pending slots still prevent parallel
+        # groups spending the same last allowance; a server restart abandons them.
+        pending = [event for event in windows.get(window, {}).get("events", {}).values()
+                   if event.get("outcome") == "running"
+                   and event.get("reservation_session") == _GROUP_AI_RESERVATION_SESSION]
         if paid and (status["plus_question_limit"] is None
-                     or status["plus_used"] + paid > status["plus_question_limit"]):
+                     or status["plus_used"] + sum(event.get("plus_units", 0) for event in pending)
+                     + paid > status["plus_question_limit"]):
             raise GroupAIQuotaUnavailable("群主Plus额度未配置或已不足")
         if trial and (status["free_question_limit"] is None
-                      or status["used"] + trial > status["free_question_limit"]):
+                      or status["used"] + sum(event["trial_units"] for event in pending)
+                      + trial > status["free_question_limit"]):
             raise AIServiceUnavailable("群主的Plus模型体验次数不足，请联系群主")
         record = windows.setdefault(window, {"units": 0, "trial_units": 0, "plus_units": 0, "events": {}})
-        record["units"] += units
-        record["trial_units"] += trial
-        record["plus_units"] = record.get("plus_units", 0) + paid
-        record["events"][event_id] = {"units": units, "trial_units": trial, "plus_units": paid, "outcome": "running"}
+        record["events"][event_id] = {"units": units, "trial_units": trial, "plus_units": paid,
+            "outcome": "running", "reservation_session": _GROUP_AI_RESERVATION_SESSION}
         while len(record["events"]) > 2048:
-            del record["events"][next(iter(record["events"]))]
+            oldest = next((key for key, event in record["events"].items()
+                           if event.get("outcome") != "running"
+                           or event.get("reservation_session") != _GROUP_AI_RESERVATION_SESSION), None)
+            if oldest is None:
+                raise AIServiceUnavailable("群助手正在处理较多请求，请稍后重试")
+            del record["events"][oldest]
         windows = {key: value for key, value in list(windows.items())[-4:] if key != window} | {window: record}
         account["group_usage"] = windows
         store["users"][owner] = account
@@ -2108,14 +2121,26 @@ def reserve_group_ai_usage(owner, event_id, explicit, profile):
 
 
 def finish_group_ai_usage(owner, event_id, outcome):
-    store = load_plus_store()
-    account = store["users"].get(owner, {})
-    for record in account.get("group_usage", {}).values():
-        event = record["events"].get(event_id)
-        if event is not None:
-            event["outcome"] = outcome
-            save_db(PLUS_DB, store)
-            return
+    if outcome not in {"complete", "no_reply", "error", "cancelled"}:
+        raise ValueError("群助手结果无效")
+    with DB_LOCK:
+        store = load_plus_store()
+        account = store["users"].get(owner, {})
+        for record in account.get("group_usage", {}).values():
+            event = record["events"].get(event_id)
+            if event is not None:
+                if event["outcome"] != "running":
+                    return  # Completion/failure callbacks are idempotent.
+                if "reservation_session" in event:
+                    if event["reservation_session"] != _GROUP_AI_RESERVATION_SESSION:
+                        return
+                    if outcome in {"complete", "no_reply"}:
+                        record["units"] += event["units"]
+                        record["trial_units"] += event["trial_units"]
+                        record["plus_units"] = record.get("plus_units", 0) + event.get("plus_units", 0)
+                event["outcome"] = outcome
+                save_db(PLUS_DB, store)
+                return
 
 
 def group_ai_existing_result(messages, event_id):
@@ -2129,7 +2154,7 @@ def group_ai_existing_result(messages, event_id):
 
 
 def run_group_assistant(group_id, message_ids, explicit=False, *, requester="", prompt="", nonce=""):
-    """Snapshot/charge under the DB lock, perform inference outside it, recheck before commit."""
+    """Reserve under the DB lock, infer outside it, bill only a valid completed result."""
     # Fixed lock stripes also serialize legacy synchronous calls without an unbounded lock registry.
     with DB_LOCK:
         lock = _GROUP_ASSISTANT_LOCKS.setdefault(hash(group_id) % 64, threading.RLock())
@@ -2241,11 +2266,13 @@ def run_group_assistant(group_id, message_ids, explicit=False, *, requester="", 
             raw, _ = run_configured_ai_chat(system, context, question,
                                            published_snapshot=published, use_snapshot=True)
             if mode == "chat":
-                answer, end_session = group_ai_runtime.parse_conversation_decision(raw)
+                answer, end_session = group_ai_runtime.parse_conversation_decision(raw, strict=True)
                 if end_session:
                     answer = None
             else:
                 answer = str(raw).strip()[:16000]
+                if not answer:
+                    raise AIServiceUnavailable("群助手没有返回回答内容")
         except Exception:
             # Provider exceptions can contain keys/URLs. Never expose them to group members.
             failed = True

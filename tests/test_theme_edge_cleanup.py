@@ -335,6 +335,61 @@ class ThemeEdgeCleanupTests(unittest.TestCase):
             self.assertEqual(json.loads(ui.screen_host.content.model)["safe_insets"],
                              {"top": 0, "left": 0, "right": 0, "bottom": 0})
 
+    def test_new_native_keyboard_layout_retains_system_bottom_padding_without_rebuilding_pages(self):
+        ui = self.native_ui()
+        ui._keyboard_fixed_viewport_ready = True
+        view = ui.screen_host.content
+        before = json.loads(view.model)
+        for keyboard in (1, 60, 150, 300, 150, 0):
+            media = self.media(ui, bottom=0 if keyboard else 34, keyboard=keyboard)
+            ui._handle_page_media_change(media)
+            current = json.loads(view.model)
+            self.assertEqual(current["safe_insets"]["bottom"], 34)
+            self.assertEqual(current["content_revision"], before["content_revision"])
+            self.assertEqual(current["revision"], before["revision"])
+            self.assertIs(ui.screen_host.content, view)
+        self.assertFalse(ui.bottom_nav.visible)
+
+    def test_only_wallpaper_receives_fixed_viewport_and_old_clients_keep_plain_controls(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                path = "D:/offline-wallpaper.jpg"
+                ui._keyboard_fixed_viewport_ready = False
+                old = ui._wallpaper_art(path)
+                self.assertNotEqual(getattr(old, "_c", ""), "JimiKeyboardFixedViewport")
+                ui._keyboard_fixed_viewport_ready = True
+                art = ui._wallpaper_art(path)
+                self.assertEqual(art._c, "JimiKeyboardFixedViewport")
+                self.assertIsNotNone(art.content)
+                self.assertFalse(any(isinstance(control, ft.TextField) for control in walk(art)))
+                # The root SafeArea and input layouts still resize normally.
+                self.assertIs(ui._root_safe_area.content, ui.root_stack)
+                self.assertNotEqual(ui._root_safe_area._c, "JimiKeyboardFixedViewport")
+
+    def test_wallpaper_capability_is_available_without_selecting_liquid_theme(self):
+        ui = self.make_ui("legacy")
+        ui._liquid_capability_service = SimpleNamespace(motion_capabilities=AsyncMock(return_value={
+            "scene_snapshot_motion": True, "keyboard_fixed_viewport": True}))
+        asyncio.run(ui.prepare_page_motion())
+        self.assertTrue(ui._keyboard_fixed_viewport_ready)
+        self.assertEqual(ui.ui_version, "legacy")
+
+    def test_liquid_fallback_dock_is_fixed_without_wrapping_page_inputs(self):
+        ui = self.make_ui("liquid")
+        ui._keyboard_fixed_viewport_ready = True
+        ui._compose_primary_ready = False
+        dock = ui.build_bottom_navigation()
+        self.assertEqual((dock.left, dock.top, dock.right, dock.bottom), (0, 0, 0, 0))
+        self.assertEqual(dock.content._c, "JimiKeyboardFixedViewport")
+        inner = dock.content.content.controls[0]
+        self.assertIs(inner.content, ui._liquid_navigation)
+        self.assertEqual((inner.height, inner.bottom), (70, 10))
+        self.assertNotIn(ui.screen_host, list(walk(dock)))
+        ui.ui_version = "legacy"
+        self.assertFalse(any(control._c == "JimiKeyboardFixedViewport"
+                             for control in walk(ui.build_bottom_navigation())))
+
     def test_native_renderer_fallback_restores_shared_safe_area(self):
         ui = self.native_ui()
         view = ui.screen_host.content

@@ -105,6 +105,17 @@ class FloatingChat(ft.LayoutControl):
     composer: ft.Control
 
 
+@ft.control("JimiKeyboardFixedViewport")
+class KeyboardFixedViewport(ft.LayoutControl):
+    """Keep wallpaper/native primary geometry fixed while the keyboard opens.
+
+    Requires motion_capabilities.keyboard_fixed_viewport. Wrap backgrounds or
+    the primary dock scene, never a chat composer or arbitrary dialog contents.
+    """
+
+    content: ft.Control
+
+
 @ft.control("JimiLiquidTabs")
 class LiquidTabs(ft.LayoutControl):
     """Three-layer glass tabs; pointer tracking and springs run inside Flutter."""

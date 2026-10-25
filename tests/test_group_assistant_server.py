@@ -238,6 +238,9 @@ class GroupAssistantServerTests(unittest.TestCase):
         record = self.usage()
         paid_event = next(iter(record["events"]))
         self.assertFalse(self.s["reserve_group_ai_usage"]("fixture", paid_event, True, profile()))
+        self.assertEqual(self.s["plus_status_for"]("fixture")["plus_used"], 0)
+        self.s["finish_group_ai_usage"]("fixture", paid_event, "complete")
+        self.s["finish_group_ai_usage"]("fixture", paid_event, "complete")
         self.assertEqual(self.s["plus_status_for"]("fixture")["plus_used"], 1)
 
     def test_explicit_preflight_error_posts_one_safe_system_notice_without_charge(self):
@@ -289,7 +292,7 @@ class GroupAssistantServerTests(unittest.TestCase):
         self.assertEqual(self.usage()["trial_units"], 0)
         self.assertEqual(self.db["groups"]["group"]["ai_chat_silent_rounds"], 1)
 
-    def test_provider_failure_counted_once_and_secret_not_exposed(self):
+    def test_provider_failure_is_not_charged_or_retried_and_secret_not_exposed(self):
         sent = self.send()
         self.inference.side_effect = RuntimeError("secret-key-at-provider-url")
         result, code = self.process(sent)
@@ -297,8 +300,58 @@ class GroupAssistantServerTests(unittest.TestCase):
         self.assertNotIn("secret-key", json.dumps(result))
         self.process(sent)
         self.assertEqual(self.inference.call_count, 1)
-        self.assertEqual(self.usage()["units"], 1)
+        self.assertEqual(self.usage()["units"], 0)
         self.assertNotIn("secret-key", json.dumps(self.db))
+
+    def test_failed_and_cancelled_reservations_release_paid_and_trial_allowance(self):
+        for paid in (False, True):
+            with self.subTest(paid=paid):
+                self.setUp()
+                self.s["save_plus_policy"](1, plus_question_limit=1)
+                if paid:
+                    self.plus(limit=1)
+                self.s["save_ai_service_profile"]({**profile(), "plus_only": True})
+                self.s["publish_ai_service"]("deepseek")
+                field = "plus_used" if paid else "used"
+                for error in (RuntimeError("HTTP 400"), TimeoutError(), "   "):
+                    sent = self.send()
+                    self.inference.side_effect = error if isinstance(error, Exception) else None
+                    self.inference.return_value = (error, "fixture")
+                    self.assertEqual(self.process(sent)[1], 502)
+                    self.assertEqual(self.s["plus_status_for"]("fixture")[field], 0)
+                reserve = self.s["reserve_group_ai_usage"]
+                finish = self.s["finish_group_ai_usage"]
+                self.assertTrue(reserve("fixture", "a" * 64, True, {**profile(), "plus_only": True}))
+                finish("fixture", "a" * 64, "cancelled")
+                finish("fixture", "a" * 64, "complete")
+                self.assertEqual(self.s["plus_status_for"]("fixture")[field], 0)
+                self.inference.side_effect = None
+                self.inference.return_value = ("成功回答", "fixture")
+                self.assertEqual(self.process(self.send())[1], 200)
+                self.assertEqual(self.s["plus_status_for"]("fixture")[field], 1)
+
+    def test_restarted_server_does_not_hold_or_charge_abandoned_request(self):
+        self.plus(limit=1)
+        self.assertTrue(self.s["reserve_group_ai_usage"]("fixture", "a" * 64, True, profile()))
+        self.s["_GROUP_AI_RESERVATION_SESSION"] = "b" * 32
+        self.assertEqual(self.s["plus_status_for"]("fixture")["plus_used"], 0)
+        self.s["finish_group_ai_usage"]("fixture", "a" * 64, "complete")
+        self.assertTrue(self.s["reserve_group_ai_usage"]("fixture", "c" * 64, True, profile()))
+        self.s["finish_group_ai_usage"]("fixture", "c" * 64, "complete")
+        self.assertEqual(self.s["plus_status_for"]("fixture")["plus_used"], 1)
+
+    def test_malformed_chat_decision_does_not_charge_but_valid_silent_listening_does(self):
+        self.chat()
+        self.inference.return_value = ('{"reply":"你好"}', "fixture")
+        self.assertEqual(self.process(self.send())[1], 200)
+        before = self.s["plus_status_for"]("fixture")["plus_used"]
+        for malformed in ("", "invalid json", '{"reply":""}', '{"reply":null,"unexpected":true}'):
+            self.inference.return_value = (malformed, "fixture")
+            self.assertEqual(self.process(self.send("大家聊天"), False)[1], 502)
+            self.assertEqual(self.s["plus_status_for"]("fixture")["plus_used"], before)
+        self.inference.return_value = ('{"reply":null}', "fixture")
+        self.assertEqual(self.process(self.send("不需要回应"), False)[1], 200)
+        self.assertEqual(self.s["plus_status_for"]("fixture")["plus_used"], before + 3)
 
     def test_legacy_begin_complete_rejected_and_ask_shares_source_event(self):
         for endpoint in ("group_ai_begin", "group_ai_complete"):

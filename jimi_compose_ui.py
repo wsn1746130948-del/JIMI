@@ -27,7 +27,11 @@ def _safe_insets(ui: Any) -> dict[str, float]:
     result = {}
     for side in ("top", "left", "right", "bottom"):
         try:
-            value = float(getattr(padding, side, 0) or 0)
+            source = padding
+            if (side == "bottom" and padding is not None
+                    and getattr(ui, "_keyboard_fixed_viewport_ready", False)):
+                source = getattr(getattr(ui.page, "media", None), "view_padding", None) or padding
+            value = float(getattr(source, side, 0) or 0)
         except (TypeError, ValueError, OverflowError):
             value = 0.0
         result[side] = value if math.isfinite(value) and value >= 0 else 0.0

@@ -63,6 +63,11 @@ def floating_chat_type() -> type:
     return importlib.import_module("jimi_liquid_glass").FloatingChat
 
 
+def keyboard_fixed_viewport_type() -> type:
+    native_controls()
+    return importlib.import_module("jimi_liquid_glass").KeyboardFixedViewport
+
+
 def apply_palette(p: Any) -> Any:
     """Choose glass-friendly contrast while retaining the saved accent."""
     p.liquid = True

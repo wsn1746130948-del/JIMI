@@ -216,9 +216,52 @@ class ProviderRuntimeTests(unittest.TestCase):
         self.assertEqual(sent["messages"], body["messages"])
         self.assertEqual(result["jimi_search_status"], "disabled")
 
+    def test_retired_official_models_resolve_without_editing_saved_configuration(self):
+        for base in ("https://api.deepseek.com", "https://api.deepseek.com/v1",
+                     "https://api.deepseek.com:443/v1"):
+            for old, thinking in (("deepseek-chat", "disabled"), ("deepseek-reasoner", "enabled")):
+                with self.subTest(base=base, model=old):
+                    self.urlopen.reset_mock(side_effect=True)
+                    self.urlopen.return_value = reply(completion())
+                    selected = profile(base_url=base, model=old, web_search=False)
+                    original = copy.deepcopy(selected)
+                    result = self.run_ai(selected)
+                    sent = json.loads(self.urlopen.call_args.args[0].data)
+                    self.assertEqual(sent["model"], "deepseek-flash")
+                    self.assertEqual(sent["thinking"], {"type": thinking})
+                    self.assertEqual(result["model"], "deepseek-flash")
+                    self.assertEqual(selected, original)
+                    self.urlopen.assert_called_once()
+
+    def test_custom_model_names_and_gateway_aliases_are_never_substituted(self):
+        for base, model in (("https://api.deepseek.com", "custom-model"),
+                            ("https://api.deepseek.com", "deepseek-v4-pro"),
+                            ("https://gateway.invalid/v1", "deepseek-chat"),
+                            ("https://api.deepseek.com.other.invalid/v1", "deepseek-reasoner")):
+            with self.subTest(base=base, model=model):
+                self.urlopen.reset_mock(side_effect=True)
+                self.urlopen.return_value = reply(completion())
+                self.run_ai(profile(base_url=base, model=model, web_search=False))
+                sent = json.loads(self.urlopen.call_args.args[0].data)
+                self.assertEqual(sent["model"], model)
+                self.urlopen.assert_called_once()
+
+    def test_nonstreaming_deepseek_does_not_send_conflicting_options(self):
+        body = payload()
+        body.update(stream_options={"include_usage": True}, reasoning_effort="high")
+        original = copy.deepcopy(body)
+        self.urlopen.return_value = reply(completion())
+        self.run_ai(body=body)
+        sent = json.loads(self.urlopen.call_args.args[0].data)
+        self.assertFalse(sent["stream"])
+        self.assertNotIn("stream_options", sent)
+        self.assertNotIn("reasoning_effort", sent)
+        self.assertEqual(sent["thinking"], {"type": "disabled"})
+        self.assertEqual(body, original)
+
     def test_provider_failures_close_bodies_redact_secrets_and_never_retry(self):
         selected = profile("zhipu", api_key="offline-id.offline-secret", web_search=False)
-        for status in (401, 429, 503):
+        for status in (400, 401, 429, 503):
             with self.subTest(status=status):
                 bodies = []
 
@@ -245,6 +288,21 @@ class ProviderRuntimeTests(unittest.TestCase):
             self.run_ai(selected)
         self.assertNotIn(selected["api_key"], str(caught.exception))
         self.assertEqual(caught.exception.code, "AI_HTTP_ERROR")
+
+    def test_400_keeps_provider_detail_and_shows_safe_model_configuration_hint(self):
+        selected = profile(model="custom-model", web_search=False)
+        self.urlopen.side_effect = urllib.error.HTTPError(
+            selected["base_url"] + "/chat/completions", 400, "bad request", {},
+            reply({"error": {"message": "Model Not Exist " + selected["api_key"]}}))
+        with self.assertRaises(ai.AIError) as caught:
+            self.run_ai(selected)
+        message = str(caught.exception)
+        self.assertIn("Model Not Exist", message)
+        self.assertIn("custom-model", message)
+        self.assertIn("api.deepseek.com", message)
+        self.assertIn("请管理员检查", message)
+        self.assertNotIn(selected["api_key"], message)
+        self.urlopen.assert_called_once()
 
     def test_network_and_truncated_responses_get_controlled_errors_without_replay(self):
         cases = [(TimeoutError("timeout"), "AI_TIMEOUT"),
@@ -273,6 +331,17 @@ class ProviderRuntimeTests(unittest.TestCase):
                 with self.assertRaises(ai.AIError) as caught:
                     self.run_ai()
                 self.assertEqual(caught.exception.code, "AI_INVALID_RESPONSE")
+
+    def test_http_success_requires_a_nonempty_text_answer_before_quota_can_commit(self):
+        for content in (None, "", " \n\t", [], {}, 42, True):
+            with self.subTest(content=content):
+                self.urlopen.reset_mock(side_effect=True)
+                self.urlopen.return_value = reply({"choices": [{"message": {
+                    "content": content, "reasoning_content": "unfinished thinking"}}]})
+                with self.assertRaises(ai.AIError) as caught:
+                    self.run_ai()
+                self.assertEqual(caught.exception.code, "AI_INVALID_RESPONSE")
+                self.urlopen.assert_called_once()
 
     def test_redirects_never_forward_the_bearer_and_final_redirected_responses_are_rejected(self):
         class RedirectedResponse(io.BytesIO):

@@ -171,6 +171,9 @@ void main() {
   testWidgets(
     'native primary keeps Flutter overlays interactive and survives IME resize',
     (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 700);
+      addTearDown(tester.view.reset);
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
       final backend = OfflineBackend();
@@ -246,8 +249,14 @@ void main() {
       // Keyboard/Flutter overlays may alter constraints, but must neither create
       // a second native tree nor send asynchronous texture resizes every frame.
       for (final height in [670.0, 620.0, 570.0, 500.0, 700.0]) {
+        tester.view.viewInsets = FakeViewPadding(bottom: 700 - height);
         await tester.pumpWidget(host(height, overlay: false));
         await tester.pump();
+        expect(
+          tester.getSize(find.byType(AndroidViewSurface)),
+          const Size(390, 700),
+        );
+        expect(tester.getTopLeft(find.byType(AndroidViewSurface)), Offset.zero);
       }
       expect(creations, 1);
       expect(find.byType(AndroidViewSurface), findsOneWidget);

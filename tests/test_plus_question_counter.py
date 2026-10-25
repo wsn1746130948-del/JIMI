@@ -259,6 +259,66 @@ class QuestionCounterTests(unittest.TestCase):
         self.assertEqual(self.path().read_bytes(), before)
         self.assertEqual(self.counter.used(self.scope), 1)
 
+    def test_pending_request_is_never_reported_and_failure_does_not_decrease_highwater(self):
+        self.counter.consume(self.scope, 3)
+        token = self.counter.reserve(self.scope, 3)
+        self.assertEqual(self.counter.used(self.scope), 1)
+        self.assertEqual(self.counter.snapshot(self.scope, 3)["used"], 1)
+        self.counter.release(token)
+        self.counter.release(token)
+        self.assertIsNone(self.counter.commit(token))
+        self.assertEqual(self.counter.used(self.scope), 1)
+        token = self.counter.reserve(self.scope, 3, server_used=1, server_device_used=1)
+        self.counter.commit(token)
+        self.assertIsNone(self.counter.commit(token))
+        self.counter.release(token)
+        self.assertEqual(self.counter.used(self.scope), 2)
+
+    def test_concurrent_reservations_hold_last_slots_across_instances_without_charging(self):
+        other = ai.QuestionCounter(self.counter.directory, self.key, atomic_write)
+        first = self.counter.reserve(self.scope, 2)
+        second = other.reserve(self.scope, 2)
+        try:
+            self.assert_failure("PLUS_LIMIT_REACHED", lambda: other.reserve(self.scope, 2))
+            self.assert_failure("PLUS_LIMIT_REACHED", lambda: self.counter.consume(self.scope, 2))
+            self.assertEqual(self.counter.used(self.scope), 0)
+            self.counter.release(first)
+            self.counter.consume(self.scope, 2)
+            self.assert_failure("PLUS_LIMIT_REACHED", lambda: self.counter.reserve(self.scope, 2))
+            other.commit(second)
+            self.assertEqual(self.counter.used(self.scope), 2)
+        finally:
+            self.counter.release(first)
+            other.release(second)
+
+    def test_completion_stays_in_original_paid_bucket_after_membership_or_window_changes(self):
+        paid = self.counter.reserve(self.scope, 2, "policy:0:plus")
+        free = self.counter.reserve(self.scope, 2, "policy:0")
+        self.counter.consume(self.scope, 2, "policy:1")
+        self.counter.commit(paid)
+        self.counter.release(free)
+        self.assertEqual(self.counter.used(self.scope, "policy:0:plus"), 1)
+        self.assertEqual(self.counter.used(self.scope, "policy:0"), 0)
+        self.assertEqual(self.counter.used(self.scope, "policy:1"), 1)
+
+    def test_preflight_storage_failure_cannot_leave_a_pending_slot(self):
+        self.counter.write_json = Mock(side_effect=OSError("disk full"))
+        self.assert_failure("PLUS_COUNTER_UNAVAILABLE", lambda: self.counter.reserve(self.scope, 1))
+        self.counter.write_json = atomic_write
+        token = self.counter.reserve(self.scope, 1)
+        self.counter.release(token)
+        self.assertEqual(self.counter.used(self.scope), 0)
+
+    def test_failed_commit_can_be_retried_or_released_without_double_debit(self):
+        token = self.counter.reserve(self.scope, 2)
+        self.counter.write_json = Mock(side_effect=OSError("disk full"))
+        self.assert_failure("PLUS_COUNTER_UNAVAILABLE", lambda: self.counter.commit(token))
+        self.assertEqual(self.counter.used(self.scope), 0)
+        self.counter.write_json = atomic_write
+        self.counter.commit(token)
+        self.counter.commit(token)
+        self.assertEqual(self.counter.used(self.scope), 1)
+
     def test_bad_scope_window_and_baselines_are_rejected_without_writes(self):
         for scope in ("../escape", "", "A" * 64, None):
             with self.subTest(scope=scope), self.assertRaises(ValueError):

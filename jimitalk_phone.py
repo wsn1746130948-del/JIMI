@@ -284,13 +284,14 @@ def run_desktop_ai(
         except ValueError as exc:
             raise ApiError("AI 服务配置无效，请联系管理员", code="AI_CONFIG_INVALID") from exc
     try:
-        answer = str(result["choices"][0]["message"]["content"] or "").strip()
+        answer = result["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
         error = result.get("error", {})
         message = error.get("message") if isinstance(error, dict) else ""
         raise ApiError(str(message or "AI 接口响应中没有回答内容")) from exc
-    if not answer:
-        raise ApiError("AI 没有返回内容")
+    if not isinstance(answer, str) or not answer.strip():
+        raise ApiError("AI 没有返回有效的回答内容", code="AI_INVALID_RESPONSE")
+    answer = answer.strip()
     return {
         "status": "success",
         "answer": answer,
@@ -1196,6 +1197,7 @@ class MobileUI:
         self._liquid_native_page_motion = False
         self._native_scene_motion = False
         self._floating_chat_ready = False
+        self._keyboard_fixed_viewport_ready = False
         self._native_primary_motion_scope = False
         self._native_direct_primary_motion = False
         self._advanced_material_ready = False
@@ -1372,6 +1374,7 @@ class MobileUI:
             result = await self._motion_service().motion_capabilities(timeout=1.0)
             self._native_scene_motion = result.get("scene_snapshot_motion") is True
             self._floating_chat_ready = result.get("floating_chat") is True
+            self._keyboard_fixed_viewport_ready = result.get("keyboard_fixed_viewport") is True
             self._native_primary_motion_scope = (result.get("primary_motion_scope") is True
                 and liquid_design.supports_primary_motion_scope())
             self._advanced_material_ready = result.get("advanced_materials") is True
@@ -1382,6 +1385,7 @@ class MobileUI:
             # Stock previews and older APKs keep their compatible controls.
             self._native_scene_motion = False
             self._floating_chat_ready = False
+            self._keyboard_fixed_viewport_ready = False
             self._native_primary_motion_scope = False
             self._advanced_material_ready = False
             self._native_direct_primary_motion = False
@@ -1427,6 +1431,7 @@ class MobileUI:
             self._native_scene_motion = bool(isinstance(result, dict)
                 and result.get("scene_snapshot_motion") is True)
             self._floating_chat_ready = result.get("floating_chat") is True
+            self._keyboard_fixed_viewport_ready = result.get("keyboard_fixed_viewport") is True
             self._native_primary_motion_scope = bool(isinstance(result, dict)
                 and result.get("primary_motion_scope") is True
                 and liquid_design.supports_primary_motion_scope())
@@ -1539,17 +1544,23 @@ class MobileUI:
 
     def _wallpaper_art(self, path: str, *, chat: bool = False) -> ft.Control | None:
         if self.liquid_ui:
-            return liquid_design.wallpaper_art(self, path, chat=chat)
-        if self.millennium_ui:
-            return millennium_design.wallpaper_art(self, chat=chat)
-        if not path:
+            art = liquid_design.wallpaper_art(self, path, chat=chat)
+        elif self.millennium_ui:
+            art = millennium_design.wallpaper_art(self, chat=chat)
+        elif not path:
             return None
-        return ft.Stack(fit=ft.StackFit.EXPAND, controls=[
-            ft.Image(src=path, fit=ft.BoxFit.COVER, cache_width=1440, gapless_playback=True,
-                     error_content=ft.Container(bgcolor=self.palette.bg)),
-            ft.Container(bgcolor=_with_opacity(0.30 if chat else 0.55,
-                                              "#000000" if self.dark else "#FFFFFF")),
-        ])
+        else:
+            art = ft.Stack(fit=ft.StackFit.EXPAND, controls=[
+                ft.Image(src=path, fit=ft.BoxFit.COVER, cache_width=1440, gapless_playback=True,
+                         error_content=ft.Container(bgcolor=self.palette.bg)),
+                ft.Container(bgcolor=_with_opacity(0.30 if chat else 0.55,
+                                                  "#000000" if self.dark else "#FFFFFF")),
+            ])
+        if art is not None and self._keyboard_fixed_viewport_ready:
+            # Only the wallpaper keeps its unobscured canvas. Inputs, results,
+            # dialogs and chat composers still avoid the keyboard normally.
+            return liquid_design.keyboard_fixed_viewport_type()(content=art, expand=True)
+        return art
 
     def _sync_global_wallpaper(self, *, sync_compose: bool = True) -> None:
         safe_area = getattr(self, "_root_safe_area", None)
@@ -1940,7 +1951,8 @@ class MobileUI:
     def _sync_legacy_search_layout(self, *, height: float | None = None, update: bool = True) -> None:
         """Rearrange the existing search controls when its viewport rotates."""
         column = getattr(self, "_legacy_search_column", None)
-        if column is None or self.modern_ui or self._stopped:
+        if (column is None or self.modern_ui or self._stopped
+                or (update and compose_design.enabled(self))):
             return
         compact = float(height or self.page.height or 844) <= 420
         if compact == self._legacy_search_compact:
@@ -2416,18 +2428,33 @@ class MobileUI:
                 or context["server"] != self.api.base_url):
             raise ApiError("账号或服务器已切换，请重新提问", code="AI_CONTEXT_CHANGED")
         self._assert_plus_quota(quota)
-        if quota["limited"]:
-            try:
-                context["counter"].consume(
+        reservation = None
+        counter = context["counter"]
+        try:
+            if quota["limited"]:
+                # Pending work occupies a slot, but is never persisted/uploaded
+                # as usage. Failed provider requests therefore need no refund
+                # against the server's monotonic usage high-water mark.
+                reservation = counter.reserve(
                     scope, quota["total"], quota["window_id"],
                     server_used=quota["server_used"], server_device_used=quota["server_device_used"])
-            except jimi_ai.AIError as exc:
-                raise ApiError(str(exc), code=exc.code) from exc
+            result = run_desktop_ai(query, messages, system_prompt, profile)
+            if (not isinstance(result, dict) or not isinstance(result.get("answer"), str)
+                    or not result["answer"].strip()):
+                raise ApiError("AI 没有返回有效的回答内容", code="AI_INVALID_RESPONSE")
+            if reservation is not None:
+                counter.commit(reservation)
+        except jimi_ai.AIError as exc:
+            raise ApiError(str(exc), code=exc.code) from exc
+        finally:
+            if reservation is not None:
+                counter.release(reservation)
+        if quota["limited"]:
             try:
                 self.page.run_task(self._plus_question_consumed, scope)
             except RuntimeError:
-                pass  # The durable count survives a client closing during submit.
-        return run_desktop_ai(query, messages, system_prompt, profile)
+                pass  # The successful count survives a closing client.
+        return result
 
     def _mark_update_ui_ready(self) -> None:
         if not self._update_start_confirmed:
@@ -3851,8 +3878,15 @@ class MobileUI:
                     self.page.update(navigation)
 
         navigation.on_change = select
-        return ft.Container(left=14, right=14, bottom=10, height=70,
+        dock = ft.Container(left=14, right=14, bottom=10, height=70,
                             alignment=ft.Alignment.CENTER, content=navigation)
+        if self._keyboard_fixed_viewport_ready:
+            # The Flutter fallback follows the same physical-bottom placement
+            # as Compose. Only this non-intercepting dock plane stays full size.
+            return ft.Container(left=0, top=0, right=0, bottom=0,
+                content=liquid_design.keyboard_fixed_viewport_type()(expand=True,
+                    content=ft.Stack(fit=ft.StackFit.EXPAND, controls=[dock])))
+        return dock
 
     def _build_dock_navigation(self) -> ft.Container:
         """磨砂底座 + 唯一可拖动的选中遮罩，不给每个 Tab 单独铺背景。"""

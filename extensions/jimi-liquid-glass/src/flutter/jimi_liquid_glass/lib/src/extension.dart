@@ -13,11 +13,14 @@ import 'primary_pages.dart';
 import 'compose_primary.dart';
 import 'embedded_browser.dart';
 import 'floating_chat.dart';
+import 'keyboard_fixed_viewport.dart';
 
 class Extension extends FletExtension {
   @override
   Widget? createWidget(Key? key, Control control) {
     switch (control.type) {
+      case 'JimiKeyboardFixedViewport':
+        return KeyboardFixedViewportControl(key: key, control: control);
       case 'JimiFloatingChat':
         return FloatingChatControl(key: key, control: control);
       case 'JimiEmbeddedBrowser':

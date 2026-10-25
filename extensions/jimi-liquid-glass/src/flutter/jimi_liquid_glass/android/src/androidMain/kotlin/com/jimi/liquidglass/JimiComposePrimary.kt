@@ -387,7 +387,9 @@ private fun Search(model: JSONObject, backdrop: Backdrop, scrollTail: Dp, active
         focus.clearFocus()
         dispatch(name, JSONObject().put("query", query))
     }
-    Column(Modifier.fillMaxSize().pointerInput(Unit) {
+    // The scene/dock remain full-height behind the IME. Only search content
+    // avoids it, preserving a usable result viewport without recropping glass.
+    Column(Modifier.fillMaxSize().imePadding().pointerInput(Unit) {
         detectTapGestures { focus.clearFocus() }
     }) {
         Header("搜索")

@@ -55,6 +55,64 @@ class PlusMobileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.code, "PLUS_LIMIT_REACHED")
         infer.assert_not_called()
 
+    async def test_failed_requests_never_change_either_usage_bucket_or_schedule_upload(self):
+        for paid in (False, True):
+            for code in ("AI_HTTP_ERROR", "AI_TIMEOUT", "AI_CONNECTION_ERROR", "AI_INVALID_RESPONSE"):
+                with self.subTest(paid=paid, code=code):
+                    ui, _ = self.configured(limit=100, enabled=paid, plus_limit=100)
+                    before = ui._plus_usage_report()
+                    with patch.object(app, "run_desktop_ai", side_effect=app.ApiError("请求失败", code=code)):
+                        with self.assertRaises(app.ApiError):
+                            await ui.call_api(ui._run_ai, "失败的问题")
+                    self.assertEqual(ui._plus_usage_report(), before)
+                    self.assertFalse(any(task[0].__name__ == "_plus_question_consumed"
+                                         for task in ui.page.scheduled))
+                    # A retry still has the reserved slot available and charges once.
+                    await self.ask(ui)
+                    after = ui._plus_usage_report()
+                    bucket = "plus_used" if paid else "used"
+                    self.assertEqual(after[bucket], before[bucket] + 1)
+
+    async def test_empty_or_invalid_answers_do_not_count_as_success(self):
+        ui, _ = self.configured(limit=1)
+        before = ui._plus_usage_report()
+        for response in ({}, {"answer": " "}, {"answer": None}, {"answer": ["not text"]}):
+            with self.subTest(response=response), patch.object(app, "run_desktop_ai", return_value=response):
+                with self.assertRaises(app.ApiError) as caught:
+                    await ui.call_api(ui._run_ai, "测试问题")
+                self.assertEqual(caught.exception.code, "AI_INVALID_RESPONSE")
+                self.assertEqual(ui._plus_usage_report(), before)
+        await self.ask(ui)
+        self.assertEqual(ui._plus_usage_report()["used"], before["used"] + 1)
+
+    async def test_pending_request_is_not_uploaded_and_releases_allowance_after_failure(self):
+        ui, _ = self.configured(limit=1)
+        entered, finish = threading.Event(), threading.Event()
+        before = ui._plus_usage_report()
+
+        def fail_later(*_):
+            entered.set()
+            if not finish.wait(5):
+                raise AssertionError("test release timed out")
+            raise app.ApiError("AI 接口请求失败（400）", code="AI_HTTP_ERROR")
+
+        with patch.object(app, "run_desktop_ai", side_effect=fail_later) as infer:
+            first = asyncio.create_task(ui.call_api(ui._run_ai, "等待回答"))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                self.assertEqual(ui._plus_usage_report(), before)
+                with self.assertRaises(app.ApiError) as caught:
+                    await ui.call_api(ui._run_ai, "不能重复占用最后一次")
+                self.assertEqual(caught.exception.code, "PLUS_LIMIT_REACHED")
+                infer.assert_called_once()
+            finally:
+                finish.set()
+                with self.assertRaises(app.ApiError):
+                    await first
+        self.assertEqual(ui._plus_usage_report(), before)
+        await self.ask(ui)
+        self.assertEqual(ui._plus_quota_state()["remaining"], 0)
+
     async def test_free_models_are_unmetered_and_membership_selects_its_own_finite_bucket(self):
         ui, state = self.configured(limit=2, plus_limit=3)
         await self.ask(ui)

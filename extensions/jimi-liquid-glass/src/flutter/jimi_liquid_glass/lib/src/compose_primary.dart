@@ -6,6 +6,7 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'liquid_refresh_budget.dart';
+import 'keyboard_fixed_viewport.dart';
 
 /// One native viewport owns background, pages and original Backdrop tabs.
 /// Flutter only transports model changes and business actions, never animation frames.
@@ -133,43 +134,46 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
     final legacy = widget.control.buildWidget('legacy_content');
     return LayoutControl(
       control: widget.control,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          if (legacy != null) RetainedPrimaryProjection(child: legacy),
-          PlatformViewLink(
-            viewType: 'jimi/compose_primary',
-            surfaceFactory: (context, controller) => AndroidViewSurface(
-              controller: controller as AndroidViewController,
-              hitTestBehavior: PlatformViewHitTestBehavior.opaque,
-              gestureRecognizers:
-                  const <Factory<OneSequenceGestureRecognizer>>{},
+      child: KeyboardFixedViewport(
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            if (legacy != null) RetainedPrimaryProjection(child: legacy),
+            PlatformViewLink(
+              viewType: 'jimi/compose_primary',
+              surfaceFactory: (context, controller) => AndroidViewSurface(
+                controller: controller as AndroidViewController,
+                hitTestBehavior: PlatformViewHitTestBehavior.opaque,
+                gestureRecognizers:
+                    const <Factory<OneSequenceGestureRecognizer>>{},
+              ),
+              onCreatePlatformView: (params) {
+                // This is a complete native scene, including its moving pages
+                // and glass sampling. AndroidView's default TLHC route renders
+                // that scene into a texture which Flutter must composite again.
+                // Keep it in the Android hierarchy instead, so a Compose frame
+                // does not wait for a second texture producer/consumer cycle.
+                // Flutter's platform-view layers still put dialogs/detail routes
+                // above it, and this capability is already gated to Android 13+.
+                final controller =
+                    PlatformViewsService.initExpensiveAndroidView(
+                      id: params.id,
+                      viewType: 'jimi/compose_primary',
+                      layoutDirection: Directionality.of(context),
+                      creationParams: {'model': _model},
+                      creationParamsCodec: const StandardMessageCodec(),
+                      onFocus: () => params.onFocusChanged(true),
+                    );
+                controller.addOnPlatformViewCreatedListener(
+                  params.onPlatformViewCreated,
+                );
+                controller.addOnPlatformViewCreatedListener(_created);
+                controller.create();
+                return controller;
+              },
             ),
-            onCreatePlatformView: (params) {
-              // This is a complete native scene, including its moving pages
-              // and glass sampling. AndroidView's default TLHC route renders
-              // that scene into a texture which Flutter must composite again.
-              // Keep it in the Android hierarchy instead, so a Compose frame
-              // does not wait for a second texture producer/consumer cycle.
-              // Flutter's platform-view layers still put dialogs/detail routes
-              // above it, and this capability is already gated to Android 13+.
-              final controller = PlatformViewsService.initExpensiveAndroidView(
-                id: params.id,
-                viewType: 'jimi/compose_primary',
-                layoutDirection: Directionality.of(context),
-                creationParams: {'model': _model},
-                creationParamsCodec: const StandardMessageCodec(),
-                onFocus: () => params.onFocusChanged(true),
-              );
-              controller.addOnPlatformViewCreatedListener(
-                params.onPlatformViewCreated,
-              );
-              controller.addOnPlatformViewCreatedListener(_created);
-              controller.create();
-              return controller;
-            },
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -186,8 +190,8 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
 
 /// Keep the Flet control tree mounted for business updates, not for rendering.
 /// Offstage alone still lays out all three legacy pages on every IME frame.
-/// The visible Android viewport continues to resize normally; only this hidden
-/// projection retains its last unobscured constraints and ignores keyboard data.
+/// The native scene and this hidden projection retain the same unobscured size.
+/// Neither rerenders its wallpaper/whole page just to move above the keyboard.
 class RetainedPrimaryProjection extends StatefulWidget {
   const RetainedPrimaryProjection({super.key, required this.child});
   final Widget child;

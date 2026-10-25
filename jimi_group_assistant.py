@@ -302,20 +302,25 @@ def conversation_system_prompt(name: str, automatic: bool = True) -> str:
             f"reply最多{MAX_REPLY_CHARS}个字符。不要输出解释、Markdown围栏、其他字段或多轮对话。")
 
 
-def parse_conversation_decision(answer: Any) -> tuple[str | None, bool]:
+def parse_conversation_decision(answer: Any, *, strict: bool = False) -> tuple[str | None, bool]:
     """Parse one reply and explicit session-end decision, accepting old replies.
 
     Malformed output never sends a message or silently ends a live session.
     A legacy reply-only object is a valid decision with end_session=False.
     """
-    if not isinstance(answer, str) or len(answer) > MAX_REPLY_CHARS * 12 + 256:
+    def invalid():
+        if strict:
+            raise ValueError("群助手返回了无效的聊天判断")
         return None, False
+
+    if not isinstance(answer, str) or len(answer) > MAX_REPLY_CHARS * 12 + 256:
+        return invalid()
     text = answer.strip()
     if text.startswith("```"):
         match = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", text,
                              flags=re.DOTALL | re.IGNORECASE)
         if not match:
-            return None, False
+            return invalid()
         text = match.group(1).strip()
 
     def unique(pairs):
@@ -329,22 +334,22 @@ def parse_conversation_decision(answer: Any) -> tuple[str | None, bool]:
     try:
         value = json.loads(text, object_pairs_hook=unique)
         if not isinstance(value, dict) or set(value) not in ({"reply"}, {"reply", "end_session"}):
-            return None, False
+            return invalid()
         end_session = value.get("end_session", False)
         if type(end_session) is not bool:
-            return None, False
+            return invalid()
         reply = value["reply"]
         if reply is None:
             return None, end_session
         if not isinstance(reply, str) or not reply.strip() or len(reply) > MAX_REPLY_CHARS:
-            return None, False
+            return invalid()
         reply = reply.strip()
         if any(ord(char) < 32 and char not in "\n\t" for char in reply):
-            return None, False
+            return invalid()
         reply.encode("utf-8")  # Reject lone UTF-16 surrogates from malformed model JSON.
         return reply, end_session
     except (ValueError, TypeError, RecursionError, UnicodeError):
-        return None, False
+        return invalid()
 
 
 def parse_conversation_reply(answer: Any) -> str | None:
