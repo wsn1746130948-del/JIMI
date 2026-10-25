@@ -1,6 +1,7 @@
 """AI admin/configuration routes isolated from real files, GUI, and inference."""
 
 import ast
+import base64
 import copy
 import io
 import json
@@ -16,6 +17,7 @@ from unittest.mock import Mock, patch
 import uuid
 
 from flask import Flask, jsonify, request
+from PIL import Image
 import jimi_ai
 
 
@@ -33,7 +35,10 @@ def isolated_server():
              "mobile_group_ai_ask", "normalize_ai_history", "jimi_system_prompt", "group_jimi_system_prompt",
              "web_search_tools", "enforce_account_ban", "enforce_policy_acceptance", "build_ai_services_tab",
              "load_plus_store", "save_plus_policy", "set_user_plus", "plus_status_for", "merge_plus_usage",
-             "plus_sync", "attach_plus_status", "build_plus_status_tab", "login", "heartbeat"}
+             "plus_sync", "attach_plus_status", "build_plus_status_tab", "login", "heartbeat",
+             "normalize_plus_offer_price", "current_plus_offer", "save_plus_offer_price", "validate_plus_payment_code",
+             "save_plus_payment_code", "delete_plus_payment_code", "plus_payment_response_headers",
+             "get_plus_offer", "get_plus_payment_code"}
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     nodes = [node for node in tree.body if
              isinstance(node, ast.FunctionDef) and node.name in names or
@@ -49,7 +54,10 @@ def isolated_server():
     env = {"app": app, "jsonify": jsonify, "request": request, "json": json, "uuid": uuid,
            "DB_LOCK": threading.RLock(), "AI_SERVICES_DB": "config", "ai_runtime": jimi_ai,
            "PLUS_DB": "plus", "USER_DB": "users", "PROFILE_DB": "profiles", "math": math, "datetime": datetime,
-           "os": SimpleNamespace(path=SimpleNamespace(exists=lambda path: path in files)),
+           "PLUS_PAYMENT_CODE": "payment-code", "PLUS_PAYMENT_MAX_BYTES": 2 * 1024 * 1024,
+           "PLUS_PAYMENT_MAX_PIXELS": 16_000_000, "Image": Image, "io": io, "base64": base64,
+           "filedialog": SimpleNamespace(askopenfilename=Mock(return_value="")),
+           "os": SimpleNamespace(path=SimpleNamespace(exists=lambda path: path in files, isfile=lambda path: path in files)),
            "open": lambda path, *args, **kwargs: io.StringIO(files[path]), "save_db": save,
            "load_db": lambda path: copy.deepcopy(databases[path]), "re": re, "time": time,
            "BAN_ACTOR_FIELDS": {"mobile_group_ai_ask": "requester"},

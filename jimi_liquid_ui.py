@@ -324,9 +324,9 @@ def mine_page(ui: Any, version: str = "") -> ft.Control:
         ui.avatar(ui.session.get("nickname") or ui.phone,
                   ui.session.get("avatar") or "", radius=32),
         ft.Container(expand=True, content=ft.Column(tight=True, spacing=5, controls=[
-            ft.Text(ui.session.get("nickname") or ui.phone, size=20,
+            ui.plus_name_row(ft.Text(ui.session.get("nickname") or ui.phone, size=20,
                     weight=ft.FontWeight.W_700, color=p.text, max_lines=1,
-                    overflow=ft.TextOverflow.ELLIPSIS),
+                    overflow=ft.TextOverflow.ELLIPSIS)),
             ft.Text(f"账号 {ui.phone}", size=13, color=p.subtext,
                     max_lines=1, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS)]))]),
         height=112, padding=20, backdrop_grouped=True)
@@ -362,7 +362,7 @@ def mine_page(ui: Any, version: str = "") -> ft.Control:
         content=ft.Column(expand=True, spacing=0, controls=[header(ui, "我的"),
             ft.Container(expand=True, padding=ft.Padding(18, 4, 18, 20),
                 content=ft.ListView(expand=True, spacing=11,
-                    controls=[profile, *menus, footer, policies]))]))
+                    controls=[profile, *menus, ui.plus_menu_card(), footer, policies]))]))
 
 
 def decorate_search_box(ui: Any, box: ft.Container) -> ft.Container:

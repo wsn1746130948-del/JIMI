@@ -98,7 +98,8 @@ class AIConfigPackagingTests(unittest.TestCase):
                 root = self.root / ("manual" if manual else "automatic")
                 root.mkdir()
                 (root / "settings.json").write_text(json.dumps({}), encoding="utf-8")
-                cache = root / "private_cache"
+                # Android keeps the app cache separate from durable app data.
+                cache = self.root / ("manual-cache" if manual else "automatic-cache")
                 cache.mkdir()
                 directory = root / "ai_services"
                 directory.mkdir()

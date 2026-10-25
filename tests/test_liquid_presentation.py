@@ -66,6 +66,21 @@ class PresentationUI:
     def _primary_navigation_clearance(self):
         return 112
 
+    def _plus_quota_state(self):
+        return {"is_plus": False}
+
+    def plus_name_row(self, name):
+        return contact_fixtures.app.MobileUI.plus_name_row(self, name)
+
+    def plus_menu_card(self):
+        return contact_fixtures.app.MobileUI.plus_menu_card(self)
+
+    def card(self, content, **kwargs):
+        return design.card(self, content, **kwargs)
+
+    def open_plus_page(self):
+        self.events.append("plus")
+
     def avatar(self, name, path, radius=24, is_group=False):
         return ft.Container(width=radius * 2, height=radius * 2, content=ft.Text(name))
 
@@ -80,6 +95,9 @@ class PresentationUI:
 
     def open_appearance_page(self, _=None):
         self.events.append("appearance")
+
+    def open_search_preferences_page(self, _=None):
+        self.events.append("search_preferences")
 
     def open_history_page(self, _=None):
         self.events.append("history")
@@ -152,7 +170,7 @@ class LiquidPresentationTests(unittest.TestCase):
         profile = ui._mine_profile_card
         self.assertIsInstance(profile.content, ft.Row)
         profile.content.controls[0] = ui.avatar("新昵称", "", radius=32)
-        profile.content.controls[1].content.controls[0].value = "新昵称"
+        ui._mine_profile_name.value = "新昵称"
         self.assertIn("新昵称", [control.value for control in walk(root) if isinstance(control, ft.Text)])
         menus = [control for control in walk(root) if isinstance(control, ft.Container)
                  and callable(control.on_click)

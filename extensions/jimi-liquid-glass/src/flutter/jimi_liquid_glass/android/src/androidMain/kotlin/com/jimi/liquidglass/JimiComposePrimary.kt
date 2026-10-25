@@ -506,8 +506,13 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                         horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         Avatar(model.optString("nickname"), model.optString("avatar"), diameter = 64.dp)
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(model.optString("nickname"), fontWeight = FontWeight.Bold, fontSize = 20.sp,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(model.optString("nickname"), modifier = Modifier.weight(1f, fill = false),
+                                    fontWeight = FontWeight.Bold, fontSize = 20.sp,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (model.optBoolean("plus_active")) PlusBadge()
+                            }
                             val phone = model.optString("phone")
                             if (phone.isNotBlank()) Text("账号 $phone", fontSize = 13.sp, lineHeight = 18.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -539,6 +544,20 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                 }
             }
             item {
+                var bounds by remember { mutableStateOf(Rect.Zero) }
+                val density = LocalDensity.current.density
+                Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }, onClick = {
+                    dispatch("plus", JSONObject().put("bounds", JSONArray(listOf(bounds.left / density,
+                        bounds.top / density, bounds.width / density, bounds.height / density))))
+                }) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+                        Text("JIMI", fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                        PlusBadge()
+                    }
+                }
+            }
+            item {
                 Column(Modifier.fillMaxWidth().padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("JIMI", fontSize = 12.sp)
                     Text(model.optString("version"), fontSize = 11.sp)
@@ -547,6 +566,14 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
             }
         }
     }
+}
+
+@Composable
+internal fun PlusBadge(modifier: Modifier = Modifier) {
+    Text("Plus", modifier = modifier.background(Color(0xffd9dadf), RoundedCornerShape(8.dp))
+        .padding(horizontal = 7.dp, vertical = 3.dp),
+        color = Color(0xff202124), fontWeight = FontWeight.SemiBold,
+        fontSize = 13.sp, lineHeight = 16.sp, maxLines = 1)
 }
 
 /** A card shadow must fade through the header, not be clipped at its bottom.

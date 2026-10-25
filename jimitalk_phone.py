@@ -917,6 +917,38 @@ class ApiClient:
         return self.request("POST", "/api/plus_sync", {
             "phone": phone, "device_id": device_id, "plus_usage": usage}, timeout=6)
 
+    def plus_offer(self) -> dict[str, Any]:
+        result = self.request("GET", "/api/plus_offer", timeout=8)
+        offer = result.get("offer")
+        if (not isinstance(offer, dict) or type(offer.get("payment_available")) is not bool
+                or (offer.get("price") is not None and (not isinstance(offer["price"], str)
+                    or not re.fullmatch(r"(?:0|[1-9]\d{0,5})\.\d{2}", offer["price"], re.ASCII)))):
+            raise ApiError("订阅信息格式不正确，请稍后重试", code="INVALID_RESPONSE")
+        return {"offer": {"price": offer.get("price"), "payment_available": offer["payment_available"]}}
+
+    def plus_payment_code(self) -> dict[str, Any]:
+        # Only the subscribe action calls this. Never use download_image,
+        # media_path or another persistent cache for the administrator's code.
+        result = self.request("GET", "/api/plus_payment_code", timeout=12)
+        encoded, mime = result.get("image_base64"), result.get("mime_type")
+        if not isinstance(encoded, str) or not 1 <= len(encoded) <= 2_796_204:
+            raise ApiError("收款码数据无效，请稍后重试", code="INVALID_RESPONSE")
+        try:
+            content = base64.b64decode(encoded, validate=True)
+        except (ValueError, TypeError):
+            raise ApiError("收款码数据无效，请稍后重试", code="INVALID_RESPONSE") from None
+        if not content or len(content) > 2 * 1024 * 1024:
+            raise ApiError("收款码图片过大或为空", code="INVALID_RESPONSE")
+        if mime == "image/png" and content.startswith(b"\x89PNG\r\n\x1a\n"):
+            extension = "png"
+        elif mime == "image/jpeg" and content.startswith(b"\xff\xd8\xff"):
+            extension = "jpg"
+        elif mime == "image/webp" and content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+            extension = "webp"
+        else:
+            raise ApiError("收款码图片格式无法识别", code="INVALID_RESPONSE")
+        return {"content": content, "extension": extension}
+
     def login(self, phone: str, password: str) -> dict[str, Any]:
         return self.post("/api/login", {"phone": phone, "password": password,
                          "plus_capable": True, "plus_device_id": self.plus_device_id})
@@ -9813,6 +9845,9 @@ class MobileUI:
     def _refresh_plus_quota_ui(self) -> None:
         if self._stopped:
             return
+        from jimi_plus_ui import refresh_membership
+        refresh_membership(self)
+        compose_design.sync(self)
         refresh = getattr(self, "_search_preferences_ai_refresh", None)
         if callable(refresh):
             refresh()
@@ -10252,6 +10287,18 @@ class MobileUI:
             cleanup = self._storage_cleanup_ui = StorageCleanupUI(self)
         cleanup.open()
 
+    def plus_name_row(self, label: ft.Text) -> ft.Control:
+        from jimi_plus_ui import name_row
+        return name_row(self, label)
+
+    def plus_menu_card(self) -> ft.Control:
+        from jimi_plus_ui import menu_card
+        return menu_card(self)
+
+    def open_plus_page(self, _: Any = None) -> None:
+        from jimi_plus_ui import open_page
+        open_page(self)
+
     def build_mine_page(self) -> ft.Control:
         if self.liquid_ui:
             return liquid_design.mine_page(self, APP_VERSION)
@@ -10272,14 +10319,14 @@ class MobileUI:
                             tight=True,
                             spacing=3,
                             controls=[
-                                ft.Text(
+                                self.plus_name_row(ft.Text(
                                     self.session.get("nickname") or self.phone,
                                     size=19,
                                     weight=ft.FontWeight.W_800,
                                     color=self.palette.text,
                                     max_lines=1,
                                     overflow=ft.TextOverflow.ELLIPSIS,
-                                ),
+                                )),
                                 ft.Text(
                                     f"账号 {self.phone}",
                                     size=12.5,
@@ -10337,6 +10384,7 @@ class MobileUI:
                 ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
                 lambda _: self.page.run_task(self.check_mobile_update, False),
             ),
+            self.plus_menu_card(),
         ]
         return ft.Container(
             expand=True,
@@ -10543,7 +10591,11 @@ class MobileUI:
             return
         name = self.session.get("nickname") or self.phone
         profile.content.controls[0] = self.avatar(name, self.session.get("avatar") or "", radius=32)
-        profile.content.controls[1].content.controls[0].value = name
+        label = getattr(self, "_mine_profile_name", None)
+        if isinstance(label, ft.Text):
+            label.value = name
+        else:
+            profile.content.controls[1].content.controls[0].value = name
         self._primary_mine_key = (self.phone, self.session.get("nickname"), self.session.get("avatar"))
         profile.update()
 

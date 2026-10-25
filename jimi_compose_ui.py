@@ -198,6 +198,7 @@ class Controller:
             "dark": ui.dark, "accent": ui.palette.accent, "advanced": ui.advanced_material_active,
             "wallpaper": ui._wallpaper_path() or "", "version": self.version,
             "nickname": ui.session.get("nickname") or "用户",
+            "plus_active": bool(ui._plus_quota_state()["is_plus"]),
             "phone": ui.phone,
             "avatar": self.media(ui.session.get("avatar")),
             "friends": self.rows(False), "groups": self.rows(True),
@@ -377,6 +378,7 @@ class Controller:
             "search_preferences": ui.open_search_preferences_page,
             "history": ui.open_history_page, "favorites": ui.open_favorites_page,
             "cleanup": ui.open_storage_cleanup, "policies": ui.open_policies_page,
+            "plus": ui.open_plus_page,
             "add_friend": ui.open_add_friend_dialog, "create_group": ui.open_create_group_dialog}
         if name in actions:
             actions[name]()

@@ -30,6 +30,7 @@ __pycache__/
 ai_services/
 ai_question_counts/
 plus_state/
+plus_payment_code.*
 *credentials*
 *token*.json
 *cache*.json

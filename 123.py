@@ -6,6 +6,7 @@ import time
 import logging
 import shutil
 import base64
+import io
 import hashlib
 import math
 import re
@@ -100,6 +101,9 @@ AI_MODEL = "glm-4-flash"
 AI_KEY_FILE = os.path.join(BASE_DIR, "zhipuai_api_key.txt")
 AI_SERVICES_DB = os.path.join(BASE_DIR, "ai_services_db.json")
 PLUS_DB = os.path.join(BASE_DIR, "plus_db.json")
+PLUS_PAYMENT_CODE = os.path.join(BASE_DIR, "plus_payment_code.bin")
+PLUS_PAYMENT_MAX_BYTES = 2 * 1024 * 1024
+PLUS_PAYMENT_MAX_PIXELS = 16_000_000
 AI_TYPING_TIMEOUT_MS = 120000
 
 
@@ -1043,6 +1047,23 @@ def run_zhipu_chat(client, system_prompt, messages, search_query):
     return str(response.choices[0].message.content or "").strip()
 
 
+def normalize_plus_offer_price(value):
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("价格请填写以元为单位、最多两位小数的数字")
+    value = value.strip()
+    if not value:
+        return None
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", value):
+        raise ValueError("价格请填写非负数字，最多保留两位小数")
+    whole, _, fraction = value.partition(".")
+    whole = whole.lstrip("0") or "0"
+    if len(whole) > 6:
+        raise ValueError("订阅价格不能超过999999.99元")
+    return f"{whole}.{fraction.ljust(2, '0')}"
+
+
 def load_plus_store():
     with DB_LOCK:
         if not os.path.exists(PLUS_DB):
@@ -1060,6 +1081,11 @@ def load_plus_store():
             "free_question_limit": store.get("free_question_limit"), "policy_id": store.get("policy_id"),
             "reset_seconds": store.get("reset_seconds"), "reset_anchor": store.get("reset_anchor"),
             "server_time": time.time(), "used": 0, "device_used": 0})
+        if "offer" in store:
+            offer = store["offer"]
+            if (not isinstance(offer, dict)
+                    or normalize_plus_offer_price(offer.get("price")) != offer.get("price")):
+                raise ValueError("Plus 订阅价格格式错误，请恢复 plus_db.json")
         for phone, account in store["users"].items():
             if (not isinstance(phone, str) or not isinstance(account, dict)
                     or type(account.get("enabled", False)) is not bool
@@ -1173,6 +1199,68 @@ def merge_plus_usage(phone, report):
             store["users"][phone] = account
             save_db(PLUS_DB, store)
         return plus_status_for(phone, report["device_id"])
+
+
+def current_plus_offer():
+    with DB_LOCK:
+        price = (load_plus_store().get("offer") or {}).get("price")
+        return {"price": price, "payment_available": price is not None and os.path.isfile(PLUS_PAYMENT_CODE)}
+
+
+def save_plus_offer_price(value):
+    price = normalize_plus_offer_price(value)
+    with DB_LOCK:
+        store = load_plus_store()
+        offer = dict(store.get("offer") or {})
+        offer["price"] = price
+        store["offer"] = offer
+        save_db(PLUS_DB, store)
+    return price
+
+
+def validate_plus_payment_code(raw):
+    if not isinstance(raw, bytes) or not raw or len(raw) > PLUS_PAYMENT_MAX_BYTES:
+        raise ValueError("收款码图片不能为空，且不能超过2MiB")
+    try:
+        with Image.open(io.BytesIO(raw)) as image:
+            mime = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}.get(image.format)
+            width, height = image.size
+            if (mime is None or width <= 0 or height <= 0 or max(width, height) > 8192
+                    or width * height > PLUS_PAYMENT_MAX_PIXELS or getattr(image, "is_animated", False)):
+                raise ValueError("图片格式或尺寸不受支持")
+            image.verify()
+        # JPEG verify() alone does not decode pixels or reject all truncated files.
+        with Image.open(io.BytesIO(raw)) as image:
+            image.load()
+    except Exception as exc:
+        raise ValueError("请选择完整的PNG、JPEG或WebP静态图片，最多1600万像素、单边不超过8192像素") from exc
+    return mime
+
+
+def save_plus_payment_code(raw):
+    mime = validate_plus_payment_code(raw)
+    with DB_LOCK:
+        directory = os.path.dirname(os.path.abspath(PLUS_PAYMENT_CODE))
+        os.makedirs(directory, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix="plus_payment_code.", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, PLUS_PAYMENT_CODE)
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)
+    return mime
+
+
+def delete_plus_payment_code():
+    with DB_LOCK:
+        try:
+            os.remove(PLUS_PAYMENT_CODE)
+        except FileNotFoundError:
+            pass
 
 
 def load_ai_service_store():
@@ -1377,6 +1465,45 @@ def get_ai_config():
         response = jsonify(status="error", msg="AI 服务配置暂时无法读取，继续使用本地配置")
         response.headers["Cache-Control"] = "no-store"
         return response, 503
+
+
+@app.after_request
+def plus_payment_response_headers(response):
+    if request.endpoint in {"get_plus_offer", "get_plus_payment_code"}:
+        response.headers["Cache-Control"] = "no-store, private"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
+
+
+@app.route('/api/plus_offer', methods=['GET'])
+def get_plus_offer():
+    phone = str(request.headers.get("X-Jimi-Account") or "").strip()
+    if not phone or phone not in load_db(USER_DB):
+        return jsonify(status="error", code="LOGIN_REQUIRED", msg="请先登录后查看Plus订阅"), 403
+    try:
+        return jsonify(status="success", offer=current_plus_offer())
+    except (OSError, ValueError, TypeError):
+        return jsonify(status="error", code="PLUS_OFFER_UNAVAILABLE", msg="Plus订阅信息暂时无法读取，请稍后重试"), 503
+
+
+@app.route('/api/plus_payment_code', methods=['GET'])
+def get_plus_payment_code():
+    phone = str(request.headers.get("X-Jimi-Account") or "").strip()
+    if not phone or phone not in load_db(USER_DB):
+        return jsonify(status="error", code="LOGIN_REQUIRED", msg="请先登录后查看Plus收款码"), 403
+    try:
+        with DB_LOCK:
+            if (load_plus_store().get("offer") or {}).get("price") is None:
+                return jsonify(status="error", code="PLUS_OFFER_UNAVAILABLE", msg="管理员尚未设置Plus订阅价格"), 409
+            with open(PLUS_PAYMENT_CODE, "rb") as stream:
+                raw = stream.read(PLUS_PAYMENT_MAX_BYTES + 1)
+        mime = validate_plus_payment_code(raw)
+        return jsonify(status="success", image_base64=base64.b64encode(raw).decode("ascii"), mime_type=mime)
+    except FileNotFoundError:
+        return jsonify(status="error", code="PLUS_PAYMENT_CODE_UNAVAILABLE", msg="管理员尚未配置收款码"), 404
+    except (OSError, ValueError, TypeError):
+        return jsonify(status="error", code="PLUS_PAYMENT_CODE_UNAVAILABLE", msg="收款码暂时无法读取，请稍后重试"), 503
 
 
 @app.route('/api/plus_sync', methods=['POST'])
@@ -2720,6 +2847,80 @@ def build_plus_status_tab(parent):
     users_panel = customtkinter.CTkFrame(panel, fg_color="transparent")
     users_panel.pack(fill="x", pady=8)
 
+    payment = customtkinter.CTkFrame(panel)
+    payment.pack(fill="x", before=status, pady=(0, 12))
+    customtkinter.CTkLabel(payment, text="收款码", font=("Microsoft YaHei", 16, "bold")).pack(
+        anchor="w", padx=12, pady=(10, 4))
+    payment_status = customtkinter.CTkLabel(payment, text="", anchor="w", justify="left")
+    payment_status.pack(fill="x", padx=12, pady=4)
+    customtkinter.CTkLabel(payment, text="付款后由管理员核对并手动开通Plus，上传收款码不会自动开通会员。",
+                          text_color="gray", wraplength=700, justify="left").pack(fill="x", padx=12, pady=4)
+
+    def refresh_payment():
+        try:
+            offer = current_plus_offer()
+            price = f"¥{offer['price']}" if offer["price"] is not None else "尚未设置"
+            configured = os.path.isfile(PLUS_PAYMENT_CODE)
+            payment_status.configure(text=f"订阅价格：{price}   ·   收款码：{'已配置' if configured else '未配置'}",
+                                     text_color="gray")
+        except (OSError, ValueError, TypeError):
+            payment_status.configure(text="订阅信息读取失败，请检查plus_db.json；原数据未修改。", text_color="#FF9500")
+
+    def edit_payment_price():
+        try:
+            previous = current_plus_offer()["price"]
+        except (OSError, ValueError, TypeError):
+            messagebox.showerror("价格读取失败", "请检查plus_db.json后重试。", parent=parent)
+            return
+        dialog = customtkinter.CTkToplevel(parent)
+        dialog.title("设置Plus订阅价格")
+        dialog.geometry("400x220")
+        dialog.transient(parent)
+        dialog.grab_set()
+        customtkinter.CTkLabel(dialog, text="订阅价格（元）", font=("Microsoft YaHei", 16, "bold")).pack(pady=(18, 12))
+        price = customtkinter.CTkEntry(dialog, placeholder_text="最多两位小数；留空取消价格设置", width=340)
+        price.pack(padx=24, pady=8)
+        if previous is not None:
+            price.insert(0, previous)
+
+        def save_price():
+            try:
+                save_plus_offer_price(price.get())
+                dialog.destroy()
+                refresh_payment()
+            except (OSError, ValueError, TypeError) as exc:
+                messagebox.showerror("价格保存失败", str(exc), parent=dialog)
+
+        customtkinter.CTkButton(dialog, text="保存价格", command=save_price).pack(pady=12)
+
+    def upload_payment_code():
+        selected = filedialog.askopenfilename(parent=parent, title="选择Plus收款码",
+            filetypes=[("收款码图片", "*.png *.jpg *.jpeg *.webp"), ("所有文件", "*.*")])
+        if not selected:
+            return
+        try:
+            with open(selected, "rb") as stream:
+                raw = stream.read(PLUS_PAYMENT_MAX_BYTES + 1)
+            save_plus_payment_code(raw)
+            refresh_payment()
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror("收款码保存失败", str(exc), parent=parent)
+
+    def remove_payment_code():
+        if not messagebox.askyesno("删除收款码", "删除后，用户将暂时无法查看订阅收款码。确定删除吗？", parent=parent):
+            return
+        try:
+            delete_plus_payment_code()
+            refresh_payment()
+        except OSError:
+            messagebox.showerror("删除失败", "收款码暂时无法删除，请稍后重试。", parent=parent)
+
+    payment_actions = customtkinter.CTkFrame(payment, fg_color="transparent")
+    payment_actions.pack(fill="x", padx=12, pady=(6, 12))
+    customtkinter.CTkButton(payment_actions, text="设置价格", width=110, command=edit_payment_price).pack(side="left", padx=(0, 8))
+    customtkinter.CTkButton(payment_actions, text="上传／更换收款码", command=upload_payment_code).pack(side="left", padx=(0, 8))
+    customtkinter.CTkButton(payment_actions, text="删除收款码", width=110, fg_color="#B33333", command=remove_payment_code).pack(side="left")
+
     def revoke(phone):
         try:
             set_user_plus(phone, False)
@@ -2852,6 +3053,7 @@ def build_plus_status_tab(parent):
     customtkinter.CTkButton(actions, text="保存次数与重置规则", command=save_policy).pack(side="left", padx=(0, 10))
     customtkinter.CTkButton(actions, text="刷新用户列表", command=refresh_users).pack(side="left")
     reload()
+    refresh_payment()
 
 
 # =====================================================================

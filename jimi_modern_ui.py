@@ -345,9 +345,9 @@ def new_mine_page(ui: Any, version: str = "") -> ft.Control:
     profile = modern_card(ui, ft.Row(spacing=14, controls=[
         ui.avatar(ui.session.get("nickname") or ui.phone, ui.session.get("avatar") or "", radius=32),
         ft.Container(expand=True, content=ft.Column(tight=True, spacing=5, controls=[
-            ft.Text(ui.session.get("nickname") or ui.phone, size=18,
+            ui.plus_name_row(ft.Text(ui.session.get("nickname") or ui.phone, size=18,
                     weight=ft.FontWeight.W_600, color=p.text,
-                    max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)),
             ft.Text(f"账号 {ui.phone}", size=12, color=p.subtext),
         ])),
     ]), padding=20, radius=20, height=106)
@@ -371,7 +371,7 @@ def new_mine_page(ui: Any, version: str = "") -> ft.Control:
                 content=ft.Column(expand=True, scroll=ft.ScrollMode.AUTO, spacing=18,
                     horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                     controls=[
-                        profile, _group(ui, menus),
+                        profile, _group(ui, menus), ui.plus_menu_card(),
                         ft.Container(alignment=ft.Alignment.CENTER, padding=ft.Padding(0, 8, 0, 0),
                             content=ft.Text(f"JIMI · {version}" if version else "JIMI", size=11,
                                             color=p.subtext, text_align=ft.TextAlign.CENTER)),
