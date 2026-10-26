@@ -159,6 +159,10 @@ class AICatalogAdminTests(unittest.TestCase):
         server["messagebox"] = Mock()
         server["messagebox"].askyesno.return_value = True
         server["build_ai_services_tab"](object())
+        default_row = next(item.parent for item in widgets
+                           if item.kind == "CTkLabel" and item.options.get("text") == "群助手默认模型")
+        default_picker = next(item for item in default_row.children if item.kind == "CTkOptionMenu")
+        self.assertEqual(default_picker.options["state"], "disabled")
 
         def widget(kind, text):
             return next(item for item in reversed(widgets)
@@ -182,19 +186,36 @@ class AICatalogAdminTests(unittest.TestCase):
         click("发布勾选服务")
         self.assertEqual([item["name"] for item in server["load_ai_service_store"]()["published"]["profiles"]],
                          ["快速模型", "深度模型"])
+        initial = server["load_ai_service_store"]()["published"]
+        self.assertEqual(initial["default_id"], initial["profiles"][0]["id"])
+        default_picker.set("2. 深度模型")
+        default_picker.options["command"]("2. 深度模型")
+        # Selecting is only a draft until the administrator explicitly publishes.
+        self.assertEqual(server["load_ai_service_store"]()["published"], initial)
+        click("发布勾选服务")
+        active = server["get_published_ai_profile"]()
+        self.assertEqual(active["name"], "深度模型")
+        self.assertTrue(any("群助手当前使用：深度模型" in item.options.get("text", "")
+                            for item in widgets if item.kind == "CTkLabel"))
 
         fast_row = widget("CTkCheckBox", "快速模型").parent
         next(item for item in fast_row.children if item.options.get("text") == "编辑").options["command"]()
         name.set("快速模型新版")
         click("保存服务")
         self.assertTrue(widget("CTkCheckBox", "深度模型").options["variable"].get())
+        self.assertEqual(default_picker.get(), "2. 深度模型")
         click("发布勾选服务")
+        self.assertEqual(server["get_published_ai_profile"]()["name"], "深度模型")
         deep_row = widget("CTkCheckBox", "深度模型").parent
         next(item for item in deep_row.children if item.options.get("text") == "删除").options["command"]()
         current = server["load_ai_service_store"]()
         self.assertEqual([item["name"] for item in current["profiles"]], ["快速模型新版"])
         self.assertEqual([item["name"] for item in current["published"]["profiles"]], ["快速模型新版"])
+        self.assertEqual(default_picker.get(), "1. 快速模型新版")
+        self.assertEqual(server["get_published_ai_profile"]()["name"], "快速模型新版")
         widget("CTkCheckBox", "快速模型新版").options["variable"].set(False)
+        widget("CTkCheckBox", "快速模型新版").options["command"]()
+        self.assertEqual(default_picker.options["state"], "disabled")
         click("发布勾选服务")
         self.assertEqual(server["load_ai_service_store"]()["published"]["profiles"], [])
         server["messagebox"].showerror.assert_not_called()

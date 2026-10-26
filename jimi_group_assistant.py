@@ -240,7 +240,9 @@ def prepare_group_context(records: Iterable[Mapping[str, Any]], assistant_id: st
         if not isinstance(record, Mapping) or record.get("type", "text") != "text":
             return None
         state = record.get("_send_state") or record.get("send_state") or record.get("status")
-        if record.get("failed") is True or state in ("failed", "error", "rejected", "sending", "cancelled"):
+        if (record.get("failed") is True or record.get("ai_failed") is True
+                or record.get("ai_cancelled") is True
+                or state in ("failed", "error", "rejected", "sending", "cancelled")):
             return None
         text = record.get("msg")
         if not isinstance(text, str):
@@ -355,3 +357,29 @@ def parse_conversation_decision(answer: Any, *, strict: bool = False) -> tuple[s
 def parse_conversation_reply(answer: Any) -> str | None:
     """Backward-compatible reply-only view of the same strict decision parser."""
     return parse_conversation_decision(answer)[0]
+
+
+def parse_conversation_response(answer: Any, *, explicit: bool) -> tuple[str | None, bool]:
+    """A direct mention may deliver ordinary prose; automatic decisions stay strict.
+
+    Some otherwise compatible providers do not implement JSON response mode.
+    Never interpret their free-form text as permission to interrupt a group or
+    end a session, and never publish broken control JSON as an assistant reply.
+    """
+    try:
+        return parse_conversation_decision(answer, strict=True)
+    except ValueError:
+        if not explicit or not isinstance(answer, str):
+            raise
+        text = answer.strip()
+        if (not text or len(text) > MAX_REPLY_CHARS
+                or any(ord(char) < 32 and char not in "\n\t" for char in text)
+                or re.match(r"(?:```(?:json)?\s*)?[{\[]", text, re.IGNORECASE)
+                or re.search(r'"(?:reply|end_session)"\s*:', text)
+                or text in {"null", "true", "false"}):
+            raise
+        try:
+            text.encode("utf-8")
+        except UnicodeError:
+            raise ValueError("群助手返回了无效的回答") from None
+        return text, False

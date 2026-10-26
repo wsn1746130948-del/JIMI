@@ -17,6 +17,7 @@ import unittest
 import unicodedata
 from unittest.mock import Mock, patch
 import uuid
+from urllib.parse import urlparse
 
 from flask import Flask, jsonify, request
 from PIL import Image
@@ -74,7 +75,7 @@ def isolated_server():
            "filedialog": SimpleNamespace(askopenfilename=Mock(return_value="")),
            "os": SimpleNamespace(path=SimpleNamespace(exists=lambda path: path in files, isfile=lambda path: path in files)),
            "open": lambda path, *args, **kwargs: io.StringIO(files[path]), "save_db": save,
-           "load_db": lambda path: copy.deepcopy(databases[path]), "re": re, "time": time,
+           "load_db": lambda path: copy.deepcopy(databases[path]), "re": re, "time": time, "urlparse": urlparse,
            "BAN_ACTOR_FIELDS": {"mobile_group_ai_ask": "requester", "send_msg": "sender",
                                 "set_group_ai_settings": "phone", "set_group_ai_enabled": "phone",
                                 "group_ai_begin": "requester", "group_ai_complete": "requester"},
@@ -273,7 +274,8 @@ class AIProviderServerTests(unittest.TestCase):
         self.server["build_ai_services_tab"](object())
         entries = [widget for widget in widgets if widget.kind == "CTkEntry"]
         name, address, model, api_key = entries
-        provider_picker = [widget for widget in widgets if widget.kind == "CTkOptionMenu"][1]
+        provider_picker = next(widget for widget in widgets if widget.kind == "CTkOptionMenu"
+                               and "智谱" in widget.options.get("values", []))
         buttons = {widget.options["text"]: widget.options["command"] for widget in widgets
                    if widget.kind == "CTkButton"}
         self.assertEqual(api_key.options["show"], "•")

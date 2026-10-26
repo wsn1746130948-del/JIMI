@@ -10,7 +10,7 @@ import unittest
 from jimi_group_assistant import (
     AUTO_QUESTION_COST, EXPLICIT_QUESTION_COST, MAX_REPLY_CHARS,
     GroupAssistantEngine, conversation_system_prompt, parse_conversation_decision,
-    parse_conversation_reply,
+    parse_conversation_reply, parse_conversation_response,
     prepare_group_context,
 )
 
@@ -322,6 +322,29 @@ class ConversationFormattingTests(unittest.TestCase):
         for options in ({"max_messages": 0}, {"max_chars": True}, {"assistant_id": ""}):
             with self.assertRaises(ValueError):
                 prepare_group_context([], **options)
+
+    def test_failed_assistant_placeholders_are_not_answer_examples(self):
+        records = [{"sender": "__jimi_ai__", "type": "text", "msg": "请求失败", "ai_failed": True},
+                   {"sender": "__jimi_ai__", "type": "text", "msg": "回答取消", "ai_cancelled": True},
+                   {"sender": "__jimi_ai__", "type": "text", "msg": "有效回答"},
+                   {"sender": "member", "type": "text", "msg": "下一个问题"}]
+        self.assertEqual(prepare_group_context(records), [
+            {"role": "assistant", "content": "有效回答"}, {"role": "user", "content": "下一个问题"}])
+
+    def test_explicit_mentions_accept_prose_without_relaxing_automatic_decisions(self):
+        for reply in ("有效回答喵", "这是代码：\n```python\nprint('hello')\n```", "**解释**\n- 第一项"):
+            self.assertEqual(parse_conversation_response(reply, explicit=True), (reply, False))
+            with self.assertRaises(ValueError):
+                parse_conversation_response(reply, explicit=False)
+        for explicit in (False, True):
+            self.assertEqual(parse_conversation_response('{"reply":null,"end_session":true}', explicit=explicit),
+                             (None, True))
+        for malformed in ('{"reply":""}', '{"reply":"hi","end_session":123}',
+                          '{"reply":"truncated', '```json\n{"reply":"bad"',
+                          'Here is the result: {"reply":"hi"}', '[]', 'null', '',
+                          '\ud800', '\x00hidden', 'x' * (MAX_REPLY_CHARS + 1)):
+            with self.subTest(reply=repr(malformed)[:60]), self.assertRaises(ValueError):
+                parse_conversation_response(malformed, explicit=True)
 
     def test_large_sequence_reads_only_latest_twelve_valid_records_before_cutoff(self):
         class History(Sequence):

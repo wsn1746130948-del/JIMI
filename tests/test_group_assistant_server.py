@@ -15,6 +15,7 @@ class GroupAssistantServerTests(unittest.TestCase):
         self.queue = self.s["_GROUP_ASSISTANT_ENGINE"].submit
         self.s["save_ai_service_profile"](profile())
         self.s["publish_ai_service"]("deepseek")
+        self.real_inference = self.s["run_configured_ai_chat"]
         self.inference = Mock(return_value=("回答喵", "fixture"))
         self.s["run_configured_ai_chat"] = self.inference
         forbidden = patch("urllib.request.urlopen", side_effect=AssertionError("no production network"))
@@ -61,6 +62,67 @@ class GroupAssistantServerTests(unittest.TestCase):
         messages = self.client.post("/api/get_msg", json={"p1": "friend", "p2": "group", "target_type": "group"}).json["messages"]
         self.assertEqual(messages[-1]["sender_name"], "小粉猫")
         self.assertIn("小粉猫", self.inference.call_args.args[0])
+
+    def test_real_group_adapter_delivers_prose_for_every_provider_and_mode_without_retry(self):
+        for provider in ("deepseek", "zhipu", "openai_compatible"):
+            for mode in ("single", "chat"):
+                with self.subTest(provider=provider, mode=mode):
+                    self.setUp()
+                    self.s["save_ai_service_profile"](profile(provider, provider=provider))
+                    self.s["publish_ai_service"](provider)
+                    if mode == "chat":
+                        self.chat()
+                    self.s["run_configured_ai_chat"] = self.real_inference
+                    calls = []
+                    def transport(url, body, *_args, **_kwargs):
+                        calls.append((url, copy.deepcopy(body)))
+                        if url.endswith("/tools/search"):
+                            return {"results": []}
+                        return {"choices": [{"message": {"content": "模型的有效回答喵"}}]}
+                    with patch.object(jimi_ai, "_post_json", side_effect=transport):
+                        result, code = self.process(self.send())
+                    self.assertEqual((code, result["answer"]), (200, "模型的有效回答喵"))
+                    completions = [body for url, body in calls if url.endswith("/chat/completions")]
+                    self.assertEqual(len(completions), 1)
+                    expected_format = {"type": "json_object"} if mode == "chat" and provider != "openai_compatible" else None
+                    self.assertEqual(completions[0].get("response_format"), expected_format)
+                    self.assertEqual(self.usage()["units"], 1)
+
+    def test_chat_protocol_history_is_consistent_and_automatic_silence_is_billed_once(self):
+        self.chat()
+        self.s["run_configured_ai_chat"] = self.real_inference
+        calls = []
+        answers = iter(['{"reply":"正常回复喵","end_session":false}', '{"reply":null,"end_session":false}'])
+        def transport(url, body, *_args, **_kwargs):
+            if url.endswith("/tools/search"):
+                return {"results": []}
+            calls.append(copy.deepcopy(body))
+            return {"choices": [{"message": {"content": next(answers)}}]}
+        with patch.object(jimi_ai, "_post_json", side_effect=transport):
+            self.assertEqual(self.process(self.send())[1], 200)
+            self.assertEqual(self.process(self.send("大家普通聊天"), False)[1], 200)
+        history = [item for item in calls[-1]["messages"] if item["role"] == "assistant"]
+        self.assertEqual(json.loads(history[-1]["content"]), {"reply": "正常回复喵", "end_session": False})
+        self.assertEqual(self.usage()["units"], 4)
+        self.assertEqual(self.db["groups"]["group"]["ai_chat_silent_rounds"], 1)
+
+    def test_group_failure_reports_only_safe_category_and_keeps_allowance(self):
+        for category in ("AI_HTTP_ERROR", "AI_CONNECTION_ERROR", "AI_TIMEOUT", "AI_INVALID_RESPONSE"):
+            with self.subTest(category=category):
+                self.setUp()
+                self.chat()
+                self.s["run_configured_ai_chat"] = self.real_inference
+                value = profile()
+                value["web_search"] = False
+                self.s["save_ai_service_profile"](value)
+                self.s["publish_ai_service"]("deepseek")
+                with patch.object(jimi_ai, "_post_json", side_effect=jimi_ai.AIError("secret-api-key/private-response", category)), \
+                        self.assertLogs(self.s["app"].logger, level="WARNING") as logs:
+                    result, code = self.process(self.send())
+                self.assertEqual((code, result["code"]), (502, category))
+                self.assertEqual(self.db["chats"]["group:group"][-1]["ai_error_code"], category)
+                self.assertNotIn("secret-api-key", json.dumps([result, self.db, logs.output]))
+                self.assertEqual(self.usage()["units"], 0)
 
     def test_chat_requires_live_plus_and_first_mention_wakes_it(self):
         denied = self.settings(ai_mode="chat")

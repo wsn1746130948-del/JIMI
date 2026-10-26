@@ -1454,7 +1454,7 @@ def get_published_ai_profile():
 
 
 def run_configured_ai_chat(system_prompt, messages, search_query, legacy_client=None,
-                           *, published_snapshot=None, use_snapshot=False):
+                           *, published_snapshot=None, use_snapshot=False, structured_response=False):
     published = published_snapshot if use_snapshot else load_ai_service_store()["published"]
     profile = ai_runtime.select_profile(published)
     if profile is None:
@@ -1464,6 +1464,17 @@ def run_configured_ai_chat(system_prompt, messages, search_query, legacy_client=
         return run_zhipu_chat(client, system_prompt, messages, search_query), AI_MODEL
     payload = {"model": profile["model"], "messages": [{"role": "system", "content": system_prompt}] + messages,
                "stream": False}
+    if structured_response:
+        # The group stores visible replies, not protocol envelopes. Keep those
+        # examples consistent with the current JSON decision prompt on the wire.
+        payload["messages"] = [({**message, "content": json.dumps({"reply": message["content"],
+            "end_session": False}, ensure_ascii=False)} if message.get("role") == "assistant" else message)
+            for message in payload["messages"]]
+        endpoint = urlparse(profile["base_url"])
+        official_json = ((profile["provider"] == "deepseek" and endpoint.hostname == "api.deepseek.com")
+            or (profile["provider"] == "zhipu" and endpoint.hostname == "open.bigmodel.cn"))
+        if official_json and endpoint.port in (None, 443):
+            payload["response_format"] = {"type": "json_object"}
     if profile["provider"] == "zhipu" and profile["web_search"]:
         payload.update(tools=web_search_tools(search_query), tool_choice="auto")
     result = ai_runtime.request_completion(profile, payload, user_agent="JimiTalkServer", timeout=90)
@@ -2259,24 +2270,31 @@ def run_group_assistant(group_id, message_ids, explicit=False, *, requester="", 
             chats[room_id] = room
             save_db(CHAT_DB, chats)
             signature = owner, name, mode, revision
-        answer, failed, end_session = None, False, False
+        answer, failure_code, end_session = None, None, False
         try:
             system = group_jimi_system_prompt(name)
             if mode == "chat":
                 system += "\n" + group_ai_runtime.conversation_system_prompt(name, automatic=not explicit)
             raw, _ = run_configured_ai_chat(system, context, question,
-                                           published_snapshot=published, use_snapshot=True)
+                published_snapshot=published, use_snapshot=True, structured_response=mode == "chat")
             if mode == "chat":
-                answer, end_session = group_ai_runtime.parse_conversation_decision(raw, strict=True)
+                answer, end_session = group_ai_runtime.parse_conversation_response(raw, explicit=explicit)
                 if end_session:
                     answer = None
             else:
                 answer = str(raw).strip()[:16000]
                 if not answer:
                     raise AIServiceUnavailable("群助手没有返回回答内容")
-        except Exception:
-            # Provider exceptions can contain keys/URLs. Never expose them to group members.
-            failed = True
+        except Exception as exc:
+            # Only a fixed diagnostic category reaches logs/messages; provider
+            # exceptions can embed API keys, URLs and private response bodies.
+            failure_code = (exc.code if isinstance(exc, ai_runtime.AIError) and exc.code in {
+                "AI_HTTP_ERROR", "AI_TIMEOUT", "AI_CONNECTION_ERROR", "AI_REDIRECT_ERROR",
+                "AI_CONFIG_ERROR", "AI_INVALID_RESPONSE"}
+                else "AI_INVALID_RESPONSE" if isinstance(exc, (ValueError, AIServiceUnavailable))
+                else "AI_TIMEOUT" if isinstance(exc, TimeoutError)
+                else "AI_INTERNAL_ERROR")
+            app.logger.warning("群助手调用未完成，错误类型：%s", failure_code)
         with DB_LOCK:
             groups, chats = load_db(GROUP_DB), load_db(CHAT_DB)
             current, room = groups.get(group_id), chats.get(room_id, [])
@@ -2309,13 +2327,21 @@ def run_group_assistant(group_id, message_ids, explicit=False, *, requester="", 
                     save_db(CHAT_DB, chats)
                 finish_group_ai_usage(owner, event_id, "cancelled")
                 return {"status": "error", "msg": "本次回答已取消"}, 409
-            if failed:
+            if failure_code:
+                notices = {"AI_HTTP_ERROR": "AI接口拒绝了请求，请管理员检查当前群助手默认模型和接口配置",
+                    "AI_TIMEOUT": "AI接口响应超时，请稍后重试",
+                    "AI_CONNECTION_ERROR": "服务端暂时无法连接AI接口，请稍后重试",
+                    "AI_REDIRECT_ERROR": "AI接口地址发生跳转，请管理员填写最终API地址",
+                    "AI_CONFIG_ERROR": "AI服务配置无效，请联系管理员",
+                    "AI_INVALID_RESPONSE": "AI没有返回可用的群聊回答，请稍后重试",
+                    "AI_INTERNAL_ERROR": "群助手暂时无法回答，请联系管理员"}
+                notice = notices[failure_code]
                 if item:
-                    item.update(type="text", msg=f"{name}这次没有成功回答，请稍后再试喵",
-                                completed_at=int(time.time() * 1000), ai_failed=True)
+                    item.update(type="text", msg=f"{name}：{notice}",
+                        completed_at=int(time.time() * 1000), ai_failed=True, ai_error_code=failure_code)
                     save_db(CHAT_DB, chats)
                 finish_group_ai_usage(owner, event_id, "error")
-                return {"status": "error", "msg": "群助手暂时无法回答，请稍后再试"}, 502
+                return {"status": "error", "code": failure_code, "msg": notice}, 502
             if answer:
                 if item is None:
                     item = {"id": uuid.uuid4().hex, "sender": JIMI_AI_ID, "sender_name": name,
@@ -3048,13 +3074,19 @@ def build_ai_services_tab(parent):
     customtkinter.CTkLabel(panel, text="AI 服务", font=("Microsoft YaHei", 22, "bold")).pack(pady=(4, 8))
     status = customtkinter.CTkLabel(panel, text="", wraplength=700, justify="left", anchor="w")
     status.pack(fill="x", pady=(0, 12))
-    state = {"id": uuid.uuid4().hex, "profiles": {}, "choices": {}, "checks": {}, "loaded": False}
+    state = {"id": uuid.uuid4().hex, "profiles": {}, "choices": {}, "checks": {}, "loaded": False,
+             "group_default": "", "group_choices": {}}
     picker_row = customtkinter.CTkFrame(panel, fg_color="transparent")
     picker_row.pack(fill="x", pady=(0, 12))
     picker = customtkinter.CTkOptionMenu(picker_row, values=["新增服务"], width=420)
     picker.pack(side="left", padx=(0, 12))
     service_list = customtkinter.CTkFrame(panel, fg_color="transparent")
     service_list.pack(fill="x", pady=(0, 12))
+    default_row = customtkinter.CTkFrame(panel, fg_color="transparent")
+    default_row.pack(fill="x", pady=(0, 12))
+    customtkinter.CTkLabel(default_row, text="群助手默认模型", width=120, anchor="w").pack(side="left", padx=(0, 14))
+    default_picker = customtkinter.CTkOptionMenu(default_row, values=["请先勾选服务"], width=360, state="disabled")
+    default_picker.pack(side="left", fill="x", expand=True)
     providers = {"DeepSeek": "deepseek", "智谱": "zhipu", "OpenAI 兼容服务": "openai_compatible"}
     provider_labels = {value: label for label, value in providers.items()}
     form = customtkinter.CTkFrame(panel, fg_color="transparent")
@@ -3076,6 +3108,7 @@ def build_ai_services_tab(parent):
     plus_var = customtkinter.BooleanVar(value=False)
     customtkinter.CTkSwitch(panel, text="Plus专享", variable=plus_var).pack(anchor="w", pady=(4, 6))
     customtkinter.CTkLabel(panel, text="展示名称会显示在手机的 AI模型列表中。保存资料后，勾选一个或多个服务，再点击“发布勾选服务”。\n"
+                          "群助手使用这里指定的默认模型；手机的模型选择仅用于个人 AI 功能。默认模型也需发布后才会生效。\n"
                           "DeepSeek 官方模型 ID：deepseek-flash 或 deepseek-v4-pro；V4.1 Flash 1017 是展示名称，API ID 仍是 deepseek-flash。\n"
                           "手机下次打开时同步；取消所有勾选并发布会停用全部模型，离线时沿用上次同步的配置。\n"
                           "智谱使用内置联网工具，DeepSeek 使用其 Search API；兼容服务不发送专用联网参数。\n"
@@ -3123,6 +3156,21 @@ def build_ai_services_tab(parent):
             picker.set(label)
             selected(label)
 
+    def sync_group_models():
+        selected_id = state["group_choices"].get(default_picker.get(), state["group_default"])
+        choices = {label: identifier for label, identifier in state["choices"].items()
+                   if state["checks"][identifier].get()}
+        if selected_id not in choices.values():
+            selected_id = next(iter(choices.values()), "")
+        state["group_default"], state["group_choices"] = selected_id, choices
+        default_picker.configure(values=list(choices) or ["请先勾选服务"],
+                                 state="normal" if choices else "disabled")
+        default_picker.set(next((label for label, identifier in choices.items() if identifier == selected_id),
+                                "请先勾选服务"))
+
+    def group_model_selected(label):
+        state["group_default"] = state["group_choices"].get(label, "")
+
     def refresh(profile_id=None):
         try:
             store = load_ai_service_store()
@@ -3135,6 +3183,9 @@ def build_ai_services_tab(parent):
         picker.configure(values=list(state["choices"]) or ["新增服务"])
         published = store["published"]
         published_profiles = ai_runtime.release_profiles(published)
+        published_default = ai_runtime.select_profile(published)
+        if not state["loaded"]:
+            state["group_default"] = published_default["id"] if published_default else ""
         enabled_ids = {item["id"] for item in published_profiles}
         checks = {}
         for profile in store["profiles"]:
@@ -3154,16 +3205,19 @@ def build_ai_services_tab(parent):
             label = profile["name"] if len(profile["name"]) <= 30 else profile["name"][:29] + "…"
             if profile.get("plus_only"):
                 label += " · Plus"
-            customtkinter.CTkCheckBox(row, text=label, variable=checks[identifier]).pack(side="left", padx=12, pady=10,
+            customtkinter.CTkCheckBox(row, text=label, variable=checks[identifier], command=sync_group_models).pack(side="left", padx=12, pady=10,
                                                                                       fill="x", expand=True)
             customtkinter.CTkButton(row, text="编辑", width=65,
                                    command=lambda value=identifier: edit_profile(value)).pack(side="right", padx=(4, 8))
             customtkinter.CTkButton(row, text="删除", width=65, fg_color="#B33333",
                                    command=lambda value=identifier: remove_profile(value)).pack(side="right", padx=4)
         names = "、".join(profile["name"] for profile in published_profiles)
+        group_label = (f"{published_default['name']}（{published_default['model']}）" if published_default else "未开放")
         status.configure(text=(f"当前已发布：{names if names else '未开放任何 AI 模型'}\n"
+                               f"群助手当前使用：{group_label}\n"
                                f"发布版本：{published['revision'][:12]}" if published else
                                "尚未发布 AI 服务，手机继续使用本地配置。"), text_color="#34C759" if published else "gray")
+        sync_group_models()
         target = profile_id or state["id"]
         if target not in state["profiles"]:
             target = next(iter(state["profiles"]), None)
@@ -3190,10 +3244,11 @@ def build_ai_services_tab(parent):
 
     def publish_selected():
         try:
+            sync_group_models()
             identifiers = [identifier for identifier in state["profiles"] if state["checks"][identifier].get()]
-            publish_ai_services(identifiers)
+            publish_ai_services(identifiers, default_id=state["group_default"])
             refresh()
-            messagebox.showinfo("已发布", "勾选的 AI 模型已发布，手机下次打开时将自动同步。", parent=parent)
+            messagebox.showinfo("已发布", "群助手默认模型已生效，手机下次打开时将同步已勾选的模型列表。", parent=parent)
         except (OSError, ValueError, TypeError) as exc:
             messagebox.showerror("发布失败", str(exc), parent=parent)
 
@@ -3213,6 +3268,7 @@ def build_ai_services_tab(parent):
 
     fields["provider"].configure(command=provider_changed)
     picker.configure(command=selected)
+    default_picker.configure(command=group_model_selected)
     customtkinter.CTkButton(picker_row, text="新增服务", width=120, command=fresh).pack(side="left")
     actions = customtkinter.CTkFrame(panel, fg_color="transparent")
     actions.pack(fill="x", pady=(8, 12))
