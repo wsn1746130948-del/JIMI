@@ -4911,8 +4911,19 @@ class MobileUI:
         elif kind == "ai":
             self.ai_request_generation += 1
             self.stop_thinking_strip_animation()
+        self._sync_chat_input_focus()
         if self._favorites_dirty and self._secondary_stack and self._secondary_stack[-1].get("kind") == "favorites":
             self.open_favorites_page(replace=True)
+
+    def _sync_chat_input_focus(self, next_kind: str | None = None) -> None:
+        """Covered composers keep their draft, but cannot summon the keyboard."""
+        field = self.chat_input
+        if field is None:
+            return
+        top = self._secondary_stack[-1] if self._secondary_stack else None
+        exposed = next_kind == "chat" if next_kind is not None else bool(
+            top and top.get("kind") == "chat" and not top.get("closing"))
+        field.can_request_focus = exposed
 
     def _pop_secondary_now(self) -> bool:
         if not self._secondary_stack:
@@ -5536,6 +5547,8 @@ class MobileUI:
             # Validate/consume the press before traversing a heavy settings tree.
             # Material preparation must not age a real card into the fallback.
             source_geometry = self._transition_source(origin, fullscreen)
+        if not replace and not self._secondary_closing:
+            self._sync_chat_input_focus(kind)
         self._hide_detail_scrollbars(view)
         if self.liquid_ui and kind != "image":
             view = liquid_design.normalize_tree(self, view)
@@ -5564,6 +5577,9 @@ class MobileUI:
         if replace and self._secondary_stack:
             # 换肤、AI 回答和资料加载都只更新原页面，不再重复播放入场。
             entry = self._secondary_stack[-1]
+            if kind == "group_settings" and hasattr(view, "_group_settings_list"):
+                entry["group_settings_view"] = view
+                entry["group_settings_data"] = view._group_settings_data
             entry["wallpaper_friend_id"] = wallpaper_friend_id
             entry["body"].content = wrapped
             entry["surface"].bgcolor = self.palette.bg
@@ -8709,6 +8725,8 @@ class MobileUI:
         if (
             not phone or phone == self.phone or field is None
             or (self.active_chat or {}).get("type") != "group"
+            or not self._secondary_stack or self._secondary_stack[-1].get("kind") != "chat"
+            or self._secondary_stack[-1].get("closing") or not field.can_request_focus
         ):
             return
         name = self._chat_display_name(member)
@@ -8852,7 +8870,9 @@ class MobileUI:
         if not group_id:
             self.show_snack("群聊信息不完整", True)
             return
-        data = dict(group)
+        known = self.active_group_info or {}
+        data = dict(known) if str(known.get("id") or "") == group_id else {}
+        data.update(group)
         data.setdefault("id", group_id)
         if not data.get("member_details"):
             self.show_secondary(
@@ -8874,37 +8894,74 @@ class MobileUI:
                 origin=ft.Alignment(0.78, -0.88),
                 kind="group_settings",
             )
-            self.page.run_task(self.fetch_group_settings, data)
+            entry = self._secondary_stack[-1]
+            entry["group_settings_data"] = data
+            self.page.run_task(self.fetch_group_settings, data, entry, self._group_settings_revision)
             return
         self.active_group_info = data
+        view = self.build_group_settings_page(data)
         self.show_secondary(
-            self.build_group_settings_page(data),
+            view,
             origin=ft.Alignment(0.78, -0.88),
             kind="group_settings",
         )
-        self.page.run_task(self.fetch_group_settings, data)
+        entry = self._secondary_stack[-1]
+        entry.update(group_settings_data=data, group_settings_view=view)
+        self.page.run_task(self.fetch_group_settings, data, entry, self._group_settings_revision)
 
-    async def fetch_group_settings(self, fallback: dict[str, Any]) -> None:
-        revision, scope = self._group_settings_revision, self._cache_scope()
-        entry = self._secondary_stack[-1] if self._secondary_stack else None
+    async def fetch_group_settings(self, fallback: dict[str, Any],
+                                   expected_entry: dict[str, Any] | None = None,
+                                   expected_revision: int | None = None) -> None:
+        revision = self._group_settings_revision if expected_revision is None else expected_revision
+        scope = self._cache_scope()
+        entry = expected_entry if expected_entry is not None else (
+            self._secondary_stack[-1] if self._secondary_stack else None)
+
+        def current() -> bool:
+            return bool(revision == self._group_settings_revision and scope == self._cache_scope()
+                        and entry and self._secondary_stack and self._secondary_stack[-1] is entry
+                        and entry.get("kind") == "group_settings" and not entry.get("closing"))
+
+        if not current():
+            return
         try:
             result = await self.call_api(
                 self.api.group_info, self.phone, str(fallback.get("id") or "")
             )
             group = dict(result.get("group") or fallback)
-            if (revision != self._group_settings_revision or scope != self._cache_scope()
-                    or not entry or not self._secondary_stack or self._secondary_stack[-1] is not entry
-                    or entry.get("closing")):
+            if not current():
                 return
             self.active_group_info = group
-            self.show_secondary(
-                self.build_group_settings_page(group),
-                origin=ft.Alignment(0.78, -0.88),
-                kind="group_settings",
-                replace=True,
-            )
+            previous = entry.get("group_settings_data", fallback)
+            view = entry.get("group_settings_view")
+            # Refreshing identical data must not remount a scroller or its
+            # glass layers, even when a network response lands mid-gesture.
+            if view is not None and group == previous:
+                return
+            await entry["ready"].wait()
+            if not current():
+                return
+            replacement = self.build_group_settings_page(group)
+            scroll = getattr(view, "_group_settings_list", None)
+            new_scroll = getattr(replacement, "_group_settings_list", None)
+            if scroll is not None and new_scroll is not None:
+                scroll.controls = new_scroll.controls
+                self._hide_detail_scrollbars(scroll)
+                if self.liquid_ui:
+                    liquid_design.normalize_tree(self, scroll)
+                elif self.modern_ui:
+                    modern_design.normalize_tree(self, scroll)
+                elif self.millennium_ui:
+                    millennium_design.normalize_tree(self, scroll)
+                scroll.update()
+            else:
+                self.show_secondary(replacement, origin=ft.Alignment(0.78, -0.88),
+                                    kind="group_settings", replace=True)
+                entry["group_settings_view"] = replacement
+            entry["group_settings_data"] = group
         except ApiError as exc:
-            self.show_snack(str(exc), True)
+            if current():
+                self.show_snack(str(exc), True)
 
     def _back_from_group_settings(self, group: dict[str, Any]) -> None:
         self.go_back()
@@ -8991,17 +9048,25 @@ class MobileUI:
                     content=ft.Text("群主", size=10.5, color="#D97706"),
                 )
             elif is_owner:
-                trailing = self.round_icon_button(
-                    ft.Icons.PERSON_REMOVE_OUTLINED,
-                    lambda _, value=dict(member): self.confirm_kick_member(group, value),
-                    color=self.palette.danger,
-                    size=38,
-                    tooltip="移出群聊",
-                )
+                remove_member = lambda _, value=dict(member): self.confirm_kick_member(group, value)
+                if self.liquid_ui:
+                    # Repeating live lenses on every scrolling member adds
+                    # GPU filters even when the rest of the row is static.
+                    trailing = ft.IconButton(
+                        ft.Icons.PERSON_REMOVE_OUTLINED, on_click=remove_member,
+                        icon_color=self.palette.danger, icon_size=19,
+                        width=38, height=38, tooltip="移出群聊",
+                    )
+                else:
+                    trailing = self.round_icon_button(
+                        ft.Icons.PERSON_REMOVE_OUTLINED, remove_member,
+                        color=self.palette.danger, size=38, tooltip="移出群聊",
+                    )
             else:
                 trailing = ft.Container(width=38)
             member_cards.append(
                 ft.Container(
+                    data=f"group-member:{phone}",
                     padding=ft.Padding(10, 8, 10, 8),
                     border_radius=15,
                     bgcolor=self.palette.input,
@@ -9044,7 +9109,78 @@ class MobileUI:
                     ),
                 ]
             )
-        return ft.Container(
+        # Keep the member section visually continuous while giving each row
+        # its own lazy-list child. One giant Column inside a glass card forces
+        # Flutter to lay out/paint the entire membership on every scroll.
+        section_fill = (_with_opacity(0.84 if self.dark else 0.78, self.palette.card)
+                        if self.liquid_ui else self.palette.card)
+        section_edge = ft.BorderSide(0.7, self.palette.border)
+
+        def member_section_piece(content: ft.Control | None, *, key: str,
+                                 padding: ft.Padding, first: bool = False,
+                                 last: bool = False) -> ft.Container:
+            piece = ft.Container(
+                key=key, data=key, content=content, padding=padding,
+                bgcolor=section_fill,
+                border=ft.Border(left=section_edge, right=section_edge,
+                    top=section_edge if first else ft.BorderSide(0, "#00000000"),
+                    bottom=section_edge if last else ft.BorderSide(0, "#00000000")),
+                border_radius=ft.BorderRadius(18 if first else 0, 18 if first else 0,
+                                             18 if last else 0, 18 if last else 0),
+            )
+            # A section is painted once across adjacent rows; applying a new
+            # chrome gradient/bevel to every slice creates visible seams.
+            piece._millennium_role = "member-section"
+            return piece
+
+        member_section = [member_section_piece(
+            ft.Text(f"群成员（{member_count}人）", size=16,
+                    weight=ft.FontWeight.W_700, color=self.palette.text),
+            key="group-members-header", padding=ft.Padding(14, 14, 14, 8), first=True,
+        )]
+        member_section.extend(member_section_piece(
+            row, key=str(row.data), padding=ft.Padding(14, 0, 14, 8),
+        ) for row in member_cards)
+        member_section.append(member_section_piece(
+            None, key="group-members-footer", padding=ft.Padding(0, 0, 0, 6), last=True,
+        ))
+        scroller = ft.ListView(
+            expand=True, spacing=0, scroll=ft.ScrollMode.HIDDEN,
+            build_controls_on_demand=True, cache_extent=360,
+            controls=[
+                self.card(
+                    ft.Column(
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[
+                            avatar_holder,
+                            *([ft.Column(
+                                tight=True, spacing=2,
+                                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                controls=[
+                                    ft.TextButton("更换群头像", on_click=change_avatar),
+                                    ft.TextButton("修改群名称", on_click=lambda _: self.open_rename_group_dialog(group)),
+                                ],
+                            )] if is_owner else []),
+                            ft.Text(name, size=23, weight=ft.FontWeight.W_800,
+                                    color=self.palette.text, text_align=ft.TextAlign.CENTER),
+                            ft.Text(
+                                f"{member_count} 位群成员 · 群号 {group_number}" if re.fullmatch(r"[1-9][0-9]{6}", group_number) else f"{member_count} 位群成员 · 群号待同步",
+                                size=12, color=self.palette.subtext, text_align=ft.TextAlign.CENTER),
+                        ],
+                    ), padding=22, radius=22,
+                ),
+                ft.Container(height=12),
+                *member_section,
+                ft.Container(height=12),
+                self.card(ft.Row(controls=[
+                    ft.Container(expand=True, content=ft.Column(tight=True, spacing=4, controls=[
+                        assistant_title, assistant_description, settings_link(self, group),
+                    ])), ai_switch,
+                ]), padding=14, radius=18),
+                *[ft.Container(content=action, padding=ft.Padding(0, 12, 0, 0)) for action in actions],
+            ],
+        )
+        view = ft.Container(
             expand=True,
             bgcolor=self.palette.bg,
             content=ft.Column(
@@ -9058,76 +9194,14 @@ class MobileUI:
                     ft.Container(
                         expand=True,
                         padding=ft.Padding(16, 4, 16, 16),
-                        content=ft.Column(
-                            expand=True,
-                            scroll=ft.ScrollMode.AUTO,
-                            spacing=12,
-                            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-                            controls=[
-                                self.card(
-                                    ft.Column(
-                                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                                        controls=[
-                                            avatar_holder,
-                                            *([ft.Column(
-                                                tight=True,
-                                                spacing=2,
-                                                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                                                controls=[
-                                                    ft.TextButton("更换群头像", on_click=change_avatar),
-                                                    ft.TextButton("修改群名称", on_click=lambda _: self.open_rename_group_dialog(group)),
-                                                ],
-                                            )] if is_owner else []),
-                                            ft.Text(
-                                                name,
-                                                size=23,
-                                                weight=ft.FontWeight.W_800,
-                                                color=self.palette.text,
-                                                text_align=ft.TextAlign.CENTER,
-                                            ),
-                                            ft.Text(
-                                                f"{member_count} 位群成员 · 群号 {group_number}" if re.fullmatch(r"[1-9][0-9]{6}", group_number) else f"{member_count} 位群成员 · 群号待同步",
-                                                size=12,
-                                                color=self.palette.subtext,
-                                                text_align=ft.TextAlign.CENTER,
-                                            ),
-                                        ],
-                                    ),
-                                    padding=22,
-                                    radius=22,
-                                ),
-                                self.card(
-                                    ft.Column(
-                                        tight=True,
-                                        spacing=8,
-                                        controls=[
-                                            ft.Text(
-                                                f"群成员（{member_count}人）",
-                                                size=16,
-                                                weight=ft.FontWeight.W_700,
-                                                color=self.palette.text,
-                                            ),
-                                            *member_cards,
-                                        ],
-                                    ),
-                                    padding=14,
-                                    radius=18,
-                                ),
-                                self.card(ft.Row(controls=[
-                                    ft.Container(expand=True, content=ft.Column(tight=True, spacing=4, controls=[
-                                        assistant_title,
-                                        assistant_description,
-                                        settings_link(self, group),
-                                    ])),
-                                    ai_switch,
-                                ]), padding=14, radius=18),
-                                *actions,
-                            ],
-                        ),
+                        content=scroller,
                     ),
                 ],
             ),
         )
+        view._group_settings_list = scroller
+        view._group_settings_data = group
+        return view
 
     async def set_group_ai_enabled(self, group: dict[str, Any], control: ft.Switch) -> None:
         self._group_settings_revision += 1

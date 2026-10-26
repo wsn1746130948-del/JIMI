@@ -1,4 +1,4 @@
-"""Offline layout checks for the two adjacent group-owner actions."""
+"""Offline group-details layout, lazy scrolling and owner-action checks."""
 import inspect
 import socket
 import sys
@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import flet as ft
 import jimitalk_phone as app
 from test_ui_versions import FakePage, walk
+import test_liquid_contacts as fixtures
 
 
 class GroupSettingsLayoutTests(unittest.TestCase):
@@ -62,6 +63,94 @@ class GroupSettingsLayoutTests(unittest.TestCase):
                                 ui.stop()
                 request.assert_not_called()
                 connect.assert_not_called()
+
+
+class GroupSettingsScrollTests(unittest.TestCase):
+    setUp = fixtures.LiquidContactsTests.setUp
+    make_ui = fixtures.LiquidContactsTests.make_ui
+
+    @staticmethod
+    def group(ui, count=80, *, owner=True):
+        return {
+            "id": "offline-group", "group_number": "1234567", "name": "本地群",
+            "owner": ui.phone if owner else "other-owner", "ai_name": "群助手",
+            "member_details": [
+                {"phone": f"offline-member-{index}", "nickname": f"成员 {index}", "avatar": ""}
+                for index in range(count)
+            ] + [{"phone": app.AI_ID, "nickname": "旧名称", "avatar": ""}],
+        }
+
+    @staticmethod
+    def normalize(ui, view):
+        if ui.liquid_ui:
+            app.liquid_design.normalize_tree(ui, view)
+        elif ui.modern_ui:
+            app.modern_design.normalize_tree(ui, view)
+        elif ui.millennium_ui:
+            app.millennium_design.normalize_tree(ui, view)
+
+    def test_members_are_independent_lazy_rows_with_stable_keys_in_every_theme(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                group = self.group(ui)
+                view = ui.build_group_settings_page(group)
+                self.normalize(ui, view)
+                scroller = view._group_settings_list
+                self.assertIs(view._group_settings_data, group)
+                self.assertIsInstance(scroller, ft.ListView)
+                self.assertTrue(scroller.build_controls_on_demand)
+                self.assertIsNone(scroller.item_extent)
+                self.assertEqual(scroller.scroll, ft.ScrollMode.HIDDEN)
+                scrollables = [node for node in walk(view)
+                               if isinstance(node, (ft.ListView, ft.Column)) and node.scroll is not None]
+                self.assertEqual(scrollables, [scroller])
+                rows = [node for node in scroller.controls
+                        if str(node.data).startswith("group-member:")]
+                self.assertEqual(len(rows), len(group["member_details"]))
+                self.assertEqual([row.key for row in rows],
+                                 [f"group-member:{member['phone']}" for member in group["member_details"]])
+                for row in rows:
+                    self.assertIsNone(row.height)
+                    self.assertIsNone(row.content.height)
+                    self.assertIsNone(row.gradient)
+                    self.assertIsNone(row.blur)
+                header = next(node for node in scroller.controls if node.key == "group-members-header")
+                footer = next(node for node in scroller.controls if node.key == "group-members-footer")
+                self.assertEqual(header.content.value, "群成员（80人）")
+                self.assertEqual(header.bgcolor, footer.bgcolor)
+                self.assertEqual(header.border_radius.top_left, 18)
+                self.assertEqual(footer.border_radius.bottom_left, 18)
+                self.assertEqual(ui._group_assistant_labels[0], group["id"])
+                title, subtitle, _ = ui._group_assistant_member_labels[1][0]
+                self.assertEqual((title.value, subtitle.value), ("群助手", "群助手"))
+
+    def test_liquid_members_do_not_add_backdrop_filters_and_keep_owner_permissions(self):
+        glass, _, _ = app.liquid_design.native_controls()
+        for owner in (True, False):
+            with self.subTest(owner=owner):
+                ui = self.make_ui("liquid")
+                counts = []
+                for count in (1, 80):
+                    group = self.group(ui, count, owner=owner)
+                    view = ui.build_group_settings_page(group)
+                    self.normalize(ui, view)
+                    counts.append(sum(isinstance(node, glass) for node in walk(view)))
+                    removals = [node for node in walk(view) if isinstance(node, ft.IconButton)
+                                and node.icon == ft.Icons.PERSON_REMOVE_OUTLINED]
+                    self.assertEqual(len(removals), count if owner else 0)
+                    switch = next(node for node in walk(view) if isinstance(node, ft.Switch))
+                    self.assertEqual(switch.disabled, not owner)
+                    if owner:
+                        self.assertEqual((removals[0].width, removals[0].height), (38, 38))
+                        self.assertEqual(removals[0].tooltip, "移出群聊")
+                        with patch.object(ui, "confirm_kick_member") as kicked:
+                            removals[-1].on_click(None)
+                        kicked.assert_called_once_with(group, group["member_details"][count - 1])
+                self.assertGreater(counts[0], 0)
+                self.assertEqual(counts[0], counts[1])
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
 
 
 if __name__ == "__main__":

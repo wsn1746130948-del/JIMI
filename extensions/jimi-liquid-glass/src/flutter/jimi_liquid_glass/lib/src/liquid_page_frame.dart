@@ -111,6 +111,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     value: widget.animateEntry ? 0 : (widget.opened ? 1 : 0),
   );
   final _budget = LiquidMotionBudget();
+  final _backgroundSnapshot = SceneSnapshotBackdrop();
   int _generation = 0;
   bool _reduceMotion = false;
   bool _retired = false;
@@ -234,37 +235,53 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   }
 
   @override
-  Widget build(BuildContext context) => _PagePaint(
-    motion: _motion,
-    source: widget.source,
-    target: widget.target,
-    targetRadius: widget.targetRadius,
-    advancedMaterial: widget.advancedMaterial,
-    radius: widget.radius,
-    color: widget.color,
-    backgroundColors: widget.backgroundColors,
-    dark: widget.dark,
-    retired: _retired,
-    closing: !widget.opened,
-    background: widget.background == null
-        ? null
-        : SceneSnapshot(frozen: _snapshotting, child: widget.background!),
-    child: SceneSnapshot(
-      frozen:
-          _snapshotting && !widget.advancedMaterial && !widget.platformContent,
-      child: LiquidMotionScope(
-        motion: widget.advancedMaterial
-            ? _motion
-            : const AlwaysStoppedAnimation<double>(1),
-        child: ColoredBox(
-          color: widget.background == null
-              ? widget.color
-              : const Color(0x00000000),
-          child: widget.child,
+  Widget build(BuildContext context) {
+    final freezeForeground =
+        _snapshotting && !widget.advancedMaterial && !widget.platformContent;
+    return _PagePaint(
+      motion: _motion,
+      source: widget.source,
+      target: widget.target,
+      targetRadius: widget.targetRadius,
+      advancedMaterial: widget.advancedMaterial,
+      radius: widget.radius,
+      color: widget.color,
+      backgroundColors: widget.backgroundColors,
+      dark: widget.dark,
+      retired: _retired,
+      closing: !widget.opened,
+      background: widget.background == null
+          ? null
+          : SceneSnapshot(
+              frozen: _snapshotting,
+              backdrop: _backgroundSnapshot,
+              child: widget.background!,
+            ),
+      child: SceneSnapshot(
+        frozen: freezeForeground,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            SceneSnapshotBackdropView(
+              backdrop: _backgroundSnapshot,
+              enabled: freezeForeground && widget.background != null,
+            ),
+            LiquidMotionScope(
+              motion: widget.advancedMaterial
+                  ? _motion
+                  : const AlwaysStoppedAnimation<double>(1),
+              child: ColoredBox(
+                color: widget.background == null
+                    ? widget.color
+                    : const Color(0x00000000),
+                child: widget.child,
+              ),
+            ),
+          ],
         ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 class _PagePaint extends MultiChildRenderObjectWidget {

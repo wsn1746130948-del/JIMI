@@ -58,15 +58,36 @@ class _NativeSceneStackState extends State<NativeSceneStack> {
   bool _covered = false;
   int _notification = 0;
   final Map<int, bool> _coverage = {};
+  final Map<int, FocusScopeNode> _focusScopes = {};
 
   @override
   void didUpdateWidget(NativeSceneStack oldWidget) {
     super.didUpdateWidget(oldWidget);
     _coverage.removeWhere((id, _) => !widget.ids.contains(id));
     if (oldWidget.ids.lastOrNull != widget.ids.lastOrNull) {
+      final previous = _focusScopes[oldWidget.ids.lastOrNull];
+      if (previous?.hasFocus ?? false) {
+        // IgnorePointer and Offstage retain an EditableText's input connection.
+        // Release only the old route, before the new route can request focus.
+        FocusManager.instance.primaryFocus?.unfocus();
+      }
       ++_notification;
       _covered = _coverage[widget.ids.lastOrNull] ?? false;
     }
+    final removed = _focusScopes.keys
+        .where((id) => !widget.ids.contains(id))
+        .toList();
+    for (final id in removed) {
+      _focusScopes.remove(id)?.dispose();
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final scope in _focusScopes.values) {
+      scope.dispose();
+    }
+    super.dispose();
   }
 
   bool _motion(int id, SceneMotionNotification event) {
@@ -97,20 +118,29 @@ class _NativeSceneStackState extends State<NativeSceneStack> {
           key: ValueKey(widget.ids[i]),
           child: NotificationListener<SceneMotionNotification>(
             onNotification: (event) => _motion(widget.ids[i], event),
-            child: TickerMode(
-              enabled: i == widget.children.length - 1,
-              child: IgnorePointer(
-                ignoring: i != widget.children.length - 1,
-                child: Offstage(
-                  offstage:
-                      i < widget.children.length - 2 ||
-                      (_covered && i < widget.children.length - 1),
-                  child: SceneSnapshot(
-                    // At most one return-page texture, plus the moving page.
-                    frozen:
-                        !(widget.platformPrimary && i == 0) &&
-                        i == widget.children.length - 2,
-                    child: widget.children[i],
+            child: FocusScope(
+              node: _focusScopes.putIfAbsent(
+                widget.ids[i],
+                () => FocusScopeNode(debugLabel: 'JIMI scene ${widget.ids[i]}'),
+              ),
+              canRequestFocus: i == widget.children.length - 1,
+              descendantsAreFocusable: i == widget.children.length - 1,
+              descendantsAreTraversable: i == widget.children.length - 1,
+              child: TickerMode(
+                enabled: i == widget.children.length - 1,
+                child: IgnorePointer(
+                  ignoring: i != widget.children.length - 1,
+                  child: Offstage(
+                    offstage:
+                        i < widget.children.length - 2 ||
+                        (_covered && i < widget.children.length - 1),
+                    child: SceneSnapshot(
+                      // At most one return-page texture, plus the moving page.
+                      frozen:
+                          !(widget.platformPrimary && i == 0) &&
+                          i == widget.children.length - 2,
+                      child: widget.children[i],
+                    ),
                   ),
                 ),
               ),

@@ -11,6 +11,92 @@ import 'performance_test.dart' show pixels;
 import 'flet_projection_test.dart' show OfflineBackend;
 
 void main() {
+  testWidgets('covered chat releases keyboard and cannot reclaim focus', (
+    tester,
+  ) async {
+    final composer = FocusNode();
+    final draft = TextEditingController(text: '未发送的草稿');
+    addTearDown(composer.dispose);
+    addTearDown(draft.dispose);
+    Widget scene(bool details) => MaterialApp(
+      home: NativeSceneStack(
+        ids: [1, if (details) 2],
+        children: [
+          Material(
+            child: TextField(
+              key: const ValueKey('composer'),
+              focusNode: composer,
+              controller: draft,
+            ),
+          ),
+          if (details)
+            Material(
+              child: ListView.builder(
+                key: const ValueKey('details'),
+                itemCount: 80,
+                itemBuilder: (_, index) =>
+                    SizedBox(height: 64, child: Text('群成员 $index')),
+              ),
+            ),
+        ],
+      ),
+    );
+    await tester.pumpWidget(scene(false));
+    await tester.tap(find.byKey(const ValueKey('composer')));
+    await tester.pump();
+    expect(composer.hasFocus, true);
+    expect(tester.testTextInput.isVisible, true);
+    await tester.pumpWidget(scene(true));
+    await tester.pump();
+    expect(composer.hasFocus, false);
+    expect(tester.testTextInput.isVisible, false);
+    composer.requestFocus(); // A delayed mention/avatar callback from the chat.
+    await tester.pump();
+    await tester.drag(
+      find.byKey(const ValueKey('details')),
+      const Offset(0, -400),
+    );
+    await tester.pumpAndSettle();
+    expect(composer.hasFocus, false);
+    expect(tester.testTextInput.isVisible, false);
+    await tester.pumpWidget(scene(false));
+    await tester.pump();
+    expect(composer.hasFocus, false);
+    expect(tester.testTextInput.isVisible, false);
+    expect(draft.text, '未发送的草稿');
+    await tester.tap(find.byKey(const ValueKey('composer')));
+    await tester.pump();
+    expect(composer.hasFocus, true);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('new route autofocus is not dismissed by old route cleanup', (
+    tester,
+  ) async {
+    final composer = FocusNode(), editor = FocusNode();
+    addTearDown(composer.dispose);
+    addTearDown(editor.dispose);
+    Widget scene(bool details) => MaterialApp(
+      home: NativeSceneStack(
+        ids: [1, if (details) 2],
+        children: [
+          Material(child: TextField(focusNode: composer)),
+          if (details)
+            Material(child: TextField(focusNode: editor, autofocus: true)),
+        ],
+      ),
+    );
+    await tester.pumpWidget(scene(false));
+    composer.requestFocus();
+    await tester.pump();
+    await tester.pumpWidget(scene(true));
+    await tester.pump();
+    expect(editor.hasFocus, true);
+    expect(composer.hasFocus, false);
+    expect(tester.testTextInput.isVisible, true);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('advanced routes freeze only the noninteractive return page', (
     tester,
   ) async {
@@ -140,10 +226,8 @@ void main() {
   );
 
   Future<void> warm(WidgetTester tester) async {
-    expect(
-      (await tester.runAsync(LiquidProgram.capabilities))?['available'],
-      true,
-    );
+    final capabilities = await tester.runAsync(LiquidProgram.capabilities);
+    expect(capabilities?['available'], true, reason: '$capabilities');
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(390, 844);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -171,6 +255,170 @@ void main() {
       ),
     ],
   );
+
+  testWidgets('separate wallpaper keeps glass identical when freezing a page', (
+    tester,
+  ) async {
+    await warm(tester);
+    final capture = GlobalKey();
+    final page = GlobalKey<NativeLiquidPageFrameState>();
+    Widget scene(bool opened) => MaterialApp(
+      home: RepaintBoundary(
+        key: capture,
+        child: NativeLiquidPageFrame(
+          key: page,
+          opened: opened,
+          animateEntry: false,
+          source: const EdgeInsets.fromLTRB(.1, .3, .1, .6),
+          color: Colors.white,
+          onSettled: (_) {},
+          background: const DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: [Colors.blue, Colors.pink, Colors.green],
+              ),
+            ),
+          ),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              Positioned(
+                left: 20,
+                top: 120,
+                width: 330,
+                height: 100,
+                child: LiquidSurface(
+                  settings: const LiquidSettings(),
+                  borderRadius: BorderRadius.circular(24),
+                  child: const Center(child: Text('外观')),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpWidget(scene(true));
+    await tester.pumpAndSettle();
+    final live = await pixels(tester, capture);
+    await tester.pumpWidget(scene(false));
+    expect(page.currentState!.debugProgress, 1);
+    final frozen = await pixels(tester, capture);
+    var difference = 0;
+    for (var i = 0; i < live.length; i++) {
+      difference += (live[i] - frozen[i]).abs();
+    }
+    expect(difference / live.length, lessThan(0.8));
+    // Cancel the return before it moves: the snapshot-to-live handoff must
+    // restore exactly the same wallpaper and glass, not a white first frame.
+    await tester.pumpWidget(scene(true));
+    await tester.pumpAndSettle();
+    expect(await pixels(tester, capture), live);
+    await tester.pumpWidget(scene(false));
+    await tester.pump();
+    final snapshots = tester.stateList<SceneSnapshotState>(
+      find.byType(SceneSnapshot),
+    );
+    expect(snapshots, hasLength(2));
+    expect(snapshots.every((state) => state.debugCaptures == 2), true);
+    final glass = tester.allRenderObjects
+        .whereType<RenderLiquidSurface>()
+        .toSet()
+        .single;
+    final paints = glass.debugPaintCount;
+    final layouts = glass.debugLayoutCount;
+    for (var frame = 0; frame < 24; frame++) {
+      await tester.pump(const Duration(microseconds: 8333));
+      expect(glass.debugPaintCount, paints);
+      expect(glass.debugLayoutCount, layouts);
+      expect(snapshots.every((state) => state.debugCaptures == 2), true);
+    }
+    await tester.pumpAndSettle();
+    // A later open must acquire a fresh texture, never reuse the disposed
+    // background image from the previous transition.
+    await tester.pumpWidget(scene(true));
+    await tester.pumpAndSettle();
+    expect(await pixels(tester, capture), live);
+    await tester.pumpWidget(const SizedBox());
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('wallpaper capture follows inset and resized page coordinates', (
+    tester,
+  ) async {
+    await warm(tester);
+    final capture = GlobalKey();
+    final page = GlobalKey<NativeLiquidPageFrameState>();
+    Widget scene(bool opened) => MaterialApp(
+      home: RepaintBoundary(
+        key: capture,
+        child: ColoredBox(
+          color: Colors.amber,
+          child: NativeLiquidPageFrame(
+            key: page,
+            opened: opened,
+            animateEntry: false,
+            target: const EdgeInsets.fromLTRB(.08, .1, .06, .07),
+            targetRadius: 28,
+            source: const EdgeInsets.fromLTRB(.12, .38, .12, .5),
+            color: Colors.white,
+            onSettled: (_) {},
+            background: const DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [Colors.blue, Colors.pink, Colors.green],
+                ),
+              ),
+            ),
+            child: Stack(
+              children: [
+                Positioned(
+                  left: 30,
+                  top: 130,
+                  width: 260,
+                  height: 100,
+                  child: LiquidSurface(
+                    settings: const LiquidSettings(),
+                    borderRadius: BorderRadius.circular(24),
+                    child: const Center(child: Text('外观')),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    for (final size in [const Size(390, 844), const Size(450, 800)]) {
+      tester.view.physicalSize = size;
+      await tester.pumpWidget(scene(true));
+      await tester.pumpAndSettle();
+      final live = await pixels(tester, capture);
+      await tester.pumpWidget(scene(false));
+      expect(page.currentState!.debugProgress, 1);
+      final frozen = await pixels(tester, capture);
+      var difference = 0;
+      for (var i = 0; i < live.length; i++) {
+        difference += (live[i] - frozen[i]).abs();
+      }
+      expect(difference / live.length, lessThan(0.8));
+      await tester.pumpWidget(scene(true));
+      await tester.pumpAndSettle();
+      expect(await pixels(tester, capture), live);
+    }
+    await tester.pumpWidget(scene(false));
+    await tester.pump(const Duration(milliseconds: 64));
+    tester.view.physicalSize = const Size(500, 900);
+    await tester.pump(); // Autoresize replaces both textures during motion.
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(scene(true));
+    await tester.pumpAndSettle();
+    expect(page.currentState!.debugSnapshotting, false);
+    await tester.pumpWidget(const SizedBox());
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('120Hz route steps reuse one full-resolution glass capture', (
     tester,
