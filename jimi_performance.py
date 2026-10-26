@@ -4,12 +4,48 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 import json
-import time
+import marshal
 from typing import Any
 
 import flet as ft
 
 from jimi_ui_picker import appearance_section
+
+
+CHAT_PREVIEW_MESSAGES = 30
+CHAT_PREVIEW_BYTES = 128 * 1024
+
+
+def make_chat_preview(value: dict) -> dict:
+    """Copy a bounded newest-message suffix, preserving its partial-history flag."""
+    messages = value.get("messages", [])
+    if not isinstance(messages, list):
+        messages = []
+    try:
+        count = max(len(messages), int(value.get("_history_count") or 0))
+        next_index = max(0, int(value.get("next_index") or 0))
+    except (ValueError, TypeError):
+        count, next_index = len(messages), 0
+    result = {"messages": [], "next_index": next_index,
+              "_partial": bool(value.get("_partial")), "_history_count": count}
+    if "_revision" in value:
+        result["_revision"] = value["_revision"]
+    # Reserve the envelope before adding records; dropping an oversized newest
+    # record must not present older records as if they were the newest suffix.
+    budget = CHAT_PREVIEW_BYTES - len(json.dumps(result, ensure_ascii=False).encode("utf-8")) - 8
+    records = []
+    for message in reversed(messages[-CHAT_PREVIEW_MESSAGES:]):
+        if not isinstance(message, dict):
+            break
+        encoded = json.dumps(message, ensure_ascii=False)
+        size = len(encoded.encode("utf-8")) + 2
+        if size > budget:
+            break
+        budget -= size
+        records.append(encoded)
+    result["messages"] = json.loads("[" + ",".join(reversed(records)) + "]")
+    result["_partial"] = result["_partial"] or count > len(records)
+    return result
 
 
 def settings_card(ui: Any) -> ft.Control:
@@ -42,10 +78,9 @@ class PerformanceMode:
     Native preparation is capability-gated and runs independently of navigation.
     """
 
-    CHAT_SLOTS = 4
-    CHAT_MAX_BYTES = 1024 * 1024
-    CHAT_TOTAL_BYTES = 2 * 1024 * 1024
-    CHAT_TTL = 30.0
+    CHAT_SLOTS = 8
+    CHAT_MAX_BYTES = CHAT_PREVIEW_BYTES
+    CHAT_TOTAL_BYTES = 1024 * 1024
 
     def __init__(self, ui: Any) -> None:
         self.ui = ui
@@ -59,9 +94,11 @@ class PerformanceMode:
         self.chat_scope = ""
         self.chat_generation = 0
         self.chat_pending: tuple | None = None
-        self.chat_cache: OrderedDict[str, tuple[dict, float, int]] = OrderedDict()
+        self.chat_cache: OrderedDict[str, tuple[bytes, int]] = OrderedDict()
+        self.chat_recent: OrderedDict[str, None] = OrderedDict()
         self.chat_write_serial = 0
         self.chat_writes: set[tuple] = set()
+        self.chat_latest_write: dict[tuple[str, str], int] = {}
 
     def allowed(self) -> bool:
         ui = self.ui
@@ -75,6 +112,11 @@ class PerformanceMode:
             ui.liquid_ui and getattr(ui, "_native_direct_primary_motion", False)
             and not self.background and not ui._stopped and ui.phone
             and not ui._full_account_ban and not ui._policy_pending()))
+
+    def chat_allowed(self) -> bool:
+        ui = self.ui
+        return bool(not self.background and not ui._stopped and ui.phone
+                    and not ui._full_account_ban and not ui._policy_pending())
 
     def cancel(self) -> None:
         self.generation += 1
@@ -140,21 +182,22 @@ class PerformanceMode:
     def schedule(self) -> None:
         self.sync_native()
         ui = self.ui
+        # Reading recent messages is basic navigation preparation in every
+        # theme; the opt-in native material mode only controls pane/GPU work.
+        self._schedule_chats()
         if not self.preparation_allowed() or ui._primary_stack is None:
-            self.cancel()
+            self.generation += 1
+            self.pending = None
             return
         key = (id(ui._primary_stack), ui._primary_scene_key)
         if self.pending is not None and self.pending[1] == key:
-            self._schedule_chats()
             return
         if all(pane.content.content is not None for pane in ui._primary_panes.values()):
-            self._schedule_chats()
             return
         self.generation += 1
         token = (self.generation, key)
         self.pending = token
         ui.page.run_task(self._prepare, token)
-        self._schedule_chats()
 
     def idle(self, token: tuple) -> bool:
         ui = self.ui
@@ -180,34 +223,75 @@ class PerformanceMode:
         self.chat_write_serial += 1
         token = (scope, name, self.chat_write_serial)
         self.chat_writes.add(token)
-        self.chat_cache.pop(name, None)
+        self.chat_latest_write[(scope, name)] = token[2]
+        if scope == self.chat_scope:
+            self.chat_cache.pop(name, None)
         return token
 
-    def finish_cache_write(self, token: tuple | None) -> None:
+    def finish_cache_write(self, token: tuple | None, value: dict | None = None) -> None:
         if token is not None:
             self.chat_writes.discard(token)
             self.chat_write_serial += 1
-            self.chat_cache.pop(token[1], None)
+            if self.chat_latest_write.get(token[:2]) == token[2]:
+                self.chat_latest_write.pop(token[:2], None)
+                # An optimistic in-memory snapshot can be newer than this
+                # completed write. Populate only if nobody has replaced it.
+                if isinstance(value, dict) and (self.chat_scope != token[0]
+                                               or token[1] not in self.chat_cache):
+                    self.remember_chat(token[0], token[1], value)
 
-    def take_chat(self, scope: str, name: str) -> dict | None:
-        """One-use raw snapshot, never a retained conversation controller."""
-        cached = self.chat_cache.pop(name, None)
-        if (not self.allowed() or scope != self.chat_scope or cached is None
-                or time.monotonic() - cached[1] > self.CHAT_TTL
-                or any(t[:2] == (scope, name) for t in self.chat_writes)):
-            return None
-        return cached[0]
-
-    def _schedule_chats(self) -> None:
-        if not self.allowed():
-            self.chat_cache.clear()
-            return
-        scope = self.ui._cache_scope()
+    def _ensure_chat_scope(self, scope: str) -> bool:
+        if scope != self.ui._cache_scope():
+            return False
         if self.chat_scope != scope:
             self.chat_generation += 1
             self.chat_pending = None
             self.chat_cache.clear()
+            self.chat_recent.clear()
             self.chat_scope = scope
+        return True
+
+    def note_chat(self, scope: str, name: str) -> None:
+        if not name.startswith("chat:") or not self._ensure_chat_scope(scope):
+            return
+        self.chat_recent[name] = None
+        self.chat_recent.move_to_end(name)
+        while len(self.chat_recent) > self.CHAT_SLOTS:
+            self.chat_recent.popitem(last=False)
+
+    def remember_chat(self, scope: str, name: str, value: dict) -> None:
+        if (not name.startswith("chat:") or not self.chat_allowed()
+                or not self._ensure_chat_scope(scope)):
+            return
+        preview = make_chat_preview(value)
+        # This codec is only used for our own in-memory JSON data. A tap only
+        # decodes a tiny prepared snapshot; it does no JSON encoding or disk I/O.
+        encoded = marshal.dumps(preview)
+        size = len(encoded)
+        self.chat_write_serial += 1  # In-flight idle reads cannot replace this snapshot.
+        self.chat_cache[name] = (encoded, size)
+        self.chat_cache.move_to_end(name)
+        while (len(self.chat_cache) > self.CHAT_SLOTS
+               or sum(row[1] for row in self.chat_cache.values()) > self.CHAT_TOTAL_BYTES):
+            self.chat_cache.popitem(last=False)
+
+    def take_chat(self, scope: str, name: str) -> dict | None:
+        """Reusable recent data, with an independent copy for each conversation."""
+        cached = self.chat_cache.get(name)
+        if (not self.chat_allowed() or scope != self.ui._cache_scope()
+                or scope != self.chat_scope or cached is None):
+            return None
+        self.chat_cache.move_to_end(name)
+        return marshal.loads(cached[0])
+
+    def _schedule_chats(self) -> None:
+        if not self.chat_allowed():
+            self.chat_generation += 1
+            self.chat_pending = None
+            self.chat_cache.clear()
+            return
+        scope = self.ui._cache_scope()
+        self._ensure_chat_scope(scope)
         if self.chat_pending is not None:
             return
         token = (self.chat_generation, scope)
@@ -215,45 +299,34 @@ class PerformanceMode:
         self.ui.page.run_task(self._prepare_chats, token)
 
     def _chat_idle(self, token: tuple) -> bool:
-        return (self.chat_pending == token and self.allowed() and self._quiet()
+        return (self.chat_pending == token and self.chat_allowed() and self._quiet()
                 and token == (self.chat_generation, self.ui._cache_scope()))
 
     async def _prepare_chats(self, token: tuple) -> None:
         """A bounded idle pass: disk/JSON off the UI loop, no network requests."""
         ui = self.ui
         try:
-            await asyncio.sleep(0.65)
-            candidates = []
+            await asyncio.sleep(0.20)
+            candidates = list(reversed(self.chat_recent))
             for index in range(self.CHAT_SLOTS):
                 for kind, rows, key in (("friend", ui.friends, "phone"), ("group", ui.groups, "id")):
                     if index < len(rows) and rows[index].get(key):
                         candidates.append(f"chat:{kind}:{rows[index][key]}")
-            for name in dict.fromkeys(candidates[:self.CHAT_SLOTS]):
+            for name in list(dict.fromkeys(candidates))[:self.CHAT_SLOTS]:
                 if not self._chat_idle(token):
                     return
-                existing = self.chat_cache.get(name)
-                if existing is not None and time.monotonic() - existing[1] <= self.CHAT_TTL:
+                if name in self.chat_cache:
                     continue
                 if any(t[:2] == (token[1], name) for t in self.chat_writes):
                     continue
                 revision = self.chat_write_serial
 
-                def read():
-                    value = ui.store.read_cache(token[1], name, max_bytes=self.CHAT_MAX_BYTES)
-                    size = len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
-                    return value, size
-
-                value, size = await asyncio.to_thread(read)
+                value = await asyncio.to_thread(ui.store.read_chat_preview, token[1], name)
                 if not self._chat_idle(token):
                     return
-                if (revision != self.chat_write_serial or not value
-                        or size > self.CHAT_MAX_BYTES):
+                if revision != self.chat_write_serial or not isinstance(value, dict):
                     continue
-                self.chat_cache[name] = (value, time.monotonic(), size)
-                self.chat_cache.move_to_end(name)
-                while (len(self.chat_cache) > self.CHAT_SLOTS
-                       or sum(row[2] for row in self.chat_cache.values()) > self.CHAT_TOTAL_BYTES):
-                    self.chat_cache.popitem(last=False)
+                self.remember_chat(token[1], name, value)
                 await asyncio.sleep(0.08)
         except Exception:
             # Actual navigation still reads the authoritative local cache.

@@ -391,7 +391,7 @@ class ChatHistoryBudgetTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ui.store, "read_cache", side_effect=read) as reader:
             ui.open_chat(ui.friends[0], False)
             reader.assert_not_called()
-            self.assertIn("正在读取本地聊天记录", support.labels(ui.chat_list))
+            self.assertNotIn("正在读取本地聊天记录", support.labels(ui.chat_list))
             self.assertNotIn("从一句问候开始吧", support.labels(ui.chat_list))
             loading, epoch = ui._chat_cache_loading, ui.chat_epoch
             pending = asyncio.create_task(ui._load_chat_cache(epoch, loading))
@@ -646,6 +646,12 @@ class ChatHistoryBudgetTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     ui._native_scene_motion = False
                     ui.open_chat(friend, False)
+                    # Reusable recent data now wins over a synchronous full
+                    # read, even in the legacy fallback. Hydrate it safely.
+                    if ui._chat_cache_loading is not None:
+                        self.assertEqual(ui.chat_messages, [incoming])
+                        ui._secondary_stack[-1]["ready"].set()
+                        self.assertTrue(await ui._load_chat_cache(ui.chat_epoch, ui._chat_cache_loading))
                 self.assertIsNone(ui._chat_cache_loading)
                 self.assertEqual(ui.chat_messages, records + [incoming])
                 await self.flush_writes(ui)

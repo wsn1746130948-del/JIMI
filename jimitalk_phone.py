@@ -611,7 +611,54 @@ class LocalStore:
         db.execute("CREATE TABLE IF NOT EXISTS cache "
                    "(scope TEXT, name TEXT, payload TEXT NOT NULL, revision INTEGER, "
                    "PRIMARY KEY(scope, name))")
+        db.execute("CREATE TABLE IF NOT EXISTS chat_previews "
+                   "(scope TEXT, name TEXT, payload TEXT NOT NULL, revision INTEGER, "
+                   "PRIMARY KEY(scope, name))")
         return db
+
+    @staticmethod
+    def _store_chat_preview(db: sqlite3.Connection, scope: str, name: str,
+                            preview: dict[str, Any], revision: int) -> None:
+        # The revision condition also protects an idle backfill racing a send.
+        db.execute(
+            "INSERT INTO chat_previews SELECT ?, ?, ?, ? "
+            "WHERE EXISTS (SELECT 1 FROM cache WHERE scope=? AND name=? AND revision=?) "
+            "ON CONFLICT(scope, name) DO UPDATE SET payload=excluded.payload, revision=excluded.revision "
+            "WHERE excluded.revision >= chat_previews.revision",
+            (scope, name, json.dumps(preview, ensure_ascii=False), revision, scope, name, revision),
+        )
+        # These are disposable first-screen copies, not another history archive.
+        db.execute("DELETE FROM chat_previews WHERE rowid NOT IN "
+                   "(SELECT rowid FROM chat_previews ORDER BY revision DESC LIMIT 64)")
+
+    def read_chat_preview(self, scope: str, name: str) -> dict[str, Any] | None:
+        """Read a small first-screen copy. Legacy backfills run on a worker."""
+        db = self._cache_db()
+        try:
+            row = db.execute(
+                "SELECT p.payload, p.revision FROM chat_previews p JOIN cache c "
+                "ON p.scope=c.scope AND p.name=c.name AND p.revision=c.revision "
+                "WHERE p.scope=? AND p.name=?", (scope, name),
+            ).fetchone()
+            if row:
+                value = jimi_performance.make_chat_preview(json.loads(row[0]))
+                value["_revision"] = row[1]
+                return value
+            row = db.execute("SELECT payload, revision FROM cache WHERE scope=? AND name=?",
+                             (scope, name)).fetchone()
+            if row is None:
+                return jimi_performance.make_chat_preview({"messages": [], "next_index": 0})
+            value = json.loads(row[0])
+            if (not isinstance(value, dict) or not isinstance(value.get("messages", []), list)
+                    or any(not isinstance(message, dict) for message in value.get("messages", []))):
+                raise ValueError("Invalid local chat history")
+            preview = jimi_performance.make_chat_preview(value)
+            preview["_revision"] = row[1]
+            with CACHE_GUARD, db:
+                self._store_chat_preview(db, scope, name, preview, row[1])
+            return preview
+        finally:
+            db.close()
 
     def read_cache(self, scope: str, name: str, *, max_bytes: int | None = None,
                    raise_errors: bool = False) -> dict[str, Any]:
@@ -636,19 +683,34 @@ class LocalStore:
                 raise
             return {}
 
-    def write_cache(self, scope: str, name: str, payload: str, revision: int) -> None:
+    def write_cache(self, scope: str, name: str, payload: str, revision: int) -> dict[str, Any] | None:
+        preview = None
+        if name.startswith("chat:"):
+            value = json.loads(payload)
+            if isinstance(value, dict) and value.get("_partial"):
+                raise ValueError("A chat preview cannot replace complete history")
+            if (isinstance(value, dict) and isinstance(value.get("messages", []), list)
+                    and all(isinstance(message, dict) for message in value.get("messages", []))):
+                preview = jimi_performance.make_chat_preview(value)
+                preview["_revision"] = revision
         db = self._cache_db()
         try:
             with CACHE_GUARD:
                 with db:
                     # 较慢的旧请求不能覆盖新快照；事务提交避免意外关闭损坏缓存。
-                    db.execute(
+                    changed = db.execute(
                         "INSERT INTO cache VALUES (?, ?, ?, ?) "
                         "ON CONFLICT(scope, name) DO UPDATE SET "
                         "payload=excluded.payload, revision=excluded.revision "
                         "WHERE excluded.revision >= cache.revision",
                         (scope, name, payload, revision),
                     )
+                    if changed.rowcount and name.startswith("chat:"):
+                        if preview is not None:
+                            self._store_chat_preview(db, scope, name, preview, revision)
+                        else:
+                            db.execute("DELETE FROM chat_previews WHERE scope=? AND name=?", (scope, name))
+                    return preview if changed.rowcount else None
         finally:
             db.close()
 
@@ -1732,11 +1794,16 @@ class MobileUI:
         if loading and loading["scope"] == scope and loading["name"] == name:
             loading["dirty"], loading["value"] = True, payload
             self._chat_cache_pending[(scope, name)] = loading
+            self._performance.remember_chat(scope, name, dict(value, _partial=True,
+                _history_count=max(loading.get("history_count", 0),
+                    getattr(self, "_chat_record_offset", 0) + len(value.get("messages", [])))))
             return  # A cold load must merge history before persisting its tail.
         pending = getattr(self, "_chat_cache_pending", {}).get((scope, name))
         if pending is not None:
             pending["dirty"], pending["value"] = True, payload
         token = self._performance.begin_cache_write(scope, name)
+        if token is not None:
+            self._performance.remember_chat(scope, name, value)
         try:
             self.page.run_task(self._write_local_cache, scope, name, payload, time.time_ns(), token,
                                self._outgoing_cache_snapshot(scope, name))
@@ -1744,10 +1811,10 @@ class MobileUI:
             self._performance.finish_cache_write(token)
             raise
 
-    def _persist_cache_snapshot(self, scope: str, name: str, payload: str | bytes, revision: int) -> None:
+    def _persist_cache_snapshot(self, scope: str, name: str, payload: str | bytes, revision: int) -> dict | None:
         if isinstance(payload, bytes):
             payload = json.dumps(marshal.loads(payload), ensure_ascii=False)
-        self.store.write_cache(scope, name, payload, revision)
+        return self.store.write_cache(scope, name, payload, revision)
 
     def _local_cache_lock(self, scope: str, name: str) -> asyncio.Lock:
         locks = getattr(self, "_local_cache_locks", None)
@@ -1765,9 +1832,10 @@ class MobileUI:
                                  outgoing_snapshot: tuple = ()) -> None:
         token = performance_token or self._performance.begin_cache_write(scope, name)
         pending = getattr(self, "_chat_cache_pending", {}).get((scope, name))
+        preview = None
         try:
             async with self._local_cache_lock(scope, name):
-                await asyncio.to_thread(self._persist_cache_snapshot, scope, name, payload, revision)
+                preview = await asyncio.to_thread(self._persist_cache_snapshot, scope, name, payload, revision)
                 self._retire_cached_outgoing(scope, name, outgoing_snapshot)
                 if (pending is not None and self._chat_cache_pending.get((scope, name)) is pending
                         and pending.get("value") is payload):
@@ -1777,7 +1845,7 @@ class MobileUI:
                 self._cache_warning_shown = True
                 self.show_snack("本地记录保存失败，请检查存储空间", True)
         finally:
-            self._performance.finish_cache_write(token)
+            self._performance.finish_cache_write(token, preview)
 
     def _save_current_chat(self) -> None:
         if self.active_chat:
@@ -4822,6 +4890,13 @@ class MobileUI:
             browser_design.detach(self)
         elif kind == "chat":
             loading = self._chat_cache_loading
+            if self.active_chat is not None:
+                self._performance.remember_chat(self._cache_scope(), self._chat_cache_key(self.active_chat), {
+                    "messages": self.chat_messages, "next_index": self.chat_next_index,
+                    "_partial": loading is not None,
+                    "_history_count": max(len(self.chat_messages), getattr(self, "_chat_record_offset", 0)
+                                          + len(self.chat_messages)),
+                })
             if loading is not None:
                 loading["host"] = None
                 self._chat_cache_loading = None
@@ -6840,11 +6915,13 @@ class MobileUI:
         }
         self.active_group_info = dict(item) if is_group else None
         scope, cache_key = self._cache_scope(), self._chat_cache_key(self.active_chat)
+        self._performance.note_chat(scope, cache_key)
         pending = self._chat_cache_pending.get((scope, cache_key))
         previous_loading = self._chat_cache_loading
         if previous_loading is not None:
             previous_loading["host"] = None  # Unsaved bytes do not retain a closed control tree.
         cached = self._performance.take_chat(scope, cache_key)
+        prepared = cached is not None
         deferred = cached is None and (
             self._native_scene_motion or (self.liquid_ui and self._liquid_native_page_motion)
         )
@@ -6858,12 +6935,29 @@ class MobileUI:
                     cached, deferred = {}, True  # Keep unread history protected on recovery too.
             else:
                 cached = self.store.read_cache(scope, cache_key)
+        deferred = deferred or bool(cached.get("_partial"))
         if pending and isinstance(pending.get("value"), bytes):
             retained = marshal.loads(pending["value"])
             cached = dict(cached)
-            cached["messages"] = self._merge_outgoing_records(
-                self._cached_records(cached.get("messages")), self._cached_records(retained.get("messages")),
-            )
+            offset = max(0, int(cached.get("_history_count") or 0)
+                         - len(self._cached_records(cached.get("messages")))) if cached.get("_partial") else 0
+            recent = self._cached_records(cached.get("messages"))
+            retained_records = self._cached_records(retained.get("messages"))
+            recent_keys = {self._message_cache_id(message): index for index, message in enumerate(recent)}
+            overlap = next(((index, recent_keys[self._message_cache_id(message)])
+                            for index, message in enumerate(retained_records)
+                            if self._message_cache_id(message) in recent_keys), None)
+            if cached.get("_partial") and overlap and overlap[0] > 0 and overlap[1] == 0:
+                # The immutable pending snapshot can contain an older prefix
+                # trimmed from the 30-message memory copy. Keep chronology.
+                cached["messages"] = self._merge_outgoing_records(retained_records, recent)
+                offset = max(0, offset - overlap[0])
+            else:
+                cached["messages"] = self._merge_outgoing_records(recent, retained_records)
+            deleted = pending.get("deleted", set())
+            cached["messages"] = [message for message in cached["messages"]
+                                  if self._message_cache_id(message) not in deleted]
+            cached["_history_count"] = offset + len(cached["messages"])
             try:
                 cached["next_index"] = max(int(cached.get("next_index") or 0), int(retained.get("next_index") or 0))
             except (TypeError, ValueError):
@@ -6883,13 +6977,18 @@ class MobileUI:
             self.chat_next_index = 0
         self._last_chat_anchor_key = ""
         self._chat_bubble_cache = {}
+        self._chat_record_offset = max(0, int(cached.get("_history_count") or len(self.chat_messages))
+                                       - len(self.chat_messages)) if deferred else 0
         self._chat_window_start = max(0, len(self.chat_messages) - 80)
         self._chat_older_control = None
         self.pending_mentions.clear()
         self.chat_epoch += 1
         loading = (pending or dict(scope=scope, name=cache_key, dirty=False)) if deferred else None
         if loading is not None:
-            loading.update(epoch=self.chat_epoch, host=None)
+            loading.update(epoch=self.chat_epoch, host=None,
+                           history_count=int(cached.get("_history_count") or len(self.chat_messages)))
+        elif not prepared:
+            self._performance.remember_chat(scope, cache_key, cached)
         self._chat_cache_loading = loading
         view = self.build_chat_detail()
         if loading is not None:
@@ -6898,9 +6997,9 @@ class MobileUI:
         # Normalizing every bubble here as well walks the whole history twice
         # before the native opening animation can even start.
         if loading is not None and not self.chat_messages:
-            self.chat_list.controls = [self.empty_state(
-                ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED, "正在读取本地聊天记录", "", expand=False,
-            )]
+            # The shell opens immediately. Do not flash a loading/empty-state
+            # page between the contact row and messages from local storage.
+            self.chat_list.controls = []
         else:
             self.render_chat_messages(normalize=not self.liquid_ui)
         self.show_secondary(
@@ -7130,10 +7229,16 @@ class MobileUI:
                 # The current UI already includes every retained pending snapshot.
                 records = self._merge_outgoing_records(records, self.chat_messages)
                 records = self._merge_outgoing_records(records, self._outgoing_records.get(room, {}).values())
+                deleted = loading.get("deleted", set())
+                records = [message for message in records if self._message_cache_id(message) not in deleted]
+                visible_count = max(30, len(self.chat_messages) - self._chat_window_start)
                 self.chat_messages = records
                 self.chat_next_index = max(next_index, self.chat_next_index)
-                self._chat_window_start = max(0, len(records) - 80)
+                self._chat_record_offset = 0
+                self._chat_window_start = max(0, len(records) - (visible_count if host.controls else 80))
                 self._chat_cache_loading = None
+                self._performance.remember_chat(scope, name, {
+                    "messages": records, "next_index": self.chat_next_index})
                 self.render_chat_messages()
                 if loading["dirty"]:
                     self._chat_cache_pending[(scope, name)] = loading
@@ -7151,6 +7256,8 @@ class MobileUI:
                     except (TypeError, ValueError):
                         pass
                 records = self._merge_outgoing_records(records, self._outgoing_records.get(room, {}).values())
+                deleted = loading.get("deleted", set())
+                records = [message for message in records if self._message_cache_id(message) not in deleted]
                 payload = marshal.dumps({"messages": records, "next_index": next_index})
                 loading["value"] = payload
                 self._chat_cache_pending[(scope, name)] = loading
@@ -7343,7 +7450,7 @@ class MobileUI:
                 message = self.chat_messages[index]
                 raw_id = str(message.get("id") or f"index-{index}")
                 safe_id = re.sub(r"[^0-9A-Za-z_-]", "-", raw_id)
-                anchor_key = f"chat-message-{safe_id}-{index}"
+                anchor_key = f"chat-message-{safe_id}-{index + getattr(self, '_chat_record_offset', 0)}"
                 signature = json.dumps(message, ensure_ascii=False, sort_keys=True)
                 signature += f"|ui:{self.ui_version}:{self.dark}:{self.palette.accent}"
                 if str(message.get("sender") or "") == AI_ID:
@@ -7934,6 +8041,9 @@ class MobileUI:
             if (*room, client_id) in self._sending_ids:
                 return
             self._outgoing_records.get(room, {}).pop(client_id, None)
+            loading = self._chat_cache_loading
+            if loading is not None and loading["scope"] == scope and loading["name"] == self._chat_cache_key(chat):
+                loading.setdefault("deleted", set()).add(key)
             self.chat_messages = [m for m in self.chat_messages if self._message_cache_id(m) != key]
             self._save_current_chat()
             self.render_chat_messages()
@@ -7984,7 +8094,6 @@ class MobileUI:
         if token in self._recalling_messages:
             return
         self._recalling_messages.add(token)
-        snapshot = list(self.chat_messages)
         try:
             result = await self.call_api(self.api.post, "/api/recall_message", {
                 "phone": phone, "target_id": target, "target_type": kind, "message_id": message_id})
@@ -7998,10 +8107,27 @@ class MobileUI:
                 self.render_chat_messages()
             else:
                 cache_key = self._chat_cache_key(chat)
-                cached = self.store.read_cache(scope, cache_key)
-                records = self._cached_records(cached.get("messages")) or snapshot
-                cached["messages"] = [dict(recalled) if str(m.get("id")) == message_id else m for m in records]
-                await self._write_local_cache(scope, cache_key, json.dumps(cached, ensure_ascii=False), time.time_ns())
+                # The visible snapshot can now be only the newest 30 messages.
+                # Never use it as full history when the disk read fails.
+                def persist_recall() -> dict | None:
+                    cached = self.store.read_cache(scope, cache_key, raise_errors=True)
+                    records = cached.get("messages", [])
+                    if (not isinstance(records, list)
+                            or any(not isinstance(record, dict) for record in records)):
+                        raise ValueError("Invalid local chat history")
+                    cached["messages"] = [dict(recalled) if str(m.get("id")) == message_id else m for m in records]
+                    return self.store.write_cache(scope, cache_key, json.dumps(cached, ensure_ascii=False), time.time_ns())
+
+                preview, cache_token = None, self._performance.begin_cache_write(scope, cache_key)
+                try:
+                    async with self._local_cache_lock(scope, cache_key):
+                        preview = await asyncio.to_thread(persist_recall)
+                except (OSError, sqlite3.Error, ValueError, TypeError):
+                    if scope == self._cache_scope():
+                        self.show_snack("消息已撤回，本地记录将在读取恢复后同步", True)
+                    return
+                finally:
+                    self._performance.finish_cache_write(cache_token, preview)
             if scope == self._cache_scope():
                 self.show_snack("消息已撤回")
         except ApiError as exc:

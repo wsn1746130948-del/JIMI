@@ -1,8 +1,10 @@
 """Offline opt-in warmup, state retention and background cancellation tests."""
 import asyncio
+import json
+import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import jimi_performance as performance
 import test_liquid_contacts as fixtures
@@ -28,7 +30,7 @@ class PerformanceModeTests(unittest.TestCase):
         with patch.object(performance.asyncio, "sleep", new=self.immediate_sleep):
             asyncio.run(ui._performance._prepare(token))
 
-    def test_switch_only_visible_in_liquid_and_preserves_appearance_route(self):
+    def test_switch_hidden_in_all_themes_without_disabling_saved_mode(self):
         for style in ("legacy", "new", "millennium", "liquid"):
             with self.subTest(style=style):
                 ui = self.make_ui(style)
@@ -38,21 +40,21 @@ class PerformanceModeTests(unittest.TestCase):
                 rows = [node for node in walk(view) if isinstance(node, ft.Row)
                         and any(isinstance(c, ft.Text) and c.value == "性能模式"
                                 for c in node.controls)]
+                self.assertEqual(rows, [])
                 if style != "liquid":
-                    self.assertEqual(rows, [])
                     ui.change_performance_mode(True)
                     self.assertFalse(ui.advanced_material_active)
                     self.assertFalse(ui._performance.allowed())
                     continue
-                self.assertEqual(len(rows), 1)
-                switch = next(c for c in rows[0].controls if isinstance(c, ft.Switch))
                 entry, tab = ui._secondary_stack[-1], ui.active_tab
-                switch.value = True
-                switch.on_change(SimpleNamespace(control=switch))
+                ui.change_performance_mode(True)
                 self.assertTrue(ui.performance_mode)
                 self.assertTrue(app.LocalStore().settings["performance_mode"])
                 self.assertIs(ui._secondary_stack[-1], entry)
                 self.assertEqual(ui.active_tab, tab)
+                ui.open_appearance_page()
+                self.assertTrue(ui.performance_mode)
+                self.assertTrue(ui.advanced_material_active)
                 ui.change_performance_mode(False)
                 self.assertFalse(app.LocalStore().settings["performance_mode"])
         self.urlopen.assert_not_called()
@@ -239,6 +241,152 @@ class PerformanceModeTests(unittest.TestCase):
             self.assertIsNone(ui._performance.pending)
         ui.ui_version = "liquid"
         self.assertTrue(ui.advanced_material_active)
+
+
+class ChatPreviewTests(unittest.TestCase):
+    def test_preview_copies_only_newest_messages_and_keeps_full_cursor(self):
+        value = {"messages": [{"id": str(i), "meta": {"text": "原文"}} for i in range(1000)],
+                 "next_index": 2000, "_revision": 123}
+        preview = performance.make_chat_preview(value)
+        self.assertEqual([row["id"] for row in preview["messages"]], [str(i) for i in range(970, 1000)])
+        self.assertEqual(preview["next_index"], 2000)
+        self.assertEqual(preview["_revision"], 123)
+        self.assertEqual(preview["_history_count"], 1000)
+        self.assertTrue(preview["_partial"])
+        preview["messages"][-1]["meta"]["text"] = "改变"
+        self.assertEqual(value["messages"][-1]["meta"]["text"], "原文")
+
+    def test_preview_keeps_partial_flag_and_bounds_bytes(self):
+        preview = performance.make_chat_preview({
+            "messages": [{"id": str(i), "msg": "消息" * 4000} for i in range(30)],
+            "next_index": 50, "_history_count": 50, "_partial": True})
+        self.assertLessEqual(len(json.dumps(preview, ensure_ascii=False).encode("utf-8")),
+                             performance.CHAT_PREVIEW_BYTES)
+        self.assertEqual(preview["messages"][-1]["id"], "29")
+        self.assertTrue(preview["_partial"])
+        self.assertEqual(performance.make_chat_preview(preview), preview)
+
+    def test_oversized_newest_record_never_substitutes_older_message(self):
+        preview = performance.make_chat_preview({"messages": [
+            {"id": "old", "msg": "old"}, {"id": "new", "msg": "x" * 150000}], "next_index": 2})
+        self.assertEqual(preview["messages"], [])
+        self.assertTrue(preview["_partial"])
+        self.assertEqual(preview["_history_count"], 2)
+
+    def test_empty_history_is_a_valid_complete_preview(self):
+        self.assertEqual(performance.make_chat_preview({"messages": [], "next_index": 0}),
+                         {"messages": [], "next_index": 0, "_partial": False, "_history_count": 0})
+
+
+class RecentChatPreparationTests(unittest.IsolatedAsyncioTestCase):
+    def make_mode(self):
+        ui = SimpleNamespace(
+            advanced_material_active=False, liquid_ui=False, _stopped=False, phone="fixture",
+            _full_account_ban=False, _policy_pending=lambda: False, scope="account-a",
+            _primary_stack=None, _navigation_transitioning=False, _ui_switch_pending=False,
+            _secondary_stack=[], _secondary_closing=False, active_chat=None,
+            friends=[{"phone": "one"}, {"phone": "two"}], groups=[{"id": "group"}],
+            page=SimpleNamespace(run_task=Mock()), store=SimpleNamespace(read_chat_preview=Mock()),
+        )
+        ui._cache_scope = lambda: ui.scope
+        return performance.PerformanceMode(ui)
+
+    @staticmethod
+    async def immediate_sleep(_):
+        pass
+
+    async def prepare(self, mode):
+        mode.schedule()
+        with patch.object(performance.asyncio, "sleep", new=self.immediate_sleep):
+            await mode._prepare_chats(mode.chat_pending)
+
+    def test_repeated_reads_work_with_performance_off_and_are_independent(self):
+        mode = self.make_mode()
+        name = "chat:friend:one"
+        mode.remember_chat("account-a", name, {"messages": [{"id": "1", "msg": "hello"}], "next_index": 1})
+        first = mode.take_chat("account-a", name)
+        first["messages"][0]["msg"] = "changed"
+        second = mode.take_chat("account-a", name)
+        self.assertEqual(second["messages"][0]["msg"], "hello")
+        self.assertFalse(mode.allowed())
+        self.assertIsNotNone(mode.take_chat("account-a", name))
+
+    def test_account_scope_and_memory_budget(self):
+        mode = self.make_mode()
+        for i in range(20):
+            mode.remember_chat("account-a", f"chat:friend:{i}", {
+                "messages": [{"msg": "x" * 10000} for _ in range(30)], "next_index": 30})
+        self.assertLessEqual(len(mode.chat_cache), mode.CHAT_SLOTS)
+        self.assertLessEqual(sum(row[1] for row in mode.chat_cache.values()), mode.CHAT_TOTAL_BYTES)
+        self.assertIsNone(mode.take_chat("other", "chat:friend:19"))
+        mode.ui.scope = "account-b"
+        self.assertIsNone(mode.take_chat("account-a", "chat:friend:19"))
+        mode.remember_chat("account-a", "chat:friend:old", {"messages": []})
+        mode.note_chat("account-b", "chat:friend:new")
+        self.assertEqual(mode.chat_cache, {})
+
+    async def test_idle_prefetch_runs_off_ui_with_mode_off_and_recent_first(self):
+        mode, threads = self.make_mode(), []
+        main_thread = threading.get_ident()
+        mode.note_chat("account-a", "chat:friend:recent")
+        def read(*_):
+            threads.append(threading.get_ident())
+            return {"messages": [], "next_index": 0, "_partial": False}
+        mode.ui.store.read_chat_preview.side_effect = read
+        await self.prepare(mode)
+        self.assertEqual(mode.ui.store.read_chat_preview.call_args_list[0].args,
+                         ("account-a", "chat:friend:recent"))
+        self.assertTrue(all(thread != main_thread for thread in threads))
+        self.assertIsNotNone(mode.take_chat("account-a", "chat:friend:recent"))
+        self.assertIsNone(mode.pending)
+        self.assertIsNone(mode.native_applied)
+
+    async def test_idle_result_cannot_overwrite_newer_remembered_message(self):
+        mode = self.make_mode()
+        name = "chat:friend:one"
+        async def slow_read(_, scope, requested):
+            if requested == name:
+                mode.remember_chat(scope, name, {"messages": [{"id": "fresh"}], "next_index": 2})
+            return {"messages": [{"id": "old"}], "next_index": 1}
+        with patch.object(performance.asyncio, "to_thread", new=slow_read):
+            await self.prepare(mode)
+        self.assertEqual(mode.take_chat("account-a", name)["messages"][0]["id"], "fresh")
+
+    def test_writes_keep_newer_optimistic_snapshot_and_finish_in_any_order(self):
+        mode = self.make_mode()
+        name = "chat:friend:one"
+        older = mode.begin_cache_write("account-a", name)
+        mode.remember_chat("account-a", name, {"messages": [{"id": "old"}]})
+        newer = mode.begin_cache_write("account-a", name)
+        mode.remember_chat("account-a", name, {"messages": [{"id": "fresh"}]})
+        mode.finish_cache_write(older, {"messages": [{"id": "old"}]})
+        self.assertEqual(mode.take_chat("account-a", name)["messages"][0]["id"], "fresh")
+        mode.finish_cache_write(newer, {"messages": [{"id": "fresh"}]})
+        self.assertEqual(mode.take_chat("account-a", name)["messages"][0]["id"], "fresh")
+
+    def test_nonactive_write_completion_populates_memory_without_cross_account_effects(self):
+        mode = self.make_mode()
+        name = "chat:friend:one"
+        current = mode.begin_cache_write("account-a", name)
+        mode.finish_cache_write(current, {"messages": [{"id": "confirmed"}]})
+        other = mode.begin_cache_write("account-b", name)
+        mode.finish_cache_write(other, {"messages": [{"id": "other-user"}]})
+        self.assertEqual(mode.take_chat("account-a", name)["messages"][0]["id"], "confirmed")
+
+    async def test_prefetch_yields_to_interaction_and_background(self):
+        for change in ({"_nav_dragging": True}, {"active_chat": {"id": "one"}}, {"_stopped": True}):
+            mode = self.make_mode()
+            for key, value in change.items():
+                setattr(mode.ui, key, value)
+            await self.prepare(mode)
+            mode.ui.store.read_chat_preview.assert_not_called()
+        mode = self.make_mode()
+        mode.schedule()
+        queued = mode.chat_pending
+        mode.suspend()
+        with patch.object(performance.asyncio, "sleep", new=self.immediate_sleep):
+            await mode._prepare_chats(queued)
+        mode.ui.store.read_chat_preview.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -510,7 +510,6 @@ def search_page(ui: Any) -> ft.Control:
 def appearance_page(ui: Any, *, replace: bool = False,
                      accent_choices: Mapping[str, str] | None = None) -> None:
     from jimi_ui_picker import appearance_section
-    from jimi_performance import settings_card
 
     # This page creates several pickers. Preserve the actual entrance card
     # before their construction, not after the press-origin freshness window.
@@ -541,7 +540,7 @@ def appearance_page(ui: Any, *, replace: bool = False,
             ft.Container(expand=True, padding=ft.Padding(18, 4, 18, 20),
                 content=ft.ListView(expand=True, spacing=12, controls=[
                     ui._ui_version_selector(), ui.app_icon_settings_card(), dark_row,
-                    settings_card(ui), colors,
+                    colors,
                     ui.wallpaper_settings_card()]))]))
     ui.show_secondary(view, origin=ft.Alignment(-0.68, 0.04), kind="appearance",
                        replace=replace, animate=not replace, source_geometry=source_geometry)
