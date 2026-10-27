@@ -10521,18 +10521,22 @@ class MobileUI:
                        controls=[ft.Text(label, size=10.5, color=self.palette.subtext),
                                  *([] if user else [self.favorite_button("ai", dict(item))])]),
                 ft.Container(
+                    data="ai-message-bubble",
                     width=bubble_width,
                     padding=13,
                     border_radius=17,
                     bgcolor=self.palette.accent if user else self.palette.card,
                     border=None if user else ft.Border.all(1, self.palette.border),
-                    content=ft.Text(
+                    # SelectableText has its own vertical Scrollable. A
+                    # SelectionArea keeps copying while the outer list owns
+                    # every vertical drag and lays out the complete answer.
+                    content=ft.SelectionArea(content=ft.Text(
                         message_text,
                         size=14,
                         color=color,
-                        selectable=True,
+                        selectable=False,
                         no_wrap=False,
-                    ),
+                    )),
                 ),
             ],
         )
@@ -10541,10 +10545,14 @@ class MobileUI:
         self.stop_thinking_strip_animation()
         messages_list = ft.ListView(
             expand=True,
+            # Anchor the newest end to the composer. Keyboard/multiline-input
+            # resizing then moves messages with the viewport in Flutter,
+            # without per-keyboard-frame Python scroll commands.
+            reverse=True,
             spacing=13,
             padding=ft.Padding(16, 8, 16, 12),
             build_controls_on_demand=False,
-            controls=[self.build_ai_message(item) for item in self.ai_context],
+            controls=[self.build_ai_message(item) for item in reversed(self.ai_context)],
         )
         self.ai_messages_list = messages_list
         self.followup_input = ft.TextField(
@@ -10621,12 +10629,17 @@ class MobileUI:
             replace=True,
         )
         self._ai_quota_entry = self._secondary_stack[-1] if self._secondary_stack else None
-        self.page.run_task(self._scroll_ai_bottom)
+        self.page.run_task(self._scroll_ai_bottom, messages_list)
 
-    async def _scroll_ai_bottom(self) -> None:
+    async def _scroll_ai_bottom(self, expected_list: ft.ListView | None = None) -> None:
+        messages = expected_list if expected_list is not None else self.ai_messages_list
         await asyncio.sleep(0.06)
+        entry = self._secondary_stack[-1] if self._secondary_stack else None
+        if (messages is None or messages is not self.ai_messages_list or self._stopped
+                or not entry or entry.get("kind") != "ai" or entry.get("closing")):
+            return
         try:
-            await self.ai_messages_list.scroll_to(offset=-1, duration=220)
+            await messages.scroll_to(offset=0, duration=220)
         except Exception:
             pass
 
@@ -10651,7 +10664,7 @@ class MobileUI:
         self.followup_input.disabled = True
         self.followup_input.update()
         self.ai_context.append({"role": "user", "content": query})
-        self.ai_messages_list.controls.append(
+        self.ai_messages_list.controls.insert(0,
             self.build_ai_message({"role": "user", "content": query})
         )
         thinking_host, thinking_strip = self.build_thinking_strip(True)
@@ -10686,7 +10699,7 @@ class MobileUI:
             else:
                 self.ai_context.append({"role": "assistant", "content": answer})
             self.ai_messages_list.controls = [
-                self.build_ai_message(item) for item in self.ai_context
+                self.build_ai_message(item) for item in reversed(self.ai_context)
             ]
             if self.current_ai_record is not None:
                 self.current_ai_record["messages"] = list(self.ai_context)
@@ -10704,7 +10717,7 @@ class MobileUI:
                     "content": f"这次没有成功回答，请稍后再试喵\n{exc}",
                 }
             )
-            self.ai_messages_list.controls.append(
+            self.ai_messages_list.controls.insert(0,
                 self.build_ai_message(self.ai_context[-1])
             )
         finally:

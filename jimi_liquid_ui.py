@@ -553,6 +553,8 @@ def _message_surface(control: ft.Container) -> bool:
     # retain their translucent fill and reserve optics for the fixed controls.
     if control.data == "chat-message-bubble":
         return False
+    if control.data == "ai-message-bubble":
+        return True
     if control.bgcolor in (None, _CLEAR) or control.expand or control.image is not None:
         return False
     content = control.content
