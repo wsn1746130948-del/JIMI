@@ -19,13 +19,15 @@ import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.runtimeShaderEffect
 import com.kyant.backdrop.effects.blur
 
-/** Full-height content with a fixed, continuously varying blur below the title.
+/** Full-height content with a fixed blur from the title bottom to the window top.
  * Controls are composed after the optical pass; text/buttons remain sharp.
  */
 @Composable
 internal fun PrimaryHeaderViewport(
     backdrop: Backdrop,
     modifier: Modifier = Modifier,
+    safeTop: Dp = 0.dp,
+    blurBottomInset: Dp = 16.dp,
     header: @Composable (Backdrop) -> Unit,
     toolbar: (@Composable (Backdrop) -> Unit)? = null,
     content: @Composable (Dp) -> Unit,
@@ -33,14 +35,15 @@ internal fun PrimaryHeaderViewport(
     val list = rememberLayerBackdrop()
     val input = rememberCombinedBackdrop(backdrop, list)
     SubcomposeLayout(modifier.fillMaxSize()) { constraints ->
-        val loose = constraints.copy(minHeight = 0)
+        val topInset = safeTop.roundToPx().coerceIn(0, constraints.maxHeight)
+        val loose = constraints.copy(minHeight = 0, maxHeight = constraints.maxHeight - topInset)
         val titles = subcompose("title") {
             Box(Modifier.fillMaxWidth().pointerInput(Unit) { detectTapGestures { } }) {
                 header(input)
             }
         }.map { it.measure(loose) }
         val titleHeight = titles.maxOfOrNull { it.height } ?: 0
-        val maxToolbar = ((constraints.maxHeight - titleHeight).coerceAtLeast(0) * .45f).toInt()
+        val maxToolbar = ((constraints.maxHeight - topInset - titleHeight).coerceAtLeast(0) * .45f).toInt()
         val tools = subcompose("toolbar") {
             if (toolbar != null) Box(Modifier.fillMaxWidth().heightIn(max = maxToolbar.toDp())
                 .verticalScroll(rememberScrollState())) { toolbar(input) }
@@ -48,25 +51,29 @@ internal fun PrimaryHeaderViewport(
         val toolbarHeight = tools.maxOfOrNull { it.height } ?: 0
         val pages = subcompose("pages") {
             Box(Modifier.fillMaxSize().layerBackdrop(list)) {
-                content((titleHeight + toolbarHeight).toDp())
+                content((topInset + titleHeight + toolbarHeight).toDp())
             }
         }.map { it.measure(constraints) }
+        // Inset only the controls; the optical pass starts at screen y=0 so
+        // the camera/status region shares the same continuous blur gradient.
+        val boundary = (topInset + titleHeight - blurBottomInset.roundToPx())
+            .coerceIn(0, constraints.maxHeight)
         val filter = subcompose("progressive-blur") {
-            Box(Modifier.fillMaxWidth().height(titleHeight.toDp() + 28.dp)
+            Box(Modifier.fillMaxWidth().height(boundary.toDp())
                 .drawBackdrop(backdrop = input, shape = { RectangleShape },
                     effects = {
                         blur(12.dp.toPx())
-                        runtimeShaderEffect("jimi-progressive-header-v1", HEADER_BLUR, "content") {
-                            setFloatUniform("boundary", titleHeight.toFloat())
-                            setFloatUniform("fade", 28.dp.toPx())
+                        runtimeShaderEffect("jimi-progressive-header-v2", HEADER_BLUR, "content") {
+                            setFloatUniform("boundary", boundary.toFloat())
+                            setFloatUniform("softnessSpan", 28.dp.toPx())
                         }
                     }, highlight = null, shadow = null))
-        }.map { it.measure(loose) }
+        }.map { it.measure(constraints.copy(minHeight = 0)) }
         layout(constraints.maxWidth, constraints.maxHeight) {
             pages.forEach { it.placeRelative(0, 0) }
             filter.forEach { it.placeRelative(0, 0) }
-            titles.forEach { it.placeRelative(0, 0) }
-            tools.forEach { it.placeRelative(0, titleHeight) }
+            titles.forEach { it.placeRelative(0, topInset) }
+            tools.forEach { it.placeRelative(0, topInset + titleHeight) }
         }
     }
 }
@@ -74,9 +81,11 @@ internal fun PrimaryHeaderViewport(
 private const val HEADER_BLUR = """
 uniform shader content;
 uniform float boundary;
-uniform float fade;
+uniform float softnessSpan;
 half4 main(float2 p) {
-    float strength = 1.0 - smoothstep(max(0.0, boundary - fade), boundary + fade, p.y);
+    float distance = clamp((boundary - p.y) / max(boundary, 1.0), 0.0, 1.0);
+    float strength = pow(smoothstep(0.0, 1.0, distance),
+        1.0 + 0.25 * clamp(softnessSpan / max(boundary, 1.0), 0.0, 1.0));
     return content.eval(p) * strength;
 }
 """

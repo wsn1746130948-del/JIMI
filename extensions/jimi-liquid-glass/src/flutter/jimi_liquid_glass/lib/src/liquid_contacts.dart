@@ -421,6 +421,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
         content: pages,
         horizontalPadding: 16,
         bottomPadding: widget.scrollBottomPadding,
+        blurBoundaryInset: 18,
       );
     return Column(
       children: [

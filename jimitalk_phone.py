@@ -1639,6 +1639,10 @@ class MobileUI:
             # The system-inset switches have separate avoid_intrusions_* names.
             safe_area.avoid_intrusions_left = safe_area.avoid_intrusions_top = safe
             safe_area.avoid_intrusions_right = safe_area.avoid_intrusions_bottom = safe
+            # The measured primary header reserves this inset for its controls;
+            # its backdrop must still reach behind the status/camera area.
+            if self._header_viewport_ready:
+                safe_area.avoid_intrusions_top = False
         root = getattr(self, "_root_scene", None)
         if root is not None:
             root.bgcolor = self.palette.bg
@@ -3725,10 +3729,12 @@ class MobileUI:
     def _primary_header_viewport(self, header: ft.Control, content: ft.Control, *,
                                  toolbar: ft.Control | None = None,
                                  horizontal_padding: float = 16, top_gap: float = 4,
-                                 bottom_gap: float = 18) -> ft.Control:
+                                 bottom_gap: float = 18,
+                                 blur_boundary_inset: float = 0) -> ft.Control:
         return liquid_design.header_viewport_type()(expand=True, header=header,
             toolbar=toolbar, content=content, horizontal_padding=horizontal_padding,
-            top_gap=top_gap, bottom_padding=self._primary_navigation_clearance() + bottom_gap)
+            top_gap=top_gap, bottom_padding=self._primary_navigation_clearance() + bottom_gap,
+            blur_boundary_inset=blur_boundary_inset)
 
     def _float_mine_header(self, view: ft.Container, *, horizontal_padding: float = 16,
                            bottom_gap: float = 18) -> ft.Container:
@@ -5914,6 +5920,10 @@ class MobileUI:
                 ),
             ],
         )
+        if isinstance(header.padding, ft.Padding):
+            padding = header.padding
+            header.padding = ft.Padding(padding.left, max(0, padding.top - 6),
+                                        padding.right, padding.bottom)
         # Status belongs to the existing header row, not a separate vertical
         # lane that changes the selector/list position when connectivity fails.
         header_row = header.content
@@ -5958,7 +5968,9 @@ class MobileUI:
                                   controls=[self.friends_list_host, self.groups_list_host])
             if self._header_viewport_ready:
                 contact_layout = self._primary_header_viewport(header, pager,
-                    toolbar=segment, horizontal_padding=16, top_gap=0, bottom_gap=16)
+                    toolbar=segment, horizontal_padding=16, top_gap=0, bottom_gap=16,
+                    blur_boundary_inset=(header.padding.bottom + 6
+                                         if isinstance(header.padding, ft.Padding) else 14))
             elif self._floating_contact_lists:
                 contact_layout = liquid_design.floating_chat_type()(expand=True,
                     content=pager,

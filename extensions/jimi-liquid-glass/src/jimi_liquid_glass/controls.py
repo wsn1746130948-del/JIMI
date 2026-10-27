@@ -135,6 +135,7 @@ class HeaderViewport(ft.LayoutControl):
     top_gap: float = 0.0
     fade_extent: float = 28.0
     blur_sigma: float = 12.0
+    blur_boundary_inset: float = 0.0
 
 
 @ft.control("JimiLiquidTabs")

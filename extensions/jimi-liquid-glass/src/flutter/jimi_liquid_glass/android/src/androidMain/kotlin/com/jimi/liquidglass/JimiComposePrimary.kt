@@ -156,7 +156,7 @@ internal fun JimiComposePrimary(model: JSONObject,
                     Box(Modifier.fillMaxSize().layerBackdrop(wallpaper)) { Wallpaper(contentModel, dark) }
                     LiveGlassBackdropPreparation(cardMaterial, Modifier.fillMaxSize())
                     RetainedPrimaryPages(selected, modifier = Modifier.fillMaxSize().padding(
-                        top = safeTop, start = safeLeft, end = safeRight),
+                        start = safeLeft, end = safeRight),
                         onMotionChanged = { active ->
                             onPrimaryMotionChanged(active)
                             dispatch("navigation_motion", JSONObject()
@@ -167,9 +167,9 @@ internal fun JimiComposePrimary(model: JSONObject,
                             "${originalConfiguration.screenWidthDp}x${originalConfiguration.screenHeightDp}",
                         preparationActive = preparationActive, canPrepare = canPrepare) { tab ->
                         when (tab) {
-                            0 -> Contacts(contentModel, wallpaper, cardMaterial.prepared, scrollTail, dispatch)
-                            1 -> Search(contentModel, wallpaper, cardMaterial.prepared, scrollTail, selected == 1, dispatch)
-                            else -> Mine(contentModel, wallpaper, cardMaterial.prepared, scrollTail, dispatch)
+                            0 -> Contacts(contentModel, wallpaper, cardMaterial.prepared, scrollTail, safeTop, dispatch)
+                            1 -> Search(contentModel, wallpaper, cardMaterial.prepared, scrollTail, safeTop, selected == 1, dispatch)
+                            else -> Mine(contentModel, wallpaper, cardMaterial.prepared, scrollTail, safeTop, dispatch)
                         }
                     }
                 }
@@ -232,8 +232,9 @@ private fun Glass(backdrop: Backdrop, modifier: Modifier = Modifier,
 
 @Composable
 internal fun Header(title: String, busy: Boolean = false, status: String = "",
-                   modifier: Modifier = Modifier, actions: @Composable RowScope.() -> Unit = {}) {
-    Row(modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
+                   modifier: Modifier = Modifier, topPadding: Dp = 16.dp,
+                   actions: @Composable RowScope.() -> Unit = {}) {
+    Row(modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = topPadding, bottom = 16.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(title, fontSize = 27.sp, fontWeight = FontWeight.Bold, maxLines = 1,
             modifier = if (status.isBlank()) Modifier.weight(1f) else Modifier)
@@ -255,14 +256,15 @@ internal fun Header(title: String, busy: Boolean = false, status: String = "",
 
 @Composable
 private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
-                     scrollTail: Dp, dispatch: (String, JSONObject?) -> Unit) {
+                     scrollTail: Dp, safeTop: Dp, dispatch: (String, JSONObject?) -> Unit) {
     val pager = rememberPagerState(initialPage = model.optInt("contact_tab")) { 2 }
     LaunchedEffect(pager) {
         snapshotFlow { pager.settledPage }.collect { dispatch("contact_tab", JSONObject().put("index", it)) }
     }
-    PrimaryHeaderViewport(backdrop = backdrop, header = { headerBackdrop ->
+    PrimaryHeaderViewport(backdrop = backdrop, safeTop = safeTop, blurBottomInset = 23.dp, header = { headerBackdrop ->
         Header("聊天", busy = model.optBoolean("contacts_loading"),
-            status = if (model.optBoolean("contacts_loading")) "" else model.optString("contacts_error")) {
+            status = if (model.optBoolean("contacts_loading")) "" else model.optString("contacts_error"),
+            topPadding = 10.dp) {
             BadgedBox(badge = { val count = model.optInt("requests"); if (count > 0) Badge { Text(if (count > 99) "99+" else "$count") } }) {
                 ContactActionButton(headerBackdrop, group = false,
                     onClick = { dispatch("add_friend", null) })
@@ -377,7 +379,7 @@ private fun imageRequest(path: String): ImageRequest {
 }
 
 @Composable
-private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, scrollTail: Dp, active: Boolean, dispatch: (String, JSONObject?) -> Unit) {
+private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, scrollTail: Dp, safeTop: Dp, active: Boolean, dispatch: (String, JSONObject?) -> Unit) {
     var query by rememberSaveable { mutableStateOf(model.optString("query")) }
     var focused by remember { mutableStateOf(false) }
     val focusAmount = animateFloatAsState(if (focused && active) 1f else 0f, spring(dampingRatio = 1f, stiffness = 400f), label = "focus")
@@ -406,7 +408,7 @@ private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, s
     // avoids it, preserving a usable result viewport without recropping glass.
     PrimaryHeaderViewport(wallpaper, Modifier.fillMaxSize().imePadding().pointerInput(Unit) {
         detectTapGestures { focus.clearFocus() }
-    }, header = { Header("搜索") }, toolbar = { Column {
+    }, safeTop = safeTop, header = { Header("搜索") }, toolbar = { Column {
         Glass(backdrop, Modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
             Box(Modifier.fillMaxWidth().graphicsLayer { translationY = -3.dp.toPx() * focusAmount.value }) {
             if (!model.optBoolean("advanced")) Canvas(Modifier.matchParentSize()
@@ -508,8 +510,8 @@ private class SearchRingRenderer {
 
 @Composable
 private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
-                 scrollTail: Dp, dispatch: (String, JSONObject?) -> Unit) {
-    MinePageLayout(backdrop, header = { Header("我的") }) { headerHeight ->
+                 scrollTail: Dp, safeTop: Dp, dispatch: (String, JSONObject?) -> Unit) {
+    MinePageLayout(backdrop, safeTop = safeTop, header = { Header("我的") }) { headerHeight ->
       OpticalScrollContent { elastic ->
         LazyColumn(modifier = Modifier.fillMaxSize().then(elastic),
             contentPadding = PaddingValues(18.dp, headerHeight + 4.dp, 18.dp, scrollTail + 16.dp),
@@ -604,9 +606,10 @@ internal fun PlusBadge(modifier: Modifier = Modifier) {
 internal fun MinePageLayout(
     backdrop: Backdrop,
     modifier: Modifier = Modifier,
+    safeTop: Dp = 0.dp,
     header: @Composable () -> Unit,
     content: @Composable (Dp) -> Unit,
-) = PrimaryHeaderViewport(backdrop, modifier, header = { header() }, content = content)
+) = PrimaryHeaderViewport(backdrop, modifier, safeTop = safeTop, header = { header() }, content = content)
 
 /** Recognisable paint palette silhouette, rather than a dotted circular disc. */
 internal fun appearancePaletteOutline(w: Float, h: Float): Path = Path().apply {

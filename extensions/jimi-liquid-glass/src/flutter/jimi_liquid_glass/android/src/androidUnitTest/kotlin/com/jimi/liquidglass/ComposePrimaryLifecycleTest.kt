@@ -170,6 +170,69 @@ class ComposePrimaryLifecycleTest {
     }
 
     @Test
+    fun primaryHeaderLeavesCameraInsetForControlsWithoutShrinkingTheOpticalViewport() {
+        var viewport = Rect.Zero
+        var heading = Rect.Zero
+        var toolbar = Rect.Zero
+        var firstCard = Rect.Zero
+        val cameraInset = 24.dp
+        compose.setContent {
+            PrimaryHeaderViewport(rememberLayerBackdrop(), safeTop = cameraInset,
+                header = {
+                    Box(Modifier.fillMaxWidth().height(64.dp)
+                        .onGloballyPositioned { heading = it.boundsInRoot() })
+                }, toolbar = {
+                    Box(Modifier.fillMaxWidth().height(48.dp)
+                        .onGloballyPositioned { toolbar = it.boundsInRoot() })
+                }) { headerHeight ->
+                LazyColumn(contentPadding = PaddingValues(top = headerHeight),
+                    modifier = Modifier.fillMaxSize()
+                        .onGloballyPositioned { viewport = it.boundsInRoot() }) {
+                    item {
+                        Box(Modifier.fillMaxWidth().height(72.dp)
+                            .onGloballyPositioned { firstCard = it.boundsInRoot() })
+                    }
+                }
+            }
+        }
+        attachAndMeasure()
+        val density = compose.resources.displayMetrics.density
+        assertEquals(0f, viewport.top)
+        assertEquals(compose.height.toFloat(), viewport.height)
+        assertEquals(24f * density, heading.top, .5f)
+        assertEquals(heading.bottom, toolbar.top, .5f)
+        assertEquals(toolbar.bottom, firstCard.top, .5f)
+    }
+
+    @Test
+    fun contactTitleAndActionsMoveUpTogetherWithoutChangingTheirSizes() {
+        val topPadding = mutableStateOf(16.dp)
+        var heading = Rect.Zero
+        var action = Rect.Zero
+        compose.setContent {
+            // A ComposeView's root has tight height constraints. Production
+            // measures this header loosely inside the viewport, not as root.
+            Box(Modifier.fillMaxSize()) {
+                Header("聊天", topPadding = topPadding.value,
+                    modifier = Modifier.onGloballyPositioned { heading = it.boundsInRoot() }) {
+                    Box(Modifier.size(46.dp).onGloballyPositioned { action = it.boundsInRoot() })
+                }
+            }
+        }
+        attachAndMeasure()
+        val oldHeading = heading
+        val oldAction = action
+        topPadding.value = 10.dp
+        advanceFrames()
+        measureHost()
+        advanceFrames()
+        val offset = 6f * compose.resources.displayMetrics.density
+        assertEquals(oldHeading.height - offset, heading.height, .5f)
+        assertEquals(oldAction.top - offset, action.top, .5f)
+        assertEquals(oldAction.size, action.size)
+    }
+
+    @Test
     fun floatingHeaderMeasuresBeforeListAndKeepsTheFullScrollViewport() {
         val showNotice = mutableStateOf(false)
         var viewport = Rect.Zero

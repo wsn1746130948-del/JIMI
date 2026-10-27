@@ -22,6 +22,7 @@ class HeaderViewportControl extends StatelessWidget {
       topGap: control.getDouble('top_gap', 0)!,
       fadeExtent: control.getDouble('fade_extent', 28)!,
       blurSigma: control.getDouble('blur_sigma', 12)!,
+      blurBoundaryInset: control.getDouble('blur_boundary_inset', 0)!,
     ),
   );
 }
@@ -39,11 +40,17 @@ class NativeHeaderViewport extends StatefulWidget {
     this.topGap = 0,
     this.fadeExtent = 28,
     this.blurSigma = 12,
+    this.blurBoundaryInset = 0,
   });
   final Widget header;
   final Widget? toolbar;
   final Widget content;
-  final double horizontalPadding, bottomPadding, topGap, fadeExtent, blurSigma;
+  final double horizontalPadding,
+      bottomPadding,
+      topGap,
+      fadeExtent,
+      blurSigma,
+      blurBoundaryInset;
 
   @override
   State<NativeHeaderViewport> createState() => _NativeHeaderViewportState();
@@ -69,8 +76,14 @@ class _NativeHeaderViewportState extends State<NativeHeaderViewport> {
     final media = MediaQuery.of(context);
     return LayoutBuilder(
       builder: (context, constraints) {
+        final safeTop = media.padding.top;
+        final fixedHeight = safeTop + _headerHeight;
+        final blurBoundary = (fixedHeight - widget.blurBoundaryInset).clamp(
+          0.0,
+          constraints.maxHeight,
+        );
         final toolbarMax =
-            math.max(0.0, constraints.maxHeight - _headerHeight) * .45;
+            math.max(0.0, constraints.maxHeight - fixedHeight) * .45;
         return Stack(
           fit: StackFit.expand,
           clipBehavior: Clip.hardEdge,
@@ -85,7 +98,7 @@ class _NativeHeaderViewportState extends State<NativeHeaderViewport> {
                   data: media.copyWith(
                     padding: EdgeInsets.only(
                       top:
-                          _headerHeight +
+                          fixedHeight +
                           (widget.toolbar == null ? 0 : _toolbarHeight) +
                           widget.topGap,
                       bottom: media.padding.bottom + widget.bottomPadding,
@@ -99,13 +112,10 @@ class _NativeHeaderViewportState extends State<NativeHeaderViewport> {
               left: 0,
               right: 0,
               top: 0,
-              height: math.min(
-                constraints.maxHeight,
-                _headerHeight + widget.fadeExtent,
-              ),
+              height: blurBoundary,
               child: IgnorePointer(
                 child: ProgressiveHeaderBlur(
-                  boundary: _headerHeight,
+                  boundary: blurBoundary,
                   fadeExtent: widget.fadeExtent,
                   sigma: widget.blurSigma,
                 ),
@@ -114,7 +124,7 @@ class _NativeHeaderViewportState extends State<NativeHeaderViewport> {
             Positioned(
               left: 0,
               right: 0,
-              top: 0,
+              top: safeTop,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -161,15 +171,24 @@ class ProgressiveHeaderBlur extends StatefulWidget {
 
 class _ProgressiveHeaderBlurState extends State<ProgressiveHeaderBlur> {
   static Future<ui.FragmentProgram>? _program;
+  static ui.FragmentProgram? _loadedProgram;
   ui.FragmentShader? _shader;
   @override
   void initState() {
     super.initState();
     if (ui.ImageFilter.isShaderFilterSupported) {
+      final loaded = _loadedProgram;
+      if (loaded != null) {
+        // Re-entering a page must use its ready optical pass immediately,
+        // rather than painting a preview fallback for one extra frame.
+        _shader = loaded.fragmentShader();
+        return;
+      }
       (_program ??= ui.FragmentProgram.fromAsset(
         'packages/jimi_liquid_glass/shaders/header_blur.frag',
       )).then(
         (program) {
+          _loadedProgram = program;
           if (mounted) setState(() => _shader = program.fragmentShader());
         },
         onError: (Object error) {
@@ -210,8 +229,12 @@ class _ProgressiveHeaderBlurState extends State<ProgressiveHeaderBlur> {
               child: ClipRect(
                 child: BackdropFilter(
                   filter: ui.ImageFilter.blur(
-                    sigmaX: widget.sigma * (1 - (i + .5) / 8),
-                    sigmaY: widget.sigma * (1 - (i + .5) / 8),
+                    sigmaX:
+                        widget.sigma *
+                        _blurStrength(constraints.maxHeight * (i + .5) / 8),
+                    sigmaY:
+                        widget.sigma *
+                        _blurStrength(constraints.maxHeight * (i + .5) / 8),
                   ),
                   child: const SizedBox.expand(),
                 ),
@@ -220,6 +243,15 @@ class _ProgressiveHeaderBlurState extends State<ProgressiveHeaderBlur> {
         ],
       ),
     );
+  }
+
+  double _blurStrength(double y) {
+    final span = math.max(1.0, widget.boundary);
+    final progress = (1 - y / span).clamp(0.0, 1.0);
+    final smooth = progress * progress * (3 - 2 * progress);
+    return math
+        .pow(smooth, 1 + .25 * (widget.fadeExtent / span).clamp(0.0, 1.0))
+        .toDouble();
   }
 }
 

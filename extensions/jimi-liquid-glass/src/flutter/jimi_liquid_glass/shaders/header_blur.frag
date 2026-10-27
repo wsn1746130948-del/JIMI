@@ -10,7 +10,11 @@ out vec4 fragColor;
 void main() {
   vec2 p = FlutterFragCoord().xy;
   float y = dot(p - u_origin, u_inverse_y);
-  float strength = 1.0 - smoothstep(max(0.0, u_boundary - u_fade), u_boundary + u_fade, y);
+  // Spread the optical fade over the complete heading/status area, ending
+  // exactly at the title's lower edge instead of below it.
+  float span = max(1.0, u_boundary);
+  float strength = 1.0 - smoothstep(0.0, span, y);
+  strength = pow(strength, 1.0 + 0.25 * clamp(u_fade / span, 0.0, 1.0));
   vec2 uv = p / u_size;
 #ifdef IMPELLER_TARGET_OPENGLES
   uv.y = 1.0 - uv.y;

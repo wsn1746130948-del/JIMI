@@ -119,6 +119,28 @@ class ThemeEdgeCleanupTests(unittest.TestCase):
         self.urlopen.assert_not_called()
         self.connect.assert_not_called()
 
+    def test_measured_chat_heading_owns_top_inset_without_clipping_its_blur(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                self.media(ui, top=32)
+                baseline = ui.page_header("聊天").padding
+                ui._header_viewport_ready = True
+                ui._sync_global_wallpaper()
+                view = ui.build_chat_page()
+                header_host = next(node for node in walk(view)
+                                   if getattr(node, "header", None) is not None)
+                header = header_host.header
+                self.assertEqual(header.padding.top, max(0, baseline.top - 6))
+                self.assertEqual(header.padding.bottom, baseline.bottom)
+                self.assertFalse(ui._root_safe_area.avoid_intrusions_top)
+                for side in ("left", "right", "bottom"):
+                    self.assertTrue(getattr(ui._root_safe_area, "avoid_intrusions_" + side))
+                if style != "liquid":
+                    self.assertEqual(header_host.blur_boundary_inset, baseline.bottom + 6)
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
+
     def test_native_primary_is_full_size_but_secondary_keeps_its_safe_area(self):
         ui = self.native_ui()
         self.assert_safe_owner(ui, compose=True)

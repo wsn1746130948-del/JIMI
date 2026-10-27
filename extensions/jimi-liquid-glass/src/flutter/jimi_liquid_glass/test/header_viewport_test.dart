@@ -52,6 +52,15 @@ void main() {
         ),
       );
       await tester.pumpWidget(view(844));
+      // Complete the shared shader future while this first viewport is alive;
+      // otherwise its pending I/O can outlive this test's FakeAsync zone and
+      // leave later pixel tests exercising the preview fallback instead.
+      await tester.runAsync(() async {
+        await ui.FragmentProgram.fromAsset(
+          'packages/jimi_liquid_glass/shaders/header_blur.frag',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
       await tester.pumpAndSettle();
       final position = controller.position;
       expect(tester.getSize(find.byType(ListView)).height, 844);
@@ -123,6 +132,12 @@ void main() {
       controller.jumpTo(140);
       await tester.pump();
       expect(find.byType(ProgressiveHeaderBlur), findsOneWidget);
+      expect(
+        tester.allRenderObjects
+            .whereType<RenderProgressiveHeaderBlur>()
+            .toSet(),
+        hasLength(1),
+      );
       final data = (await tester.runAsync(() async {
         final image =
             await (capture.currentContext!.findRenderObject()!
@@ -147,10 +162,14 @@ void main() {
       }
 
       expect(rgb(10, 10), [255, 0, 0]);
-      expect(contrast(35), lessThan(contrast(120) * .5));
-      expect(contrast(82), greaterThan(contrast(35)));
+      // Softness grows across the entire heading instead of reaching full
+      // blur abruptly in a short strip around its bottom edge.
+      expect(contrast(6), lessThan(contrast(120) * .2));
+      expect(contrast(32), greaterThan(contrast(6) + 10));
+      expect(contrast(32), lessThan(contrast(120) * .8));
+      expect(contrast(64), greaterThan(contrast(120) * .95));
       expect(contrast(120), greaterThan(70));
-      for (var y = 36; y < 92; y++) {
+      for (var y = 8; y < 70; y++) {
         expect(
           contrast(y + 1),
           greaterThanOrEqualTo(contrast(y) - 2),
@@ -158,8 +177,109 @@ void main() {
         );
       }
       // Blur averages the underlying blue ink, without tinting it white.
-      final average = rgb(100, 35);
+      final average = rgb(100, 6);
       expect(average[2], greaterThan(average[0] + 60));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'status bar is progressively blurred while heading and toolbar keep safe positions',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(240, 400);
+      tester.view.padding = const FakeViewPadding(top: 32);
+      tester.view.viewPadding = const FakeViewPadding(top: 32);
+      addTearDown(tester.view.reset);
+      final capture = GlobalKey();
+      final title = GlobalKey();
+      final toolbar = GlobalKey();
+      final controller = ScrollController(initialScrollOffset: 140);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RepaintBoundary(
+            key: capture,
+            child: ColoredBox(
+              color: const Color(0xff204080),
+              child: NativeHeaderViewport(
+                blurBoundaryInset: 14,
+                header: SizedBox(
+                  key: title,
+                  height: 64,
+                  child: const Align(
+                    alignment: Alignment.topLeft,
+                    child: SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: ColoredBox(color: Color(0xffff0000)),
+                    ),
+                  ),
+                ),
+                toolbar: SizedBox(key: toolbar, height: 46),
+                content: ListView(
+                  controller: controller,
+                  children: [
+                    SizedBox(
+                      height: 1600,
+                      child: CustomPaint(painter: _Stripes()),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.runAsync(() async {
+        await ui.FragmentProgram.fromAsset(
+          'packages/jimi_liquid_glass/shaders/header_blur.frag',
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
+      await tester.pumpAndSettle();
+      expect(
+        tester.allRenderObjects
+            .whereType<RenderProgressiveHeaderBlur>()
+            .toSet(),
+        hasLength(1),
+      );
+      expect(tester.getTopLeft(find.byKey(title)).dy, 32);
+      expect(tester.getTopLeft(find.byKey(toolbar)).dy, 96);
+      expect(tester.getSize(find.byType(ListView)).height, 400);
+      final blur = tester.widget<ProgressiveHeaderBlur>(
+        find.byType(ProgressiveHeaderBlur),
+      );
+      expect(blur.boundary, 82);
+      final data = (await tester.runAsync(() async {
+        final image =
+            await (capture.currentContext!.findRenderObject()!
+                    as RenderRepaintBoundary)
+                .toImage();
+        try {
+          return (await image.toByteData(
+            format: ui.ImageByteFormat.rawRgba,
+          ))!.buffer.asUint8List();
+        } finally {
+          image.dispose();
+        }
+      }))!;
+      double contrast(int y) {
+        var total = 0.0;
+        for (var x = 80; x < 176; x++) {
+          final pixel = (y * 240 + x) * 4;
+          total += (data[pixel] - data[pixel + 16]).abs();
+        }
+        return total / 96;
+      }
+
+      expect(contrast(8), lessThan(contrast(120) * .2));
+      expect(contrast(42), greaterThan(contrast(8) + 10));
+      expect(contrast(42), lessThan(contrast(120) * .8));
+      expect(contrast(82), greaterThan(contrast(120) * .95));
+      expect(contrast(100), greaterThan(70));
+      final red = (42 * 240 + 10) * 4;
+      expect(data.sublist(red, red + 3), [255, 0, 0]);
       expect(tester.takeException(), isNull);
     },
   );
@@ -223,6 +343,7 @@ void main() {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(240, 400);
       addTearDown(tester.view.reset);
+      List<double>? liveContrasts;
       for (final frozen in [false, true]) {
         final capture = GlobalKey();
         final controller = ScrollController(initialScrollOffset: 140);
@@ -261,6 +382,12 @@ void main() {
           await Future<void>.delayed(const Duration(milliseconds: 100));
         });
         await tester.pumpAndSettle();
+        expect(
+          tester.allRenderObjects
+              .whereType<RenderProgressiveHeaderBlur>()
+              .toSet(),
+          hasLength(1),
+        );
         final data = (await tester.runAsync(() async {
           final image =
               await (capture.currentContext!.findRenderObject()!
@@ -283,13 +410,36 @@ void main() {
           return total / 96;
         }
 
-        expect(contrast(35), lessThan(10), reason: 'frozen=$frozen');
+        // The first few local pixels also sample the blank padding outside
+        // this offset scene. Measure inside that Gaussian edge while still
+        // checking the top, intermediate and completely clear lower regions.
         expect(
-          contrast(84),
+          contrast(16),
+          lessThan(contrast(120) * .35),
+          reason: 'frozen=$frozen',
+        );
+        expect(contrast(32), greaterThan(contrast(16) + 15));
+        expect(contrast(32), lessThan(contrast(120) * .8));
+        expect(
+          contrast(64),
           greaterThan(70),
-          reason: 'fade must end below local title, frozen=$frozen',
+          reason: 'fade must end at the local title boundary, frozen=$frozen',
         );
         expect(contrast(120), greaterThan(70));
+        // Compare away from the image's crop edge, whose Gaussian support
+        // differs between the live ancestor and the bounded snapshot image.
+        final samples = [32, 48, 64, 120].map(contrast).toList();
+        if (liveContrasts == null) {
+          liveContrasts = samples;
+        } else {
+          for (var i = 0; i < samples.length; i++) {
+            expect(
+              samples[i],
+              closeTo(liveContrasts[i], 1.5),
+              reason: 'Snapshot must retain the local fade at sample $i',
+            );
+          }
+        }
         await tester.pumpWidget(const SizedBox.shrink());
         controller.dispose();
       }
