@@ -2134,14 +2134,16 @@ class MobileUI:
 
     async def _resume_online_tasks(self, _: Any = None) -> None:
         self._last_exit_back_at = None
-        if not self.phone:
-            return
         was_stopped = self._stopped
         self._stopped = False
         self._performance.resume()
         cleanup = getattr(self, "_storage_cleanup_ui", None)
         if cleanup is not None:
             cleanup.resume()
+        # Login, policies and update checks must recover even before an account
+        # exists. Only account polling depends on a signed-in session.
+        if not self.phone:
+            return
         if not self._contacts_poll_started and not self._full_account_ban and not self._policy_pending():
             self._contacts_poll_started = True
             self._poll_generation += 1
@@ -2949,7 +2951,8 @@ class MobileUI:
         if self._stopped:
             raise ApiError("程序已暂停请求", code="CLIENT_STOPPED")
         name = getattr(function, "__name__", "")
-        allowed = name in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies"}
+        allowed = name in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies",
+                           "check_mobile_update"}
         if self._policy_pending() and not allowed:
             raise ApiError("请先阅读并同意新版用户协议与隐私政策", code="POLICY_REQUIRED")
         if self._full_account_ban and not allowed:

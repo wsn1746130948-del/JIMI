@@ -757,9 +757,19 @@ BAN_ACTOR_FIELDS = {
     "mobile_group_ai_ask": "requester",
 }
 
+# Public bootstrap/update traffic cannot depend on account data: an old client
+# must be able to obtain a fixed release before it can complete a policy flow.
+# This does not authorize any chat, search or account-management operation.
+PUBLIC_BOOTSTRAP_ENDPOINTS = frozenset({
+    "ping", "mobile_capabilities", "check_update", "download_update",
+    "mobile_update_manifest", "mobile_update_artifact",
+})
+
 
 @app.before_request
 def enforce_account_ban():
+    if request.endpoint in PUBLIC_BOOTSTRAP_ENDPOINTS:
+        return None
     # 登录、注销及后台状态检查始终可用；心跳不开放任何业务操作。
     if request.endpoint in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies", "get_ai_config", "plus_sync"}:
         return None
@@ -869,6 +879,8 @@ def accept_policies():
 
 @app.before_request
 def enforce_policy_acceptance():
+    if request.endpoint in PUBLIC_BOOTSTRAP_ENDPOINTS:
+        return None
     if request.endpoint in {"login", "register", "delete_account", "heartbeat", "get_policies", "accept_policies", "ping", "get_ai_config", "plus_sync"}:
         return None
     data = request.get_json(silent=True) if request.is_json else request.form

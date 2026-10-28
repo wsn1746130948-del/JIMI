@@ -38,7 +38,7 @@ def isolated_server():
     selected = [node for node in tree.body if
                 (isinstance(node, ast.FunctionDef) and node.name in names) or
                 (isinstance(node, ast.Assign) and any(
-                    isinstance(target, ast.Name) and target.id == "BAN_ACTOR_FIELDS"
+                    isinstance(target, ast.Name) and target.id in {"BAN_ACTOR_FIELDS", "PUBLIC_BOOTSTRAP_ENDPOINTS"}
                     for target in node.targets))]
     assert {node.name for node in selected if isinstance(node, ast.FunctionDef)} == names
 

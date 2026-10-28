@@ -54,7 +54,9 @@ def isolated_server():
     tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
     nodes = [node for node in tree.body if
              isinstance(node, ast.FunctionDef) and node.name in names or
-             isinstance(node, ast.ClassDef) and node.name in {"AIServiceUnavailable", "GroupAIQuotaUnavailable"}]
+             isinstance(node, ast.ClassDef) and node.name in {"AIServiceUnavailable", "GroupAIQuotaUnavailable"} or
+             isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and
+                 target.id == "PUBLIC_BOOTSTRAP_ENDPOINTS" for target in node.targets)]
     assert {node.name for node in nodes if isinstance(node, ast.FunctionDef)} == names
 
     def save(path, value):
