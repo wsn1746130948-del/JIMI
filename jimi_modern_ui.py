@@ -438,14 +438,14 @@ def new_search_page(ui: Any) -> ft.Control:
     ui.current_ai_record = None
     ui.announcement_text = ft.Text(
         ui._announcement_display_text(), size=13, color=p.subtext,
-        selectable=True, no_wrap=False,
+        selectable=False, no_wrap=False,
     )
     announcement = modern_card(ui, ft.Column(tight=True, spacing=12, controls=[
         ft.Row(spacing=8, controls=[
             line_icon(ft.Icons.CAMPAIGN_OUTLINED, 20, p.text),
             ft.Text("公告", size=14, weight=ft.FontWeight.W_600, color=p.text),
         ]),
-        ui.announcement_text,
+        ft.SelectionArea(content=ui.announcement_text),
     ]), padding=18, radius=20)
     ui.search_result_host = ft.Container(
         expand=True, alignment=ft.Alignment.TOP_CENTER,

@@ -480,11 +480,11 @@ def search_page(ui: Any) -> ft.Control:
     # These resets match the existing search-page entry behavior.
     ui.ai_context, ui.current_ai_record = [], None
     ui.announcement_text = ft.Text(ui._announcement_display_text(), size=13.5,
-                                    color=p.text, selectable=True, no_wrap=False)
+                                    color=p.text, selectable=False, no_wrap=False)
     announcement = card(ui, ft.Column(tight=True, spacing=11, controls=[
         ft.Row(spacing=8, controls=[ft.Icon(ft.Icons.CAMPAIGN_OUTLINED, size=21, color=p.accent),
             ft.Text("公告", size=16, weight=ft.FontWeight.W_600, color=p.text)]),
-        ui.announcement_text]), padding=16)
+        ft.SelectionArea(content=ui.announcement_text)]), padding=16)
     ui.search_result_host = ft.Container(expand=True, alignment=ft.Alignment.TOP_CENTER,
         content=ft.ListView(expand=True, padding=ft.Padding(18, 6, 18, 18),
                             controls=[announcement]))

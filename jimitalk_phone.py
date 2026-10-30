@@ -2784,7 +2784,9 @@ class MobileUI:
             ft.Text("发布时间：" + str(document.get("published_at") or "—"), size=11, color=self.palette.subtext),
             *[self.card(ft.Column(tight=True, spacing=12, controls=[
                 ft.Text(title, size=18, weight=ft.FontWeight.W_700, color=self.palette.text),
-                ft.Text(document.get(key) or "管理员尚未发布此内容", size=14, selectable=True, color=self.palette.text),
+                ft.SelectionArea(content=ft.Text(
+                    document.get(key) or "管理员尚未发布此内容", size=14,
+                    selectable=False, color=self.palette.text)),
             ]), padding=16) for key, title in (("agreement", "用户协议"), ("privacy", "隐私政策"))],
         ]
 
@@ -9890,7 +9892,7 @@ class MobileUI:
             self._announcement_display_text(),
             size=13.5,
             color=self.palette.text,
-            selectable=True,
+            selectable=False,
             no_wrap=False,
         )
         announcement = self.card(
@@ -9914,7 +9916,7 @@ class MobileUI:
                             ),
                         ],
                     ),
-                    self.announcement_text,
+                    ft.SelectionArea(content=self.announcement_text),
                 ],
             ),
             padding=16,
@@ -11145,7 +11147,7 @@ class MobileUI:
             return
         uid_label = ft.Text(
             f"UID：{self.session.get('uid') or '待同步'}",
-            size=13, color=self.palette.subtext, selectable=True,
+            size=13, color=self.palette.subtext, selectable=False,
         )
         nickname = self.input_field(
             "昵称",
@@ -11252,7 +11254,7 @@ class MobileUI:
                                                 color=self.palette.text,
                                             ),
                                             nickname,
-                                            uid_label,
+                                            ft.SelectionArea(content=uid_label),
                                             self.primary_button(
                                                 "保存昵称",
                                                 save_nickname,
@@ -12029,18 +12031,22 @@ class MobileUI:
                     on_click=lambda _: self.open_image_viewer(url),
                     content=ft.Image(src=self._media_source(url), fit=ft.BoxFit.CONTAIN, height=300)))
             else:
-                controls.append(ft.Text(str(message.get("msg") or self._favorite_title(record)),
-                                        size=15, color=self.palette.text, selectable=True))
+                controls.append(ft.SelectionArea(content=ft.Text(
+                    str(message.get("msg") or self._favorite_title(record)),
+                    size=15, color=self.palette.text, selectable=False)))
             link = str((message.get("share_data") or {}).get("url") or "")
         else:
-            controls.append(ft.Text("小基米的回答" if kind == "ai" else self._favorite_title(record), size=18,
-                                    weight=ft.FontWeight.W_600, color=self.palette.text, selectable=True))
+            controls.append(ft.SelectionArea(content=ft.Text(
+                "小基米的回答" if kind == "ai" else self._favorite_title(record), size=18,
+                weight=ft.FontWeight.W_600, color=self.palette.text, selectable=False)))
             text = str(payload.get("content") or payload.get("description") or payload.get("snippet") or "")
             if text and (kind == "ai" or text != self._favorite_title(record)):
-                controls.append(ft.Text(text, size=15, color=self.palette.text, selectable=True))
+                controls.append(ft.SelectionArea(content=ft.Text(
+                    text, size=15, color=self.palette.text, selectable=False)))
             link = str(payload.get("url") or "")
         if link:
-            controls.append(ft.Text(link, size=12, color=self.palette.accent, selectable=True))
+            controls.append(ft.SelectionArea(content=ft.Text(
+                link, size=12, color=self.palette.accent, selectable=False)))
             controls.append(ft.TextButton("打开链接", url=link))
         self.show_secondary(ft.Container(
             expand=True, bgcolor=self.palette.bg,
@@ -12223,13 +12229,13 @@ class MobileUI:
                             size=11,
                             color=self.palette.subtext,
                         ),
-                        ft.Text(
+                        ft.SelectionArea(content=ft.Text(
                             query,
                             size=18,
                             weight=ft.FontWeight.W_700,
                             color=self.palette.text,
-                            selectable=True,
-                        ),
+                            selectable=False,
+                        )),
                     ],
                 ),
                 padding=14,
@@ -12262,12 +12268,12 @@ class MobileUI:
                                             color=self.palette.text)),
                                         self.favorite_button("result", dict(result)),
                                     ]),
-                                    ft.Text(
+                                    ft.SelectionArea(content=ft.Text(
                                         url,
                                         size=11,
                                         color=self.palette.accent,
-                                        selectable=True,
-                                    ),
+                                        selectable=False,
+                                    )),
                                 ],
                             ),
                             padding=13,
