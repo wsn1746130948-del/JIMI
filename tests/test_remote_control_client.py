@@ -321,6 +321,7 @@ class RemoteAndroidPackagingTests(unittest.TestCase):
             self.assertEqual({p.name for p in prepared.iterdir()}, {"jimi_remote_control.py", "pyproject.toml"})
             config = tomllib.loads((prepared / "pyproject.toml").read_text(encoding="utf-8"))
             self.assertEqual(config["project"]["dependencies"], ["flet==0.86.5"])
+            self.assertEqual(config["tool"]["flet"]["flutter"]["pubspec"]["dependency_overrides"]["jni"], "1.1.0")
             self.assertEqual((prepared / "jimi_remote_control.py").read_text(encoding="utf-8"), "fixture source")
 
     def test_prepare_only_does_not_build_and_build_has_independent_app_identity(self):

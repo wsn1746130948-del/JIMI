@@ -26,6 +26,12 @@ exclude = ["build", ".flet", "__pycache__", ".git", ".venv"]
 
 [tool.flet.android]
 target_arch = ["arm64-v8a"]
+
+# Current Android plugins generate bindings for JNI 1.1. The Flet 0.86.5
+# template pins 1.0.0, which cannot compile those bindings. This override is
+# confined to the standalone controller; JIMI's native renderer is separate.
+[tool.flet.flutter.pubspec.dependency_overrides]
+jni = "1.1.0"
 '''
 
 
