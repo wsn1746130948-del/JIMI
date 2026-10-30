@@ -1672,21 +1672,28 @@ class MobileUI:
             self.root_stack.controls[1] = self.bottom_nav
             if self._secondary_stack and self._secondary_stack[-1]["kind"] == "appearance":
                 self.open_appearance_page(replace=True)
-        elif (self.active_chat and self.active_chat.get("type") == "friend"
-              and str(self.active_chat.get("id")) == friend_id):
-            layer = getattr(self, "_chat_wallpaper_layer", None)
-            if layer is not None:
-                layer.content = self._wallpaper_art(self._wallpaper_path(friend_id), chat=True)
         if friend_id is not None:
             profile_background = getattr(self, "_profile_chat_wallpaper", None)
             if profile_background and profile_background[:2] == (self._cache_scope(), friend_id):
                 profile_background[2].content = self._wallpaper_art(self._wallpaper_path(friend_id), chat=True)
         for entry in self._secondary_stack:
-            if entry.get("wallpaper_friend_id") != friend_id or entry["kind"] == "image":
+            if (entry.get("wallpaper_friend_id") != friend_id or entry["kind"] == "image"
+                    or entry.get("closing")):
                 continue
-            background = self._secondary_wallpaper_background(self._wallpaper_path(friend_id), entry["kind"])
+            path = self._wallpaper_path(friend_id)
+            background = entry.get("chat_wallpaper")
+            if background is not None:
+                # The frame owns this retained canvas; do not create a second
+                # independently decoded/scaled copy inside the conversation.
+                background.bgcolor = self.palette.bg
+                background.content = self._wallpaper_art(path, chat=True)
+                if entry.get("native_frame"):
+                    entry["surface"].background_image = path
+                continue
+            background = self._secondary_wallpaper_background(path, entry["kind"])
             if entry.get("native_frame"):
                 entry["surface"].background = background
+                entry["surface"].background_image = path if background is not None else ""
                 entry["surface"].background_colors = (
                     liquid_design.wallpaper_colors(self) if self.liquid_ui and background is None else [])
             elif entry.get("frame_backdrop") is not None:
@@ -5110,6 +5117,22 @@ class MobileUI:
         body.animate_position = ft.Animation(0, ft.AnimationCurve.LINEAR)
         body.animate_opacity = ft.Animation(0, ft.AnimationCurve.LINEAR)
         body.scale = ft.Scale(scale=1.0, alignment=entry.get("content_anchor", entry["reveal_anchor"]))
+        self._align_chat_wallpaper(entry, None, ft.Animation(0, ft.AnimationCurve.LINEAR))
+
+    def _align_chat_wallpaper(self, entry: dict[str, Any], bounds: tuple | None,
+                              motion: ft.Animation) -> None:
+        """Keep the sole wallpaper in viewport coordinates behind a moving clip."""
+        if entry.get("native_frame") or entry.get("chat_wallpaper") is None:
+            return
+        backdrop = entry["frame_backdrop"]
+        backdrop.animate_position = motion
+        if bounds is None:
+            backdrop.width = backdrop.height = float("inf")
+            backdrop.left = backdrop.top = backdrop.right = backdrop.bottom = 0
+        else:
+            backdrop.width, backdrop.height = float(self.page.width or 390), float(self.page.height or 844)
+            backdrop.right = backdrop.bottom = None
+            backdrop.left, backdrop.top = -bounds[0], -bounds[1]
 
     def _settle_chat_transition(self, entry: dict[str, Any]) -> None:
         """交接完成后保留正文的原生动画层，不重新挂载消息列表。"""
@@ -5127,6 +5150,7 @@ class MobileUI:
         bounds = self._chat_return_bounds(entry)
         duration = 380
         motion = ft.Animation(duration, ft.AnimationCurve.EASE_IN_OUT_CUBIC)
+        self._align_chat_wallpaper(entry, bounds, motion)
         landing = entry.get("chat_landing")
         source_only = entry.get("chat_content") == "source"
 
@@ -5239,6 +5263,7 @@ class MobileUI:
         source_height = float(self.page.height or 844) - top - bottom
         duration = 240
         motion = ft.Animation(duration, ft.AnimationCurve.EASE_OUT_CUBIC)
+        self._align_chat_wallpaper(entry, (left, top, right, bottom), motion)
         landing = entry.get("chat_landing")
         if landing is None and entry.get("source_control") is not None:
             visual = self._copy_transition_visual(entry["source_control"])
@@ -5298,6 +5323,7 @@ class MobileUI:
         left, top, right, bottom = self._chat_return_bounds(entry)
         source_width, source_height = width - left - right, height - top - bottom
         motion = ft.Animation(380, ft.AnimationCurve.EASE_IN_OUT_CUBIC)
+        self._align_chat_wallpaper(entry, (left, top, right, bottom), motion)
         surface, body = entry["surface"], entry["body"]
         body.width, body.height = width, height
         body.right = body.bottom = None
@@ -5571,7 +5597,18 @@ class MobileUI:
             millennium_design.normalize_tree(self, view)
         wallpaper = getattr(view, "_scene_wallpaper_path", self._wallpaper_path())
         wallpaper_friend_id = getattr(view, "_scene_wallpaper_friend_id", None)
-        frame_background = self._secondary_wallpaper_background(wallpaper, kind)
+        chat_wallpaper = getattr(view, "_scene_wallpaper_layer", None) if kind == "chat" else None
+        if chat_wallpaper is not None:
+            # Move before the first mount: the same image must not appear both
+            # in a scaled page snapshot and in its stationary transition frame.
+            view.content.controls.remove(chat_wallpaper)
+            view.bgcolor = "#00000000"
+            chat_wallpaper.left = chat_wallpaper.top = chat_wallpaper.right = chat_wallpaper.bottom = None
+            chat_wallpaper.expand = True
+            chat_wallpaper.bgcolor = self.palette.bg
+            frame_background = chat_wallpaper
+        else:
+            frame_background = self._secondary_wallpaper_background(wallpaper, kind)
         # Chat/profile already inset their foreground over a full-window
         # personal wallpaper. Insetting that whole canvas cuts off its photo
         # at the status bar and exposes the frame's flat fallback colour.
@@ -5592,12 +5629,14 @@ class MobileUI:
                 entry["group_settings_view"] = view
                 entry["group_settings_data"] = view._group_settings_data
             entry["wallpaper_friend_id"] = wallpaper_friend_id
+            entry["chat_wallpaper"] = chat_wallpaper
             entry["body"].content = wrapped
             entry["surface"].bgcolor = self.palette.bg
             if entry.get("native_frame"):
                 entry["surface"].dark = self.dark
                 entry["surface"].advanced_material = self.advanced_material_active
                 entry["surface"].background = frame_background
+                entry["surface"].background_image = wallpaper if frame_background is not None else ""
                 entry["surface"].background_colors = (
                     liquid_design.wallpaper_colors(self) if self.liquid_ui and frame_background is None else [])
             elif entry.get("frame_backdrop") is not None:
@@ -5610,8 +5649,9 @@ class MobileUI:
         if (self._native_scene_motion or (self.liquid_ui and self._liquid_native_page_motion)) and kind != "image":
             self._show_native_liquid_secondary(wrapped, origin=origin, kind=kind,
                 fullscreen=fullscreen, animate=animate, source_geometry=source_geometry,
-                background=frame_background)
+                background=frame_background, background_image=wallpaper if frame_background is not None else "")
             self._secondary_stack[-1]["wallpaper_friend_id"] = wallpaper_friend_id
+            self._secondary_stack[-1]["chat_wallpaper"] = chat_wallpaper
             return
         self._secondary_serial += 1
         width, height = float(self.page.width or 390), float(self.page.height or 844)
@@ -5736,8 +5776,11 @@ class MobileUI:
             scrim=scrim, bounds=bounds, radius=radius, closing=False, ready=asyncio.Event(),
             photo_viewport=(width, height),
             chat_landing=chat_landing,
+            chat_wallpaper=chat_wallpaper,
             chat_content="source" if chat_landing is not None and animate else "body",
         )
+        if chat_wallpaper is not None:
+            self._align_chat_wallpaper(entry, bounds if animate else None, ft.Animation(reveal_ms, reveal_curve))
         self._scene_host.controls.append(host)
         self._secondary_stack.append(entry)
         if chat_transition:
@@ -5752,7 +5795,8 @@ class MobileUI:
     def _show_native_liquid_secondary(self, wrapped: ft.Control, *, origin: ft.Alignment,
                                      kind: str, fullscreen: bool, animate: bool,
                                      source_geometry: tuple[Any, ...] | None = None,
-                                     background: ft.Control | None = None) -> None:
+                                     background: ft.Control | None = None,
+                                     background_image: str = "") -> None:
         """One native clock owns layout-independent entry, reversal and completion."""
         bounds, radius, source = source_geometry or self._transition_source(origin, fullscreen)
         width, height = float(self.page.width or 390), float(self.page.height or 844)
@@ -5774,7 +5818,8 @@ class MobileUI:
                 self._pop_secondary_now()
 
         frame = liquid_design.page_frame(
-            content=body, background=background, left=0, top=0, right=0, bottom=0,
+            content=body, background=background, background_image=background_image,
+            left=0, top=0, right=0, bottom=0,
             source_left=bounds[0] / width, source_top=bounds[1] / height,
             source_right=bounds[2] / width, source_bottom=bounds[3] / height,
             source_radius=radius, bgcolor=self.palette.bg, dark=self.dark,
@@ -5822,6 +5867,7 @@ class MobileUI:
             return
         if entry["kind"] == "chat":
             surface.left = surface.top = surface.right = surface.bottom = 0
+            self._align_chat_wallpaper(entry, (0, 0, 0, 0), surface.animate_position)
             surface.border_radius = 0
             surface.bgcolor = self.palette.bg
             body.left = body.top = 0
@@ -7056,10 +7102,12 @@ class MobileUI:
         self._chat_status.controls[1].max_lines = 1
         self._chat_status.controls[1].overflow = ft.TextOverflow.ELLIPSIS
         is_group = chat.get("type") == "group"
+        wallpaper = (self._wallpaper_path() if self.millennium_ui else
+                     "" if is_group else self._wallpaper_path(str(chat.get("id") or "")))
         self._chat_wallpaper_layer = ft.Container(
             left=0, top=0, right=0, bottom=0, ignore_interactions=True,
-            content=self._wallpaper_art(
-                "" if is_group else self._wallpaper_path(str(chat.get("id") or "")), chat=True),
+            bgcolor=self.palette.bg,
+            content=self._wallpaper_art(wallpaper, chat=True),
         )
         info_callback = (
             (lambda _: self.open_group_settings(dict(chat.get("raw") or {})))
@@ -7200,8 +7248,9 @@ class MobileUI:
                 foreground,
             ]),
         )
-        view._scene_wallpaper_path = "" if is_group else self._wallpaper_path(str(chat.get("id") or ""))
+        view._scene_wallpaper_path = wallpaper
         view._scene_wallpaper_friend_id = "" if is_group else str(chat.get("id") or "")
+        view._scene_wallpaper_layer = self._chat_wallpaper_layer
         return view
 
     async def _load_chat_cache(self, epoch: int, loading: dict[str, Any]) -> bool:

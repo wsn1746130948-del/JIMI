@@ -60,6 +60,8 @@ class LiquidPageFrame(ft.LayoutControl):
     # Actual route wallpaper, used for the morph's uncovered area and veil.
     # Plain routes retain their existing color/gradient fill.
     background: Optional[ft.Control] = None
+    # Same local image source/cache size as the wallpaper, warmed before capture.
+    background_image: str = ""
     dark: bool = False
     advanced_material: bool = False
     # Android platform views cannot be copied into a Flutter image texture.

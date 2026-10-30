@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:flet/flet.dart';
@@ -27,6 +28,10 @@ class LiquidPageFrameControl extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final epoch = control.getInt('motion_epoch', 0)!;
+    final imageSource = control.getString('background_image', '')!;
+    final image = imageSource.isEmpty
+        ? null
+        : parseImageProvider(imageSource, context);
     return LayoutControl(
       control: control,
       child: NativeLiquidPageFrame(
@@ -55,6 +60,9 @@ class LiquidPageFrameControl extends StatelessWidget {
         backgroundColors: _backgroundColors(control),
         dark: control.getBool('dark', false)!,
         background: control.buildWidget('background'),
+        backgroundImage: image == null
+            ? null
+            : ResizeImage.resizeIfNeeded(1440, null, image),
         onSettled: (opened) => control.triggerEvent('settled', {
           'opened': opened,
           'motion_epoch': epoch,
@@ -85,6 +93,7 @@ class NativeLiquidPageFrame extends StatefulWidget {
     this.targetRadius = 0,
     this.backgroundColors = const [],
     this.background,
+    this.backgroundImage,
   });
   final Widget child;
   final EdgeInsets source;
@@ -99,6 +108,7 @@ class NativeLiquidPageFrame extends StatefulWidget {
   final double targetRadius;
   final List<Color> backgroundColors;
   final Widget? background;
+  final ImageProvider? backgroundImage;
 
   @override
   State<NativeLiquidPageFrame> createState() => NativeLiquidPageFrameState();
@@ -115,7 +125,9 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   int _generation = 0;
   bool _reduceMotion = false;
   bool _retired = false;
-  late bool _snapshotting = widget.animateEntry || !widget.opened;
+  late bool _snapshotting;
+  bool _waitingForBackground = false;
+  VoidCallback? _cancelPendingBackground;
 
   double get debugProgress => _motion.value;
   double get debugVelocity => _motion.velocity;
@@ -125,6 +137,10 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   @override
   void initState() {
     super.initState();
+    _waitingForBackground =
+        widget.animateEntry && widget.opened && widget.backgroundImage != null;
+    _snapshotting =
+        (widget.animateEntry || !widget.opened) && !_waitingForBackground;
     LiquidRefreshBudget.acquire();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _retarget();
@@ -147,18 +163,64 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   void didUpdateWidget(NativeLiquidPageFrame oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.opened != widget.opened ||
-        oldWidget.motionEpoch != widget.motionEpoch) {
+        oldWidget.motionEpoch != widget.motionEpoch ||
+        (_waitingForBackground &&
+            oldWidget.backgroundImage != widget.backgroundImage)) {
       _retarget();
     }
   }
 
+  Future<void> _prepareBackground(ImageProvider image) {
+    // Use the same provider/cache key as the mounted wallpaper. Capturing its
+    // first empty paint would otherwise hide a later decode until route settle.
+    final ready = Completer<void>();
+    late final ImageStream stream;
+    try {
+      stream = image.resolve(createLocalImageConfiguration(context));
+    } catch (_) {
+      return Future.value();
+    }
+    late final ImageStreamListener listener;
+    Timer? timeout;
+    void finish() {
+      if (ready.isCompleted) return;
+      timeout?.cancel();
+      stream.removeListener(listener);
+      _cancelPendingBackground = null;
+      ready.complete();
+    }
+
+    listener = ImageStreamListener((info, synchronousCall) {
+      info.dispose();
+      finish();
+    }, onError: (Object error, StackTrace? stack) => finish());
+    _cancelPendingBackground = finish;
+    timeout = Timer(const Duration(milliseconds: 1200), finish);
+    stream.addListener(listener);
+    return ready.future;
+  }
+
   Future<void> _retarget() async {
     final generation = ++_generation;
+    _cancelPendingBackground?.call();
     final opened = widget.opened;
     final onSettled = widget.onSettled;
     final target = opened ? 1.0 : 0.0;
     final velocity = _motion.velocity;
+    if (opened && _motion.value < 1 && widget.backgroundImage != null) {
+      _motion.stop();
+      _budget.setActive(false);
+      setState(() {
+        _waitingForBackground = true;
+        _snapshotting = false;
+        _retired = false;
+      });
+      _notifyCoverage(false);
+      await _prepareBackground(widget.backgroundImage!);
+      if (!mounted || generation != _generation) return;
+    }
     setState(() {
+      _waitingForBackground = false;
       _snapshotting = true;
       _retired = false;
     });
@@ -228,6 +290,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   @override
   void dispose() {
     ++_generation;
+    _cancelPendingBackground?.call();
     _motion.dispose();
     _budget.dispose();
     LiquidRefreshBudget.release();
@@ -238,7 +301,9 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   Widget build(BuildContext context) {
     final freezeForeground =
         _snapshotting && !widget.advancedMaterial && !widget.platformContent;
-    return _PagePaint(
+    // Keep the original scene visible while a cold local photo decodes. The
+    // still-mounted frame retains its hit-test barrier and image subscriptions.
+    final page = _PagePaint(
       motion: _motion,
       source: widget.source,
       target: widget.target,
@@ -281,6 +346,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
         ),
       ),
     );
+    return Opacity(opacity: _waitingForBackground ? 0 : 1, child: page);
   }
 }
 

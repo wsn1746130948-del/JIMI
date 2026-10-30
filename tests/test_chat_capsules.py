@@ -147,10 +147,15 @@ class ChatCapsuleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(ui.chat_list.on_scroll)
                 self.assertGreaterEqual(ui.chat_list.cache_extent, 400)
                 self.assertLessEqual(ui.chat_list.cache_extent, 1000)
-                stack = next(control for control in walk(root) if isinstance(control, ft.Stack)
-                             and any(child is ui._chat_wallpaper_layer for child in control.controls))
-                self.assertIs(stack.controls[0], ui._chat_wallpaper_layer)
-                foreground = stack.controls[1]
+                entry = ui._secondary_stack[-1]
+                background = (entry["surface"].background if entry.get("native_frame")
+                              else entry["frame_backdrop"].content)
+                self.assertIs(background, ui._chat_wallpaper_layer)
+                self.assertFalse(any(control is background for control in walk(root)))
+                stack = root.content
+                self.assertIsInstance(stack, ft.Stack)
+                self.assertEqual(len(stack.controls), 1)
+                foreground = stack.controls[0]
                 self.assertIsInstance(foreground, ft.SafeArea)
                 column = foreground.content
                 self.assertIsInstance(column, ft.Column)

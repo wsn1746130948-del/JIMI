@@ -223,19 +223,26 @@ class ThemeEdgeCleanupTests(unittest.TestCase):
                     phone = friend["phone"]
                     paths = {None: "home.jpg", phone: "friend.jpg"}
                     def art(path, *, chat=False):
-                        return ft.Container(data=(path, chat), bgcolor="#182838")
+                        return ft.Container(data=(path, chat), bgcolor="#182838") if path else None
+                    def wallpaper_path(key=None):
+                        # Millennium has one fixed artwork for home and chats.
+                        return paths[phone] if style == "millennium" else paths.get(key, "")
                     def frame_art(entry):
                         return (entry["surface"].background if entry.get("native_frame")
                                 else entry["frame_backdrop"].content)
-                    with patch.object(ui, "_wallpaper_path", side_effect=lambda key=None: paths.get(key, "")), \
+                    with patch.object(ui, "_wallpaper_path", side_effect=wallpaper_path), \
                          patch.object(ui, "_wallpaper_art", side_effect=art), \
                          patch.object(ui.store, "read_cache", return_value={"messages": []}):
                         ui.open_account_page()
                         account = ui._secondary_stack[-1]
-                        self.assertEqual(frame_art(account).content.data, ("home.jpg", False))
+                        self.assertEqual(frame_art(account).content.data, (wallpaper_path(), False))
                         ui._pop_secondary_now()
                         ui.open_chat(friend, False)
                         chat = ui._secondary_stack[-1]
+                        retained_chat_background = frame_art(chat)
+                        self.assertIs(retained_chat_background, ui._chat_wallpaper_layer)
+                        self.assertFalse(any(control is retained_chat_background
+                                             for control in walk(chat["body"])))
                         ui.open_user_profile(friend)
                         profile = ui._secondary_stack[-1]
                         for entry in (chat, profile):
@@ -247,8 +254,10 @@ class ThemeEdgeCleanupTests(unittest.TestCase):
                             self.assertEqual(frame_art(entry).content.data, ("new-friend.jpg", True))
                         paths[phone] = ""
                         ui._refresh_wallpaper_ui(phone)
-                        for entry in (chat, profile):
-                            self.assertIsNone(frame_art(entry))
+                        self.assertIs(frame_art(chat), retained_chat_background)
+                        self.assertEqual(frame_art(chat).bgcolor, ui.palette.bg)
+                        self.assertIsNone(frame_art(chat).content)
+                        self.assertIsNone(frame_art(profile))
 
     def test_detail_scrollbars_are_hidden_without_disabling_scroll_or_callbacks(self):
         for style in ("legacy", "new", "millennium", "liquid"):
@@ -387,6 +396,8 @@ class ThemeEdgeCleanupTests(unittest.TestCase):
                 app_path = "D:/offline-home-wallpaper.jpg"
 
                 def wallpaper_path(friend_id=None):
+                    if style == "millennium":
+                        return personal_path
                     return personal_path if friend_id == phone else app_path
 
                 def wallpaper_art(path, *, chat=False):
@@ -403,8 +414,12 @@ class ThemeEdgeCleanupTests(unittest.TestCase):
                     chat_root = chat_entry["body"].content
                     self.assertIsInstance(chat_root, ft.Container)
                     chat_canvas = chat_root.content
-                    background, foreground = chat_canvas.controls
+                    background = (chat_entry["surface"].background if chat_entry.get("native_frame")
+                                  else chat_entry["frame_backdrop"].content)
+                    self.assertEqual(len(chat_canvas.controls), 1)
+                    foreground = chat_canvas.controls[0]
                     self.assertIs(background, ui._chat_wallpaper_layer)
+                    self.assertFalse(any(control is background for control in walk(chat_root)))
                     self.assertEqual(background.content.data,
                                      ("offline-wallpaper", personal_path, True))
                     self.assertFalse(any(isinstance(control, ft.SafeArea)
