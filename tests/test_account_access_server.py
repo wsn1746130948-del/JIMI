@@ -7,6 +7,7 @@ import ast
 import copy
 import os
 from pathlib import Path
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -220,6 +221,31 @@ class AccountAccessServerTests(unittest.TestCase):
         self.assert_public_access("pending")
         self.server["account_ban_status"].assert_not_called()
         self.server["policy_status"].assert_not_called()
+
+    def test_remote_admin_uses_its_key_without_unlocking_banned_app_accounts(self):
+        from jimi_remote_admin import install_remote_admin
+
+        with tempfile.TemporaryDirectory(prefix=".remote-gates-", dir=REPOSITORY) as directory:
+            backend = dict(self.server, BASE_DIR=directory)
+            # The production reader accepts a default for optional data stores.
+            backend["load_db"] = lambda name, default=None: copy.deepcopy(
+                self.databases.get(name, {} if default is None else default))
+            service = install_remote_admin(self.client.application, backend)
+            service.set_enabled(True)
+            self.ban(mode="full")
+            original = copy.deepcopy(self.databases)
+            headers = {**self.headers(), "Authorization": "Bearer " + service.local_key()}
+            self.assertEqual(self.client.get("/api/admin/v1/status", headers=headers).status_code, 200)
+            # The account header is neither admin authorization nor an admin restriction.
+            denied = self.client.get("/api/admin/v1/status", headers=self.headers())
+            self.assertEqual(denied.status_code, 401)
+            self.assertIn("no-store", denied.headers["Cache-Control"])
+            regular = self.client.post("/api/get_friends", json={"phone": "pending"},
+                                       headers=self.headers())
+            self.assertEqual(regular.status_code, 403)
+            self.assertEqual(regular.json["code"], "ACCOUNT_FULL_BANNED")
+            self.assertEqual(self.databases, original)
+            self.server["mark_active"].assert_not_called()
 
 
 if __name__ == "__main__":

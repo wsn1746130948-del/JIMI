@@ -1,0 +1,86 @@
+"""Build the independent Android controller from a minimal source directory."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+
+ROOT = Path(__file__).resolve().parent
+PROJECT = ROOT / "build" / "remote-control-source"
+OUTPUT = ROOT / "build" / "remote-control-apk"
+CONFIG = '''[project]
+name = "jimi-remote-control"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["flet==0.86.5"]
+
+[tool.flet.app]
+path = "."
+module = "jimi_remote_control"
+exclude = ["build", ".flet", "__pycache__", ".git", ".venv"]
+
+[tool.flet.android]
+target_arch = ["arm64-v8a"]
+'''
+
+
+def prepare_project(source: Path = ROOT, destination: Path = PROJECT) -> Path:
+    destination = destination.resolve()
+    source = source.resolve()
+    if destination == source or source.is_relative_to(destination):
+        raise ValueError("Build source must be a separate child directory")
+    destination.mkdir(parents=True, exist_ok=True)
+    allowed = {"jimi_remote_control.py", "pyproject.toml", "build", ".flet", "__pycache__"}
+    if any(child.name not in allowed for child in destination.iterdir()):
+        raise ValueError("Unexpected files in the controller build directory; use a clean separate folder")
+    shutil.copy2(source / "jimi_remote_control.py", destination / "jimi_remote_control.py")
+    (destination / "pyproject.toml").write_text(CONFIG, encoding="utf-8")
+    return destination
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version")
+    parser.add_argument("--build-number", type=int)
+    parser.add_argument("--proxy-port", type=int, default=7897)
+    parser.add_argument("--prepare-only", action="store_true")
+    args = parser.parse_args(argv)
+    if not 1 <= args.proxy_port <= 65535:
+        parser.error("--proxy-port must be between 1 and 65535")
+    if not args.prepare_only and (not args.version or not re.fullmatch(r"\d+\.\d+\.\d+", args.version)
+                                  or args.build_number is None or args.build_number < 1):
+        parser.error("Specify --version x.y.z and a positive --build-number")
+    try:
+        project = prepare_project()
+    except (OSError, ValueError) as exc:
+        print(f"Unable to prepare controller source: {exc}", file=sys.stderr)
+        return 1
+    print(f"Standalone controller source: {project}")
+    if args.prepare_only:
+        print("Prepared source only. No APK build was started.")
+        return 0
+    env = os.environ.copy()
+    env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    proxy = f"http://127.0.0.1:{args.proxy_port}"
+    env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
+    env["GRADLE_OPTS"] = (
+        f"-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort={args.proxy_port} "
+        f"-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort={args.proxy_port}")
+    command = [sys.executable, "-m", "flet.cli", "build", "apk", "-v",
+               "--no-rich-output", "--skip-flutter-doctor",
+               "--module-name", "jimi_remote_control.py", "--project", "remotecontrol",
+               "--org", "com.jimi", "--bundle-id", "com.jimi.remotecontrol",
+               "--product", "JIMI Remote Control",
+               "--artifact", "JIMI-Remote-Control", "--build-version", args.version,
+               "--build-number", str(args.build_number), "--arch", "arm64-v8a",
+               "--output", str(OUTPUT)]
+    return subprocess.run(command, cwd=project, env=env, check=False).returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

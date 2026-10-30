@@ -50,7 +50,8 @@ def packaging_exclusions(root: Path) -> list[str]:
     # ourselves; serious_python compares each argument to a literal path.
     excluded.update({"extensions", "previews", "build", "build_apk.py",
                      "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin",
-                     "jimi_group_assistant.py", "jimi_server_runtime.py", "logs"})
+                     "jimi_group_assistant.py", "jimi_server_runtime.py", "jimi_remote_admin.py",
+                     "jimi_remote_control.py", "build_remote_control.py", "remote_admin_settings.json", "logs"})
     for child in root.iterdir():
         if any(fnmatch.fnmatchcase(child.name.lower(), pattern) for pattern in EXCLUDE_PATTERNS):
             excluded.add(child.name)

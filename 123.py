@@ -23,6 +23,7 @@ from jimi_update_server import HybridPublisher, install_update_routes
 import jimi_server_runtime as server_runtime
 import jimi_ai as ai_runtime
 import jimi_group_assistant as group_ai_runtime
+from jimi_remote_admin import install_remote_admin, build_remote_admin_tab
 import customtkinter
 from tkinter import messagebox, filedialog
 from PIL import Image, ImageOps, ImageTk
@@ -768,6 +769,9 @@ PUBLIC_BOOTSTRAP_ENDPOINTS = frozenset({
 
 @app.before_request
 def enforce_account_ban():
+    # Remote administration has its own credential, independent of app accounts.
+    if request.blueprint == "jimi_remote_admin":
+        return None
     if request.endpoint in PUBLIC_BOOTSTRAP_ENDPOINTS:
         return None
     # 登录、注销及后台状态检查始终可用；心跳不开放任何业务操作。
@@ -879,6 +883,8 @@ def accept_policies():
 
 @app.before_request
 def enforce_policy_acceptance():
+    if request.blueprint == "jimi_remote_admin":
+        return None
     if request.endpoint in PUBLIC_BOOTSTRAP_ENDPOINTS:
         return None
     if request.endpoint in {"login", "register", "delete_account", "heartbeat", "get_policies", "accept_policies", "ping", "get_ai_config", "plus_sync"}:
@@ -3553,6 +3559,8 @@ def build_plus_status_tab(parent):
 # =====================================================================
 # 【3. 管理员图形化终端】
 # =====================================================================
+remote_admin = install_remote_admin(app, globals())
+
 customtkinter.set_appearance_mode("dark")
 customtkinter.set_default_color_theme("blue")
 root = customtkinter.CTk()
@@ -3592,6 +3600,8 @@ tab_ai_services = tabview.add("AI 服务")
 build_ai_services_tab(tab_ai_services)
 tab_plus_status = tabview.add("Plus开通状况")
 build_plus_status_tab(tab_plus_status)
+tab_remote_admin = tabview.add("远程管理")
+build_remote_admin_tab(tab_remote_admin, remote_admin)
 
 # -----------------------------------------------------------
 # 🌐 面板一：服务器总览 (带地理位置树状展示)

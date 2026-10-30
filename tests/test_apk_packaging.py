@@ -102,6 +102,19 @@ class PackagingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "jimi_update_protocol.py"):
             build_apk.packaging_exclusions(self.root)
 
+    def test_remote_administration_and_its_secret_stay_out_of_mobile_packages(self):
+        # The wrapper and direct Flet builds use different exclusion stages.
+        # Protect both, including commands that override app.exclude.
+        remote_files = {"jimi_remote_admin.py", "jimi_remote_control.py", "build_remote_control.py",
+                        "remote_admin_settings.json"}
+        for name in remote_files:
+            (self.root / name).write_text("fixture", encoding="utf-8")
+        self.assertTrue(remote_files <= set(build_apk.packaging_exclusions(self.root)))
+        project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        config = tomllib.loads(project.read_text(encoding="utf-8"))["tool"]["flet"]
+        self.assertTrue(remote_files <= set(config["app"]["exclude"]))
+        self.assertTrue(remote_files <= set(config["cleanup"]["app_files"]))
+
     def test_check_only_does_not_start_a_build(self):
         with mock.patch.object(build_apk, "ROOT", self.root), \
              mock.patch.object(build_apk.subprocess, "run") as run, \
