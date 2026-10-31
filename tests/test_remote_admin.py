@@ -102,6 +102,9 @@ class RemoteAdminTests(unittest.TestCase):
         self.app.add_url_rule("/api/ping", view_func=lambda: jsonify(status="ok"))
         self.service = install_remote_admin(self.app, self.backend)
         self.client = self.app.test_client()
+        self.client.environ_base["jimi.secure_channel"] = True
+        self.service.accounts.create("test-admin", "fixture-admin-password")
+        self.session_token = self.service.accounts.login("test-admin", "fixture-admin-password")["token"]
 
     @staticmethod
     def message(index):
@@ -124,7 +127,7 @@ class RemoteAdminTests(unittest.TestCase):
 
     def enable(self):
         self.service.set_enabled(True)
-        return {"Authorization": "Bearer " + self.service.local_key()}
+        return {"Authorization": "Bearer " + self.session_token}
 
     def get(self, path, **kwargs):
         return self.client.get(PREFIX + path, headers=self.enable(), **kwargs)
@@ -166,8 +169,8 @@ class RemoteAdminTests(unittest.TestCase):
 
     def test_disable_and_rotation_immediately_invalidate_old_access(self):
         old = self.enable()
-        new_key = self.service.rotate_key()
-        self.assertNotEqual(old["Authorization"], "Bearer " + new_key)
+        self.service.accounts.reset_password("test-admin", "changed-password-123")
+        new_key = self.service.accounts.login("test-admin", "changed-password-123")["token"]
         self.assertEqual(self.client.get(PREFIX + "/users", headers=old).status_code, 401)
         self.assertEqual(self.client.get(PREFIX + "/users", headers={"Authorization": "Bearer " + new_key}).status_code, 200)
         self.service.set_enabled(False)
@@ -217,7 +220,7 @@ class RemoteAdminTests(unittest.TestCase):
             self.assertTrue(service.config_error)
             self.assertFalse(service.enabled)
             self.assertEqual(path.read_bytes(), payload)
-            self.assertEqual(application.test_client().get(PREFIX + "/status").status_code, 404)
+            self.assertEqual(application.test_client().get(PREFIX + "/status", environ_overrides={"jimi.secure_channel": True}).status_code, 404)
             self.assertEqual(application.test_client().get("/api/ping").status_code, 200)
         path.unlink()
         with patch("jimi_remote_admin.os.replace", side_effect=OSError("denied")):
@@ -449,7 +452,7 @@ class RemoteAdminTests(unittest.TestCase):
         protected = self.client.get("/api/ping", headers={"X-Jimi-Account": "p00"})
         self.assertEqual(protected.status_code, 403)
 
-    def test_local_console_switch_and_rotation_work_with_masked_key(self):
+    def test_local_console_creates_named_admin_with_masked_password(self):
         try:
             import customtkinter as ctk
             import tkinter
@@ -463,23 +466,28 @@ class RemoteAdminTests(unittest.TestCase):
         try:
             panel = build_remote_admin_tab(root, self.service)
             root.update_idletasks()
-            children = panel.winfo_children()
-            entry = next(child for child in children if isinstance(child, ctk.CTkEntry))
+            def descendants(widget):
+                found = []
+                for child in widget.winfo_children():
+                    found.append(child)
+                    found.extend(descendants(child))
+                return found
+            children = descendants(root)
+            entries = [child for child in children if isinstance(child, ctk.CTkEntry)]
+            entry = next(child for child in entries if "管理密码" in (child.cget("placeholder_text") or ""))
+            name = next(child for child in entries if "管理员账号" in child.cget("placeholder_text"))
             switch = next(child for child in children if isinstance(child, ctk.CTkSwitch))
-            self.assertTrue(entry.cget("show"))
-            self.assertEqual(entry.cget("state"), "readonly")
-            self.assertEqual(entry.get(), self.service.local_key())
+            self.assertEqual(entry.get(), "")
             switch.toggle()
             self.assertTrue(self.service.enabled)
-            old = self.service.local_key()
-            buttons = [button for child in children if isinstance(child, ctk.CTkFrame)
-                       for button in child.winfo_children() if isinstance(button, ctk.CTkButton)]
-            rotate = next(button for button in buttons if button.cget("text") == "轮换管理密钥")
-            with patch("tkinter.messagebox.askyesno", return_value=True):
-                rotate.invoke()
-            self.assertNotEqual(self.service.local_key(), old)
-            self.assertEqual(entry.get(), self.service.local_key())
+            buttons = [child for child in children if isinstance(child, ctk.CTkButton)]
+            create = next(button for button in buttons if button.cget("text") == "创建管理员账号")
+            name.insert(0, "本机创建")
+            entry.insert(0, "local-new-password")
             self.assertTrue(entry.cget("show"))
+            create.invoke()
+            self.assertIn("本机创建", [item["username"] for item in self.service.accounts.list_accounts()])
+            self.assertEqual(entry.get(), "")
         finally:
             root.destroy()
 

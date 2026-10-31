@@ -1,0 +1,866 @@
+"""Explicit, authenticated business operations for JIMI remote administration.
+
+The service owns validation, optimistic revisions and bounded request receipts.
+It never imports the desktop entry point or invokes Tk callbacks.
+"""
+from __future__ import annotations
+
+from collections import OrderedDict
+import base64
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import tempfile
+import threading
+import time
+import unicodedata
+from urllib.parse import urlsplit
+
+from flask import g, jsonify, request
+
+
+MAX_UPLOAD = 1024 * 1024 * 1024
+CHUNK_SIZE = 4 * 1024 * 1024
+_ID = re.compile(r"[0-9a-f]{32}\Z")
+_SECTIONS = {
+    "user.rename": "users", "user.password": "users", "user.ban": "users",
+    "user.unban": "users", "user.plus": "users", "user.delete": "users",
+    "message.delete": "rooms", "room.clear": "rooms", "group.rename": "groups",
+    "group.disband": "groups", "group.kick": "groups", "group.assistant": "groups",
+    "announcement.save": "announcements", "policy.draft": "policies", "policy.publish": "policies",
+    "ai.save": "ai", "ai.delete": "ai", "ai.publish": "ai",
+    "plus.policy": "plus", "plus.price": "plus", "plus.code": "plus", "plus.code_delete": "plus",
+    "moderation.save": "moderation", "moderation.history_delete": "moderation",
+    "moderation.history_clear": "moderation", "video.save": "videos", "video.delete": "videos",
+    "update.publish": "updates", "update.publish_url": "updates", "update.edit": "updates",
+    "update.withdraw": "updates",
+}
+_UNITS = [("小时", "小时"), ("天", "天"), ("星期", "星期"), ("月", "月")]
+_MODES = [("chat", "聊天封禁"), ("full", "完全封禁")]
+_CHANNELS = [("mobile", "手机端"), ("desktop", "电脑端"), ("server", "服务端")]
+
+
+class ActionError(Exception):
+    def __init__(self, message="操作未完成，请重试。", status=400, code="INVALID_ACTION"):
+        super().__init__(message)
+        self.status, self.code = status, code
+
+
+def _field(name, label, kind="text", value=None, *, required=True, options=None,
+           maximum=200, minimum=0, **extra):
+    result = {"name": name, "label": label, "type": kind, "required": required,
+              "maximum": maximum, "minimum": minimum, **extra}
+    if kind != "password" and value is not None:
+        result["value"] = value
+    if options is not None:
+        result["options"] = [{"value": val, "label": title} for val, title in options]
+    return result
+
+
+def _form(identifier, title, fields=(), destructive=False):
+    return {"id": identifier, "title": title, "destructive": destructive, "fields": list(fields)}
+
+
+def _canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode("utf-8")
+
+
+class RemoteActions:
+    def __init__(self, service):
+        self.service, self.backend = service, service.backend
+        self._lock = threading.RLock()
+        self._receipts = OrderedDict()
+        self._uploads = {}
+        self._jobs = OrderedDict()
+        self._publishing = False
+        self.upload_dir = Path(self.backend["BASE_DIR"]).resolve() / "updates" / "remote-upload"
+
+    def _read(self, name):
+        return self.service._read(name)
+
+    def _save(self, name, value):
+        path = self.backend.get(name)
+        if not path or not callable(self.backend.get("save_db")):
+            raise ActionError("服务端尚不支持此操作，请更新服务端。", 503, "ACTION_UNAVAILABLE")
+        self.backend["save_db"](path, value)
+
+    def _call(self, name, *args, **kwargs):
+        callback = self.backend.get(name)
+        if not callable(callback):
+            raise ActionError("服务端尚不支持此操作，请更新服务端。", 503, "ACTION_UNAVAILABLE")
+        return callback(*args, **kwargs)
+
+    def _target(self, target, store):
+        if not target or target not in store:
+            raise ActionError("对应内容已不存在，请刷新列表。", 404, "TARGET_NOT_FOUND")
+        return store[target]
+
+    def _snapshot(self, section, target):
+        if section == "users":
+            return {name: self._read(name).get(target) for name in
+                    ("USER_DB", "PROFILE_DB", "BAN_DB", "FRIEND_DB")} | {
+                    "plus": self._read("PLUS_DB"), "groups": self._read("GROUP_DB")}
+        if section == "rooms":
+            return self._read("CHAT_DB").get(target)
+        if section == "groups":
+            return self._read("GROUP_DB").get(target)
+        if section == "announcements":
+            path = self.backend.get("ANNOUNCE_FILE")
+            if not path or not Path(path).is_file():
+                return ""
+            with open(path, encoding="utf-8") as stream:
+                return stream.read(200001)
+        names = {"policies": "POLICY_DB", "ai": "AI_SERVICES_DB", "plus": "PLUS_DB",
+                 "moderation": "MODERATION_CONFIG", "videos": "VIDEO_DB", "updates": "VERSION_FILE"}
+        if section not in names:
+            raise ActionError("未找到该管理功能。", 404, "NOT_FOUND")
+        value = self._read(names[section])
+        if section == "moderation":
+            return {"rules": value, "bans": self._read("BAN_DB")}
+        return value
+
+    def _revision(self, section, target):
+        return hashlib.sha256(_canonical(self._snapshot(section, target))).hexdigest()
+
+    def manage(self, section, target):
+        with self.service._db_lock():
+            forms = self._forms(section, target)
+            return {"status": "success", "forms": forms, "revision": self._revision(section, target)}
+
+    def _forms(self, section, target):
+        f = _field
+        if section == "users":
+            if not target:
+                return []
+            self._target(target, self._read("USER_DB"))
+            return [
+                _form("user.rename", "修改昵称", [f("nickname", "昵称", value=self._read("PROFILE_DB").get(target, ""), maximum=50)]),
+                _form("user.password", "重置密码", [f("password", "新密码", "password", maximum=128)], True),
+                _form("user.ban", "封禁账号", [f("mode", "封禁类型", "choice", "chat", options=_MODES),
+                    f("amount", "封禁时长", "integer", 1, minimum=1, maximum=876000),
+                    f("unit", "单位", "choice", "天", options=_UNITS),
+                    f("reason", "封禁理由", "textarea", maximum=2000)], True),
+                _form("user.unban", "解除封禁", destructive=True),
+                _form("user.plus", "开通 / 续期 / 关闭 Plus", [f("enabled", "启用 Plus", "boolean", True),
+                    f("amount", "开通或续期时长", "integer", 30, minimum=1, maximum=36525),
+                    f("unit", "单位", "choice", "天", options=[("小时", "小时"), ("天", "天"), ("星期", "星期")])], True),
+                _form("user.delete", "注销这个用户", destructive=True)]
+        if section == "rooms":
+            if not target:
+                return []
+            self._target(target, self._read("CHAT_DB"))
+            return [_form("message.delete", "删除指定消息", [f("message_id", "消息编号", maximum=160)], True),
+                    _form("room.clear", "清空这个会话的全部记录", destructive=True)]
+        if section == "groups":
+            if not target:
+                return []
+            group = self._target(target, self._read("GROUP_DB"))
+            return [_form("group.rename", "修改群名称", [f("name", "群名称", value=group.get("name", ""), maximum=30)]),
+                    _form("group.kick", "移除群成员", [f("member", "成员账号", maximum=160)], True),
+                    _form("group.assistant", "设置群助手", [f("enabled", "启用群助手", "boolean", group.get("ai_enabled", True)),
+                        f("name", "群助手名称", value=group.get("ai_name") or "小基米", maximum=20),
+                        f("mode", "群助手模式", "choice", group.get("ai_mode", "single"),
+                          options=[("single", "单次询问"), ("chat", "聊天模式（群主须有 Plus）")])]),
+                    _form("group.disband", "解散这个群聊", destructive=True)]
+        if section == "announcements":
+            return [_form("announcement.save", "保存并发布公告", [f("content", "公告内容", "textarea",
+                          self._snapshot(section, target), required=False, maximum=200000)], True)]
+        if section == "policies":
+            store = self._read("POLICY_DB")
+            draft = store.get("draft") or store.get("published") or {}
+            fields = [f("agreement", "用户协议", "textarea", draft.get("agreement", ""), maximum=200000),
+                      f("privacy", "隐私政策", "textarea", draft.get("privacy", ""), maximum=200000)]
+            return [_form("policy.draft", "保存协议草稿", fields), _form("policy.publish", "发布新版协议", fields, True)]
+        if section == "ai":
+            profiles = self._read("AI_SERVICES_DB").get("profiles", [])
+            profile = next((p for p in profiles if p.get("id") == target), {})
+            if target and not profile:
+                raise ActionError("该 AI 服务已不存在。", 404, "TARGET_NOT_FOUND")
+            fields = [f("id", "服务编号（新建可留空）", value=profile.get("id", ""), required=False, maximum=80),
+                      f("name", "向用户显示的名称", value=profile.get("name", ""), maximum=80),
+                      f("provider", "服务类型", "choice", profile.get("provider", "deepseek"),
+                        options=[("deepseek", "DeepSeek"), ("zhipu", "智谱"), ("openai_compatible", "OpenAI 兼容接口")]),
+                      f("base_url", "API 地址", value=profile.get("base_url", "https://api.deepseek.com"), maximum=2048),
+                      f("model", "模型名称", value=profile.get("model", ""), maximum=160),
+                      f("api_key", "API key（编辑时留空保留原 key）", "password", required=False, maximum=8192),
+                      f("web_search", "允许模型联网检索", "boolean", profile.get("web_search", False)),
+                      f("plus_only", "Plus 专享", "boolean", profile.get("plus_only", False))]
+            forms = [_form("ai.save", "保存 AI 服务", fields)]
+            if target:
+                forms.append(_form("ai.delete", "删除这个 AI 服务", destructive=True))
+            published = self._read("AI_SERVICES_DB").get("published") or {}
+            active = published.get("profiles", [published.get("profile")])
+            identifiers = [p.get("id", "") for p in active if isinstance(p, dict)]
+            forms.append(_form("ai.publish", "发布启用的 AI 服务", [
+                f("profile_ids", "启用的服务编号（每行一个；留空全部停用）", "textarea", "\n".join(identifiers), required=False, maximum=3000),
+                f("default_id", "默认服务编号", value=published.get("default_id", identifiers[0] if identifiers else ""), required=False, maximum=80)], True))
+            return forms
+        if section == "plus":
+            store = self._read("PLUS_DB")
+            return [_form("plus.policy", "保存 Plus 与普通额度规则", [
+                f("free_question_limit", "普通用户总次数", "integer", store.get("free_question_limit") or 0, maximum=1000000000),
+                f("plus_question_limit", "Plus 用户总次数", "integer", store.get("plus_question_limit") or 0, maximum=1000000000),
+                f("reset_seconds", "自动重置间隔（秒，0 为不自动重置）", "integer", store.get("reset_seconds") or 0, maximum=366 * 86400),
+                f("reset_anchor", "首次重置时间（服务器本地时间，例如 2026-11-01 00:00）", value=self._date(store.get("reset_anchor")), required=False, maximum=40)], True),
+                _form("plus.price", "设置订阅价格", [f("price", "价格", value=(store.get("offer") or {}).get("price", ""), maximum=80)]),
+                _form("plus.code", "更换收款码", [f("image", "收款码图片", "file", maximum=2 * 1024 * 1024, max_bytes=2 * 1024 * 1024)]),
+                _form("plus.code_delete", "删除收款码", destructive=True)]
+        if section == "moderation":
+            rules = self.backend.get("load_moderation_rules", lambda: self._read("MODERATION_CONFIG"))()
+            forms = [_form("moderation.save", "保存违禁词与处罚规则", [f("rules", "四级规则（JSON）", "json", rules, maximum=2 * 1024 * 1024)], True),
+                     _form("moderation.history_delete", "删除一条处罚 / 解禁记录", [f("user_id", "用户账号", value=target, maximum=160),
+                         f("index", "记录序号（从 1 开始）", "integer", 1, minimum=1, maximum=1000000000)], True),
+                     _form("moderation.history_clear", "清空指定用户的处罚 / 解禁记录", [f("user_id", "用户账号", value=target, maximum=160)], True)]
+            return forms
+        if section == "videos":
+            entries = self._read("VIDEO_DB")
+            value = entries.get(target, []) if target else []
+            return [_form("video.save", "新增 / 修改信息库条目", [f("entry_id", "关键词 / 条目名称", value=target, maximum=200),
+                         f("value", "条目内容（JSON）", "json", value, maximum=1024 * 1024)]),
+                    _form("video.delete", "删除信息库条目", [f("entry_id", "关键词 / 条目名称", value=target, maximum=200)], True)]
+        if section == "updates":
+            channel = target if target in {c[0] for c in _CHANNELS} else "mobile"
+            current = self._read("VERSION_FILE").get(channel, {})
+            common = [f("channel", "发布渠道", "choice", channel, options=_CHANNELS),
+                      f("version", "展示版本", value=current.get("display_version") or current.get("version", ""), maximum=120),
+                      f("notes", "更新说明", "textarea", current.get("notes", ""), required=False, maximum=20000),
+                      f("allow_hot", "生成可用的热更新与差分（手机 APK）", "boolean", True)]
+            return [_form("update.publish", "上传文件并发布更新", [*common,
+                        f("upload_id", "更新文件", "file", maximum=MAX_UPLOAD, max_bytes=MAX_UPLOAD, transport="chunks", upload=True)], True),
+                    _form("update.publish_url", "通过下载地址发布更新", [*common,
+                        f("download_url", "完整下载地址", maximum=2048)], True),
+                    _form("update.edit", "修改当前更新说明", [f("channel", "渠道", "choice", channel, options=_CHANNELS),
+                        f("notes", "更新说明", "textarea", current.get("notes", ""), required=False, maximum=20000)]),
+                    _form("update.withdraw", "撤回当前渠道更新", [f("channel", "渠道", "choice", channel, options=_CHANNELS)], True)]
+        raise ActionError("未找到该管理功能。", 404, "NOT_FOUND")
+
+    @staticmethod
+    def _date(value):
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(value)) if isinstance(value, (int, float)) and value > 0 else ""
+
+    def _validate(self, fields, values):
+        if not isinstance(values, dict) or set(values) - {f["name"] for f in fields}:
+            raise ActionError("表单字段无效，请重新打开操作界面。")
+        result = {}
+        for field in fields:
+            name, kind = field["name"], field["type"]
+            value = values.get(name, field.get("value"))
+            empty = value is None or value == ""
+            if empty and not field["required"]:
+                result[name] = ""
+                continue
+            if empty:
+                raise ActionError(f"请填写{field['label']}。")
+            if kind == "integer":
+                if type(value) is not int:
+                    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,12}", value.strip()):
+                        raise ActionError(f"{field['label']}必须是整数。")
+                    value = int(value)
+                if not field["minimum"] <= value <= field["maximum"]:
+                    raise ActionError(f"{field['label']}超出允许范围。")
+            elif kind == "boolean":
+                if type(value) is not bool:
+                    raise ActionError(f"{field['label']}开关值无效。")
+            elif kind == "choice":
+                if not isinstance(value, str) or value not in {o["value"] for o in field["options"]}:
+                    raise ActionError(f"请选择有效的{field['label']}。")
+            elif kind == "json":
+                if isinstance(value, str):
+                    try:
+                        value = json.loads(value)
+                    except ValueError as exc:
+                        raise ActionError(f"{field['label']}不是有效 JSON。") from exc
+                if not isinstance(value, (dict, list)) or len(_canonical(value)) > field["maximum"]:
+                    raise ActionError(f"{field['label']}格式无效或内容过大。")
+            elif kind == "file":
+                if field.get("upload"):
+                    if not isinstance(value, str) or not _ID.fullmatch(value):
+                        raise ActionError("更新文件尚未上传完成。")
+                else:
+                    if not isinstance(value, dict) or set(value) - {"name", "base64"} or not isinstance(value.get("base64"), str):
+                        raise ActionError("请选择有效的图片。")
+                    encoded = value["base64"]
+                    if len(encoded) > (field["maximum"] + 2) // 3 * 4:
+                        raise ActionError("图片超过大小限制。")
+                    try:
+                        value = base64.b64decode(encoded, validate=True)
+                    except ValueError as exc:
+                        raise ActionError("图片编码无效。") from exc
+                    if not 0 < len(value) <= field["maximum"]:
+                        raise ActionError("图片为空或超过大小限制。")
+            else:
+                if not isinstance(value, str) or len(value) > field["maximum"] or "\x00" in value:
+                    raise ActionError(f"{field['label']}格式无效或长度过长。")
+                if kind not in {"textarea", "password"}:
+                    value = value.strip()
+            result[name] = value
+        return result
+
+    def execute(self, action, body):
+        if action not in _SECTIONS:
+            raise ActionError("未找到该管理操作。", 404, "NOT_FOUND")
+        if not isinstance(body, dict) or set(body) - {"request_id", "target_id", "revision", "confirmed", "values"}:
+            raise ActionError("请求格式无效。")
+        identifier, target = body.get("request_id"), body.get("target_id", "")
+        if not isinstance(identifier, str) or not _ID.fullmatch(identifier):
+            raise ActionError("操作编号无效，请重新提交。")
+        if not isinstance(target, str) or len(target) > 200:
+            raise ActionError("操作对象无效。")
+        signature = hashlib.sha256(_canonical({"action": action, "body": body})).digest()
+        receipt_key = (self._principal(), identifier)
+        with self._lock:
+            self._clean_receipts()
+            if receipt_key in self._receipts:
+                previous = self._receipts[receipt_key]
+                if previous[1] != signature:
+                    raise ActionError("操作编号已用于其他内容，请重新提交。", 409, "REQUEST_CONFLICT")
+                if previous[3] is not None:
+                    message, status, code = previous[3]
+                    raise ActionError(message, status, code)
+                return copy.deepcopy(previous[2])
+            section = _SECTIONS[action]
+            with self.service._db_lock():
+                current = self._revision(section, target)
+                if body.get("revision") != current:
+                    raise ActionError("内容已被其他操作更改，请刷新后重新提交。", 409, "REVISION_CONFLICT")
+                form = next((form for form in self._forms(section, target) if form["id"] == action), None)
+                if form is None:
+                    raise ActionError("请先选择对应的用户、会话或群聊。")
+                if form["destructive"] and body.get("confirmed") is not True:
+                    raise ActionError("请先确认此操作。", 400, "CONFIRMATION_REQUIRED")
+                values = self._validate(form["fields"], body.get("values", {}))
+                audit = (action, self._operation_target(action, target, values), identifier, self._audit_actor())
+                asynchronous = action in {"update.publish", "update.publish_url", "update.withdraw"}
+                try:
+                    if asynchronous:
+                        result = self._start_publication(action, values, audit)
+                    else:
+                        result = getattr(self, "_do_" + action.replace(".", "_"))(target, values)
+                except Exception as exc:
+                    if isinstance(exc, ActionError):
+                        failure = (str(exc), exc.status, exc.code)
+                    elif isinstance(exc, (ValueError, TypeError, KeyError)):
+                        failure = ("参数或现有配置无效，请刷新后检查表单。", 400, "INVALID_VALUES")
+                    else:
+                        failure = ("操作暂时无法完成，请刷新核对结果后重试。", 503, "ACTION_UNAVAILABLE")
+                    # Store even failed attempts: a helper may have written part
+                    # of a multi-file change before raising. A transport retry
+                    # must never run that operation (or audit it) a second time.
+                    self._receipts[receipt_key] = (time.monotonic(), signature, None, failure)
+                    self._record_operation(audit, False)
+                    raise ActionError(*failure) from exc
+                result = {"status": "success", "msg": "操作已完成。", **(result or {})}
+                self.service._status_until = 0
+            self._receipts[receipt_key] = (time.monotonic(), signature, copy.deepcopy(result), None)
+            if not asynchronous and not self._record_operation(audit, True):
+                result["msg"] += " 管理记录写入失败，请在服务端检查磁盘空间。"
+                self._receipts[receipt_key] = (time.monotonic(), signature, copy.deepcopy(result), None)
+            return result
+
+    @staticmethod
+    def _audit_actor():
+        principal = getattr(g, "remote_admin_principal", {})
+        return {key: principal[key] for key in ("id", "username", "session_id", "expires_at", "generation")
+                if isinstance(principal, dict) and key in principal}
+
+    @staticmethod
+    def _operation_target(action, target, values):
+        # Explicit identifiers only. Never serialize values, exception text,
+        # URLs, entered passwords, API keys, message bodies or policy contents.
+        if action.startswith("update."):
+            target = values["channel"]
+        elif action.startswith("moderation.history_"):
+            target = values["user_id"]
+            if action.endswith("delete"):
+                target += " / " + str(values["index"])
+        elif action.startswith("video."):
+            target = values["entry_id"]
+        elif action == "message.delete":
+            target += " / " + values["message_id"]
+        elif action == "group.kick":
+            target += " / " + values["member"]
+        elif action == "ai.save":
+            target = target or values["id"] or "新建服务"
+        return "".join(c for c in target if not unicodedata.category(c).startswith("C"))[:200]
+
+    def _record_operation(self, audit, success):
+        action, target, identifier, actor = audit
+        try:
+            self.service.audit_operation(action, target, success, identifier, actor=actor)
+            return True
+        except Exception:
+            # Do not turn a completed mutation into a retryable failure just
+            # because logging failed; the caller reports this separately.
+            return False
+
+    def _clean_receipts(self):
+        now = time.monotonic()
+        for key in list(self._receipts):
+            if now - self._receipts[key][0] > 600:
+                del self._receipts[key]
+        while len(self._receipts) >= 256:
+            self._receipts.popitem(last=False)
+
+    def _do_user_rename(self, target, v):
+        self._target(target, self._read("USER_DB"))
+        value = v["nickname"]
+        if not value or any(unicodedata.category(c).startswith("C") for c in value):
+            raise ActionError("昵称不能包含换行或控制字符。")
+        profiles = self._read("PROFILE_DB")
+        profiles[target] = value
+        self._save("PROFILE_DB", profiles)
+
+    def _do_user_password(self, target, v):
+        users = self._read("USER_DB")
+        self._target(target, users)
+        if len(v["password"]) < 6:
+            raise ActionError("新密码至少需要 6 个字符。")
+        users[target] = v["password"]
+        self._save("USER_DB", users)
+
+    def _do_user_ban(self, target, v):
+        self._call("set_account_ban", target, v["amount"], v["unit"], mode=v["mode"],
+                   reason=v["reason"], source="远程管理员")
+
+    def _do_user_unban(self, target, v):
+        self._target(target, self._read("USER_DB"))
+        self._call("release_account_ban", target)
+
+    def _do_user_plus(self, target, v):
+        seconds = v["amount"] * {"小时": 3600, "天": 86400, "星期": 604800}[v["unit"]]
+        self._call("set_user_plus", target, v["enabled"], seconds if v["enabled"] else None)
+
+    def _remove_group(self, group_id, groups, chats, read):
+        groups.pop(group_id, None)
+        room_id = f"group:{group_id}"
+        chats.pop(room_id, None)
+        for states in read.values():
+            if isinstance(states, dict):
+                states.pop(room_id, None)
+
+    def _do_user_delete(self, target, v):
+        users = self._read("USER_DB")
+        self._target(target, users)
+        # Prepare every affected file before the first write. UID allocation is
+        # intentionally retained, matching the account-deletion contract.
+        profiles, avatars = self._read("PROFILE_DB"), self._read("AVATAR_DB")
+        friends, groups = self._read("FRIEND_DB"), self._read("GROUP_DB")
+        chats, read = self._read("CHAT_DB"), self._read("READ_DB")
+        users.pop(target)
+        profiles.pop(target, None)
+        avatars.pop(target, None)
+        friends.pop(target, None)
+        for key, people in friends.items():
+            if isinstance(people, list):
+                friends[key] = [p for p in people if p != target]
+        for group_id, group in list(groups.items()):
+            group["members"] = [p for p in group.get("members", []) if p != target]
+            if group.get("owner") == target or not group["members"]:
+                self._remove_group(group_id, groups, chats, read)
+        read.pop(target, None)
+        for name, value in [("USER_DB", users), ("PROFILE_DB", profiles), ("AVATAR_DB", avatars),
+                            ("FRIEND_DB", friends), ("GROUP_DB", groups), ("CHAT_DB", chats), ("READ_DB", read)]:
+            self._save(name, value)
+        self.backend.get("online_users_map", {}).pop(target, None)
+
+    def _do_message_delete(self, target, v):
+        chats = self._read("CHAT_DB")
+        messages = self._target(target, chats)
+        message = next((m for m in messages if m.get("id") == v["message_id"]), None)
+        if message is None:
+            raise ActionError("没有找到该消息，请确认消息编号。", 404, "TARGET_NOT_FOUND")
+        # Retain index/id/sender so incremental mobile cursors remain valid.
+        message.update(type="recalled", msg="管理员已删除该消息", media_url="", share_data=None,
+                       recalled_at=int(time.time() * 1000), recalled_by="__admin__")
+        self._save("CHAT_DB", chats)
+
+    def _do_room_clear(self, target, v):
+        chats = self._read("CHAT_DB")
+        self._target(target, chats)
+        chats[target] = []
+        read = self._read("READ_DB")
+        for states in read.values():
+            if isinstance(states, dict):
+                states.pop(target, None)
+        self._save("CHAT_DB", chats)
+        self._save("READ_DB", read)
+
+    def _do_group_rename(self, target, v):
+        groups = self._read("GROUP_DB")
+        group = self._target(target, groups)
+        if not v["name"] or any(ord(c) < 32 for c in v["name"]):
+            raise ActionError("群名称不能包含换行或控制字符。")
+        group["name"] = v["name"]
+        self._save("GROUP_DB", groups)
+
+    def _do_group_disband(self, target, v):
+        groups, chats, read = self._read("GROUP_DB"), self._read("CHAT_DB"), self._read("READ_DB")
+        self._target(target, groups)
+        self._remove_group(target, groups, chats, read)
+        self._save("GROUP_DB", groups)
+        self._save("CHAT_DB", chats)
+        self._save("READ_DB", read)
+
+    def _do_group_kick(self, target, v):
+        groups = self._read("GROUP_DB")
+        group = self._target(target, groups)
+        if v["member"] == group.get("owner"):
+            raise ActionError("不能移除群主，请使用解散群聊。")
+        if v["member"] not in group.get("members", []):
+            raise ActionError("该用户已不在群内。", 404, "TARGET_NOT_FOUND")
+        group["members"].remove(v["member"])
+        self._save("GROUP_DB", groups)
+
+    def _do_group_assistant(self, target, v):
+        groups, chats = self._read("GROUP_DB"), self._read("CHAT_DB")
+        group = self._target(target, groups)
+        if "@" in v["name"] or not v["name"] or any(unicodedata.category(c).startswith("C") or unicodedata.category(c) in {"Zl", "Zp"} for c in v["name"]):
+            raise ActionError("群助手名称不能含 @、换行或控制字符。")
+        if v["mode"] == "chat" and not self._call("plus_status_for", group.get("owner"))["enabled"]:
+            raise ActionError("聊天模式需要群主具有有效 Plus 权限。")
+        changed = group.get("ai_name", "小基米") != v["name"] or group.get("ai_mode", "single") != v["mode"] or group.get("ai_enabled", True) != v["enabled"]
+        group.update(ai_name=v["name"], ai_mode=v["mode"], ai_enabled=v["enabled"])
+        if changed:
+            group.update(ai_revision=secrets.token_hex(16), ai_chat_active=False,
+                         ai_chat_last_interaction=0, ai_chat_silent_rounds=0)
+        if not v["enabled"]:
+            for message in chats.get(f"group:{target}", []):
+                if message.get("sender") == self.backend.get("JIMI_AI_ID", "__jimi_ai__") and message.get("type") == "ai_typing":
+                    message.update(type="text", msg="管理员已关闭群助手，本次回答已停止。", ai_cancelled=True,
+                                   completed_at=int(time.time() * 1000))
+        self._save("GROUP_DB", groups)
+        self._save("CHAT_DB", chats)
+
+    def _do_announcement_save(self, target, v):
+        path = Path(self.backend["ANNOUNCE_FILE"])
+        handle, temp = tempfile.mkstemp(prefix=".announcement-", dir=path.parent)
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(v["content"])
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, path)
+        finally:
+            if os.path.exists(temp):
+                os.remove(temp)
+
+    def _do_policy_draft(self, target, v):
+        self._call("save_policy_draft", v["agreement"], v["privacy"])
+
+    def _do_policy_publish(self, target, v):
+        self._call("publish_policies", v["agreement"], v["privacy"])
+
+    def _do_ai_save(self, target, v):
+        previous = next((p for p in self._read("AI_SERVICES_DB").get("profiles", []) if p.get("id") == (target or v["id"])), {})
+        profile = dict(v)
+        profile["id"] = target or v["id"] or secrets.token_hex(12)
+        profile["api_key"] = v["api_key"] or previous.get("api_key", "")
+        saved = self._call("save_ai_service_profile", profile)
+        return {"id": saved["id"], "msg": "AI 服务已保存；发布后才会同步给用户。"}
+
+    def _do_ai_delete(self, target, v):
+        self._call("delete_ai_service", target)
+
+    def _do_ai_publish(self, target, v):
+        identifiers = [s.strip() for s in re.split(r"[,，\n]", v["profile_ids"]) if s.strip()]
+        if len(identifiers) > 32 or len(identifiers) != len(set(identifiers)):
+            raise ActionError("最多选择 32 个不重复的 AI 服务编号。")
+        self._call("publish_ai_services", identifiers, v["default_id"] or None)
+
+    def _do_plus_policy(self, target, v):
+        anchor = None
+        if v["reset_seconds"]:
+            try:
+                anchor = time.mktime(time.strptime(v["reset_anchor"], "%Y-%m-%d %H:%M"))
+            except (ValueError, OverflowError) as exc:
+                raise ActionError("请按示例填写首次重置日期和时间。") from exc
+        self._call("save_plus_policy", v["free_question_limit"], v["reset_seconds"], anchor,
+                   plus_question_limit=v["plus_question_limit"])
+
+    def _do_plus_price(self, target, v):
+        self._call("save_plus_offer_price", v["price"])
+
+    def _do_plus_code(self, target, v):
+        self._call("save_plus_payment_code", v["image"])
+
+    def _do_plus_code_delete(self, target, v):
+        self._call("delete_plus_payment_code")
+
+    def _do_moderation_save(self, target, v):
+        clean = self._call("validate_moderation_rules", v["rules"])
+        self._save("MODERATION_CONFIG", clean)
+
+    def _history(self, user_id):
+        bans = self._read("BAN_DB")
+        record = self._target(user_id, bans)
+        if not isinstance(record.get("history", []), list):
+            raise ActionError("处罚记录暂时无法读取。", 503, "ACTION_UNAVAILABLE")
+        return bans, record
+
+    def _do_moderation_history_delete(self, target, v):
+        bans, record = self._history(v["user_id"])
+        index = v["index"] - 1
+        if index >= len(record.get("history", [])):
+            raise ActionError("没有该序号的记录，请刷新核对。", 404, "TARGET_NOT_FOUND")
+        del record["history"][index]
+        self._save("BAN_DB", bans)
+
+    def _do_moderation_history_clear(self, target, v):
+        bans, record = self._history(v["user_id"])
+        record["history"] = []
+        self._save("BAN_DB", bans)
+
+    def _do_video_save(self, target, v):
+        entries = self._read("VIDEO_DB")
+        entries[v["entry_id"]] = v["value"]
+        self._save("VIDEO_DB", entries)
+
+    def _do_video_delete(self, target, v):
+        entries = self._read("VIDEO_DB")
+        self._target(v["entry_id"], entries)
+        del entries[v["entry_id"]]
+        self._save("VIDEO_DB", entries)
+
+    def _do_update_edit(self, target, v):
+        if self._publishing:
+            raise ActionError("已有更新正在发布，请完成后再修改说明。", 409, "PUBLICATION_RUNNING")
+        manifest = self._call("load_update_manifest", migrate=False)
+        manifest[v["channel"]]["notes"] = v["notes"]
+        self._save("VERSION_FILE", manifest)
+
+    def _do_update_withdraw(self, target, v):
+        if v["channel"] == "mobile":
+            publisher = self.backend.get("mobile_update_publisher")
+            if publisher is None:
+                raise ActionError("更新发布器暂不可用。", 503, "ACTION_UNAVAILABLE")
+            def commit(_envelope, _path):
+                # Called with the publisher lock already held. Read the latest
+                # other-channel state here, never before waiting for that lock.
+                with self.service._db_lock():
+                    previous = self._call("load_update_manifest", migrate=False)
+                    manifest = copy.deepcopy(previous)
+                    manifest["mobile"]["enabled"] = False
+                    self._save("VERSION_FILE", manifest)
+                return lambda: self._save("VERSION_FILE", previous)
+            publisher.withdraw(commit_callback=commit)
+        else:
+            with self.service._db_lock():
+                manifest = self._call("load_update_manifest", migrate=False)
+                manifest[v["channel"]]["enabled"] = False
+                self._save("VERSION_FILE", manifest)
+
+    def _principal(self):
+        account_id = getattr(g, "remote_admin_account_id", None)
+        if account_id:
+            return "account:" + str(account_id)
+        return "legacy:" + hashlib.sha256(request.headers.get("Authorization", "").encode()).hexdigest()
+
+    def _clean_uploads(self):
+        now = time.monotonic()
+        for identifier, upload in list(self._uploads.items()):
+            if now - upload["touched"] > 3600 and not upload.get("publishing"):
+                self._drop_upload(identifier)
+        if self.upload_dir.is_dir():
+            for path in self.upload_dir.iterdir():
+                if (path.is_file() and not path.is_symlink() and re.fullmatch(r"[0-9a-f]{32}\.(?:apk|exe|zip|msi|bin|aab)", path.name)
+                        and time.time() - path.stat().st_mtime > 86400
+                        and not any(u["path"] == path for u in self._uploads.values())):
+                    path.unlink()
+
+    def _drop_upload(self, identifier):
+        value = self._uploads.get(identifier)
+        if value:
+            path = value["path"]
+            if path.parent.resolve() != self.upload_dir.resolve() or path.is_symlink():
+                raise ActionError("上传文件位置无效。")
+            path.unlink(missing_ok=True)
+            self._uploads.pop(identifier, None)
+
+    def begin_upload(self, body):
+        if not isinstance(body, dict):
+            raise ActionError("上传信息无效。")
+        name, size = body.get("filename"), body.get("size")
+        if (not isinstance(name, str) or len(name) > 160 or name != Path(name).name
+                or "/" in name or "\\" in name or any(ord(c) < 32 for c in name)
+                or type(size) is not int or not 0 < size <= MAX_UPLOAD):
+            raise ActionError("请选择不超过 1 GB 的有效更新文件。")
+        suffix = Path(name).suffix.lower()
+        if suffix not in {".apk", ".exe", ".zip", ".msi", ".bin", ".aab"}:
+            raise ActionError("此更新文件类型不受支持。")
+        with self._lock:
+            self._clean_uploads()
+            if len(self._uploads) >= 4 or sum(u["size"] for u in self._uploads.values()) + size > 2 * MAX_UPLOAD:
+                raise ActionError("已有上传任务，请完成或取消后再上传。", 429, "UPLOAD_LIMIT")
+            self.upload_dir.mkdir(parents=True, exist_ok=True)
+            identifier = secrets.token_hex(16)
+            path = self.upload_dir / (identifier + suffix)
+            with path.open("xb"):
+                pass
+            self._uploads[identifier] = {"path": path, "size": size, "offset": 0,
+                "owner": self._principal(), "touched": time.monotonic(), "publishing": False}
+            return {"status": "success", "upload": self._upload_view(identifier)}
+
+    def _upload(self, identifier):
+        self._clean_uploads()
+        value = self._uploads.get(identifier)
+        if not value or value["owner"] != self._principal():
+            raise ActionError("上传任务已过期或不存在，请重新选择文件。", 404, "UPLOAD_NOT_FOUND")
+        return value
+
+    def _upload_view(self, identifier):
+        value = self._uploads[identifier]
+        return {"id": identifier, "offset": value["offset"], "size": value["size"], "chunk_size": CHUNK_SIZE}
+
+    def upload_status(self, identifier):
+        with self._lock:
+            self._upload(identifier)
+            return {"status": "success", "upload": self._upload_view(identifier)}
+
+    def upload_chunk(self, identifier):
+        offset = request.args.get("offset", "")
+        if not re.fullmatch(r"[0-9]{1,12}", offset):
+            raise ActionError("上传位置无效。")
+        if request.content_length is not None and request.content_length > CHUNK_SIZE:
+            raise ActionError("上传分块超过 4 MB。", 413, "UPLOAD_TOO_LARGE")
+        raw = request.stream.read(CHUNK_SIZE + 1)
+        if not 0 < len(raw) <= CHUNK_SIZE:
+            raise ActionError("上传分块为空或超过 4 MB。", 413, "UPLOAD_TOO_LARGE")
+        offset = int(offset)
+        with self._lock:
+            value = self._upload(identifier)
+            if value["publishing"] or offset > value["offset"] or offset + len(raw) > value["size"]:
+                raise ActionError("上传位置不一致，请查询当前进度后重试。", 409, "UPLOAD_OFFSET")
+            if offset < value["offset"]:
+                if offset + len(raw) > value["offset"]:
+                    raise ActionError("上传位置重叠，请查询进度。", 409, "UPLOAD_OFFSET")
+                with value["path"].open("rb") as stream:
+                    stream.seek(offset)
+                    if stream.read(len(raw)) != raw:
+                        raise ActionError("重传分块内容不一致。", 409, "UPLOAD_OFFSET")
+            else:
+                with value["path"].open("r+b") as stream:
+                    stream.seek(offset)
+                    stream.write(raw)
+                    stream.flush()
+                value["offset"] += len(raw)
+            value["touched"] = time.monotonic()
+            return {"status": "success", "upload": self._upload_view(identifier)}
+
+    def cancel_upload(self, identifier):
+        with self._lock:
+            value = self._upload(identifier)
+            if value["publishing"]:
+                raise ActionError("文件正在发布中，不能取消。", 409, "PUBLICATION_RUNNING")
+            self._drop_upload(identifier)
+        return {"status": "success", "msg": "上传已取消，临时文件已清理。"}
+
+    def _start_publication(self, action, values, audit):
+        if self._publishing:
+            raise ActionError("已有更新正在发布，请稍后重试。", 409, "PUBLICATION_RUNNING")
+        if action == "update.withdraw":
+            return self._queue_job(lambda: self._do_update_withdraw("", values), audit=audit, success_message="更新已撤回。")
+        callback = self.backend.get("perform_update_publication")
+        if not callable(callback):
+            raise ActionError("服务端尚不支持远程发布，请更新服务端。", 503, "ACTION_UNAVAILABLE")
+        upload_id = values.get("upload_id") if action == "update.publish" else None
+        upload = self._upload(upload_id) if upload_id else None
+        if upload and (upload["offset"] != upload["size"] or upload["path"].stat().st_size != upload["size"]):
+            raise ActionError("更新文件尚未上传完成。")
+        url = values.get("download_url", "")
+        if url:
+            parsed = urlsplit(url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password or any(c.isspace() for c in url):
+                raise ActionError("请填写有效的 HTTP 或 HTTPS 下载地址。")
+        if values["channel"] == "mobile" and upload and upload["path"].suffix != ".apk":
+            raise ActionError("手机端更新请选择 APK 文件。")
+        def publish():
+            callback(values["channel"], values["version"], values["notes"], url,
+                     str(upload["path"]) if upload else "", values["allow_hot"])
+        return self._queue_job(publish, upload_id, audit=audit)
+
+    def _queue_job(self, callback, upload_id=None, *, audit, success_message="更新已发布。"):
+        upload = self._uploads.get(upload_id) if upload_id else None
+        identifier, owner = secrets.token_hex(16), self._principal()
+        while len(self._jobs) >= 32:
+            old = next((k for k, j in self._jobs.items() if j["state"] != "running"), None)
+            if old is None:
+                raise ActionError("发布任务过多，请稍后重试。", 429, "PUBLICATION_LIMIT")
+            self._jobs.pop(old)
+        self._jobs[identifier] = {"id": identifier, "state": "running", "msg": "正在分析并发布更新…", "owner": owner}
+        self._publishing = True
+        if upload:
+            upload["publishing"] = True
+
+        def work():
+            try:
+                callback()
+                state, message = "done", success_message
+            except Exception:
+                state, message = "error", "更新发布失败，请检查 APK、签名配置或下载地址后重试。"
+            finally:
+                if not self._record_operation(audit, state == "done"):
+                    message += " 管理记录写入失败，请在服务端检查磁盘空间。"
+                with self._lock:
+                    self._publishing = False
+                    self._jobs[identifier].update(state=state, msg=message)
+                    self.service._status_until = 0
+                    if upload:
+                        upload["publishing"] = False
+                        try:
+                            self._drop_upload(upload_id)
+                        except OSError:
+                            # Retry normal cleanup later if antivirus briefly
+                            # holds the completed file; never lose ownership.
+                            upload["touched"] = time.monotonic() - 3601
+
+        try:
+            threading.Thread(target=work, name="jimi-remote-publication", daemon=True).start()
+        except Exception:
+            self._jobs.pop(identifier, None)
+            self._publishing = False
+            if upload:
+                upload["publishing"] = False
+            raise
+        return {"msg": "正在后台发布更新…", "job": {"id": identifier, "state": "running"}}
+
+    def job(self, identifier):
+        with self._lock:
+            value = self._jobs.get(identifier)
+            if value is None or value["owner"] != self._principal():
+                raise ActionError("没有找到该发布任务。", 404, "JOB_NOT_FOUND")
+            return {"status": "success", "job": {k: value[k] for k in ("id", "state", "msg")}}
+
+
+def install_remote_actions(blueprint, service):
+    """Attach only to the existing authenticated administrator blueprint."""
+    manager = RemoteActions(service)
+
+    def respond(callback):
+        def wrapped(*args, **kwargs):
+            try:
+                return jsonify(callback(*args, **kwargs))
+            except ActionError as exc:
+                return jsonify(status="error", code=exc.code, msg=str(exc)), exc.status
+            except (ValueError, TypeError, KeyError):
+                return jsonify(status="error", code="INVALID_VALUES", msg="参数或现有配置无效，请刷新后检查表单。"), 400
+            except Exception:
+                return jsonify(status="error", code="ACTION_UNAVAILABLE", msg="操作暂时无法完成，请稍后重试。"), 503
+        return wrapped
+
+    routes = [
+        ("/manage/<section>", "manage", lambda section: manager.manage(section, request.args.get("target_id", "")), ["GET"]),
+        ("/actions/<action>", "action", lambda action: manager.execute(action, request.get_json(silent=True)), ["POST"]),
+        ("/uploads/begin", "begin", lambda: manager.begin_upload(request.get_json(silent=True)), ["POST"]),
+        ("/uploads/<identifier>", "upload_status", manager.upload_status, ["GET"]),
+        ("/uploads/<identifier>/chunks", "chunk", manager.upload_chunk, ["PUT"]),
+        ("/uploads/<identifier>/cancel", "cancel_upload", manager.cancel_upload, ["POST"]),
+        ("/manage/jobs/<identifier>", "job", manager.job, ["GET"]),
+    ]
+    for path, endpoint, callback, methods in routes:
+        blueprint.add_url_rule(path, "control_" + endpoint, respond(callback), methods=methods)
+    return manager

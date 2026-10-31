@@ -105,8 +105,8 @@ class PackagingTests(unittest.TestCase):
     def test_remote_administration_and_its_secret_stay_out_of_mobile_packages(self):
         # The wrapper and direct Flet builds use different exclusion stages.
         # Protect both, including commands that override app.exclude.
-        remote_files = {"jimi_remote_admin.py", "jimi_remote_control.py", "build_remote_control.py",
-                        "remote_admin_settings.json"}
+        remote_files = {"jimi_remote_admin.py", "jimi_remote_actions.py", "jimi_remote_accounts.py", "jimi_remote_transport.py", "jimi_remote_control.py", "build_remote_control.py",
+                        "remote_admin_settings.json", "remote_admin_accounts.sqlite3"}
         for name in remote_files:
             (self.root / name).write_text("fixture", encoding="utf-8")
         self.assertTrue(remote_files <= set(build_apk.packaging_exclusions(self.root)))

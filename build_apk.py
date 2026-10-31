@@ -51,7 +51,8 @@ def packaging_exclusions(root: Path) -> list[str]:
     excluded.update({"extensions", "previews", "build", "build_apk.py",
                      "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin",
                      "jimi_group_assistant.py", "jimi_server_runtime.py", "jimi_remote_admin.py",
-                     "jimi_remote_control.py", "build_remote_control.py", "remote_admin_settings.json", "logs"})
+                     "jimi_remote_control.py", "jimi_remote_actions.py", "jimi_remote_accounts.py", "jimi_remote_transport.py",
+                     "build_remote_control.py", "remote_admin_settings.json", "remote_admin_accounts.sqlite3", "remote_admin_accounts.sqlite3-journal", "remote-admin-tls.pem", "logs"})
     for child in root.iterdir():
         if any(fnmatch.fnmatchcase(child.name.lower(), pattern) for pattern in EXCLUDE_PATTERNS):
             excluded.add(child.name)

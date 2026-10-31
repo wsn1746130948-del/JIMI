@@ -315,10 +315,11 @@ class RemoteAndroidPackagingTests(unittest.TestCase):
             destination = Path(temporary) / "standalone"
             source.mkdir()
             (source / "jimi_remote_control.py").write_text("fixture source", encoding="utf-8")
+            (source / "jimi_remote_transport.py").write_text("fixture TLS transport", encoding="utf-8")
             for name in ("users_db.json", "chat_db.json", "remote_admin_settings.json", "update-signing-private.pem"):
                 (source / name).write_text("fixture secret", encoding="utf-8")
             prepared = remote_build.prepare_project(source, destination)
-            self.assertEqual({p.name for p in prepared.iterdir()}, {"jimi_remote_control.py", "pyproject.toml"})
+            self.assertEqual({p.name for p in prepared.iterdir()}, {"jimi_remote_control.py", "jimi_remote_transport.py", "pyproject.toml"})
             config = tomllib.loads((prepared / "pyproject.toml").read_text(encoding="utf-8"))
             self.assertEqual(config["project"]["dependencies"], ["flet==0.86.5"])
             self.assertEqual(config["tool"]["flet"]["flutter"]["pubspec"]["dependency_overrides"]["jni"], "1.1.0")

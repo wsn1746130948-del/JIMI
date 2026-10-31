@@ -222,7 +222,7 @@ class AccountAccessServerTests(unittest.TestCase):
         self.server["account_ban_status"].assert_not_called()
         self.server["policy_status"].assert_not_called()
 
-    def test_remote_admin_uses_its_key_without_unlocking_banned_app_accounts(self):
+    def test_remote_admin_session_does_not_unlock_banned_app_accounts(self):
         from jimi_remote_admin import install_remote_admin
 
         with tempfile.TemporaryDirectory(prefix=".remote-gates-", dir=REPOSITORY) as directory:
@@ -234,10 +234,13 @@ class AccountAccessServerTests(unittest.TestCase):
             service.set_enabled(True)
             self.ban(mode="full")
             original = copy.deepcopy(self.databases)
-            headers = {**self.headers(), "Authorization": "Bearer " + service.local_key()}
-            self.assertEqual(self.client.get("/api/admin/v1/status", headers=headers).status_code, 200)
+            service.accounts.create("fixture-admin", "fixture-admin-password")
+            token = service.accounts.login("fixture-admin", "fixture-admin-password")["token"]
+            headers = {**self.headers(), "Authorization": "Bearer " + token}
+            secure = {"jimi.secure_channel": True}
+            self.assertEqual(self.client.get("/api/admin/v1/status", headers=headers, environ_overrides=secure).status_code, 200)
             # The account header is neither admin authorization nor an admin restriction.
-            denied = self.client.get("/api/admin/v1/status", headers=self.headers())
+            denied = self.client.get("/api/admin/v1/status", headers=self.headers(), environ_overrides=secure)
             self.assertEqual(denied.status_code, 401)
             self.assertIn("no-store", denied.headers["Cache-Control"])
             regular = self.client.post("/api/get_friends", json={"phone": "pending"},

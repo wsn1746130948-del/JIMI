@@ -39,6 +39,7 @@ plus_payment_code.*
 *history*.json
 *profiles*.json
 *uids*.json
+remote_admin_accounts.sqlite3-*
 # Update releases, wire caches and private signing material are runtime data.
 updates/
 jimi_updates/

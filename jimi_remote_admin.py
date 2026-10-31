@@ -1,4 +1,4 @@
-"""Opt-in, read-only remote administration with server-enforced small pages.
+"""Opt-in remote administration with local pairing and bounded read pages.
 
 The desktop server supplies its existing globals as a backend. Importing this
 module never imports the GUI entry point, opens its databases or starts HTTP.
@@ -8,24 +8,34 @@ from __future__ import annotations
 from contextlib import nullcontext
 from functools import wraps
 import hmac
+import hashlib
+import ipaddress
 import json
 import math
 import os
 from pathlib import Path
 import re
 import secrets
+import socket
+import sqlite3
 import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, g, jsonify, request
+
+from jimi_remote_accounts import AdminAccounts, AccountError
 
 
 PAGE_SIZE = 10
 PREFIX = "/api/admin/v1"
 _BLUEPRINT = "jimi_remote_admin"
 _KEY_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
+_ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
+PAIRING_TTL = 300
+MAX_DEVICES = 32
+MAX_PAIRING_REQUESTS = 8
 _MISSING = object()
 _SECTION_TITLES = {"announcements": "公告", "policies": "用户协议与隐私政策",
                    "updates": "更新发布", "ai": "AI 服务", "plus": "Plus 状态",
@@ -38,6 +48,51 @@ class _InvalidQuery(ValueError):
 
 class _NotFound(LookupError):
     pass
+
+
+class _PairingError(ValueError):
+    def __init__(self, code, message, status=400):
+        self.code, self.message, self.status = code, message, status
+
+
+def _connection_url(value):
+    if not isinstance(value, str) or len(value) > 2048:
+        raise ValueError("Invalid public address")
+    value = value.strip().rstrip("/")
+    if not value:
+        return ""
+    parsed = urlsplit(value)
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username or parsed.password or parsed.query or parsed.fragment
+            or any(char.isspace() or ord(char) < 32 for char in value)):
+        raise ValueError("Invalid public address")
+    if parsed.port == 0:
+        raise ValueError("Invalid public port")
+    try:
+        unspecified = ipaddress.ip_address(parsed.hostname).is_unspecified
+    except ValueError:
+        unspecified = False
+    if unspecified:
+        raise ValueError("A listening wildcard is not a phone connection address")
+    return value
+
+
+def local_connection_addresses(port=5000):
+    """Local adapter candidates only; no public-IP service or tunnel is queried."""
+    try:
+        addresses = {item[4][0] for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+    except OSError:
+        return []
+    parsed = []
+    for value in addresses:
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            continue
+        if address.is_loopback or address.is_unspecified or address.is_multicast:
+            continue
+        parsed.append(address)
+    return [f"http://{address}:{port}" for address in sorted(parsed, key=lambda a: (not a.is_global, int(a)))]
 
 
 def _text(value, maximum=200):
@@ -104,6 +159,14 @@ class RemoteAdminService:
         self._status_until = 0
         self.config_path = Path(backend["BASE_DIR"]) / "remote_admin_settings.json"
         self._enabled, self._key, self.config_error = False, "", False
+        self._public_url, self._devices = "", {}
+        self._pairing_code, self._pairing_expires, self._pairing_attempts = "", 0, 0
+        self._pairings = {}
+        self._pairing_rates = {}
+        try:
+            self.accounts = AdminAccounts(backend["BASE_DIR"])
+        except (OSError, sqlite3.Error, AccountError):
+            self.accounts = None  # Broken admin data must not stop ordinary chat.
         try:
             if self.config_path.exists():
                 data = json.loads(self.config_path.read_text(encoding="utf-8"))
@@ -112,13 +175,33 @@ class RemoteAdminService:
                         or not isinstance(data.get("key"), str)
                         or not _KEY_PATTERN.fullmatch(data["key"])):
                     raise ValueError("Invalid remote configuration")
+                public_url = _connection_url(data.get("public_url", ""))
+                devices = data.get("devices", {})
+                if not isinstance(devices, dict) or len(devices) > MAX_DEVICES:
+                    raise ValueError("Invalid paired devices")
+                for identifier, device in devices.items():
+                    if (not isinstance(identifier, str) or not _ID_PATTERN.fullmatch(identifier)
+                            or not isinstance(device, dict) or not isinstance(device.get("name"), str)
+                            or not 1 <= len(device["name"]) <= 60
+                            or not isinstance(device.get("key_hash"), str)
+                            or not _KEY_PATTERN.fullmatch(device["key_hash"])
+                            or _number(device.get("created_at")) is None):
+                        raise ValueError("Invalid paired device")
                 self._enabled, self._key = data["enabled"], data["key"]
+                self._public_url, self._devices = public_url, devices
             else:
                 self._key = secrets.token_hex(32)
                 self._save_locked(False, self._key)
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, OverflowError):
             # Never silently replace an unreadable key or enable a broken config.
             self._enabled, self._key, self.config_error = False, "", True
+        if self.accounts is None:
+            self._enabled, self.config_error = False, True
+
+    @property
+    def public_url(self):
+        with self._lock:
+            return self._public_url
 
     @property
     def enabled(self):
@@ -130,13 +213,15 @@ class RemoteAdminService:
         with self._lock:
             return self._key
 
-    def _save_locked(self, enabled, key):
+    def _save_locked(self, enabled, key, *, public_url=None, devices=None):
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         handle, temporary = tempfile.mkstemp(prefix=".remote-admin-", suffix=".tmp",
                                              dir=self.config_path.parent)
         try:
             with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                json.dump({"schema": 1, "enabled": enabled, "key": key}, stream)
+                json.dump({"schema": 1, "enabled": enabled, "key": key,
+                           "public_url": self._public_url if public_url is None else public_url,
+                           "devices": self._devices if devices is None else devices}, stream, ensure_ascii=False)
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self.config_path)
@@ -148,18 +233,168 @@ class RemoteAdminService:
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
         with self._lock:
-            if not self._key:
+            if not self._key or self.accounts is None:
                 raise ValueError("Remote configuration unavailable")
             self._save_locked(enabled, self._key)
             self._enabled = enabled
             self.config_error = False
+            if not enabled:
+                self._pairing_code, self._pairings = "", {}
+                self.accounts.revoke_all()
+
+    def set_public_url(self, value):
+        value = _connection_url(value)
+        with self._lock:
+            if not self._key:
+                raise ValueError("Remote configuration unavailable")
+            self._save_locked(self._enabled, self._key, public_url=value)
+            self._public_url = value
 
     def rotate_key(self):
         with self._lock:
             key = secrets.token_hex(32)
-            self._save_locked(self._enabled, key)
+            self._save_locked(self._enabled, key, devices={})
             self._key, self.config_error = key, False
+            self._devices, self._pairings, self._pairing_code = {}, {}, ""
             return key
+
+    def _expire_pairings_locked(self, now):
+        for identifier, entry in tuple(self._pairings.items()):
+            if now >= entry["expires_at"]:
+                del self._pairings[identifier]
+        if now >= self._pairing_expires:
+            self._pairing_code = ""
+
+    def _pairing_enabled_locked(self):
+        if not self._enabled:
+            raise _PairingError("NOT_FOUND", "远程管理未开启", 404)
+
+    def _rate_pairing_locked(self, kind, maximum, now):
+        # Two fixed counters, never a growing map keyed by attacker IP or text.
+        start, count = self._pairing_rates.get(kind, (now, 0))
+        if now - start >= 60 or now < start:
+            start, count = now, 0
+        if count >= maximum:
+            raise _PairingError("PAIRING_RATE_LIMIT", "配对请求过于频繁，请稍后重试", 429)
+        self._pairing_rates[kind] = (start, count + 1)
+
+    def create_pairing_code(self):
+        """Local-console operation, intentionally unavailable through HTTP."""
+        with self._lock:
+            self._pairing_enabled_locked()
+            now = time.time()
+            self._expire_pairings_locked(now)
+            # Issuing a new code cancels unapproved requests for the previous one.
+            self._pairings = {key: value for key, value in self._pairings.items()
+                              if value["state"] == "approved"}
+            self._pairing_code = f"{secrets.randbelow(100000000):08}"
+            self._pairing_expires, self._pairing_attempts = now + PAIRING_TTL, 0
+            return {"code": self._pairing_code, "expires_at": self._pairing_expires}
+
+    def request_pairing(self, payload):
+        with self._lock:
+            self._pairing_enabled_locked()
+            now = time.time()
+            self._expire_pairings_locked(now)
+            self._rate_pairing_locked("request", 60, now)
+            code = payload.get("code") if isinstance(payload, dict) else None
+            name = payload.get("device_name") if isinstance(payload, dict) else None
+            valid_code = (isinstance(code, str) and re.fullmatch(r"[0-9]{8}", code)
+                          and self._pairing_code and self._pairing_attempts < 5
+                          and hmac.compare_digest(code, self._pairing_code))
+            if not valid_code:
+                if self._pairing_code:
+                    self._pairing_attempts += 1
+                    if self._pairing_attempts >= 5:
+                        self._pairing_code = ""
+                raise _PairingError("PAIRING_CODE_INVALID", "配对码无效或已过期，请在服务端重新生成", 401)
+            if not isinstance(name, str) or not 1 <= len(name.strip()) <= 60 or any(ord(c) < 32 for c in name):
+                raise _PairingError("INVALID_PAIRING_DEVICE", "请填写不超过60字的设备名称")
+            if len(self._pairings) >= MAX_PAIRING_REQUESTS or len(self._devices) >= MAX_DEVICES:
+                raise _PairingError("PAIRING_FULL", "配对数量已达上限，请在服务端清理旧设备后重试", 409)
+            identifier, poll_token = secrets.token_hex(16), secrets.token_hex(32)
+            entry = {"id": identifier, "name": name.strip(), "poll_hash": hashlib.sha256(poll_token.encode()).hexdigest(),
+                     "expires_at": now + PAIRING_TTL, "state": "pending"}
+            self._pairings[identifier] = entry
+            self._pairing_code = ""  # Each short code starts at most one request.
+            return {"pairing": {"id": identifier, "poll_token": poll_token,
+                                "expires_at": entry["expires_at"], "state": "pending"}}
+
+    def pairing_status(self, payload):
+        with self._lock:
+            self._pairing_enabled_locked()
+            now = time.time()
+            self._expire_pairings_locked(now)
+            self._rate_pairing_locked("status", 600, now)
+            identifier = payload.get("id") if isinstance(payload, dict) else None
+            poll_token = payload.get("poll_token") if isinstance(payload, dict) else None
+            if (not isinstance(identifier, str) or not _ID_PATTERN.fullmatch(identifier)
+                    or not isinstance(poll_token, str) or not _KEY_PATTERN.fullmatch(poll_token)):
+                raise _PairingError("PAIRING_TICKET_INVALID", "配对凭据无效", 401)
+            entry = self._pairings.get(identifier)
+            if entry is None:
+                # No key or device identity is revealed when the ticket has expired.
+                return {"pairing": {"state": "expired"}}
+            digest = hashlib.sha256(poll_token.encode()).hexdigest()
+            if not hmac.compare_digest(digest, entry["poll_hash"]):
+                raise _PairingError("PAIRING_TICKET_INVALID", "配对凭据无效", 401)
+            result = {"state": entry["state"], "expires_at": entry["expires_at"], "server_url": self._public_url}
+            if entry["state"] == "approved":
+                result["token"] = entry["token"]
+            return {"pairing": result}
+
+    def pending_pairings(self):
+        with self._lock:
+            self._expire_pairings_locked(time.time())
+            return [{"id": entry["id"], "name": entry["name"], "expires_at": entry["expires_at"]}
+                    for entry in self._pairings.values() if entry["state"] == "pending"]
+
+    def local_pairing_code(self):
+        with self._lock:
+            self._expire_pairings_locked(time.time())
+            return {"code": self._pairing_code, "expires_at": self._pairing_expires}
+
+    def approve_pairing(self, identifier):
+        with self._lock:
+            self._pairing_enabled_locked()
+            now = time.time()
+            self._expire_pairings_locked(now)
+            entry = self._pairings.get(identifier)
+            if entry is None or entry["state"] != "pending":
+                raise ValueError("Pairing request unavailable")
+            if len(self._devices) >= MAX_DEVICES:
+                raise ValueError("Too many devices")
+            token = secrets.token_hex(32)
+            devices = dict(self._devices)
+            devices[identifier] = {"name": entry["name"], "key_hash": hashlib.sha256(token.encode()).hexdigest(), "created_at": now}
+            # Save before exposing the key, so an I/O failure grants no access.
+            self._save_locked(self._enabled, self._key, devices=devices)
+            self._devices = devices
+            entry.update(state="approved", token=token)
+
+    def reject_pairing(self, identifier):
+        with self._lock:
+            entry = self._pairings.get(identifier)
+            if entry and entry["state"] == "pending":
+                entry["state"] = "rejected"
+
+    def devices_metadata(self):
+        with self._lock:
+            return [{"id": identifier, "name": entry["name"], "created_at": entry["created_at"]}
+                    for identifier, entry in self._devices.items()]
+
+    def revoke_device(self, identifier):
+        with self._lock:
+            if identifier not in self._devices:
+                raise ValueError("Device unavailable")
+            devices = dict(self._devices)
+            del devices[identifier]
+            self._save_locked(self._enabled, self._key, devices=devices)
+            self._devices = devices
+            entry = self._pairings.get(identifier)
+            if entry:
+                entry["state"] = "rejected"
+                entry.pop("token", None)
 
     @staticmethod
     def is_admin_endpoint(endpoint):
@@ -167,19 +402,28 @@ class RemoteAdminService:
 
     def authorize(self):
         with self._lock:
-            enabled, key = self._enabled, self._key
+            enabled = self._enabled
         if not enabled:
             return _error("NOT_FOUND", "未找到该接口", 404)
         header = request.headers.get("Authorization", "")
         pieces = header.split()
         supplied = pieces[1] if len(pieces) == 2 and pieces[0].casefold() == "bearer" else ""
-        # Only an explicit header is accepted; account headers and query keys do nothing.
-        if (not _KEY_PATTERN.fullmatch(supplied)
-                or not hmac.compare_digest(supplied.encode("ascii"), key.encode("ascii"))):
+        principal = self.accounts.authenticate(supplied)
+        if principal is None:
             response, code = _error("ADMIN_UNAUTHORIZED", "管理凭据无效", 401)
             response.headers["WWW-Authenticate"] = "Bearer"
             return response, code
+        g.remote_admin_principal = principal
+        g.remote_admin_actor = principal["username"]
+        g.remote_admin_account_id = principal["id"]
         return None
+
+    def audit_operation(self, action, target, success, request_id, *, actor=None, account_id=None):
+        if actor is None:
+            actor = getattr(g, "remote_admin_principal", None)
+        elif isinstance(actor, str) and account_id:
+            actor = {"username": actor, "id": account_id, "session_id": account_id}
+        self.accounts.audit_operation(actor, action, target, success, request_id)
 
     def _db_lock(self):
         return self.backend.get("DB_LOCK") or nullcontext()
@@ -497,6 +741,16 @@ def install_remote_admin(app, backend):
 
     @blueprint.before_request
     def authenticate():
+        if request.endpoint in {_BLUEPRINT + ".secure_identity", _BLUEPRINT + ".secure_exchange"}:
+            if not service.enabled:
+                return _error("NOT_FOUND", "远程管理未开启", 404)
+            return None
+        if not request.environ.get("jimi.secure_channel"):
+            return _error("SECURE_CHANNEL_REQUIRED", "请通过加密管理连接登录。", 403)
+        if request.endpoint == _BLUEPRINT + ".account_login":
+            if not service.enabled:
+                return _error("NOT_FOUND", "远程管理未开启", 404)
+            return None
         return service.authorize()
 
     def endpoint(callback):
@@ -504,6 +758,10 @@ def install_remote_admin(app, backend):
         def wrapped(*args, **kwargs):
             try:
                 return jsonify(status="success", **callback(*args, **kwargs))
+            except _PairingError as error:
+                return _error(error.code, error.message, error.status)
+            except AccountError as error:
+                return _error(error.code, error.message, error.status)
             except _InvalidQuery:
                 return _error("INVALID_QUERY", "分页或搜索参数无效", 400)
             except _NotFound:
@@ -521,6 +779,28 @@ def install_remote_admin(app, backend):
     for index, (path, callback) in enumerate(routes):
         blueprint.add_url_rule(path, f"read_{index}", endpoint(callback), methods=["GET"])
 
+    @blueprint.post("/auth/login", endpoint="account_login")
+    @endpoint
+    def account_login():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            raise AccountError("管理账号或密码不正确。", 401, "ADMIN_UNAUTHORIZED")
+        return service.accounts.login(payload.get("username"), payload.get("password"))
+
+    @blueprint.post("/auth/logout", endpoint="account_logout")
+    @endpoint
+    def account_logout():
+        service.accounts.logout(request.headers.get("Authorization", "").split()[-1])
+        return {"msg": "已退出管理连接"}
+
+    @blueprint.get("/audit", endpoint="audit")
+    @endpoint
+    def audit():
+        return service.accounts.audit_page(_query_index())
+
+    from jimi_remote_actions import install_remote_actions
+    install_remote_actions(blueprint, service)
+
     # Keep unknown paths and unsupported methods inside the authenticated namespace.
     @blueprint.route("", defaults={"unused": ""}, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
     @blueprint.route("/", defaults={"unused": ""}, methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
@@ -536,73 +816,171 @@ def install_remote_admin(app, backend):
             response.headers["X-Content-Type-Options"] = "nosniff"
         return response
 
+    from jimi_remote_transport import install_secure_transport
+    service.secure_transport = install_secure_transport(blueprint, app, service)
     app.register_blueprint(blueprint)
     app.extensions[_BLUEPRINT] = service
     return service
 
 
 def build_remote_admin_tab(parent, service):
-    """The only place that can enable administration or reveal/copy its key."""
+    """Local-only account creation; no account registration exists on the network."""
     import customtkinter as ctk
     from tkinter import messagebox
 
-    panel = ctk.CTkFrame(parent, fg_color="transparent")
+    panel = ctk.CTkScrollableFrame(parent, fg_color="transparent")
     panel.pack(fill="both", expand=True, padx=22, pady=18)
+    if service.accounts is None:
+        ctk.CTkLabel(panel, text="管理账号数据库无法读取，远程管理已关闭。原文件已保留，普通聊天不受影响。",
+                    wraplength=700, justify="left").pack(anchor="w", pady=10)
+        return panel
     ctk.CTkLabel(panel, text="远程管理", font=("Microsoft YaHei", 22, "bold")).pack(anchor="w", pady=(0, 10))
-    ctk.CTkLabel(panel, text="只读查看服务器状态。聊天记录每次加载10条，用户详情仅在点开后读取。",
-                wraplength=700, justify="left").pack(anchor="w", pady=(0, 16))
+    ctk.CTkLabel(panel, text="管理员账号只能在本机创建。手机使用管理账号和密码登录，与普通 JIMI 用户账号相互独立。",
+                wraplength=700, justify="left").pack(anchor="w", pady=(0, 10))
     state = ctk.CTkLabel(panel, text="")
-    state.pack(anchor="w", pady=8)
-    key = ctk.CTkEntry(panel, show="●", height=38)
-    key.pack(fill="x", pady=10)
-    key.insert(0, service.local_key())
-    key.configure(state="readonly")
+    state.pack(anchor="w")
 
-    def refresh():
-        if service.config_error:
-            state.configure(text="配置无法读取，远程管理已关闭。请在本机轮换管理密钥后重新开启。", text_color="#FF9500")
-        else:
-            state.configure(text="远程管理已开启" if service.enabled else "远程管理已关闭",
-                            text_color="#34C759" if service.enabled else "gray")
+    def notify_error(error):
+        messagebox.showerror("未能完成", str(error) if isinstance(error, AccountError)
+                             else "无法保存，请检查服务端目录是否可写。", parent=panel.winfo_toplevel())
+
+    def refresh_state():
+        state.configure(text="远程管理已开启" if service.enabled else "远程管理已关闭",
+                        text_color="#34C759" if service.enabled else "gray")
 
     def toggle():
         try:
             service.set_enabled(bool(switch.get()))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as error:
             switch.select() if service.enabled else switch.deselect()
-            messagebox.showerror("保存失败", "无法保存远程管理配置，请检查服务端目录是否可写。", parent=panel.winfo_toplevel())
-        refresh()
+            notify_error(error)
+        refresh_state()
 
-    switch = ctk.CTkSwitch(panel, text="允许远程只读管理", command=toggle)
-    switch.pack(anchor="w", pady=12)
+    switch = ctk.CTkSwitch(panel, text="允许远程管理", command=toggle)
+    switch.pack(anchor="w", pady=10)
     if service.enabled:
         switch.select()
-    actions = ctk.CTkFrame(panel, fg_color="transparent")
-    actions.pack(fill="x", pady=12)
+    ctk.CTkLabel(panel, text="手机连接地址", font=("Microsoft YaHei", 16, "bold")).pack(anchor="w", pady=(12, 4))
+    address = ctk.CTkEntry(panel, placeholder_text="http://你的域名或IP:5000", height=36)
+    address.pack(fill="x", pady=4)
+    address.insert(0, service.public_url)
+    address_state = ctk.CTkLabel(panel, text="", wraplength=700, justify="left")
+    address_state.pack(anchor="w")
 
-    def copy_key():
-        if not service.local_key():
-            return
-        panel.clipboard_clear()
-        panel.clipboard_append(service.local_key())
-        state.configure(text="管理密钥已复制")
-
-    def rotate():
-        if not messagebox.askyesno("轮换管理密钥", "旧密钥将立即失效，需要在远程管理程序中重新填写。确定继续？", parent=panel.winfo_toplevel()):
-            return
+    def save_address():
         try:
-            value = service.rotate_key()
-            key.configure(state="normal")
-            key.delete(0, "end")
-            key.insert(0, value)
-            key.configure(state="readonly")
-        except (OSError, ValueError):
-            messagebox.showerror("轮换失败", "无法保存管理密钥，请检查服务端目录是否可写。", parent=panel.winfo_toplevel())
-        refresh()
+            service.set_public_url(address.get())
+            address_state.configure(text="已保存：" + service.public_url)
+        except (OSError, ValueError) as error:
+            notify_error(error)
 
-    ctk.CTkButton(actions, text="复制管理密钥", command=copy_key, width=150).pack(side="left", padx=(0, 12))
-    ctk.CTkButton(actions, text="轮换管理密钥", command=rotate, width=150).pack(side="left")
-    ctk.CTkLabel(panel, text="远程程序填写服务器公网地址与此管理密钥。移动服务器时请一并复制 remote_admin_settings.json。\n管理密钥不会通过接口下发；公网连接请使用 HTTPS。",
-                wraplength=700, justify="left", text_color="gray").pack(anchor="w", pady=18)
-    refresh()
+    ctk.CTkButton(panel, text="保存连接地址", command=save_address, width=150).pack(anchor="w", pady=6)
+    hints = "、".join(local_connection_addresses()) or "未检测到候选地址"
+    ctk.CTkLabel(panel, text="本机候选：" + hints + "\n可继续使用原 HTTP 穿透地址，端口默认为 5000。",
+                wraplength=700, justify="left", text_color="gray").pack(anchor="w", pady=4)
+    transport = getattr(service, "secure_transport", None)
+    if transport is not None:
+        try:
+            identity = transport.identity()
+            fingerprint = identity.get("fingerprint", "")
+        except (ValueError, OSError):
+            fingerprint = "服务器证书无法读取，已保留原文件；请恢复证书备份后重新连接。"
+        ctk.CTkLabel(panel, text="服务器指纹（首次连接时在手机核对）",
+                    font=("Microsoft YaHei", 16, "bold")).pack(anchor="w", pady=(12, 4))
+        ctk.CTkLabel(panel, text=fingerprint, font=("Consolas", 14), wraplength=700,
+                    justify="left").pack(anchor="w", pady=4)
+
+    ctk.CTkLabel(panel, text="管理员账号", font=("Microsoft YaHei", 16, "bold")).pack(anchor="w", pady=(16, 5))
+    username = ctk.CTkEntry(panel, placeholder_text="管理员账号（仅用于远程控制）", height=36)
+    username.pack(fill="x", pady=4)
+    password = ctk.CTkEntry(panel, placeholder_text="管理密码，至少 10 个字符", show="●", height=36)
+    password.pack(fill="x", pady=4)
+    accounts_frame = ctk.CTkFrame(panel, fg_color="transparent")
+
+    def create():
+        try:
+            service.accounts.create(username.get(), password.get())
+            username.delete(0, "end")
+            password.delete(0, "end")
+            refresh_accounts()
+        except (OSError, ValueError, sqlite3.Error) as error:
+            notify_error(error)
+
+    def change_account(name, action, enabled=None):
+        if action == "reset":
+            try:
+                service.accounts.reset_password(name, password.get())
+                password.delete(0, "end")
+                messagebox.showinfo("密码已重置", "原有登录会话已失效。", parent=panel.winfo_toplevel())
+            except (OSError, ValueError, sqlite3.Error) as error:
+                notify_error(error)
+        elif action == "delete":
+            if not messagebox.askyesno("删除管理员", "删除 " + name + "？该账号的所有登录会话将立即失效。",
+                                       parent=panel.winfo_toplevel()):
+                return
+            try:
+                service.accounts.delete(name)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                notify_error(error)
+        else:
+            try:
+                service.accounts.set_enabled(name, bool(enabled))
+            except (OSError, ValueError, sqlite3.Error) as error:
+                notify_error(error)
+        refresh_accounts()
+
+    def refresh_accounts():
+        for child in accounts_frame.winfo_children():
+            child.destroy()
+        items = service.accounts.list_accounts()
+        if not items:
+            ctk.CTkLabel(accounts_frame, text="尚无管理账号，请在上方创建。", text_color="gray").pack(anchor="w")
+        for item in items:
+            line = ctk.CTkFrame(accounts_frame)
+            line.pack(fill="x", pady=4)
+            ctk.CTkLabel(line, text=item["username"] + (" · 已启用" if item["enabled"] else " · 已停用")).pack(side="left", padx=10)
+            for label, action in (("删除", "delete"), ("重置密码", "reset"), ("停用" if item["enabled"] else "启用", "toggle")):
+                ctk.CTkButton(line, text=label, width=85,
+                              command=lambda n=item["username"], a=action, v=not item["enabled"]: change_account(n, a, v)
+                              ).pack(side="right", padx=3, pady=6)
+
+    ctk.CTkButton(panel, text="创建管理员账号", command=create, width=170).pack(anchor="w", pady=6)
+    ctk.CTkLabel(panel, text="重置密码：在上面的密码框填写新密码，再点击对应账号的“重置密码”。停用、删除或改密后，旧会话立即失效。",
+                wraplength=700, justify="left", text_color="gray").pack(anchor="w", pady=4)
+    accounts_frame.pack(fill="x", pady=5)
+
+    ctk.CTkLabel(panel, text="管理记录", font=("Microsoft YaHei", 16, "bold")).pack(anchor="w", pady=(16, 5))
+    ctk.CTkLabel(panel, text="每次登录只记录一条查看服务器；实际操作记录账号、操作、对象和结果，不记录密码、密钥和聊天正文。",
+                wraplength=700, justify="left", text_color="gray").pack(anchor="w", pady=4)
+    audit_text = ctk.CTkTextbox(panel, height=220)
+    audit_text.pack(fill="x", pady=5)
+    audit_text.configure(state="disabled")
+    cursor = {"value": 0, "more": True}
+
+    def load_audit(reset=False):
+        if reset:
+            cursor.update(value=0, more=True)
+        if not cursor["more"]:
+            return
+        result = service.accounts.audit_page(cursor["value"])
+        audit_text.configure(state="normal")
+        if reset:
+            audit_text.delete("1.0", "end")
+        for item in result["items"]:
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(item["at"]))
+            suffix = " · 对象：" + item["target"] if item["target"] else ""
+            audit_text.insert("end", stamp + "  " + item["message"] + suffix + "\n")
+        audit_text.configure(state="disabled")
+        cursor.update(value=result["next_cursor"], more=result["has_more"])
+        more_button.configure(state="normal" if cursor["more"] else "disabled")
+
+    buttons = ctk.CTkFrame(panel, fg_color="transparent")
+    buttons.pack(fill="x", pady=5)
+    ctk.CTkButton(buttons, text="查看最新记录", command=lambda: load_audit(True), width=150).pack(side="left", padx=(0, 8))
+    more_button = ctk.CTkButton(buttons, text="再加载 10 条", command=load_audit, width=150)
+    more_button.pack(side="left")
+    ctk.CTkLabel(panel, text="迁移时复制整个服务端文件夹。请保留管理账号数据库和服务器证书/私钥，手机无需重复信任同一服务器。",
+                wraplength=700, justify="left", text_color="gray").pack(anchor="w", pady=10)
+    refresh_state()
+    refresh_accounts()
     return panel

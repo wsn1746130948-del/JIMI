@@ -41,10 +41,11 @@ def prepare_project(source: Path = ROOT, destination: Path = PROJECT) -> Path:
     if destination == source or source.is_relative_to(destination):
         raise ValueError("Build source must be a separate child directory")
     destination.mkdir(parents=True, exist_ok=True)
-    allowed = {"jimi_remote_control.py", "pyproject.toml", "build", ".flet", "__pycache__"}
+    allowed = {"jimi_remote_control.py", "jimi_remote_transport.py", "pyproject.toml", "build", ".flet", "__pycache__"}
     if any(child.name not in allowed for child in destination.iterdir()):
         raise ValueError("Unexpected files in the controller build directory; use a clean separate folder")
     shutil.copy2(source / "jimi_remote_control.py", destination / "jimi_remote_control.py")
+    shutil.copy2(source / "jimi_remote_transport.py", destination / "jimi_remote_transport.py")
     (destination / "pyproject.toml").write_text(CONFIG, encoding="utf-8")
     return destination
 
