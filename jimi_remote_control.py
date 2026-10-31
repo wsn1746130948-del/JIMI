@@ -29,7 +29,7 @@ def normalize_server_url(value: str) -> str:
     parsed = urlsplit(value)
     if (parsed.scheme not in {"http", "https"} or not parsed.hostname
             or parsed.username or parsed.password or parsed.query or parsed.fragment):
-        raise RemoteError("请输入完整的服务器地址，例如 https://你的域名；不要填写账号、密钥或查询参数。")
+        raise RemoteError("请输入完整的服务器地址，例如 http://域名:端口，也支持 https:// 地址；地址中不要填写账号、密钥或查询参数。")
     try:
         parsed.port
     except ValueError as exc:
@@ -229,7 +229,7 @@ class RemoteControlApp:
         self.message = "先在服务端开启“远程管理”，再填写地址和管理密钥。"
         self.error = False
         self.query = ""
-        self.url_input = ft.TextField(label="服务器地址", hint_text="https://你的服务器域名",
+        self.url_input = ft.TextField(label="服务器地址", hint_text="http://服务器地址:端口",
                                       value="",
                                       keyboard_type=ft.KeyboardType.URL,
                                       autocorrect=False)
@@ -307,7 +307,7 @@ class RemoteControlApp:
                     self.url_input, self.key_input,
                     ft.FilledButton("连接", icon=ft.Icons.LINK,
                                     disabled=self.pending > 0, on_click=self.connect),
-                    ft.Text("请填写 VPS 公网地址。公网连接建议使用 HTTPS；管理密钥只在内存中使用。",
+                    ft.Text("支持 HTTP / HTTPS，请填写与 JIMI 客户端相同的服务端地址。管理密钥从服务端“远程管理”页面复制。",
                             size=12, color="#657285")])]
         if self.level == "policy":
             return [self._card([self._text(readable(self.detail_data))])]
@@ -444,7 +444,7 @@ class RemoteControlApp:
             self.current_view, self.level = "overview", "directory"
             self._status("已连接。其他资料按点击读取。")
             if urlsplit(client.server_url).scheme == "http" and urlsplit(client.server_url).hostname not in {"localhost", "127.0.0.1", "::1"}:
-                self._status("已连接。当前使用 HTTP；公网连接建议使用 HTTPS。")
+                self._status("已连接（HTTP）。其他资料按点击读取。")
         await self._request(lambda: client.get("status"), ready)
 
     async def disconnect(self, event=None):
