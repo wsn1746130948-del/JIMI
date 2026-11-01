@@ -179,14 +179,16 @@ class RemoteAndroidControllerTests(unittest.IsolatedAsyncioTestCase):
         app.closed = False
         app.connected = True
         app._workers = asyncio.Semaphore(2)
-        app.client = Mock()
+        app.client = Mock(transport=None)
         app.current_view, app.level = view, "directory"
         app.selected, app.detail_data, app.overview = None, {}, {}
         app.directory, app.detail_page = remote.PageBuffer(), remote.PageBuffer()
         app.list_busy = app.detail_busy = False
         app.query = ""
         app.query_input = SimpleNamespace(value="")
-        app.password_input = SimpleNamespace(value="fixture-password")
+        app.pairing_code = SimpleNamespace(value="012345")
+        app.pairing = None
+        app.lock_pref = None
         app._render = Mock()
         return app
 
@@ -268,7 +270,7 @@ class RemoteAndroidControllerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*tasks)
         applied.assert_not_called()
         self.assertEqual(app.pending, 0)
-        self.assertEqual(app.password_input.value, "")
+        self.assertEqual(app.pairing_code.value, "")
         self.assertIsNone(app.client)
 
     async def test_back_preserves_already_loaded_directory_without_network(self):
@@ -309,11 +311,14 @@ class RemoteAndroidControllerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RemoteAndroidPackagingTests(unittest.TestCase):
-    def test_staging_only_copies_the_controller_and_flet_dependency(self):
+    def test_staging_only_packages_the_controller_and_its_device_key_extension(self):
         with tempfile.TemporaryDirectory(prefix="remote-source-", dir="D:/JIMI测试输出") as temporary:
             source = Path(temporary) / "source"
             destination = Path(temporary) / "standalone"
             source.mkdir()
+            native = source / "extensions" / "jimi-device-key"
+            native.mkdir(parents=True)
+            (native / "pyproject.toml").touch()
             (source / "jimi_remote_control.py").write_text("fixture source", encoding="utf-8")
             (source / "jimi_remote_transport.py").write_text("fixture TLS transport", encoding="utf-8")
             for name in ("jimi_server_connection.py", "jimi_update_protocol.py"):
@@ -326,7 +331,8 @@ class RemoteAndroidPackagingTests(unittest.TestCase):
             self.assertEqual({p.name for p in prepared.iterdir()}, {"jimi_remote_control.py", "jimi_remote_transport.py", "jimi_server_connection.py",
                               "jimi_update_trust.json", "jimi_update_protocol.py", "pyproject.toml"})
             config = tomllib.loads((prepared / "pyproject.toml").read_text(encoding="utf-8"))
-            self.assertEqual(config["project"]["dependencies"], ["flet==0.86.5"])
+            self.assertEqual(config["project"]["dependencies"], ["flet==0.86.5", "jimi-device-key==0.1.0"])
+            self.assertEqual(Path(config["tool"]["flet"]["dev_packages"]["jimi-device-key"]), native)
             self.assertEqual(config["tool"]["flet"]["flutter"]["pubspec"]["dependency_overrides"]["jni"], "1.1.0")
             self.assertEqual((prepared / "jimi_remote_control.py").read_text(encoding="utf-8"), "fixture source")
             trust.write_text('{"private": "fixture secret"}', encoding="utf-8")

@@ -20,7 +20,10 @@ CONFIG = '''[project]
 name = "jimi-remote-control"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["flet==0.86.5"]
+dependencies = ["flet==0.86.5", "jimi-device-key==0.1.0"]
+
+[tool.flet.dev_packages]
+jimi-device-key = DEVICE_KEY_SOURCE
 
 [tool.flet.app]
 path = "."
@@ -50,9 +53,13 @@ def prepare_project(source: Path = ROOT, destination: Path = PROJECT) -> Path:
         raise ValueError("Unexpected files in the controller build directory; use a clean separate folder")
     # Validate the public-only trust file before copying anything into the build.
     key_id(json.loads((source / "jimi_update_trust.json").read_text(encoding="utf-8")))
+    native = source / "extensions" / "jimi-device-key"
+    if not (native / "pyproject.toml").is_file():
+        raise ValueError("Missing the Android administrator device-key extension")
     for name in CONTROLLER_FILES:
         shutil.copy2(source / name, destination / name)
-    (destination / "pyproject.toml").write_text(CONFIG, encoding="utf-8")
+    (destination / "pyproject.toml").write_text(
+        CONFIG.replace("DEVICE_KEY_SOURCE", json.dumps(native.as_posix(), ensure_ascii=False)), encoding="utf-8")
     return destination
 
 

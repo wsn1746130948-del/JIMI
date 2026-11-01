@@ -414,7 +414,7 @@ class RemoteAdminService:
             response.headers["WWW-Authenticate"] = "Bearer"
             return response, code
         g.remote_admin_principal = principal
-        g.remote_admin_actor = principal["username"]
+        g.remote_admin_actor = principal["nickname"]
         g.remote_admin_account_id = principal["id"]
         return None
 
@@ -747,7 +747,7 @@ def install_remote_admin(app, backend):
             return None
         if not request.environ.get("jimi.secure_channel"):
             return _error("SECURE_CHANNEL_REQUIRED", "请通过加密管理连接登录。", 403)
-        if request.endpoint == _BLUEPRINT + ".account_login":
+        if request.endpoint in {_BLUEPRINT + ".device_" + name for name in ("claim", "status", "cancel", "challenge", "login")}:
             if not service.enabled:
                 return _error("NOT_FOUND", "远程管理未开启", 404)
             return None
@@ -779,13 +779,43 @@ def install_remote_admin(app, backend):
     for index, (path, callback) in enumerate(routes):
         blueprint.add_url_rule(path, f"read_{index}", endpoint(callback), methods=["GET"])
 
-    @blueprint.post("/auth/login", endpoint="account_login")
+    def device_request():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            raise AccountError("手机验证请求无效。")
+        return data
+
+    @blueprint.post("/auth/device/claim", endpoint="device_claim")
     @endpoint
-    def account_login():
-        payload = request.get_json(silent=True)
-        if not isinstance(payload, dict):
-            raise AccountError("管理账号或密码不正确。", 401, "ADMIN_UNAUTHORIZED")
-        return service.accounts.login(payload.get("username"), payload.get("password"))
+    def device_claim():
+        data = device_request()
+        return service.accounts.claim_device(data.get("code"), data.get("public_key"), data.get("device_name"), request.remote_addr)
+
+    @blueprint.post("/auth/device/status", endpoint="device_status")
+    @blueprint.post("/auth/device/cancel", endpoint="device_cancel")
+    @endpoint
+    def device_status():
+        data = device_request()
+        return service.accounts.device_pair_status(data.get("request_id"), data.get("poll_token"), cancel=request.endpoint.endswith(".device_cancel"))
+
+    @blueprint.post("/auth/device/challenge", endpoint="device_challenge")
+    @endpoint
+    def device_challenge():
+        data = device_request()
+        return service.accounts.device_challenge(data.get("public_key"), request.environ.get("jimi.secure_channel_id"), request.remote_addr)
+
+    @blueprint.post("/auth/device/login", endpoint="device_login")
+    @endpoint
+    def device_login():
+        data = device_request()
+        return service.accounts.device_login(data.get("public_key"), data.get("challenge"), data.get("signature"), request.environ.get("jimi.secure_channel_id"))
+
+    @blueprint.post("/auth/device/unbind", endpoint="device_unbind")
+    @endpoint
+    def device_unbind():
+        principal = g.remote_admin_principal
+        service.accounts.revoke_device(principal["username"], actor=principal)
+        return {"msg": "已解绑这台手机"}
 
     @blueprint.post("/auth/logout", endpoint="account_logout")
     @endpoint
@@ -823,6 +853,209 @@ def install_remote_admin(app, backend):
     return service
 
 
+class _RemoteDeviceConsole:
+    def __init__(self, panel, service, ctk, messagebox):
+        import tkinter as tk
+        self.panel, self.service, self.ctk, self.box = panel, service, ctk, messagebox
+        self.store = service.accounts
+        self.rows, self.requests = {}, {}
+        self.detail = self.approval = None
+        self.selected = self.approval_id = None
+        self.shown = set()
+        self.code_until = 0
+        self.after_id = None
+
+        ctk.CTkLabel(panel, text="管理员账号", font=("Microsoft YaHei", 16, "bold")).pack(anchor="w", pady=(16, 4))
+        row = ctk.CTkFrame(panel, fg_color="transparent")
+        row.pack(fill="x", pady=4)
+        self.name = ctk.CTkEntry(row, placeholder_text="管理员昵称", height=36)
+        self.name.pack(side="left", expand=True, fill="x", padx=(0, 8))
+        ctk.CTkButton(row, text="创建管理员账号", command=self.create).pack(side="right")
+        self.accounts_frame = ctk.CTkFrame(panel, fg_color="transparent")
+        self.accounts_frame.pack(fill="x", pady=2)
+        self.pending_frame = ctk.CTkFrame(panel, fg_color="transparent")
+        self.pending_frame.pack(fill="x", pady=4)
+        self.notice = ctk.CTkLabel(panel, text="", text_color="#A04434", wraplength=640)
+        self.notice.pack(anchor="w")
+        tk.Misc.bind(panel, "<Destroy>", self._destroyed, add="+")
+        self.poll()
+
+    def _destroyed(self, event):
+        if event.widget is self.panel:
+            if self.after_id is not None:
+                self.panel.after_cancel(self.after_id)
+                self.after_id = None
+            for dialog in (self.detail, self.approval):
+                if dialog and dialog.winfo_exists():
+                    dialog.destroy()
+
+    def poll(self):
+        self.refresh()
+        self.after_id = self.panel.after(1500, self.poll)
+
+    def _error(self, error):
+        return str(error) if isinstance(error, AccountError) else "无法读取或保存配对信息，请检查服务端数据目录。"
+
+    def action(self, callback):
+        try:
+            callback()
+        except (AccountError, ValueError, OSError, sqlite3.Error) as error:
+            self.box.showerror("未能完成", self._error(error), parent=self.panel.winfo_toplevel())
+        self.refresh()
+
+    def create(self):
+        def save():
+            self.store.create_device_account(self.name.get())
+            self.name.delete(0, "end")
+        self.action(save)
+
+    @staticmethod
+    def _clear(frame):
+        for widget in frame.winfo_children():
+            widget.destroy()
+
+    def refresh(self):
+        try:
+            rows = {a["username"]: a for a in self.store.list_accounts()}
+            pending = {r["request_id"]: r for r in self.store.pending_devices()} if self.service.enabled else {}
+        except (ValueError, OSError, sqlite3.Error) as error:
+            self.notice.configure(text=self._error(error))
+            return
+        self.notice.configure(text="")
+        if self.rows != rows:
+            self.rows = rows
+            self._clear(self.accounts_frame)
+            for key, item in rows.items():
+                status = "已停用" if not item["enabled"] else "已绑定" if item["paired"] else "未绑定"
+                self.ctk.CTkButton(self.accounts_frame, text=f"{item['nickname']}   ·   {status}",
+                    anchor="w", command=lambda k=key: self.open_detail(k)).pack(fill="x", pady=3)
+        if self.requests != pending:
+            self.requests = pending
+            self.shown.intersection_update(pending)
+            self._clear(self.pending_frame)
+            for key, item in pending.items():
+                self.ctk.CTkButton(self.pending_frame, text=f"审核绑定申请   {item['device_name']}",
+                    command=lambda k=key: self.open_approval(k)).pack(fill="x", pady=2)
+        if self.detail and self.detail.winfo_exists():
+            if self.selected in rows:
+                self.update_detail(rows[self.selected])
+            else:
+                self.close_detail()
+        if self.approval and self.approval_id not in pending:
+            self.close_approval()
+        unseen = next((key for key in pending if key not in self.shown), None)
+        if unseen is not None and not self.approval:
+            self.open_approval(unseen)
+
+    def close_detail(self):
+        if self.detail is not None:
+            self.detail.destroy()
+        self.detail, self.selected, self.code_until = None, None, 0
+
+    def open_detail(self, key):
+        self.close_detail()
+        item = self.rows.get(key)
+        if item is None:
+            return
+        ctk = self.ctk
+        self.detail = w = ctk.CTkToplevel(self.panel)
+        self.selected = key
+        w.title("管理员详情")
+        w.transient(self.panel.winfo_toplevel())
+        w.geometry("500x405")
+        w.protocol("WM_DELETE_WINDOW", self.close_detail)
+        row = ctk.CTkFrame(w, fg_color="transparent")
+        row.pack(fill="x", padx=18, pady=(18, 6))
+        self.nickname = ctk.CTkEntry(row, placeholder_text="管理员昵称")
+        self.nickname.pack(side="left", expand=True, fill="x", padx=(0, 8))
+        self.nickname.insert(0, item["nickname"])
+        ctk.CTkButton(row, text="保存昵称", width=85,
+            command=lambda: self.action(lambda: self.store.rename_nickname(key, self.nickname.get()))).pack(side="right")
+        self.device_status = ctk.CTkLabel(w, text="", wraplength=450)
+        self.device_status.pack(anchor="w", padx=18, pady=4)
+        self.bind_button = ctk.CTkButton(w, text="绑定手机", command=self.binding)
+        self.bind_button.pack(anchor="w", padx=18, pady=4)
+        self.code = ctk.CTkLabel(w, text="", font=("Consolas", 35, "bold"))
+        self.code.pack(anchor="w", padx=18)
+        self.code_help = ctk.CTkLabel(w, text="", wraplength=455)
+        self.code_help.pack(anchor="w", padx=18)
+        row = ctk.CTkFrame(w, fg_color="transparent")
+        row.pack(side="bottom", fill="x", padx=18, pady=16)
+        self.enable_button = ctk.CTkButton(row, text="", width=96, command=lambda: self.action(
+            lambda: self.store.set_enabled(key, not self.rows[key]["enabled"])))
+        self.enable_button.pack(side="left")
+        def delete():
+            if self.box.askyesno("删除管理员", "删除这个管理员及其设备授权？", parent=w):
+                self.action(lambda: self.store.delete(key))
+        ctk.CTkButton(row, text="删除管理员", width=105, command=delete).pack(side="right")
+        self.update_detail(item)
+        w.lift()
+
+    def update_detail(self, item):
+        bound = bool(item["paired"])
+        self.device_status.configure(text="已绑定手机 · " + item["device_name"] if bound else "尚未绑定手机")
+        self.enable_button.configure(text="停用账号" if item["enabled"] else "启用账号")
+        label = "解除手机绑定" if bound else "重新绑定手机" if item["ever_bound"] else "绑定手机"
+        self.bind_button.configure(text=label, state="normal" if bound or (item["enabled"] and self.service.enabled) else "disabled")
+        if self.code_until and (time.time() >= self.code_until or bound or not item["enabled"]
+                                or not self.service.enabled or any(r["username"] == self.selected for r in self.requests.values())):
+            self.code.configure(text="")
+            self.code_help.configure(text="")
+            self.code_until = 0
+
+    def binding(self):
+        key = self.selected
+        # A phone may have unbound itself since the last UI refresh. Do not
+        # turn a stale unbind click into an unintended new pairing code.
+        was_bound = self.rows[key]["paired"]
+        self.refresh()
+        if key not in self.rows or was_bound != self.rows[key]["paired"]:
+            return
+        if was_bound:
+            generation = self.rows[key]["generation"]
+            if self.box.askyesno("手机绑定", "是否要解除绑定？", parent=self.detail):
+                self.action(lambda: self.store.revoke_device(key, expected_generation=generation))
+        else:
+            def issue():
+                issued = self.store.issue_device_code(key)
+                self.code_until = issued["expires_at"]
+                self.code.configure(text=issued["code"])
+                expiry = time.strftime("%H:%M:%S", time.localtime(self.code_until))
+                self.code_help.configure(text=f"在手机管理端输入此码。有效至 {expiry}。")
+            self.action(issue)
+
+    def close_approval(self):
+        if self.approval:
+            self.approval.destroy()
+        self.approval, self.approval_id = None, None
+
+    def open_approval(self, key):
+        item = self.requests.get(key)
+        if not item:
+            return
+        self.close_approval()
+        ctk = self.ctk
+        self.approval = w = ctk.CTkToplevel(self.panel)
+        self.approval_id = key
+        self.shown.add(key)
+        w.title("审核手机绑定申请")
+        w.transient(self.panel.winfo_toplevel())
+        w.protocol("WM_DELETE_WINDOW", self.close_approval)
+        ctk.CTkLabel(w, text=item["device_name"], wraplength=430,
+            font=("Microsoft YaHei", 25, "bold")).pack(padx=20, pady=(22, 4))
+        ctk.CTkLabel(w, text="申请绑定管理员 · " + item["nickname"]).pack(padx=20)
+        ctk.CTkLabel(w, text=item["comparison_code"], font=("Consolas", 38, "bold")).pack(padx=20, pady=6)
+        ctk.CTkLabel(w, text="核对这六位数字与手机上显示的核对码完全一致后，再允许绑定。",
+                     wraplength=410).pack(padx=20)
+        row = ctk.CTkFrame(w, fg_color="transparent")
+        row.pack(padx=20, pady=18)
+        ctk.CTkButton(row, text="拒绝", width=90,
+                      command=lambda: self.action(lambda: self.store.reject_device(key))).pack(side="left", padx=4)
+        ctk.CTkButton(row, text="核对一致，允许绑定",
+                      command=lambda: self.action(lambda: self.store.approve_device(key))).pack(side="left", padx=4)
+        w.lift()
+
+
 def build_remote_admin_tab(parent, service):
     """Local-only account creation; no account registration exists on the network."""
     import customtkinter as ctk
@@ -835,7 +1068,7 @@ def build_remote_admin_tab(parent, service):
                     wraplength=700, justify="left").pack(anchor="w", pady=10)
         return panel
     ctk.CTkLabel(panel, text="远程管理", font=("Microsoft YaHei", 22, "bold")).pack(anchor="w", pady=(0, 10))
-    ctk.CTkLabel(panel, text="管理员账号只能在本机创建。手机使用管理账号和密码登录，与普通 JIMI 用户账号相互独立。",
+    ctk.CTkLabel(panel, text="创建管理员后，点开账号并选择“绑定手机”。在本机核对并批准申请后，这台手机即可使用远程管理。",
                 wraplength=700, justify="left").pack(anchor="w", pady=(0, 10))
     state = ctk.CTkLabel(panel, text="")
     state.pack(anchor="w")
@@ -862,69 +1095,13 @@ def build_remote_admin_tab(parent, service):
             switch.select() if service.enabled else switch.deselect()
             notify_error(error)
         refresh_state()
+        devices.refresh()
 
     switch = ctk.CTkSwitch(panel, text="允许远程管理", command=toggle)
     switch.pack(anchor="w", pady=10)
     if service.enabled:
         switch.select()
-    ctk.CTkLabel(panel, text="管理员账号", font=("Microsoft YaHei", 16, "bold")).pack(anchor="w", pady=(16, 5))
-    username = ctk.CTkEntry(panel, placeholder_text="管理员账号（仅用于远程控制）", height=36)
-    username.pack(fill="x", pady=4)
-    password = ctk.CTkEntry(panel, placeholder_text="管理密码，至少 10 个字符", show="●", height=36)
-    password.pack(fill="x", pady=4)
-    accounts_frame = ctk.CTkFrame(panel, fg_color="transparent")
-
-    def create():
-        try:
-            service.accounts.create(username.get(), password.get())
-            username.delete(0, "end")
-            password.delete(0, "end")
-            refresh_accounts()
-        except (OSError, ValueError, sqlite3.Error) as error:
-            notify_error(error)
-
-    def change_account(name, action, enabled=None):
-        if action == "reset":
-            try:
-                service.accounts.reset_password(name, password.get())
-                password.delete(0, "end")
-                messagebox.showinfo("密码已重置", "原有登录会话已失效。", parent=panel.winfo_toplevel())
-            except (OSError, ValueError, sqlite3.Error) as error:
-                notify_error(error)
-        elif action == "delete":
-            if not messagebox.askyesno("删除管理员", "删除 " + name + "？该账号的所有登录会话将立即失效。",
-                                       parent=panel.winfo_toplevel()):
-                return
-            try:
-                service.accounts.delete(name)
-            except (OSError, ValueError, sqlite3.Error) as error:
-                notify_error(error)
-        else:
-            try:
-                service.accounts.set_enabled(name, bool(enabled))
-            except (OSError, ValueError, sqlite3.Error) as error:
-                notify_error(error)
-        refresh_accounts()
-
-    def refresh_accounts():
-        for child in accounts_frame.winfo_children():
-            child.destroy()
-        items = service.accounts.list_accounts()
-        if not items:
-            ctk.CTkLabel(accounts_frame, text="尚无管理账号，请在上方创建。", text_color="gray").pack(anchor="w")
-        for item in items:
-            line = ctk.CTkFrame(accounts_frame)
-            line.pack(fill="x", pady=4)
-            ctk.CTkLabel(line, text=item["username"] + (" · 已启用" if item["enabled"] else " · 已停用")).pack(side="left", padx=10)
-            for label, action in (("删除", "delete"), ("重置密码", "reset"), ("停用" if item["enabled"] else "启用", "toggle")):
-                ctk.CTkButton(line, text=label, width=85,
-                              command=lambda n=item["username"], a=action, v=not item["enabled"]: change_account(n, a, v)
-                              ).pack(side="right", padx=3, pady=6)
-
-    ctk.CTkButton(panel, text="创建管理员账号", command=create, width=170).pack(anchor="w", pady=6)
-    ctk.CTkLabel(panel, text="重置密码：在上面的密码框填写新密码，再点击对应账号的“重置密码”。停用、删除或改密后，旧会话立即失效。",
-                wraplength=700, justify="left", text_color="gray").pack(anchor="w", pady=4)
-    accounts_frame.pack(fill="x", pady=5)
+    devices = _RemoteDeviceConsole(panel, service, ctk, messagebox)
 
     ctk.CTkLabel(panel, text="管理记录", font=("Microsoft YaHei", 16, "bold")).pack(anchor="w", pady=(16, 5))
     ctk.CTkLabel(panel, text="每次登录只记录一条查看服务器；实际操作记录账号、操作、对象和结果，不记录密码、密钥和聊天正文。",
@@ -959,5 +1136,4 @@ def build_remote_admin_tab(parent, service):
     ctk.CTkLabel(panel, text="迁移时复制整个服务端文件夹，保留管理账号数据库、更新签名密钥和管理通道证书。",
                 wraplength=700, justify="left", text_color="gray").pack(anchor="w", pady=10)
     refresh_state()
-    refresh_accounts()
     return panel

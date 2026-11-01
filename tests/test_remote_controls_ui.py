@@ -156,153 +156,201 @@ class RemoteControlsUITests(unittest.IsolatedAsyncioTestCase):
     def login_app(self):
         app = self.app()
         app.connected, app.client = False, None
-        app.username_input.value = "admin-fixture"
-        app.password_input.value = "fixture-secret"
+        app.device_key = AsyncMock()
+        app.device_key.identity.return_value = {"name": "测试手机", "public_key": "fixture-public-key"}
+        app.device_key.sign.return_value = "fixture-signature"
         return app
-
-    @staticmethod
-    def public_certificate():
-        import ssl
-        return ssl.DER_cert_to_PEM_cert(b"fixture-public-certificate")
 
     def transport(self):
         transport = Mock()
         transport.token = ""
         def request(method, path, **kwargs):
-            if path == "auth/login":
-                return {"status": "success", "token": TOKEN,
-                        "principal": {"id": "fixture", "username": "admin-fixture"}, "expires_at": 999}
+            if path == "auth/device/challenge":
+                return {"challenge": "a" * 64}
+            if path == "auth/device/login":
+                return {"token": TOKEN, "principal": {"id": "fixture", "nickname": "值班管理员"}}
+            if path == "auth/device/claim":
+                return {"request_id": "req", "poll_token": "poll", "expires_at": remote.time.time() + 90,
+                        "comparison_code": "042568", "nickname": "值班管理员"}
+            if path == "auth/device/status":
+                return {"state": "approved", "nickname": "值班管理员"}
             if path == "status":
-                return {"status": "success", "server": {"registered_users": 2}}
-            return {"status": "success"}
+                return {"server": {"registered_users": 2}}
+            return {}
         transport.request.side_effect = request
         return transport
 
-    async def test_launch_schedules_automatic_lookup_and_displays_only_login_fields(self):
+    def verified(self, transport):
+        wire = self.enterContext(patch("jimi_remote_transport.SecureAdminTransport"))
+        wire.fetch_identity.return_value = {"certificate": "fixture"}
+        wire.return_value = transport
+        return wire
+
+    async def test_unregistered_device_enters_only_code_and_waits_for_matching_comparison(self):
         import flet as ft
-        page = SimpleNamespace(controls=[], update=Mock(), run_task=Mock())
-        await remote.main(page)
-        prepare = page.run_task.call_args.args[0]
-        app = prepare.__self__
-        controls = app._screen()[0].content.controls
-        self.assertEqual([type(c) for c in controls], [ft.TextField, ft.TextField, ft.FilledButton])
-        self.assertEqual([c.label for c in controls[:2]], ["管理账号", "管理密码"])
-        with patch("jimi_remote_transport.SecureAdminTransport") as transport_type:
-            transport_type.fetch_identity.return_value = {"certificate": self.public_certificate()}
-            await prepare()
-            transport_type.fetch_identity.assert_called_once_with(remote.DEFAULT_SERVER_URL)
-            transport_type.assert_not_called()
-        self.assertFalse(app.connected)
-        self.assertFalse(app.error)
-
-    async def test_login_waits_for_shared_verification_and_cannot_double_submit(self):
-        app, certificate, transport = self.login_app(), self.public_certificate(), self.transport()
-        verified = asyncio.get_running_loop().create_future()
-        started = asyncio.Event()
-        def fetch(server):
-            started.set()
-            return verified
-        with patch("jimi_remote_transport.SecureAdminTransport") as transport_type, \
-             patch("asyncio.to_thread", new=self.deferred):
-            transport_type.fetch_identity.side_effect = fetch
-            transport_type.return_value = transport
-            warmup = asyncio.create_task(app.prepare_server())
-            await started.wait()
-            login = asyncio.create_task(app.connect())
-            await asyncio.sleep(0)
-            await app.connect()
-            transport.request.assert_not_called()
-            self.assertEqual(app.password_input.value, "")
-            verified.set_result({"certificate": certificate})
-            await asyncio.gather(warmup, login)
-        app.page.show_dialog.assert_not_called()
-        transport_type.fetch_identity.assert_called_once_with(remote.DEFAULT_SERVER_URL)
-        transport_type.assert_called_once_with(remote.DEFAULT_SERVER_URL, certificate)
-        self.assertTrue(app.connected)
-        self.assertEqual(app.principal["username"], "admin-fixture")
-        self.assertIs(app.client.transport, transport)
-        self.assertEqual(transport.token, TOKEN)
-        transport.request.assert_any_call("POST", "auth/login",
-            values={"username": "admin-fixture", "password": "fixture-secret"})
-        self.assertEqual(sum(call.args[1] == "auth/login" for call in transport.request.call_args_list), 1)
-
-    async def test_unverifiable_server_never_receives_credentials_retry_can_recover(self):
-        from jimi_remote_transport import TransportError
         app, transport = self.login_app(), self.transport()
-        with patch("jimi_remote_transport.SecureAdminTransport") as transport_type:
-            transport_type.fetch_identity.side_effect = [TransportError("无法验证服务器身份。"),
-                                                        {"certificate": self.public_certificate()}]
-            transport_type.return_value = transport
-            await app.connect()
-            self.assertFalse(app.connected)
-            self.assertFalse(app.login_busy)
-            self.assertEqual(app.password_input.value, "")
-            transport_type.assert_not_called()
-            transport.request.assert_not_called()
-            app.password_input.value = "fixture-secret"
-            await app.connect()
+        self.verified(transport)
+        request = transport.request.side_effect
+        enrolled = False
+        def reply(method, path, **kwargs):
+            nonlocal enrolled
+            if path == "auth/device/challenge" and not enrolled:
+                raise TransportError("未登记", status_code=403, code="DEVICE_NOT_ENROLLED")
+            if path == "auth/device/status":
+                controls = app._screen()[0].content.controls
+                self.assertEqual(controls[0].content.value, "测试手机")
+                self.assertEqual(controls[1].value, "管理员昵称 · 值班管理员")
+                self.assertEqual(controls[3].content.value, "042568")
+                self.assertEqual(app.pairing_code.value, "")
+                self.assertFalse(app.connected)
+                app.device_key.sign.assert_not_awaited()
+                enrolled = True
+            return request(method, path, **kwargs)
+        transport.request.side_effect = reply
+        await app.prepare_server()
+        controls = app._screen()[0].content.controls
+        self.assertEqual([c.label for c in controls if isinstance(c, ft.TextField)], ["六位配对码"])
+        app.pairing_code.value = "123abc"
+        await app.submit_code()
+        self.assertEqual(transport.request.call_count, 1)
+        app.pairing_code.value = "032175"
+        with patch("asyncio.sleep", new=AsyncMock()):
+            await app.submit_code()
+        transport.request.assert_any_call("POST", "auth/device/claim", values={
+            "code": "032175", "device_name": "测试手机", "public_key": "fixture-public-key"})
+        app.device_key.sign.assert_awaited_once_with("JIMI-REMOTE-DEVICE-LOGIN-V1\n" + "a" * 64)
         self.assertTrue(app.connected)
-        app.page.show_dialog.assert_not_called()
+        self.assertEqual(app.principal["nickname"], "值班管理员")
 
-    async def test_disconnect_during_identity_verification_cannot_send_credentials(self):
-        app = self.login_app()
-        verified = asyncio.get_running_loop().create_future()
-        started = asyncio.Event()
-        def fetch(server):
-            started.set()
-            return verified
-        with patch("jimi_remote_transport.SecureAdminTransport") as transport_type, \
-             patch("asyncio.to_thread", new=self.deferred):
-            transport_type.fetch_identity.side_effect = fetch
-            login = asyncio.create_task(app.connect())
-            await started.wait()
-            await app.on_disconnect()
-            verified.set_result({"certificate": self.public_certificate()})
-            await login
-            transport_type.assert_not_called()
+    async def test_registered_device_signs_in_once_and_manual_lock_survives_reconnect(self):
+        app, transport = self.login_app(), self.transport()
+        self.verified(transport)
+        app.lock_pref = AsyncMock()
+        app.lock_pref.get.return_value = False
+        await asyncio.gather(app.prepare_server(), app.prepare_server())
+        await app.disconnect()
+        app.lock_pref.set.assert_awaited_with("remote.device.locked", True)
+        await app.on_disconnect()
+        await app.on_reconnect()
         self.assertFalse(app.connected)
-        self.assertIsNone(app.client)
+        self.assertEqual(app._screen()[0].content.controls[-1].content, "继续使用此手机")
+        app.device_key.sign.assert_awaited_once()
+        app.device_key.forget.assert_not_awaited()
+        await app.connect()
+        self.assertTrue(app.connected)
+        app.lock_pref.set.assert_awaited_with("remote.device.locked", False)
 
-    async def test_password_cleared_while_login_is_running_and_late_session_is_revoked(self):
-        app, certificate, transport = self.login_app(), self.public_certificate(), self.transport()
-        reply = asyncio.get_running_loop().create_future()
-        sent = asyncio.Event()
-        def request(method, path, **kwargs):
-            if path == "auth/login":
-                sent.set()
-                return reply
-            return {}
-        transport.request.side_effect = request
-        with patch("jimi_remote_transport.SecureAdminTransport") as transport_type, \
-             patch("asyncio.to_thread", new=self.deferred):
-            transport_type.fetch_identity.return_value = {"certificate": certificate}
-            transport_type.return_value = transport
-            login = asyncio.create_task(app.connect())
-            await sent.wait()
-            self.assertEqual(app.password_input.value, "")
-            await app.on_disconnect()
-            reply.set_result({"token": TOKEN, "principal": {"id": "fixture", "username": "admin"}})
-            await login
+    async def test_bad_attestation_or_missing_android_keystore_never_signs_or_pairs(self):
+        app, transport = self.login_app(), self.transport()
+        wire = self.verified(transport)
+        wire.fetch_identity.side_effect = TransportError("未能验证服务器")
+        await app.prepare_server()
+        self.assertTrue(app.error)
+        self.assertNotEqual(app.login_stage, "pair")
+        app.device_key.sign.assert_not_awaited()
+        wire.assert_not_called()
+        wire.fetch_identity.side_effect = None
+        app.device_key.identity.side_effect = RuntimeError("unsupported")
+        await app.connect()
+        self.assertIn("安卓", app.message)
+        transport.request.assert_not_called()
+
+    async def test_decline_and_expiry_do_not_attempt_login(self):
+        for reply in ("rejected", "expired"):
+            with self.subTest(reply=reply):
+                app, transport = self.login_app(), self.transport()
+                self.verified(transport)
+                original = transport.request.side_effect
+                transport.request.side_effect = lambda method, path, **kwargs: (
+                    {"state": reply} if path == "auth/device/status" else original(method, path, **kwargs))
+                app.login_stage = "pair"
+                app.pairing_code.value = "123456"
+                with patch("asyncio.sleep", new=AsyncMock()):
+                    await app.submit_code()
+                self.assertTrue(app.error)
+                self.assertEqual(app.login_stage, "pair")
+                app.device_key.sign.assert_not_awaited()
+                self.assertIsNone(app.pairing)
+
+    async def test_cancel_in_flight_poll_ignores_late_approval(self):
+        app, transport = self.login_app(), self.transport()
+        self.verified(transport)
+        original = transport.request.side_effect
+        polled, late = asyncio.Event(), asyncio.get_running_loop().create_future()
+        def reply(method, path, **kwargs):
+            if path == "auth/device/status":
+                polled.set()
+                return late
+            return original(method, path, **kwargs)
+        transport.request.side_effect = reply
+        app.login_stage, app.pairing_code.value = "pair", "123456"
+        with patch("asyncio.to_thread", new=self.deferred), patch("asyncio.sleep", new=AsyncMock()):
+            task = asyncio.create_task(app.submit_code())
+            await polled.wait()
+            await app.cancel_pairing()
+            late.set_result({"state": "approved"})
+            await task
         self.assertFalse(app.connected)
-        self.assertIsNone(app.client)
+        app.device_key.sign.assert_not_awaited()
+        transport.request.assert_any_call("POST", "auth/device/cancel", values={"request_id": "req", "poll_token": "poll"})
+
+    async def test_late_login_reply_revoked_after_disconnect(self):
+        app, transport = self.login_app(), self.transport()
+        self.verified(transport)
+        original = transport.request.side_effect
+        signed, late = asyncio.Event(), asyncio.get_running_loop().create_future()
+        def reply(method, path, **kwargs):
+            if path == "auth/device/login":
+                signed.set()
+                return late
+            return original(method, path, **kwargs)
+        transport.request.side_effect = reply
+        with patch("asyncio.to_thread", new=self.deferred):
+            task = asyncio.create_task(app.prepare_server())
+            await signed.wait()
+            await app.on_disconnect()
+            late.set_result({"token": TOKEN, "principal": {"nickname": "fixture"}})
+            await task
+        self.assertFalse(app.connected)
         transport.request.assert_any_call("POST", "auth/logout", values={})
         transport.close.assert_called_once()
 
-    async def test_status_failure_does_not_repeat_successful_login(self):
-        from jimi_remote_transport import TransportError
-        app, certificate, transport = self.login_app(), self.public_certificate(), self.transport()
-        original = transport.request.side_effect
-        transport.request.side_effect = lambda method, path, **kwargs: (
-            original(method, path, **kwargs) if path != "status" else
-            (_ for _ in ()).throw(TransportError("fixture status timeout")))
-        with patch("jimi_remote_transport.SecureAdminTransport") as transport_type:
-            transport_type.fetch_identity.return_value = {"certificate": certificate}
-            transport_type.return_value = transport
-            await app.connect()
-            self.assertTrue(app.connected)
-            await app.refresh()
-        self.assertEqual(sum(call.args[1] == "auth/login" for call in transport.request.call_args_list), 1)
-        self.assertEqual(app.password_input.value, "")
+    async def test_unbind_requires_two_steps_and_acknowledgement_before_key_deletion(self):
+        app = self.app()
+        app.device_key = AsyncMock()
+        app.device_key.identity.return_value = {"name": "fixture", "public_key": "fixture-key"}
+        app._verified_certificate = AsyncMock(side_effect=TransportError("无法验证"))
+        app.client.post.side_effect = remote.RemoteError("无法确认解绑")
+        await app.confirm_unbind()
+        app.client.post.assert_not_called()
+        await app.page.show_dialog.call_args.args[0].actions[1].on_click(None)
+        confirmation = app.page.show_dialog.call_args.args[0]
+        await confirmation.actions[1].on_click(None)
+        app.client.post.assert_not_called()
+        confirmation.content.value = "解除绑定"
+        await confirmation.actions[1].on_click(None)
+        app.device_key.forget.assert_not_awaited()
+        self.assertTrue(app.connected)
+        app.client.post.side_effect = None
+        app.client.transport = Mock()
+        await app._unbind()
+        app.device_key.forget.assert_awaited_once()
+        self.assertFalse(app.connected)
+        self.assertEqual(app.login_stage, "pair")
+
+    async def test_unbind_of_server_revoked_device_returns_to_pairing(self):
+        app = self.app()
+        app.device_key = AsyncMock()
+        app.device_key.identity.return_value = {"name": "fixture", "public_key": "fixture-key"}
+        app.client.transport = Mock()
+        app.client.post.side_effect = remote.RemoteError("会话失效", status_code=401)
+        probe = self.transport()
+        self.verified(probe)
+        probe.request.side_effect = TransportError("未绑定", status_code=403, code="DEVICE_NOT_ENROLLED")
+        await app._unbind()
+        app.device_key.forget.assert_awaited_once()
+        self.assertFalse(app.connected)
+        self.assertEqual(app.login_stage, "pair")
 
     async def test_audit_pages_require_manual_click_and_have_no_management_form(self):
         app = self.app("audit")

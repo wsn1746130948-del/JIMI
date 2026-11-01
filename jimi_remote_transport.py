@@ -326,9 +326,10 @@ class ServerTransport:
         token = message.get("token", "")
         if not isinstance(token, str) or (token and not re.fullmatch(r"[0-9a-f]{64}", token)):
             raise ValueError("Invalid session token")
-        if decoded_path in {"auth/login", "auth/logout"} and decoded_path != path:
+        if decoded_path.startswith("auth/") and decoded_path != path:
             raise ValueError("Invalid authentication route")
-        if method == "POST" and path == "auth/login":
+        if method == "POST" and path in {"auth/device/claim", "auth/device/status", "auth/device/cancel",
+                                         "auth/device/challenge", "auth/device/login"}:
             if token_digest is not None:
                 return {"status_code": 409, "payload": {"status": "error", "msg": "该连接已经登录。"}}
         elif not token_digest or not secrets.compare_digest(token_digest, hashlib.sha256(token.encode()).hexdigest()):
@@ -367,7 +368,7 @@ class ServerTransport:
         with self._lock:
             for key, entry in list(self._channels.items()):
                 age = now - (entry["at"] if entry["token_digest"] else entry["created"])
-                limit = IDLE_SECONDS if entry["token_digest"] else 30
+                limit = IDLE_SECONDS if entry["token_digest"] else entry.get("pair_timeout", 30)
                 if age > limit and not entry["lock"].locked():
                     self._drop_channel_locked(key)
             if not identifier:
@@ -400,13 +401,16 @@ class ServerTransport:
                 if tls.buffer:
                     raise ValueError("Only one message per request")
                 reply = self._dispatch(message, address, identifier, entry["token_digest"])
-                if message.get("path") == "auth/login" and reply["status_code"] == 200:
+                if message.get("path") == "auth/device/login" and reply["status_code"] == 200:
                     tls.max_message = MAX_MESSAGE
                     entry["token_digest"] = hashlib.sha256(reply["payload"]["token"].encode()).hexdigest()
+                elif message.get("path") == "auth/device/claim" and reply["status_code"] == 200:
+                    from jimi_remote_accounts import PAIR_SECONDS
+                    entry["pair_timeout"] = now - entry["created"] + PAIR_SECONDS
                 tls.send(reply)
             entry["at"] = time.monotonic()
             result = {"channel": identifier, "records": base64.b64encode(tls.outgoing.read()).decode("ascii")}
-            if message is not None and message.get("path") == "auth/logout" and reply["status_code"] == 200:
+            if message is not None and message.get("path") in {"auth/logout", "auth/device/unbind"} and reply["status_code"] == 200:
                 with self._lock:
                     self._drop_channel_locked(identifier)
             return result

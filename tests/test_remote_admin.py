@@ -452,7 +452,10 @@ class RemoteAdminTests(unittest.TestCase):
         protected = self.client.get("/api/ping", headers={"X-Jimi-Account": "p00"})
         self.assertEqual(protected.status_code, 403)
 
-    def test_local_console_creates_named_admin_with_masked_password(self):
+    def test_local_console_account_binding_approval_and_unbinding(self):
+        import base64
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
         try:
             import customtkinter as ctk
             import tkinter
@@ -464,30 +467,67 @@ class RemoteAdminTests(unittest.TestCase):
         except tkinter.TclError:
             self.skipTest("Tk display unavailable")
         try:
-            panel = build_remote_admin_tab(root, self.service)
+            build_remote_admin_tab(root, self.service)
             root.update_idletasks()
-            def descendants(widget):
-                found = []
+            def descendants(widget, kind):
                 for child in widget.winfo_children():
-                    found.append(child)
-                    found.extend(descendants(child))
-                return found
-            children = descendants(root)
-            entries = [child for child in children if isinstance(child, ctk.CTkEntry)]
-            entry = next(child for child in entries if "管理密码" in (child.cget("placeholder_text") or ""))
-            name = next(child for child in entries if "管理员账号" in child.cget("placeholder_text"))
-            switch = next(child for child in children if isinstance(child, ctk.CTkSwitch))
-            self.assertEqual(entry.get(), "")
-            switch.toggle()
-            self.assertTrue(self.service.enabled)
-            buttons = [child for child in children if isinstance(child, ctk.CTkButton)]
-            create = next(button for button in buttons if button.cget("text") == "创建管理员账号")
-            name.insert(0, "本机创建")
-            entry.insert(0, "local-new-password")
-            self.assertTrue(entry.cget("show"))
-            create.invoke()
-            self.assertIn("本机创建", [item["username"] for item in self.service.accounts.list_accounts()])
-            self.assertEqual(entry.get(), "")
+                    if isinstance(child, kind):
+                        yield child
+                    yield from descendants(child, kind)
+            def button(parent, name):
+                return next(b for b in descendants(parent, ctk.CTkButton) if b.cget("text") == name)
+            entries = list(descendants(root, ctk.CTkEntry))
+            self.assertEqual([e.cget("placeholder_text") for e in entries], ["管理员昵称"])
+            next(descendants(root, ctk.CTkSwitch)).toggle()
+            store = self.service.accounts
+            create = button(root, "创建管理员账号")
+            with patch.object(store, "issue_device_code", wraps=store.issue_device_code) as issue:
+                entries[0].insert(0, "值班管理员")
+                create.invoke()
+                button(root, "值班管理员   ·   未绑定").invoke()
+                issue.assert_not_called()
+                bind = button(root, "绑定手机")
+                console = bind.cget("command").__self__
+                bind.invoke()
+                issue.assert_called_once()
+            first_code = console.code.cget("text")
+            self.assertRegex(first_code, r"^[0-9]{6}$")
+            key = ec.generate_private_key(ec.SECP256R1()).public_key()
+            pub = base64.b64encode(key.public_bytes(serialization.Encoding.DER,
+                                                    serialization.PublicFormat.SubjectPublicKeyInfo)).decode()
+            request = store.claim_device(first_code, pub, "测试手机")
+            root.after(1700, root.quit)
+            root.mainloop()
+            labels = [l.cget("text") for l in descendants(console.approval, ctk.CTkLabel)]
+            self.assertIn("测试手机", labels)
+            self.assertIn(request["comparison_code"], labels)
+            self.assertTrue(any("值班管理员" in l for l in labels))
+            self.assertEqual(console.code.cget("text"), "")
+            console.close_approval()
+            console.refresh()
+            self.assertIsNone(console.approval)
+            button(root, "审核绑定申请   测试手机").invoke()
+            button(console.approval, "核对一致，允许绑定").invoke()
+            self.assertIsNone(console.approval)
+            self.assertEqual(store.device_pair_status(request["request_id"], request["poll_token"])["state"], "approved")
+            self.assertIn("测试手机", console.device_status.cget("text"))
+            with patch("tkinter.messagebox.askyesno", return_value=False) as confirm:
+                button(console.detail, "解除手机绑定").invoke()
+                self.assertEqual(confirm.call_args.args[1], "是否要解除绑定？")
+                self.assertTrue(console.rows[console.selected]["paired"])
+            with patch("tkinter.messagebox.askyesno", return_value=True):
+                button(console.detail, "解除手机绑定").invoke()
+            self.assertEqual(bind.cget("text"), "重新绑定手机")
+            bind.invoke()
+            again = store.claim_device(console.code.cget("text"), pub, "再绑定的手机")
+            store.approve_device(again["request_id"])
+            console.refresh()
+            self.assertEqual(bind.cget("text"), "解除手机绑定")
+            store.revoke_device(console.selected)
+            with patch.object(store, "issue_device_code") as issue:
+                bind.invoke()  # Device unbound externally since the previous refresh.
+                issue.assert_not_called()
+            self.assertEqual(bind.cget("text"), "重新绑定手机")
         finally:
             root.destroy()
 

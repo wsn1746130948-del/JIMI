@@ -9,8 +9,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import serialization, hashes
+from cryptography.hazmat.primitives.asymmetric import rsa, ec
 from flask import Flask
 from jimi_remote_admin import install_remote_admin
 from jimi_update_server import HybridPublisher
@@ -47,6 +47,9 @@ class RemoteTransportTests(unittest.TestCase):
         self.service = install_remote_admin(self.app, self.backend)
         self.service.set_enabled(True)
         self.service.accounts.create("远程管理员", "private-admin-password")
+        self.device_key = ec.generate_private_key(ec.SECP256R1())
+        self.device_public = base64.b64encode(self.device_key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)).decode()
         self.http = self.app.test_client()
         self.outer = []
 
@@ -66,10 +69,24 @@ class RemoteTransportTests(unittest.TestCase):
         self.client = wire.SecureAdminTransport("http://fixture", self.identity["certificate"])
         self.addCleanup(self.client.close)
 
-    def login(self):
-        result = self.client.request("POST", "auth/login", values={"username": "远程管理员",
-                                                                  "password": "private-admin-password"})
-        self.client.token = result["token"]
+    def login(self, client=None):
+        client = client or self.client
+        if not self.service.accounts.list_accounts()[0]["paired"]:
+            with self.assertRaises(wire.TransportError) as unbound:
+                client.request("POST", "auth/device/challenge", values={"public_key": self.device_public})
+            self.assertEqual(unbound.exception.status_code, 403)
+            code = self.service.accounts.issue_device_code("远程管理员")["code"]
+            claim = client.request("POST", "auth/device/claim", values={"code": code, "public_key": self.device_public, "device_name": "测试手机"})
+            pending = self.service.accounts.pending_devices()[0]
+            self.assertEqual(claim["comparison_code"], pending["comparison_code"])
+            self.service.accounts.approve_device(claim["request_id"])
+            state = client.request("POST", "auth/device/status", values={"request_id": claim["request_id"], "poll_token": claim["poll_token"]})
+            self.assertEqual(state["state"], "approved")
+        challenge = client.request("POST", "auth/device/challenge", values={"public_key": self.device_public})["challenge"]
+        proof = self.device_key.sign(b"JIMI-REMOTE-DEVICE-LOGIN-V1\n" + challenge.encode("ascii"), ec.ECDSA(hashes.SHA256()))
+        result = client.request("POST", "auth/device/login", values={"public_key": self.device_public, "challenge": challenge,
+                                "signature": base64.b64encode(proof).decode()})
+        client.token = result["token"]
         return result
 
     def test_http_carries_neither_password_token_nor_chat_data(self):
@@ -102,6 +119,26 @@ class RemoteTransportTests(unittest.TestCase):
         denied = self.http.get("/api/admin/v1/users", headers={"Authorization": "Bearer " + result["token"],
                                "jimi.secure_channel": "True", "X-Jimi-Secure-Channel": "True"})
         self.assertIn(denied.status_code, (401, 403, 426))
+
+    def test_mobile_unbind_closes_channel_and_remaining_phone_cannot_login(self):
+        result = self.login()
+        self.client.request("POST", "auth/device/unbind", values={})
+        self.assertFalse(self.service.accounts.list_accounts()[0]["paired"])
+        self.assertTrue(self.service.accounts.list_accounts()[0]["ever_bound"])
+        self.assertIsNone(self.service.accounts.authenticate(result["token"]))
+        self.assertFalse(self.service.secure_transport._channels)
+        other = wire.SecureAdminTransport("http://fixture", self.identity["certificate"])
+        self.addCleanup(other.close)
+        with self.assertRaises(wire.TransportError) as unbound:
+            other.request("POST", "auth/device/challenge", values={"public_key": self.device_public})
+        self.assertEqual(unbound.exception.code, "DEVICE_NOT_ENROLLED")
+
+    def test_old_password_or_remote_approval_never_authorize_a_channel(self):
+        for path in ("auth/login", "auth/device/approve", "auth/device/issue", "auth/device/unbind"):
+            with self.subTest(path=path), self.assertRaises(wire.TransportError) as denied:
+                self.client.request("POST", path, values={"username": "远程管理员", "password": "private-admin-password"})
+            self.assertEqual(denied.exception.status_code, 401)
+        self.assertEqual(self.service.accounts.audit_page()["items"], [])
 
     def test_wrong_pinned_certificate_fails_before_password_dispatch(self):
         with tempfile.TemporaryDirectory(prefix="wrong-cert-", dir="D:/JIMI测试输出") as other:
@@ -225,8 +262,7 @@ class RemoteTransportTests(unittest.TestCase):
         self.assertEqual(self.client.request("GET", "users")["items"][0]["nickname"], "甲")
 
         other.token = ""
-        own_session = other.request("POST", "auth/login", values={"username": "远程管理员",
-                                                                  "password": "private-admin-password"})
+        own_session = self.login(other)
         other.token = token
         with self.assertRaises(wire.TransportError) as exc:
             other.request("GET", "users")

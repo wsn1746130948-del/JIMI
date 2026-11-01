@@ -1,0 +1,17 @@
+name: jimi_device_key
+description: Device-bound Android signing for JIMI administrators.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: '>=3.12.0 <4.0.0'
+  flutter: '>=3.44.8'
+dependencies:
+  flet: 0.86.5
+  flutter:
+    sdk: flutter
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.jimi.devicekey
+        pluginClass: JimiDeviceKeyPlugin

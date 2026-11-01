@@ -1,8 +1,8 @@
 """JIMI Remote Control: on-demand Android administration.
 
 Run with ``python jimi_remote_control.py``. Importing this file never creates
-a window, connects to a server, or loads account/chat data. Passwords and session
-keys are held only in memory.
+a window, connects to a server, or loads account/chat data. Only Android's
+Keystore holds the device's signing key. Session credentials stay in memory.
 """
 from __future__ import annotations
 
@@ -252,6 +252,14 @@ class RemoteControlApp:
         self._workers = asyncio.Semaphore(2)
         self.login_busy = False
         self.principal = None
+        self.device_key = None
+        self.lock_pref = None
+        if hasattr(page, "services"):
+            self.lock_pref = ft.SharedPreferences()
+        self.device_name = ""
+        self.login_stage = "checking"
+        self.pairing = None
+        self.manually_locked = False
         self._identity_task = None
         self._identity_until = 0.0
         self.forms, self.form_inputs, self.form_files = [], {}, {}
@@ -267,13 +275,10 @@ class RemoteControlApp:
         self.message = "正在连接服务器…"
         self.error = False
         self.query = ""
-        self.username_input = ft.TextField(label="管理账号", max_length=64,
-                                          autocorrect=False, enable_suggestions=False)
-        self.password_input = ft.TextField(label="管理密码", password=True,
-                                          can_reveal_password=True,
-                                          hint_text="仅用于本次登录，不保存密码",
-                                          autocorrect=False, enable_suggestions=False,
-                                          on_submit=self.connect)
+        self.pairing_code = ft.TextField(label="六位配对码", max_length=6,
+                                         keyboard_type=ft.KeyboardType.NUMBER,
+                                         autocorrect=False, enable_suggestions=False,
+                                         on_submit=self.submit_code)
         self.query_input = ft.TextField(label="搜索目录", on_submit=self.search_directory,
                                         suffix=ft.IconButton(ft.Icons.SEARCH, on_click=self.search_directory))
         self.page.title = "JIMI Remote Control"
@@ -315,7 +320,7 @@ class RemoteControlApp:
             actions=[ft.IconButton(ft.Icons.REFRESH, tooltip="刷新当前页", on_click=self.refresh),
                      ft.IconButton(ft.Icons.SETTINGS, tooltip="管理操作", on_click=self.open_manage,
                                    disabled=not self._can_manage() or self.write_busy),
-                     ft.IconButton(ft.Icons.LOGOUT, tooltip="断开连接", on_click=self.disconnect)]
+                     ft.IconButton(ft.Icons.LOGOUT, tooltip="结束本次会话", on_click=self.disconnect)]
                     if self.connected else [])
         self.page.navigation_bar = ft.NavigationBar(
             selected_index=self.NAV.index(self.current_view) if self.current_view in self.NAV else 3,
@@ -342,12 +347,22 @@ class RemoteControlApp:
     def _screen(self):
         ft = self.ft
         if not self.connected:
-            for control in (self.username_input, self.password_input):
-                control.disabled = self.login_busy
-            return [self._card([self.username_input, self.password_input,
-                    ft.FilledButton("正在登录…" if self.login_busy else "登录",
-                                    icon=ft.Icons.LINK,
-                                    disabled=self.pending > 0 or self.login_busy, on_click=self.connect)])]
+            controls = [self._text(self.device_name, size=24, bold=True)] if self.device_name else []
+            if self.login_stage == "pair":
+                self.pairing_code.disabled = self.login_busy
+                controls += [self.pairing_code, ft.FilledButton("申请配对", on_click=self.submit_code,
+                                                               disabled=self.login_busy)]
+            elif self.login_stage == "waiting" and self.pairing:
+                if self.pairing.get("nickname"):
+                    controls.append(ft.Text("管理员昵称 · " + self.pairing["nickname"]))
+                controls += [ft.Text("请在服务端核对此设备名和核对码"),
+                             self._text(self.pairing["comparison_code"], size=36, bold=True),
+                             ft.OutlinedButton("取消配对", on_click=self.cancel_pairing)]
+            else:
+                controls.append(ft.FilledButton("继续使用此手机" if self.manually_locked else "连接服务器",
+                                                icon=ft.Icons.LINK,
+                                                disabled=self.login_busy, on_click=self.connect))
+            return [self._card(controls)]
         if self.level == "manage":
             return [self._card([self._text("管理操作", size=21, bold=True),
                     self._text(self._target_description())])] + [
@@ -364,13 +379,18 @@ class RemoteControlApp:
             for key in ("rss_bytes", "private_bytes", "chat_db_bytes"):
                 if isinstance(data.get(key), (int, float)):
                     data[key] = f"{data[key] / 1024 / 1024:.1f} MB"
-            return [self._card([self._text(readable(data) if data else "正在读取服务状态…")]),
+            principal = self.principal or {}
+            operator = principal.get("nickname") or principal.get("username")
+            return ([self._card([self._text(operator, size=21, bold=True)])] if operator else []) + [
+                    self._card([self._text(readable(data) if data else "正在读取服务状态…")]),
                     ft.Text("用户详情与聊天内容仅在你点开对应条目后读取。",
                             size=13, color="#657285")]
         if self.current_view == "more":
             return [self._card([ft.ListTile(title=ft.Text(self.TITLES[key]),
                             trailing=ft.Icon(ft.Icons.CHEVRON_RIGHT),
-                            on_click=self._category_handler(key))]) for key in self.MORE]
+                            on_click=self._category_handler(key))]) for key in self.MORE] + [
+                self._card([ft.ListTile(title=ft.Text("退出并解除绑定"), leading=ft.Icon(ft.Icons.PHONELINK_ERASE),
+                                        on_click=self.confirm_unbind)])]
         controls = []
         if self.current_view in {"users", "rooms", "groups"}:
             controls.append(self.query_input)
@@ -780,80 +800,203 @@ class RemoteControlApp:
             raise
 
     async def prepare_server(self):
-        """Reach the configured server on launch without logging in or reading user data."""
-        from jimi_remote_transport import TransportError
         if self.closed or self.login_busy or self.connected:
             return
         stamp = self.context.capture()
-        try:
-            await self._verified_certificate()
-            message, error = "服务器身份已验证，请登录。", False
-        except Exception as exc:
-            message = (str(exc) if isinstance(exc, (TransportError, RemoteError))
-                       else "服务器暂时无法连接，登录时将重试。")
-            error = True
-        if self.context.accepts(stamp) and not self.closed and not self.login_busy and not self.connected:
-            self._status(message, error=error)
+        if self.lock_pref is not None:
+            try:
+                locked = await self.lock_pref.get("remote.device.locked")
+                if self.context.accepts(stamp):
+                    self.manually_locked = self.manually_locked or locked is True
+            except Exception:
+                self.manually_locked = True
+        if not self.context.accepts(stamp) or self.closed:
+            return
+        if self.manually_locked:
+            self._status("上次管理会话已结束。")
             self._render()
+            return
+        await self.connect()
+
+    async def _device_identity(self):
+        try:
+            if self.device_key is None:
+                from jimi_device_key import JimiDeviceKey
+                # Flet mounts Service instances in the current page's registry.
+                self.device_key = JimiDeviceKey()
+            identity = await self.device_key.identity()
+            if not all(isinstance(identity.get(k), str) and identity[k].strip() for k in ("name", "public_key")):
+                raise ValueError
+            return identity
+        except Exception:
+            raise RemoteError("无法访问设备安全密钥。请使用安装在安卓手机上的 JIMI Remote Control。") from None
 
     async def connect(self, event=None):
+        await self._authorize()
+
+    async def submit_code(self, event=None):
+        if self.login_stage != "pair" or self.login_busy:
+            return
+        code = (self.pairing_code.value or "").strip()
+        if not re.fullmatch(r"[0-9]{6}", code):
+            self._status("请输入服务端生成的六位数字配对码。", error=True)
+            self._render()
+            return
+        self.pairing_code.value = ""
+        await self._authorize(code)
+
+    async def _cancel_claim(self, certificate, claim):
+        import asyncio
+        from jimi_remote_transport import SecureAdminTransport
+        transport = SecureAdminTransport(DEFAULT_SERVER_URL, certificate)
+        try:
+            result = await asyncio.to_thread(transport.request, "POST", "auth/device/cancel",
+                                             values={k: claim[k] for k in ("request_id", "poll_token")})
+            return result.get("state")
+        except Exception:
+            return None  # A pending request also expires on the server.
+        finally:
+            transport.close()
+
+    async def cancel_pairing(self, event=None):
+        claim = self.pairing
+        self.context.change_session()
+        stamp = self.context.capture()
+        self.pairing, self.login_busy, self.login_stage = None, False, "pair"
+        self._status("已停止等待配对。")
+        self._render()
+        if claim:
+            state = await self._cancel_claim(claim["certificate"], claim)
+            if self.context.accepts(stamp) and not self.closed:
+                if state == "approved":
+                    self.login_stage = "checking"
+                    self._status("管理员已批准配对。可点击连接服务器，或在服务端解绑。")
+                elif state in ("rejected", "expired"):
+                    self._status("配对申请已取消或失效。")
+                else:
+                    self._status("本机已停止等待，请在服务端核实配对申请。")
+                self._render()
+
+    async def _await_approval(self, stamp, transport, certificate, code, identity):
         import asyncio
         from jimi_remote_transport import SecureAdminTransport, TransportError
-        if self.pending or self.login_busy or self.closed or self.connected:
-            return
-        server = DEFAULT_SERVER_URL
-        username = (self.username_input.value or "").strip()
-        password = self.password_input.value or ""
-        if not username or not password:
-            self._status("请填写管理账号和管理密码。", error=True)
-            self._render()
+        result = await asyncio.to_thread(transport.request, "POST", "auth/device/claim",
+                                         values={"code": code, "device_name": identity["name"],
+                                                 "public_key": identity["public_key"]})
+        claim = {key: result[key] for key in ("request_id", "poll_token", "expires_at", "comparison_code")}
+        if not re.fullmatch(r"[0-9]{6}", str(claim["comparison_code"])):
+            raise RemoteError("服务端未返回有效核对码。")
+        claim["certificate"] = certificate
+        claim["nickname"] = str(result.get("nickname") or "")
+        if not self.context.accepts(stamp) or self.closed:
+            await self._cancel_claim(certificate, claim)
+            return False
+        self.pairing, self.login_stage = claim, "waiting"
+        self._status("等待服务端管理员批准…")
+        self._render()
+        poll = transport
+        try:
+            while self.context.accepts(stamp) and not self.closed:
+                if time.time() >= claim["expires_at"]:
+                    raise RemoteError("配对申请已过期，请重新获取配对码。")
+                await asyncio.sleep(2)
+                if not self.context.accepts(stamp) or self.closed:
+                    return False
+                try:
+                    status = await asyncio.to_thread(poll.request, "POST", "auth/device/status",
+                                                     values={k: claim[k] for k in ("request_id", "poll_token")})
+                except TransportError as exc:
+                    if exc.status_code is not None:
+                        raise
+                    poll.close()
+                    poll = SecureAdminTransport(DEFAULT_SERVER_URL, certificate)
+                    continue
+                if not self.context.accepts(stamp) or self.closed:
+                    return False
+                if status.get("state") == "approved":
+                    return True
+                if status.get("state") != "pending":
+                    raise RemoteError("管理员拒绝了本次申请。" if status.get("state") == "rejected" else
+                                      "配对申请已失效，请重新获取配对码。")
+            return False
+        finally:
+            if poll is not transport:
+                poll.close()
+            if self.pairing is claim:
+                self.pairing = None
+                self.login_stage = "pair"
+
+    async def _authorize(self, code=None):
+        import asyncio
+        from jimi_remote_transport import SecureAdminTransport, TransportError
+        if self.login_busy or self.closed or self.connected:
             return
         self.context.change_session()
         stamp = self.context.capture()
         self.login_busy = True
-        self.password_input.value = ""
-        self._status("正在登录…")
+        self._status("正在验证设备…")
         self._render()
         transport, adopted = None, False
         try:
+            identity = await self._device_identity()
+            if not self.context.accepts(stamp) or self.closed:
+                return
+            self.device_name = identity["name"]
             certificate = await self._verified_certificate()
             if not self.context.accepts(stamp) or self.closed:
                 return
-            transport = SecureAdminTransport(server, certificate)
-            result = await asyncio.to_thread(transport.request, "POST", "auth/login",
-                                             values={"username": username, "password": password})
-            password = ""
-            token = result.get("token")
-            principal = result.get("principal")
+            transport = SecureAdminTransport(DEFAULT_SERVER_URL, certificate)
+            if code:
+                if not await self._await_approval(stamp, transport, certificate, code, identity):
+                    return
+                transport.close()
+                transport = SecureAdminTransport(DEFAULT_SERVER_URL, certificate)
+            key = identity["public_key"]
+            reply = await asyncio.to_thread(transport.request, "POST", "auth/device/challenge", values={"public_key": key})
+            challenge = reply.get("challenge")
+            if not isinstance(challenge, str) or not re.fullmatch(r"[a-f0-9]{64}", challenge):
+                raise RemoteError("服务端设备验证请求无效。")
+            if not self.context.accepts(stamp) or self.closed:
+                return
+            signature = await self.device_key.sign("JIMI-REMOTE-DEVICE-LOGIN-V1\n" + challenge)
+            if not self.context.accepts(stamp) or self.closed:
+                return
+            result = await asyncio.to_thread(transport.request, "POST", "auth/device/login",
+                                             values={"public_key": key, "challenge": challenge, "signature": signature})
+            token, principal = result.get("token"), result.get("principal")
             if not isinstance(token, str) or not token or not isinstance(principal, dict):
                 raise RemoteError("登录返回信息无效。")
             transport.token = token
             if not self.context.accepts(stamp) or self.closed:
                 return
-            client = AdminClient(server, token, transport=transport)
+            if self.manually_locked and self.lock_pref is not None:
+                await self.lock_pref.set("remote.device.locked", False)
+                if not self.context.accepts(stamp) or self.closed:
+                    return
+            self.manually_locked = False
+            client = AdminClient(DEFAULT_SERVER_URL, token, transport=transport)
             self.client, self.connected, self.principal = client, True, principal
             self.current_view, self.level = "overview", "directory"
             self.overview = {}
             adopted = True
-            self._status("已登录。资料按点击读取；管理操作会留下记录。")
+            self._status("已登录。")
             self._render()
-            # The successful login is retained if this separate status read fails,
-            # avoiding duplicate logins/view records on an ordinary status retry.
             def ready(payload):
                 self.overview = payload.get("server") or {}
-                self._status("已登录。资料按点击读取；管理操作会留下记录。")
             await self._request(lambda: client.get("status"), ready)
         except Exception as exc:
             if self.context.accepts(stamp) and not self.closed:
-                if not adopted:
+                if isinstance(exc, TransportError) and exc.code == "DEVICE_NOT_ENROLLED":
+                    self.login_stage = "pair"
+                    self._status("请在服务端生成配对码。")
+                else:
                     self._identity_task = None
-                self._status(str(exc) if isinstance(exc, (RemoteError, TransportError)) else
-                             "登录未完成，请重试。", error=True)
+                    self._status(str(exc) if isinstance(exc, (RemoteError, TransportError)) else
+                                 "设备验证未完成，请重试。", error=True)
         finally:
-            password = ""
             if transport is not None and not adopted:
                 await asyncio.to_thread(self._retire_transport, transport)
-            if self.context.accepts(stamp) and not self.closed:
+            if self.context.session == stamp[0] and not self.closed:
                 self.login_busy = False
                 self._render()
 
@@ -867,11 +1010,100 @@ class RemoteControlApp:
         finally:
             transport.close()
 
+    async def confirm_unbind(self, event=None):
+        if not self.connected or self.write_busy:
+            return
+        ft, stamp = self.ft, self.context.capture()
+        async def cancel(event):
+            self.page.pop_dialog()
+        async def next_step(event):
+            self.page.pop_dialog()
+            if not self.context.accepts(stamp):
+                return
+            confirm = ft.TextField(label="请输入「解除绑定」", autocorrect=False, enable_suggestions=False)
+            async def submit(event):
+                if (confirm.value or "").strip() != "解除绑定":
+                    confirm.error_text = "请输入完整的「解除绑定」。"
+                    self.page.update()
+                    return
+                self.page.pop_dialog()
+                if self.context.accepts(stamp):
+                    await self._unbind()
+            self.page.show_dialog(ft.AlertDialog(modal=True, title=ft.Text("最后确认"), content=confirm,
+                actions=[ft.TextButton("取消", on_click=cancel), ft.FilledButton("解除绑定", on_click=submit)]))
+        self.page.show_dialog(ft.AlertDialog(modal=True, title=ft.Text("解除本机绑定？"),
+            content=ft.Text("本机将失去管理权限。下次使用需由服务端重新配对。"),
+            actions=[ft.TextButton("取消", on_click=cancel), ft.FilledButton("继续", on_click=next_step)]))
+
+    async def _unbind(self):
+        import asyncio
+        from jimi_remote_transport import SecureAdminTransport, TransportError
+        if self.write_busy or not self.connected:
+            return
+        client, stamp = self.client, self.context.capture()
+        self.write_busy = True
+        self._status("正在解除本机绑定…")
+        self._render()
+        try:
+            try:
+                await asyncio.to_thread(client.post, "auth/device/unbind", {})
+            except RemoteError as exc:
+                if exc.status_code not in (None, 401, 403):
+                    raise
+                # An administrator might already have revoked this phone. Check
+                # its key on a new verified channel before deleting anything.
+                identity = await self._device_identity()
+                certificate = await self._verified_certificate()
+                probe = SecureAdminTransport(DEFAULT_SERVER_URL, certificate)
+                try:
+                    try:
+                        await asyncio.to_thread(probe.request, "POST", "auth/device/challenge",
+                                                values={"public_key": identity["public_key"]})
+                    except TransportError as check:
+                        if check.code != "DEVICE_NOT_ENROLLED":
+                            raise
+                    else:
+                        raise exc
+                finally:
+                    probe.close()
+            if self.context.session != stamp[0]:
+                return
+            # The server has revoked this session. Never attempt logout with a revoked token.
+            client.transport.close()
+            self.client = None
+            await self._end_session()
+            self.manually_locked = False
+            self.login_busy = True
+            self.login_stage = "pair"
+            self._render()
+            try:
+                await self.device_key.forget()
+                if self.lock_pref is not None:
+                    await self.lock_pref.set("remote.device.locked", False)
+                self._status("本机已解绑。可输入新的六位配对码。")
+            except Exception:
+                self._status("服务端已解除绑定，但本地密钥清理未完成。", error=True)
+        except Exception as exc:
+            if self.context.session == stamp[0]:
+                self._status(str(exc) if isinstance(exc, (TransportError, RemoteError)) else
+                             "解绑结果未能确认。请重新连接后核对。", error=True)
+        finally:
+            if not self.connected:
+                self.login_busy = False
+            self.write_busy = False
+            self._render()
+
     async def disconnect(self, event=None):
+        self.manually_locked = True
+        await self._end_session(lock=True)
+
+    async def _end_session(self, *, lock=False):
         import asyncio
         transport = getattr(self.client, "transport", None)
+        claim = self.pairing
         self.context.change_session()
         self.login_busy, self.principal = False, None
+        self.login_stage, self.pairing = "checking", None
         self._identity_task = None
         self.write_busy, self.job, self.upload_progress = False, None, None
         self.forms, self.form_inputs, self.form_files, self.form = [], {}, {}, None
@@ -882,46 +1114,29 @@ class RemoteControlApp:
         self.selected, self.detail_data, self.overview = None, {}, {}
         self.directory, self.detail_page = PageBuffer(), PageBuffer()
         self.list_busy = self.detail_busy = False
-        for name in ("username_input", "password_input"):
-            if hasattr(self, name):
-                getattr(self, name).value = ""
+        self.pairing_code.value = ""
         self.current_view, self.level = "overview", "directory"
-        self._status("已退出登录。账号密码、会话密钥和已读取的数据不会保存到本地。")
+        self._status("本次管理会话已结束。" if lock else "已断开连接。")
         self._render()
-        if transport is not None:
+        if lock and self.lock_pref is not None:
             try:
-                await asyncio.to_thread(self._retire_transport, transport)
+                await self.lock_pref.set("remote.device.locked", True)
             except Exception:
-                pass
+                self._status("本次会话已结束，未能保存下次启动时需手动连接的设置。", error=True)
+                self._render()
+        if transport is not None:
+            await asyncio.to_thread(self._retire_transport, transport)
+        if claim:
+            await self._cancel_claim(claim["certificate"], claim)
 
     async def on_disconnect(self, event=None):
-        import asyncio
-        transport = getattr(self.client, "transport", None)
         self.closed = True
-        self.context.change_session()
-        self.login_busy, self.principal = False, None
-        self._identity_task = None
-        self.write_busy, self.job, self.upload_progress = False, None, None
-        self.forms, self.form_inputs, self.form_files, self.form = [], {}, {}, None
-        self.manage_origin, self.manage_revision, self.manage_target = None, None, ""
-        self._submission_id, self._submission_fingerprint = None, None
-        self._submission_uploads = {}
-        self.client, self.connected = None, False
-        for name in ("username_input", "password_input"):
-            if hasattr(self, name):
-                getattr(self, name).value = ""
-        self.directory, self.detail_page = PageBuffer(), PageBuffer()
-        self.selected, self.detail_data, self.overview = None, {}, {}
-        if transport is not None:
-            try:
-                await asyncio.to_thread(self._retire_transport, transport)
-            except Exception:
-                pass
+        await self._end_session()
 
     async def on_reconnect(self, event=None):
         if self.closed:
             self.closed = False
-            await self.disconnect()
+            self._render()
             await self.prepare_server()
 
     async def system_back(self, event):

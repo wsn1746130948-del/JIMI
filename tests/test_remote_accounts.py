@@ -143,9 +143,8 @@ class AdminAccountTests(unittest.TestCase):
         raw = client.post(PREFIX + "/auth/login", json=payload)
         self.assertEqual(raw.status_code, 403)
         client.environ_base["jimi.secure_channel"] = True
-        login = client.post(PREFIX + "/auth/login", json=payload)
-        self.assertEqual(login.status_code, 200, login.json)
-        headers = {"Authorization": "Bearer " + login.json["token"]}
+        self.assertEqual(client.post(PREFIX + "/auth/login", json=payload).status_code, 401)
+        headers = {"Authorization": "Bearer " + service.accounts.login(payload["username"], payload["password"])["token"]}
         for path in ("auth/register", "auth/create", "accounts", "accounts/create"):
             self.assertEqual(client.post(PREFIX + "/" + path, json=payload, headers=headers).status_code, 404)
         for _ in range(4):
