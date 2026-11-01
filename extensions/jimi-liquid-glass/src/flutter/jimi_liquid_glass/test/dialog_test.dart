@@ -1,5 +1,8 @@
+import 'dart:ui' as ui;
+
 import 'package:flet/flet.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jimi_liquid_glass/jimi_liquid_glass.dart';
 import 'package:jimi_liquid_glass/src/liquid_surface.dart';
@@ -27,12 +30,16 @@ class DialogOfflineBackend extends FletBackend {
     bool modal = false,
     bool scrollable = false,
     bool backdrop = false,
+    bool floating = false,
+    bool glass = true,
   }) => Control.fromMap({
     '_c': 'JimiLiquidDialog',
     '_i': 100,
     'open': true,
     'modal': modal,
     'scrollable': scrollable,
+    'floating_actions': floating,
+    'glass_enabled': glass,
     'bgcolor': '#24FFFFFF',
     'barrier_color': '#66000000',
     'on_dismiss': true,
@@ -71,22 +78,26 @@ Future<void> mountDialog(
   Control control, {
   GlobalKey<NavigatorState>? navigatorKey,
   ValueNotifier<bool>? hostVisible,
+  GlobalKey? captureKey,
 }) async {
   await tester.pumpWidget(
     ChangeNotifierProvider<FletBackend>.value(
       value: backend,
-      child: MaterialApp(
-        navigatorKey: navigatorKey,
-        home: Scaffold(
-          backgroundColor: const Color(0xff418fda),
-          body: hostVisible == null
-              ? ControlWidget(control: control)
-              : ValueListenableBuilder<bool>(
-                  valueListenable: hostVisible,
-                  builder: (context, visible, child) => visible
-                      ? ControlWidget(control: control)
-                      : const SizedBox.shrink(),
-                ),
+      child: RepaintBoundary(
+        key: captureKey,
+        child: MaterialApp(
+          navigatorKey: navigatorKey,
+          home: Scaffold(
+            backgroundColor: const Color(0xff418fda),
+            body: hostVisible == null
+                ? ControlWidget(control: control)
+                : ValueListenableBuilder<bool>(
+                    valueListenable: hostVisible,
+                    builder: (context, visible, child) => visible
+                        ? ControlWidget(control: control)
+                        : const SizedBox.shrink(),
+                  ),
+          ),
         ),
       ),
     ),
@@ -94,7 +105,206 @@ Future<void> mountDialog(
   await tester.pumpAndSettle();
 }
 
+Future<void> savePreview(
+  WidgetTester tester,
+  GlobalKey key,
+  String name,
+) async {
+  await tester.runAsync(() async {
+    final image =
+        await (key.currentContext!.findRenderObject()! as RenderRepaintBoundary)
+            .toImage();
+    final bytes = (await image.toByteData(format: ui.ImageByteFormat.png))!;
+    final output = File('D:/ai code/build/$name');
+    await output.parent.create(recursive: true);
+    await output.writeAsBytes(bytes.buffer.asUint8List());
+    image.dispose();
+  });
+}
+
 void main() {
+  testWidgets('compact plain forms keep their material and one small footer', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 720);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final backend = DialogOfflineBackend();
+    final control = backend.dialog(floating: true, glass: false);
+    control.properties['bgcolor'] = '#FFF8F9FB';
+    control.properties['inset_padding'] = 18.0;
+    final captureKey = GlobalKey();
+    await mountDialog(tester, backend, control, captureKey: captureKey);
+    expect(find.byType(LiquidSurface), findsNothing);
+    final panel = find.byKey(const ValueKey('dialog-regular-shell'));
+    expect(tester.widget<Material>(panel).color, const Color(0xfff8f9fb));
+    expect(tester.getSize(panel).height, lessThan(310));
+    expect(find.byType(SingleChildScrollView), findsOneWidget);
+    expect(find.byType(AnimatedPadding), findsNothing);
+    final footer = tester.getRect(
+      find.byKey(const ValueKey('dialog-footer-blur')),
+    );
+    final button = tester.getRect(find.text('搜索'));
+    expect(footer.top, lessThan(button.top));
+    expect(footer.height, lessThan(100));
+    expect(footer.bottom, closeTo(tester.getRect(panel).bottom, .01));
+    await savePreview(tester, captureKey, 'dialog-compact-preview.png');
+    await tester.pumpWidget(const SizedBox.shrink());
+    backend.dispose();
+  });
+
+  testWidgets(
+    'floating actions stay above every IME sample and preserve input subtree',
+    (tester) async {
+      await tester.runAsync(LiquidProgram.capabilities);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 640);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetViewInsets);
+      final backend = DialogOfflineBackend();
+      final control = backend.dialog(floating: true, backdrop: true);
+      control.properties['inset_padding'] = 16.0;
+      backend.controlsIndex.get(104)!.properties['value'] = List.generate(
+        22,
+        (i) => '成员 $i',
+      ).join('\n');
+      await mountDialog(tester, backend, control);
+      final field = find.byType(TextField);
+      await tester.tap(field);
+      await tester.enterText(field, '保留群聊草稿');
+      await tester.pump();
+      final state = tester.state(field);
+      final fieldWidget = tester.widget(field);
+      final scroller = find.byKey(const ValueKey('dialog-form-scroll'));
+      final scrollState = tester.state(
+        find.descendant(of: scroller, matching: find.byType(Scrollable)).first,
+      );
+      for (final inset in [
+        32.0,
+        68.0,
+        116.0,
+        172.0,
+        224.0,
+        260.0,
+        224.0,
+        136.0,
+        48.0,
+        0.0,
+      ]) {
+        tester.view.viewInsets = FakeViewPadding(bottom: inset);
+        await tester.pump(const Duration(milliseconds: 8));
+        final rect = tester.getRect(
+          find.byKey(const ValueKey('dialog-optical-shell')),
+        );
+        expect(rect.bottom, lessThanOrEqualTo(640 - inset - 16 + .01));
+        expect(find.text('搜索').hitTestable(), findsOneWidget);
+        expect(identical(tester.state(field), state), true);
+        expect(
+          identical(tester.widget(field), fieldWidget),
+          true,
+          reason: 'keyboard geometry must not rebuild the Flet form',
+        );
+        expect(
+          identical(
+            tester.state(
+              find
+                  .descendant(of: scroller, matching: find.byType(Scrollable))
+                  .first,
+            ),
+            scrollState,
+          ),
+          true,
+        );
+        expect(tester.widget<TextField>(field).controller!.text, '保留群聊草稿');
+        expect(tester.widget<TextField>(field).focusNode!.hasFocus, true);
+        final source = find.byWidgetPredicate(
+          (w) => w is ControlWidget && w.control.id == 106,
+        );
+        expect(tester.getRect(source), const Rect.fromLTWH(0, 0, 320, 640));
+        // The placement is final in this sample: there is no extra 100ms tween.
+        await tester.pump(const Duration(milliseconds: 40));
+        expect(
+          tester.getRect(find.byKey(const ValueKey('dialog-optical-shell'))),
+          rect,
+        );
+        expect(tester.takeException(), isNull);
+      }
+      expect(find.byType(AnimatedPadding), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+      backend.dispose();
+    },
+  );
+
+  testWidgets(
+    'last member clears progressive footer with one viewport and large text',
+    (tester) async {
+      await tester.runAsync(LiquidProgram.capabilities);
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 720);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetViewInsets);
+      final backend = DialogOfflineBackend();
+      final control = backend.dialog(floating: true);
+      control.properties['inset_padding'] = 18.0;
+      backend.controlsIndex.get(101)!.properties['value'] = '创建群聊';
+      backend.controlsIndex.get(105)!.properties['content'] = '创建';
+      final content = backend.controlsIndex.get(102)!;
+      content.properties['controls'] = [
+        backend.controlsIndex.get(103),
+        for (var i = 0; i < 24; i++)
+          Control.fromMap({
+            '_c': 'Container',
+            '_i': 210 + i,
+            'height': 48.0,
+            '_internals': {
+              'skip_properties': ['height'],
+            },
+            'on_click': true,
+            'content': {'_c': 'Text', '_i': 310 + i, 'value': '好友 $i'},
+          }, backend),
+      ];
+      final captureKey = GlobalKey();
+      await mountDialog(tester, backend, control, captureKey: captureKey);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 280);
+      await tester.pump();
+      expect(find.byType(SingleChildScrollView), findsOneWidget);
+      final scroll = tester.state<ScrollableState>(
+        find
+            .descendant(
+              of: find.byKey(const ValueKey('dialog-form-scroll')),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      expect(scroll.position.maxScrollExtent, greaterThan(0));
+      scroll.position.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pump();
+      final last = find.text('好友 23');
+      expect(last.hitTestable(), findsOneWidget);
+      final footer = tester.getRect(
+        find.byKey(const ValueKey('dialog-footer-blur')),
+      );
+      expect(tester.getRect(last).bottom, lessThanOrEqualTo(footer.top));
+      await tester.tap(last);
+      await tester.pump();
+      expect(backend.events, contains('233:click'));
+      await tester.tap(find.text('创建'));
+      await tester.pump();
+      expect(backend.events.where((e) => e == '105:click').length, 1);
+      await savePreview(
+        tester,
+        captureKey,
+        'dialog-members-keyboard-preview.png',
+      );
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      backend.dispose();
+    },
+  );
+
   testWidgets(
     'hybrid primary dialog has a clipped live screen-aligned optical source',
     (tester) async {

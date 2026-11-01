@@ -17,6 +17,10 @@ class LiquidDialog(ft.AlertDialog):
     lens_amount: float = 28.0
     dispersion: bool = False
     advanced_material: bool = False
+    # Opt-in compact forms: one viewport, with actions over a gradual footer.
+    floating_actions: bool = False
+    # The same layout can retain the ordinary surface of other UI styles.
+    glass_enabled: bool = True
     # Hybrid-composed Android pixels cannot be filtered by Flutter. A dialog
     # above that primary scene uses the same live wallpaper as its optical
     # source, without copying native cards or freezing the screen.

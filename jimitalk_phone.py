@@ -1260,6 +1260,7 @@ class MobileUI:
         self._floating_chat_ready = False
         self._chat_avatar_flight_ready = False
         self._header_viewport_ready = False
+        self._floating_dialog_ready = False
         self._keyboard_fixed_viewport_ready = False
         self._native_primary_motion_scope = False
         self._native_direct_primary_motion = False
@@ -1441,6 +1442,7 @@ class MobileUI:
             self._chat_avatar_flight_ready = (result.get("chat_avatar_flight") is True
                 and liquid_design.supports_chat_avatar_flight())
             self._header_viewport_ready = result.get("header_viewport") is True
+            self._floating_dialog_ready = result.get("floating_dialog_actions") is True
             self._keyboard_fixed_viewport_ready = result.get("keyboard_fixed_viewport") is True
             self._native_primary_motion_scope = (result.get("primary_motion_scope") is True
                 and liquid_design.supports_primary_motion_scope())
@@ -1454,6 +1456,7 @@ class MobileUI:
             self._floating_chat_ready = False
             self._chat_avatar_flight_ready = False
             self._header_viewport_ready = False
+            self._floating_dialog_ready = False
             self._keyboard_fixed_viewport_ready = False
             self._native_primary_motion_scope = False
             self._advanced_material_ready = False
@@ -1503,6 +1506,7 @@ class MobileUI:
             self._chat_avatar_flight_ready = (result.get("chat_avatar_flight") is True
                 and liquid_design.supports_chat_avatar_flight())
             self._header_viewport_ready = result.get("header_viewport") is True
+            self._floating_dialog_ready = result.get("floating_dialog_actions") is True
             self._keyboard_fixed_viewport_ready = result.get("keyboard_fixed_viewport") is True
             self._native_primary_motion_scope = bool(isinstance(result, dict)
                 and result.get("primary_motion_scope") is True
@@ -1514,6 +1518,7 @@ class MobileUI:
             self._floating_chat_ready = False
             self._chat_avatar_flight_ready = False
             self._header_viewport_ready = False
+            self._floating_dialog_ready = False
             self._compose_primary_ready = False
             self._compose_edge_to_edge_ready = False
             self._liquid_ready = False
@@ -2681,9 +2686,12 @@ class MobileUI:
         content: ft.Control,
         actions: list[ft.Control] | None = None,
         scrollable: bool = False,
+        *,
+        floating_actions: bool = False,
     ) -> ft.AlertDialog:
         self._hide_detail_scrollbars(content)
-        dialog_class = liquid_design.dialog_type() if self.liquid_ui else ft.AlertDialog
+        native_footer = floating_actions and self._floating_dialog_ready
+        dialog_class = liquid_design.dialog_type() if self.liquid_ui or native_footer else ft.AlertDialog
         dialog = dialog_class(
             modal=True,
             title=ft.Text(title, size=20, weight=ft.FontWeight.W_700),
@@ -2694,6 +2702,9 @@ class MobileUI:
             barrier_color=_with_opacity(0.45, "#000000"),
             inset_padding=18,
         )
+        if self.liquid_ui or native_footer:
+            dialog.floating_actions = native_footer
+            dialog.glass_enabled = bool(self.liquid_ui)
         if self.liquid_ui:
             dialog.dark = bool(self.dark)
             dialog.advanced_material = self.advanced_material_active
@@ -6476,7 +6487,9 @@ class MobileUI:
         group_requesting = False
         sent_targets: set[str] = set()
         sent_groups: set[str] = set()
-        pending_list = ft.Column(spacing=8, scroll=ft.ScrollMode.AUTO, height=220)
+        # The dialog owns scrolling and the short action fade. A nested fixed
+        # viewport reserves an empty panel even when there are no requests.
+        pending_list = ft.Column(tight=True, spacing=8)
 
         def request_key(record: dict[str, Any]) -> tuple[str, str]:
             return str(record.get("kind") or "friend"), str(record.get("id") or "")
@@ -6565,10 +6578,11 @@ class MobileUI:
             return scope == self._cache_scope() and getattr(self, "_refresh_friend_requests_dialog", None) is render_requests
 
         def search_changed(_: Any = None) -> None:
-            if mode == "group":
+            if (current_dialog() and mode == "group"
+                    and (group_preview.visible or group_preview.content is not None)):
                 group_preview.visible = False
                 group_preview.content = None
-                self.page.update()
+                group_preview.update()
 
         field.on_change = search_changed
 
@@ -6719,6 +6733,7 @@ class MobileUI:
                 add_button,
             ],
             scrollable=True,
+            floating_actions=True,
         )
         self.page.run_task(self.refresh_contacts, True)
 
@@ -6826,10 +6841,7 @@ class MobileUI:
                 controls=[
                     group_name,
                     ft.Text("选择群成员", size=13, color=self.palette.subtext),
-                    ft.Container(
-                        height=min(300, 64 * len(chooser_controls)),
-                        content=ft.ListView(spacing=4, controls=chooser_controls),
-                    ),
+                    ft.Column(tight=True, spacing=4, controls=chooser_controls),
                     status,
                 ],
             ),
@@ -6838,6 +6850,7 @@ class MobileUI:
                 create_button,
             ],
             scrollable=True,
+            floating_actions=True,
         )
 
     def open_user_profile(self, friend: dict[str, Any]) -> None:
@@ -9466,7 +9479,8 @@ class MobileUI:
                     self.page.update()
         button = ft.TextButton("保存", on_click=save)
         self.show_dialog("修改群名称", ft.Column(tight=True, controls=[field, status]),
-                         [ft.TextButton("取消", on_click=lambda _: self.close_dialog()), button])
+                         [ft.TextButton("取消", on_click=lambda _: self.close_dialog()), button],
+                         scrollable=True, floating_actions=True)
 
     def open_group_invite_dialog(self, group: dict[str, Any]) -> None:
         current = {str(value) for value in group.get("members", [])}
@@ -9518,14 +9532,13 @@ class MobileUI:
 
         self.show_dialog(
             "邀请成员",
-            ft.Container(
-                height=min(320, 56 * len(controls)),
-                content=ft.ListView(controls=controls, spacing=4),
-            ),
+            ft.Column(tight=True, controls=controls, spacing=4),
             [
                 ft.TextButton("取消", on_click=lambda _: self.close_dialog()),
                 ft.TextButton("邀请", on_click=invite),
             ],
+            scrollable=True,
+            floating_actions=True,
         )
 
     def confirm_kick_member(

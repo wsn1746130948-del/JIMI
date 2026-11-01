@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flet/flet.dart';
 import 'package:flet/src/widgets/control_inherited_notifier.dart';
 import 'package:flutter/material.dart';
@@ -6,6 +8,7 @@ import 'package:flutter/rendering.dart';
 
 import 'liquid_surface.dart';
 import 'advanced_motion.dart';
+import 'dialog_floating_actions.dart';
 
 /// The route owns the one animation value. A dismissal during entry starts
 /// from that value and velocity instead of replaying a reversed keyframe.
@@ -106,7 +109,8 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
                   ),
                 ),
               ),
-              SafeArea(
+              _DialogSafeArea(
+                directKeyboard: control.getBool('floating_actions', false)!,
                 child: BaseControl(
                   control: control,
                   child: LiquidMotionScope(
@@ -153,22 +157,71 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
     };
     final borderRadius = radii.resolve(Directionality.of(context));
     final backdrop = control.buildWidget('backdrop');
-    final surface = LiquidSurface(
-      key: const ValueKey('dialog-optical-shell'),
-      advancedMaterial: control.getBool('advanced_material', false)!,
-      reduceTransparency: control.getBool('reduce_transparency', false)!,
-      borderRadius: borderRadius,
-      settings: LiquidSettings(
-        dark: control.getBool('dark', false)!,
-        blurRadius: control.getDouble('blur_radius', 8)!,
-        saturation: control.getDouble('saturation', 1.5)!,
-        lensHeight: control.getDouble('lens_height', 28)!,
-        lensAmount: control.getDouble('lens_amount', 28)!,
-        dispersion: control.getBool('dispersion', false)!,
-        surfaceColor: control.getColor('bgcolor', context),
-      ),
-      child: _body(context),
+    final floating = control.getBool('floating_actions', false)!;
+    final glass = control.getBool('glass_enabled', true)!;
+    final body = _body(context);
+    final Widget surface = !glass
+        ? Material(
+            key: const ValueKey('dialog-regular-shell'),
+            color:
+                control.getColor('bgcolor', context) ??
+                dialogTheme.backgroundColor ??
+                theme.colorScheme.surface,
+            shape: shape,
+            clipBehavior: Clip.antiAlias,
+            child: body,
+          )
+        : LiquidSurface(
+            key: const ValueKey('dialog-optical-shell'),
+            advancedMaterial: control.getBool('advanced_material', false)!,
+            reduceTransparency: control.getBool('reduce_transparency', false)!,
+            borderRadius: borderRadius,
+            settings: LiquidSettings(
+              dark: control.getBool('dark', false)!,
+              blurRadius: control.getDouble('blur_radius', 8)!,
+              saturation: control.getDouble('saturation', 1.5)!,
+              lensHeight: control.getDouble('lens_height', 28)!,
+              lensAmount: control.getDouble('lens_amount', 28)!,
+              dispersion: control.getBool('dispersion', false)!,
+              surfaceColor: control.getColor('bgcolor', context),
+            ),
+            child: body,
+          );
+    final panel = ConstrainedBox(
+      constraints: const BoxConstraints(minWidth: 560, maxWidth: 560),
+      child: !glass || backdrop == null
+          ? surface
+          : Stack(
+              children: [
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: ClipRRect(
+                      borderRadius: borderRadius,
+                      child: _ScreenAlignedDialogBackdrop(child: backdrop),
+                    ),
+                  ),
+                ),
+                surface,
+              ],
+            ),
     );
+    if (floating) {
+      // The platform already animates its IME insets. A second AnimatedPadding
+      // retargeted on every sample trails behind that motion and remeasures the
+      // form long after the keyboard stops. Only this placement follows them;
+      // the stable child receives an inset-free MediaQuery.
+      return _DialogKeyboardPlacement(
+        insetPadding: control.getPadding(
+          'inset_padding',
+          const EdgeInsets.symmetric(horizontal: 40, vertical: 24),
+        )!,
+        alignment: control.getAlignment('alignment') ?? Alignment.center,
+        child: Material(
+          type: MaterialType.transparency,
+          child: Semantics(role: SemanticsRole.alertDialog, child: panel),
+        ),
+      );
+    }
     // Dialog provides safe keyboard insets, alignment, focus and semantics.
     // Its Material is transparent; the native surface owns all panel paint.
     return Dialog(
@@ -187,27 +240,7 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
       ),
       alignment: control.getAlignment('alignment'),
       semanticsRole: SemanticsRole.alertDialog,
-      child: ConstrainedBox(
-        // A finite responsive width also supports height-bounded ListViews
-        // whose Flet Container has no explicit width. Viewports cannot answer
-        // the intrinsic sizing queries used by a stock AlertDialog.
-        constraints: const BoxConstraints(minWidth: 560, maxWidth: 560),
-        child: backdrop == null
-            ? surface
-            : Stack(
-                children: [
-                  Positioned.fill(
-                    child: IgnorePointer(
-                      child: ClipRRect(
-                        borderRadius: borderRadius,
-                        child: _ScreenAlignedDialogBackdrop(child: backdrop),
-                      ),
-                    ),
-                  ),
-                  surface,
-                ],
-              ),
-      ),
+      child: panel,
     );
   }
 
@@ -293,7 +326,12 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
             padding: scaled(
               control.getPadding(
                 'content_padding',
-                const EdgeInsets.fromLTRB(24, 20, 24, 24),
+                EdgeInsets.fromLTRB(
+                  24,
+                  20,
+                  24,
+                  control.getBool('floating_actions', false)! ? 8 : 24,
+                ),
               )!,
               scaleTop: title == null && icon == null,
             ),
@@ -313,6 +351,38 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
           );
     final spacing =
         (control.getPadding('action_button_padding')?.horizontal ?? 16) / 2;
+    if (control.getBool('floating_actions', false)! && actions.isNotEmpty) {
+      return Semantics(
+        scopesRoute: true,
+        explicitChildNodes: true,
+        namesRoute: label != null,
+        label: label,
+        child: DialogFloatingActions(
+          key: const ValueKey('dialog-floating-body'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [...header, if (contentWidget != null) contentWidget],
+          ),
+          actions: Padding(
+            padding:
+                control.getPadding('actions_padding') ??
+                const EdgeInsets.fromLTRB(16, 4, 16, 10),
+            child: OverflowBar(
+              alignment:
+                  control.getMainAxisAlignment('actions_alignment') ??
+                  MainAxisAlignment.end,
+              spacing: spacing,
+              overflowSpacing: control.getDouble(
+                'actions_overflow_button_spacing',
+                0,
+              )!,
+              children: actions,
+            ),
+          ),
+        ),
+      );
+    }
     final body = <Widget>[
       if (control.getBool('scrollable', false)! &&
           (header.isNotEmpty || contentWidget != null))
@@ -453,6 +523,51 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
       );
     }
     super.dispose();
+  }
+}
+
+class _DialogSafeArea extends StatelessWidget {
+  const _DialogSafeArea({required this.directKeyboard, required this.child});
+  final bool directKeyboard;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) =>
+      directKeyboard ? child : SafeArea(child: child);
+}
+
+/// Local keyboard geometry never propagates through the live form/backdrop.
+class _DialogKeyboardPlacement extends StatelessWidget {
+  const _DialogKeyboardPlacement({
+    required this.insetPadding,
+    required this.alignment,
+    required this.child,
+  });
+  final EdgeInsets insetPadding;
+  final AlignmentGeometry alignment;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final media = MediaQuery.of(context);
+    return Padding(
+      key: const ValueKey('dialog-keyboard-placement'),
+      padding: EdgeInsets.fromLTRB(
+        media.viewPadding.left + insetPadding.left,
+        media.viewPadding.top + insetPadding.top,
+        media.viewPadding.right + insetPadding.right,
+        math.max(media.viewInsets.bottom, media.viewPadding.bottom) +
+            insetPadding.bottom,
+      ),
+      child: MediaQuery(
+        data: media.copyWith(
+          viewInsets: EdgeInsets.zero,
+          padding: EdgeInsets.zero,
+          viewPadding: EdgeInsets.zero,
+        ),
+        child: Align(alignment: alignment, child: child),
+      ),
+    );
   }
 }
 
