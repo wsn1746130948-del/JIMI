@@ -90,6 +90,7 @@ internal val PrimaryCardShadow = Shadow(radius = 8.dp,
 /** Navigation, real wallpaper and all three primary pages share THIS Compose backdrop. */
 @Composable
 internal fun JimiComposePrimary(model: JSONObject,
+                               avatarHandoff: ChatAvatarHandoff? = null,
                                onPrimaryMotionChanged: (Boolean) -> Unit = {},
                                preparationActive: Boolean = true,
                                canPrepare: () -> Boolean = { true },
@@ -167,7 +168,7 @@ internal fun JimiComposePrimary(model: JSONObject,
                             "${originalConfiguration.screenWidthDp}x${originalConfiguration.screenHeightDp}",
                         preparationActive = preparationActive, canPrepare = canPrepare) { tab ->
                         when (tab) {
-                            0 -> Contacts(contentModel, wallpaper, cardMaterial.prepared, scrollTail, safeTop, dispatch)
+                            0 -> Contacts(contentModel, wallpaper, cardMaterial.prepared, scrollTail, safeTop, avatarHandoff, dispatch)
                             1 -> Search(contentModel, wallpaper, cardMaterial.prepared, scrollTail, safeTop, selected == 1, dispatch)
                             else -> Mine(contentModel, wallpaper, cardMaterial.prepared, scrollTail, safeTop, dispatch)
                         }
@@ -256,7 +257,7 @@ internal fun Header(title: String, busy: Boolean = false, status: String = "",
 
 @Composable
 private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
-                     scrollTail: Dp, safeTop: Dp, dispatch: (String, JSONObject?) -> Unit) {
+                     scrollTail: Dp, safeTop: Dp, avatarHandoff: ChatAvatarHandoff?, dispatch: (String, JSONObject?) -> Unit) {
     val pager = rememberPagerState(initialPage = model.optInt("contact_tab")) { 2 }
     LaunchedEffect(pager) {
         snapshotFlow { pager.settledPage }.collect { dispatch("contact_tab", JSONObject().put("index", it)) }
@@ -289,13 +290,21 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdr
                 if (rows.isEmpty()) item { Text(if (page == 0) "还没有好友" else "还没有群聊", modifier = Modifier.padding(24.dp)) }
                 itemsIndexed(rows, key = { index, row -> "${row.optString("id")}:$index" }) { _, row ->
                     var bounds by remember { mutableStateOf(Rect.Zero) }
+                    val flightId = row.optString("flight_id")
                     val density = LocalDensity.current.density
                     val payload = { JSONObject().put("id", row.optString("id")).put("group", page == 1)
+                        .put("flight_id", flightId)
                         .put("bounds", JSONArray(listOf(bounds.left / density, bounds.top / density, bounds.width / density, bounds.height / density))) }
+                    DisposableEffect(avatarHandoff, flightId) {
+                        onDispose { avatarHandoff?.position(flightId, null) }
+                    }
                     Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }
-                        .pointerInput(row.optString("id")) { detectTapGestures(onTap = { dispatch("chat", payload()) }) }) {
+                        .pointerInput(row.optString("id"), flightId) { detectTapGestures(onTap = { dispatch("chat", payload()) }) }) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Avatar(row.optString("name"), row.optString("avatar"))
+                            Box(Modifier.onGloballyPositioned { avatarHandoff?.position(flightId, it.boundsInRoot()) }
+                                .drawWithContent { if (flightId.isEmpty() || avatarHandoff?.hidden != flightId) drawContent() }) {
+                                Avatar(row.optString("name"), row.optString("avatar"))
+                            }
                             Column(Modifier.weight(1f)) {
                                 Text(row.optString("name"), fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 val subtitle = row.optString("subtitle")

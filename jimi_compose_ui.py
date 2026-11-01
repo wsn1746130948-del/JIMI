@@ -184,13 +184,17 @@ class Controller:
     def rows(self, group: bool) -> list[dict]:
         ui = self.ui
         result = []
+        anchors = set()
         for row in (ui.groups if group else ui.friends):
             unread, mention = int(row.get("unread_count") or 0), int(row.get("mention_count") or 0)
+            flight_id = ui._chat_avatar_flight_id(row, group)
             result.append({"id": str(row.get("id") if group else row.get("phone") or ""),
+                "flight_id": "" if flight_id in anchors else flight_id,
                 "name": str(row.get("name") or "群聊") if group else ui._chat_display_name(row),
                 "avatar": self.media(row.get("avatar")),
                 "subtitle": f"{int(row.get('member_count') or len(row.get('members', [])))} 位成员" if group else "",
                 "badge": f"@ {mention}" if mention else str(min(unread, 99)) if unread else ""})
+            anchors.add(flight_id)
         return result
 
     def model(self) -> dict:
@@ -376,7 +380,11 @@ class Controller:
                 if name == "profile" and not group:
                     ui.open_user_profile(row)
                 else:
-                    ui.open_chat(row, is_group=group)
+                    flight_id = ui._chat_avatar_flight_id(row, group)
+                    if name == "chat" and flight_id and payload.get("flight_id") == flight_id:
+                        ui.open_chat(row, is_group=group, flight_id=flight_id)
+                    else:
+                        ui.open_chat(row, is_group=group)
             return
         actions = {"account": ui.open_account_page, "appearance": ui.open_appearance_page,
             "search_preferences": ui.open_search_preferences_page,

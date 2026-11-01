@@ -3,6 +3,7 @@ import 'dart:async';
 const nativeMotionCapabilities = <String, dynamic>{
   'native_page_motion': true,
   'scene_snapshot_motion': true,
+  'chat_avatar_flight': true,
   'primary_motion_scope': true,
   'performance_mode': true,
   'advanced_materials': true,

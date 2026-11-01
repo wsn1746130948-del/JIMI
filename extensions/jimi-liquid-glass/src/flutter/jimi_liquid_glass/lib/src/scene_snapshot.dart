@@ -47,6 +47,12 @@ class SceneSnapshotState extends State<SceneSnapshot> {
   @visibleForTesting
   bool get debugFrozen => _controller.allowSnapshotting;
 
+  /// A shared avatar changed which layer paints it. Capture the new endpoint
+  /// visibility once even if the surrounding scene was already frozen.
+  void invalidate() {
+    if (_controller.allowSnapshotting) _controller.clear();
+  }
+
   @override
   void didUpdateWidget(SceneSnapshot oldWidget) {
     super.didUpdateWidget(oldWidget);

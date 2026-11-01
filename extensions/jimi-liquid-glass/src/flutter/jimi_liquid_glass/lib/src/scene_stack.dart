@@ -2,6 +2,7 @@ import 'package:flet/flet.dart';
 import 'package:flutter/widgets.dart';
 
 import 'scene_snapshot.dart';
+import 'chat_avatar_flight.dart';
 import 'liquid_surface.dart' show LiquidScrollScope;
 
 class SceneStackControl extends StatelessWidget {
@@ -55,6 +56,7 @@ class NativeSceneStack extends StatefulWidget {
 }
 
 class _NativeSceneStackState extends State<NativeSceneStack> {
+  final _avatars = ChatAvatarRegistry();
   bool _covered = false;
   int _notification = 0;
   final Map<int, bool> _coverage = {};
@@ -109,44 +111,52 @@ class _NativeSceneStackState extends State<NativeSceneStack> {
   }
 
   @override
-  Widget build(BuildContext context) => Stack(
-    fit: StackFit.expand,
-    clipBehavior: Clip.hardEdge,
-    children: [
-      for (var i = 0; i < widget.children.length; i++)
-        Positioned.fill(
-          key: ValueKey(widget.ids[i]),
-          child: NotificationListener<SceneMotionNotification>(
-            onNotification: (event) => _motion(widget.ids[i], event),
-            child: FocusScope(
-              node: _focusScopes.putIfAbsent(
-                widget.ids[i],
-                () => FocusScopeNode(debugLabel: 'JIMI scene ${widget.ids[i]}'),
-              ),
-              canRequestFocus: i == widget.children.length - 1,
-              descendantsAreFocusable: i == widget.children.length - 1,
-              descendantsAreTraversable: i == widget.children.length - 1,
-              child: TickerMode(
-                enabled: i == widget.children.length - 1,
-                child: IgnorePointer(
-                  ignoring: i != widget.children.length - 1,
-                  child: Offstage(
-                    offstage:
-                        i < widget.children.length - 2 ||
-                        (_covered && i < widget.children.length - 1),
-                    child: SceneSnapshot(
-                      // At most one return-page texture, plus the moving page.
-                      frozen:
-                          !(widget.platformPrimary && i == 0) &&
-                          i == widget.children.length - 2,
-                      child: widget.children[i],
+  Widget build(BuildContext context) => ChatAvatarScope(
+    registry: _avatars,
+    child: Stack(
+      fit: StackFit.expand,
+      clipBehavior: Clip.hardEdge,
+      children: [
+        for (var i = 0; i < widget.children.length; i++)
+          Positioned.fill(
+            key: ValueKey(widget.ids[i]),
+            child: NotificationListener<SceneMotionNotification>(
+              onNotification: (event) => _motion(widget.ids[i], event),
+              child: FocusScope(
+                node: _focusScopes.putIfAbsent(
+                  widget.ids[i],
+                  () =>
+                      FocusScopeNode(debugLabel: 'JIMI scene ${widget.ids[i]}'),
+                ),
+                canRequestFocus: i == widget.children.length - 1,
+                descendantsAreFocusable: i == widget.children.length - 1,
+                descendantsAreTraversable: i == widget.children.length - 1,
+                child: TickerMode(
+                  enabled: i == widget.children.length - 1,
+                  child: IgnorePointer(
+                    ignoring: i != widget.children.length - 1,
+                    child: Offstage(
+                      offstage:
+                          i < widget.children.length - 2 ||
+                          (_covered && i < widget.children.length - 1),
+                      child: SceneSnapshot(
+                        // At most one return-page texture, plus the moving page.
+                        frozen:
+                            !(widget.platformPrimary && i == 0) &&
+                            i == widget.children.length - 2,
+                        child: ChatAvatarScene(
+                          id: widget.ids[i],
+                          previous: i > 0 ? widget.ids[i - 1] : null,
+                          child: widget.children[i],
+                        ),
+                      ),
                     ),
                   ),
                 ),
               ),
             ),
           ),
-        ),
-    ],
+      ],
+    ),
   );
 }

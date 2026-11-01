@@ -67,6 +67,7 @@ private class ComposePrimaryView(
     private var model by mutableStateOf(parse(args?.get("model") as? String))
     private val modelGate = PrimaryModelGate(model)
     private val view = ComposeView(context)
+    private val avatarHandoff = ChatAvatarHandoff(view, activity, channel)
     private var recomposer: Recomposer? = null
     private var activityState = (activity as? LifecycleOwner)?.lifecycle?.currentState
         ?.coerceAtLeast(Lifecycle.State.CREATED) ?: Lifecycle.State.RESUMED
@@ -103,18 +104,20 @@ private class ComposePrimaryView(
         ensureCompositionContext()
         view.setContent {
             val generation = model.optString("generation")
-            JimiComposePrimary(model, preparationActive = preparationActive,
+            JimiComposePrimary(model, avatarHandoff = avatarHandoff, preparationActive = preparationActive,
                 canPrepare = ::canPrepare, onPrimaryMotionChanged = { moving ->
                 if (!disposed) modelGate.motionChanged(moving, generation)?.let { model = it }
             }) { action ->
-                if (!disposed) channel.invokeMethod("action", action.toString())
+                if (!disposed) avatarHandoff.action(action)
             }
         }
         activity?.application?.registerActivityLifecycleCallbacks(this)
         applicationContext.registerComponentCallbacks(this)
         channel.setMethodCallHandler { call, result ->
             if (disposed) result.error("disposed", "Compose view disposed", null)
-            else if (call.method == "model") {
+            else if (call.method == "avatarMask" && call.arguments is String) {
+                avatarHandoff.mask(call.arguments as String, result)
+            } else if (call.method == "model") {
                 try {
                     val next = JSONObject(call.arguments as String)
                     modelGate.accept(next)?.let { model = it }
@@ -175,6 +178,7 @@ private class ComposePrimaryView(
         if (disposed) return
         modelGate.motionChanged(false)?.let { model = it }
         disposed = true
+        avatarHandoff.dispose()
         preparationActive = false
         preparationBudget.setForeground(false)
         channel.setMethodCallHandler(null)

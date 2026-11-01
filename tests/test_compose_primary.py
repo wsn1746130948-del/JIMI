@@ -177,6 +177,42 @@ class ComposePrimaryTests(unittest.TestCase):
             asyncio.run(ui._compose_primary.action(SimpleNamespace(payload='{"name":"account","generation":"old"}')))
             action.assert_not_called()
 
+    def test_compose_row_flight_matches_the_opened_friend_or_group_header(self):
+        for group in (False, True):
+            with self.subTest(group=group):
+                ui = self.native_ui()
+                ui._chat_avatar_flight_ready = True
+                compose.sync(ui)
+                model = json.loads(ui.screen_host.content.model)
+                row = model["groups" if group else "friends"][0]
+                self.assertTrue(row["flight_id"])
+                self.assertNotEqual(row["flight_id"], model["friends" if group else "groups"][0]["flight_id"])
+                asyncio.run(self.send(ui, "chat", id=row["id"], group=group,
+                                      bounds=[14, 242, 345, 72], flight_id=row["flight_id"]))
+                frame = ui._secondary_stack[-1]["surface"]
+                self.assertEqual(frame.flight_id, row["flight_id"])
+                self.assertEqual(ui.active_chat["id"], row["id"])
+        self.urlopen.assert_not_called()
+
+    def test_only_a_chat_tap_with_a_current_matching_id_can_start_a_flight(self):
+        ui = self.native_ui()
+        ui._chat_avatar_flight_ready = True
+        friend, group = ui.friends[0], ui.groups[0]
+        group_flight = ui._chat_avatar_flight_id(group, True)
+        with patch.object(ui, "open_chat") as chat, patch.object(ui, "open_user_profile") as profile:
+            for extra in ({}, {"flight_id": group_flight}):
+                asyncio.run(self.send(ui, "chat", id=friend["phone"], group=False, **extra))
+                chat.assert_called_with(friend, is_group=False)
+            asyncio.run(self.send(ui, "profile", id=friend["phone"], group=False,
+                                  flight_id=ui._chat_avatar_flight_id(friend, False)))
+            profile.assert_called_once_with(friend)
+            self.assertEqual(chat.call_count, 2)
+            asyncio.run(self.send(ui, "profile", id=group["id"], group=True, flight_id=group_flight))
+            chat.assert_called_with(group, is_group=True)
+            ui._chat_avatar_flight_ready = False
+            asyncio.run(self.send(ui, "chat", id=group["id"], group=True, flight_id=group_flight))
+            chat.assert_called_with(group, is_group=True)
+
     def test_real_cached_search_updates_compose_and_favorite(self):
         ui = self.native_ui()
         ui._search_catalogs[ui._cache_scope()] = {"测试": ["https://example.invalid/result"]}

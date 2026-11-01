@@ -13,6 +13,8 @@ from typing import Any, Callable
 
 import flet as ft
 
+from jimi_liquid_ui import contact_avatar_action
+
 
 _WALLPAPER_ASSET = "backgrounds/millennium-aero-ref-soft.png"
 _CLEAR = "#00000000"
@@ -446,7 +448,7 @@ def _message_preview(item: dict[str, Any]) -> str:
     return ""
 
 
-def contact_card(ui: Any, item: dict[str, Any], is_group: bool) -> ft.Container:
+def contact_card(ui: Any, item: dict[str, Any], is_group: bool, *, flight_id: str = "") -> ft.Container:
     p = ui.palette
     name = str(item.get("name") or "群聊") if is_group else ui._chat_display_name(item)
     preview = _message_preview(item)
@@ -470,6 +472,7 @@ def contact_card(ui: Any, item: dict[str, Any], is_group: bool) -> ft.Container:
     avatar = portrait_avatar(ui, ui.avatar(
         name, str(item.get("avatar") or ""), radius=25, is_group=is_group,
     ))
+    avatar, open_contact = contact_avatar_action(ui, avatar, item, is_group, flight_id)
     content = ft.Row(spacing=13, controls=[
         avatar,
         ft.Container(expand=True, content=ft.Column(tight=True, spacing=6, controls=[
@@ -482,7 +485,7 @@ def contact_card(ui: Any, item: dict[str, Any], is_group: bool) -> ft.Container:
     ])
     return _soft_list_card(ui, aero_card(
         ui, content, padding=ft.Padding(13, 12, 11, 12), radius=10, height=82,
-        on_click=lambda _, target=dict(item), group=is_group: ui.open_chat(target, group),
+        on_click=open_contact,
     ))
 
 

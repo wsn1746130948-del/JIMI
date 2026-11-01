@@ -7,5 +7,6 @@ from .controls import EmbeddedBrowser, BrowserStateEvent
 from .controls import FloatingChat
 from .controls import KeyboardFixedViewport
 from .controls import HeaderViewport
+from .controls import ChatAvatarAnchor
 
-__all__ = ["LiquidCapability", "LiquidContacts", "LiquidDialog", "LiquidGlass", "LiquidTabChangeEvent", "LiquidTabs", "LiquidPageFrame", "PrimaryMotionScope", "PrimaryPages", "SceneStack", "ComposePrimary", "ComposeActionEvent", "EmbeddedBrowser", "BrowserStateEvent", "FloatingChat", "KeyboardFixedViewport", "HeaderViewport"]
+__all__ = ["LiquidCapability", "LiquidContacts", "LiquidDialog", "LiquidGlass", "LiquidTabChangeEvent", "LiquidTabs", "LiquidPageFrame", "PrimaryMotionScope", "PrimaryPages", "SceneStack", "ComposePrimary", "ComposeActionEvent", "EmbeddedBrowser", "BrowserStateEvent", "FloatingChat", "KeyboardFixedViewport", "HeaderViewport", "ChatAvatarAnchor"]

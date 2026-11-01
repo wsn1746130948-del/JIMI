@@ -40,6 +40,15 @@ class LiquidPageSettledEvent(ft.Event["LiquidPageFrame"]):
     motion_epoch: int = -1
 
 
+@ft.control("JimiChatAvatarAnchor")
+class ChatAvatarAnchor(ft.LayoutControl):
+    """One endpoint of a contact-row to conversation-header flight."""
+
+    content: ft.Control
+    flight_id: str
+    destination: bool = False
+
+
 @ft.control("JimiLiquidPageFrame")
 class LiquidPageFrame(ft.LayoutControl):
     """Full-size retained page, transformed and clipped entirely on the client."""
@@ -47,6 +56,7 @@ class LiquidPageFrame(ft.LayoutControl):
     content: ft.Control
     opened: bool = True
     motion_epoch: int = 0
+    flight_id: str = ""
     animate_entry: bool = True
     source_left: float = 0.0
     source_top: float = 0.0

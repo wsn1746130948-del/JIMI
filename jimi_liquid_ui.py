@@ -63,6 +63,33 @@ def floating_chat_type() -> type:
     return importlib.import_module("jimi_liquid_glass").FloatingChat
 
 
+def supports_chat_avatar_flight() -> bool:
+    native_controls()
+    extension = importlib.import_module("jimi_liquid_glass")
+    frame_fields = getattr(getattr(extension, "LiquidPageFrame", None), "__dataclass_fields__", {})
+    return hasattr(extension, "ChatAvatarAnchor") and "flight_id" in frame_fields
+
+
+def chat_avatar_anchor(avatar: ft.Control, flight_id: str, *, destination: bool = False) -> ft.Control:
+    if not flight_id:
+        return avatar
+    return importlib.import_module("jimi_liquid_glass").ChatAvatarAnchor(
+        content=avatar, flight_id=flight_id, destination=destination)
+
+
+def contact_avatar_action(ui: Any, avatar: ft.Control, item: dict[str, Any], group: bool,
+                          flight_id: str) -> tuple[ft.Control, Callable[[Any], None]]:
+    target = dict(item)
+
+    def open_contact(_: Any) -> None:
+        if flight_id:
+            ui.open_chat(target, group, flight_id=flight_id)
+        else:
+            ui.open_chat(target, group)
+
+    return chat_avatar_anchor(avatar, flight_id), open_contact
+
+
 def header_viewport_type() -> type:
     native_controls()
     return importlib.import_module("jimi_liquid_glass").HeaderViewport
@@ -283,7 +310,7 @@ def _preview(item: dict[str, Any]) -> str:
     return ""
 
 
-def contact_card(ui: Any, item: dict[str, Any], is_group: bool) -> ft.Container:
+def contact_card(ui: Any, item: dict[str, Any], is_group: bool, *, flight_id: str = "") -> ft.Container:
     p = ui.palette
     name = str(item.get("name") or "群聊") if is_group else ui._chat_display_name(item)
     preview = _preview(item) or (f"{int(item.get('member_count') or len(item.get('members', [])))} 位成员"
@@ -296,8 +323,10 @@ def contact_card(ui: Any, item: dict[str, Any], is_group: bool) -> ft.Container:
             alignment=ft.Alignment.CENTER, content=ft.Text(
                 f"@ {mention}" if mention else str(min(unread, 99)),
                 size=11, color=p.on_accent, weight=ft.FontWeight.W_600)))
+    avatar, open_contact = contact_avatar_action(ui,
+        ui.avatar(name, str(item.get("avatar") or ""), radius=24, is_group=is_group), item, is_group, flight_id)
     content = ft.Row(spacing=12, controls=[
-        ui.avatar(name, str(item.get("avatar") or ""), radius=24, is_group=is_group),
+        avatar,
         ft.Container(expand=True, content=ft.Column(tight=True, spacing=5, controls=[
             ft.Text(name, size=15.5, weight=ft.FontWeight.W_600, color=p.text,
                     max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
@@ -307,7 +336,7 @@ def contact_card(ui: Any, item: dict[str, Any], is_group: bool) -> ft.Container:
                 # Native contacts scopes each page separately. Spaced leaf
                 # cards can share the source GPU texture, never their lenses.
                 backdrop_grouped=True,
-                on_click=lambda _, target=dict(item), group=is_group: ui.open_chat(target, is_group=group))
+                on_click=open_contact)
 
 
 def mine_menu(ui: Any, title: str, subtitle: str, icon: Any,

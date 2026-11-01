@@ -1257,6 +1257,7 @@ class MobileUI:
         self._liquid_native_page_motion = False
         self._native_scene_motion = False
         self._floating_chat_ready = False
+        self._chat_avatar_flight_ready = False
         self._header_viewport_ready = False
         self._keyboard_fixed_viewport_ready = False
         self._native_primary_motion_scope = False
@@ -1435,6 +1436,8 @@ class MobileUI:
             result = await self._motion_service().motion_capabilities(timeout=1.0)
             self._native_scene_motion = result.get("scene_snapshot_motion") is True
             self._floating_chat_ready = result.get("floating_chat") is True
+            self._chat_avatar_flight_ready = (result.get("chat_avatar_flight") is True
+                and liquid_design.supports_chat_avatar_flight())
             self._header_viewport_ready = result.get("header_viewport") is True
             self._keyboard_fixed_viewport_ready = result.get("keyboard_fixed_viewport") is True
             self._native_primary_motion_scope = (result.get("primary_motion_scope") is True
@@ -1447,6 +1450,7 @@ class MobileUI:
             # Stock previews and older APKs keep their compatible controls.
             self._native_scene_motion = False
             self._floating_chat_ready = False
+            self._chat_avatar_flight_ready = False
             self._header_viewport_ready = False
             self._keyboard_fixed_viewport_ready = False
             self._native_primary_motion_scope = False
@@ -1494,6 +1498,8 @@ class MobileUI:
             self._native_scene_motion = bool(isinstance(result, dict)
                 and result.get("scene_snapshot_motion") is True)
             self._floating_chat_ready = result.get("floating_chat") is True
+            self._chat_avatar_flight_ready = (result.get("chat_avatar_flight") is True
+                and liquid_design.supports_chat_avatar_flight())
             self._header_viewport_ready = result.get("header_viewport") is True
             self._keyboard_fixed_viewport_ready = result.get("keyboard_fixed_viewport") is True
             self._native_primary_motion_scope = bool(isinstance(result, dict)
@@ -1504,6 +1510,7 @@ class MobileUI:
                     "液态玻璃组件未能完成初始化，请重试或重新安装完整安装包")[:240]
         except Exception as exc:
             self._floating_chat_ready = False
+            self._chat_avatar_flight_ready = False
             self._header_viewport_ready = False
             self._compose_primary_ready = False
             self._compose_edge_to_edge_ready = False
@@ -5568,6 +5575,7 @@ class MobileUI:
         kind: str = "secondary", replace: bool = False,
         fullscreen: bool = False, animate: bool = True,
         source_geometry: tuple[Any, ...] | None = None,
+        flight_id: str = "",
     ) -> None:
         """完整二级画布从入口缩略展开；保留已有页面与返回动画。"""
         self._last_exit_back_at = None
@@ -5647,7 +5655,8 @@ class MobileUI:
         if (self._native_scene_motion or (self.liquid_ui and self._liquid_native_page_motion)) and kind != "image":
             self._show_native_liquid_secondary(wrapped, origin=origin, kind=kind,
                 fullscreen=fullscreen, animate=animate, source_geometry=source_geometry,
-                background=frame_background, background_image=wallpaper if frame_background is not None else "")
+                background=frame_background, background_image=wallpaper if frame_background is not None else "",
+                flight_id=flight_id)
             self._secondary_stack[-1]["wallpaper_friend_id"] = wallpaper_friend_id
             self._secondary_stack[-1]["chat_wallpaper"] = chat_wallpaper
             return
@@ -5794,7 +5803,7 @@ class MobileUI:
                                      kind: str, fullscreen: bool, animate: bool,
                                      source_geometry: tuple[Any, ...] | None = None,
                                      background: ft.Control | None = None,
-                                     background_image: str = "") -> None:
+                                     background_image: str = "", flight_id: str = "") -> None:
         """One native clock owns layout-independent entry, reversal and completion."""
         bounds, radius, source = source_geometry or self._transition_source(origin, fullscreen)
         width, height = float(self.page.width or 390), float(self.page.height or 844)
@@ -5825,6 +5834,7 @@ class MobileUI:
             animate_entry=animate, on_settled=settled,
             advanced_material=self.advanced_material_active,
             platform_content=kind == "web_search",
+            **({"flight_id": flight_id} if flight_id else {}),
         )
         entry.update(kind=kind, origin=origin, wrapper=frame, surface=frame, body=body,
                      fullscreen=fullscreen, underlay=self._scene_host.controls[-1],
@@ -6299,7 +6309,7 @@ class MobileUI:
                 signature = json.dumps(item, ensure_ascii=False, sort_keys=True)
                 retained = previous_cards.get(key)
                 card = (retained[1] if retained and retained[0] == signature
-                        else self.build_contact_card(item, is_group))
+                        else self.build_contact_card(item, is_group, duplicate=bool(occurrence)))
                 next_cards[key] = (signature, card)
                 controls.append(card)
             host._contact_cards = next_cards
@@ -6340,15 +6350,22 @@ class MobileUI:
         # 旧资料可能把手机号当默认昵称，聊天展示不回退到号码。
         return name if name and name != phone else "用户"
 
+    def _chat_avatar_flight_id(self, item: dict[str, Any], is_group: bool) -> str:
+        identity = item.get("id" if is_group else "phone")
+        if not self._chat_avatar_flight_ready or identity is None or not str(identity).strip():
+            return ""
+        return f"{self._cache_scope()}:{'group' if is_group else 'friend'}:{identity}"
+
     def build_contact_card(
-        self, item: dict[str, Any], is_group: bool
+        self, item: dict[str, Any], is_group: bool, *, duplicate: bool = False,
     ) -> ft.Container:
+        flight_id = "" if duplicate else self._chat_avatar_flight_id(item, is_group)
         if self.liquid_ui:
-            return liquid_design.contact_card(self, item, is_group)
+            return liquid_design.contact_card(self, item, is_group, flight_id=flight_id)
         if self.millennium_ui:
-            return millennium_design.contact_card(self, item, is_group)
+            return millennium_design.contact_card(self, item, is_group, flight_id=flight_id)
         if self.modern_ui:
-            return modern_design.new_contact_card(self, item, is_group)
+            return modern_design.new_contact_card(self, item, is_group, flight_id=flight_id)
         target_id = str(item.get("id") if is_group else item.get("phone") or "")
         name = str(item.get("name") or "群聊") if is_group else self._chat_display_name(item)
         unread = int(item.get("unread_count") or 0)
@@ -6388,6 +6405,8 @@ class MobileUI:
                 is_group=is_group,
             ),
         )
+        avatar_control, open_contact = liquid_design.contact_avatar_action(
+            self, avatar_control, item, is_group, flight_id)
         return self.card(
             ft.Row(
                 controls=[
@@ -6424,9 +6443,7 @@ class MobileUI:
             padding=ft.Padding(12, 10, 10, 10),
             radius=17,
             height=72,
-            on_click=lambda _, target=dict(item), group=is_group: self.open_chat(
-                target, group
-            ),
+            on_click=open_contact,
         )
 
     def open_add_friend_dialog(self, _: Any = None) -> None:
@@ -6978,9 +6995,12 @@ class MobileUI:
             self.page.run_task(refresh_public_ban)
 
     # ---------------------------- 聊天详情 ----------------------------
-    def open_chat(self, item: dict[str, Any], is_group: bool | None = None) -> None:
+    def open_chat(self, item: dict[str, Any], is_group: bool | None = None, *, flight_id: str = "") -> None:
         if is_group is None:
             is_group = bool(item.get("id") and not item.get("phone"))
+        if (flight_id and (self._secondary_stack or self.active_tab != "chat"
+                or flight_id != self._chat_avatar_flight_id(item, is_group))):
+            flight_id = ""
         target_id = str(item.get("id") if is_group else item.get("phone") or "")
         name = str(item.get("name") or "群聊") if is_group else self._chat_display_name(item)
         self.active_chat = {
@@ -7067,7 +7087,7 @@ class MobileUI:
         elif not prepared:
             self._performance.remember_chat(scope, cache_key, cached)
         self._chat_cache_loading = loading
-        view = self.build_chat_detail()
+        view = self.build_chat_detail(flight_id=flight_id)
         if loading is not None:
             loading["host"] = self.chat_list
         # The new liquid scene is normalized once by show_secondary below.
@@ -7083,13 +7103,14 @@ class MobileUI:
             view,
             origin=ft.Alignment(-0.72, -0.18),
             kind="chat",
+            flight_id=flight_id,
         )
         if pending and loading is None:
             self._save_current_chat()
         epoch = self.chat_epoch
         self.page.run_task(self.chat_poll_loop, epoch, loading)
 
-    def build_chat_detail(self) -> ft.Control:
+    def build_chat_detail(self, *, flight_id: str = "") -> ft.Control:
         chat = self.active_chat or {}
         self._chat_status = self._sync_status()
         # Let the capsule grow with Android's font scale instead of clipping
@@ -7144,7 +7165,7 @@ class MobileUI:
                                 radius=20, is_group=is_group))
         identity = capsule(
             ft.Row(spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
-                self._chat_header_avatar,
+                liquid_design.chat_avatar_anchor(self._chat_header_avatar, flight_id, destination=True),
                 ft.Column(expand=True, tight=True, spacing=0,
                     alignment=ft.MainAxisAlignment.CENTER,
                     controls=[self._chat_title, self._chat_status]),

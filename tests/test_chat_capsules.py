@@ -19,6 +19,54 @@ class ChatCapsuleTests(unittest.IsolatedAsyncioTestCase):
     setUp = fixtures.LiquidContactsTests.setUp
     make_ui = fixtures.LiquidContactsTests.make_ui
 
+    def test_contact_tap_passes_one_shared_avatar_from_row_to_header_in_each_theme(self):
+        for style in STYLES:
+            for group in (False, True):
+                with self.subTest(style=style, group=group):
+                    ui = self.make_ui(style)
+                    ui._native_scene_motion = ui._chat_avatar_flight_ready = True
+                    ui._mount_scene_host()
+                    item = ui.groups[0] if group else ui.friends[0]
+                    row = ui.build_contact_card(item, group)
+                    source, = [c for c in walk(row) if c._c == "JimiChatAvatarAnchor"]
+                    self.assertFalse(source.destination)
+                    row.on_click(None)
+                    frame = ui._secondary_stack[-1]["surface"]
+                    target, = [c for c in walk(frame) if c._c == "JimiChatAvatarAnchor"]
+                    self.assertTrue(target.destination)
+                    self.assertEqual(frame.flight_id, source.flight_id)
+                    self.assertEqual(target.flight_id, source.flight_id)
+                    self.assertIs(target.content, ui._chat_header_avatar)
+        self.urlopen.assert_not_called()
+
+    async def test_older_clients_and_non_row_entries_use_normal_chat(self):
+        ui = self.make_ui("legacy")
+        item = ui.friends[0]
+        ui._liquid_capability_service = SimpleNamespace(motion_capabilities=AsyncMock(
+            return_value={"scene_snapshot_motion": True}))
+        await ui.prepare_page_motion()
+        self.assertFalse(ui._chat_avatar_flight_ready)
+        self.assertFalse(any(c._c == "JimiChatAvatarAnchor" for c in walk(ui.build_contact_card(item, False))))
+        # A profile or programmatic open has no visible tapped row to fly from.
+        ui._chat_avatar_flight_ready = True
+        ui._mount_scene_host()
+        ui.open_chat(item, False)
+        frame = ui._secondary_stack[-1]["surface"]
+        self.assertEqual(frame.flight_id, "")
+        self.assertFalse(any(c._c == "JimiChatAvatarAnchor" for c in walk(frame)))
+
+    async def test_flight_requires_both_native_support_and_its_python_control(self):
+        for bundled_control in (True, False):
+            with self.subTest(python_control=bundled_control):
+                ui = self.make_ui("legacy")
+                ui._liquid_capability_service = SimpleNamespace(motion_capabilities=AsyncMock(
+                    return_value={"scene_snapshot_motion": True, "chat_avatar_flight": True}))
+                with patch.object(fixtures.app.liquid_design, "supports_chat_avatar_flight",
+                                  return_value=bundled_control):
+                    await ui.prepare_page_motion()
+                self.assertTrue(ui._native_scene_motion)
+                self.assertEqual(ui._chat_avatar_flight_ready, bundled_control)
+
     async def test_floating_chat_is_capability_gated_and_keeps_existing_callbacks(self):
         for style in STYLES:
             with self.subTest(style=style):

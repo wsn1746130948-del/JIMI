@@ -13,6 +13,8 @@ from typing import Any, Callable
 
 import flet as ft
 
+from jimi_liquid_ui import contact_avatar_action
+
 
 def apply_palette(p: Any) -> Any:
     """Apply the new neutral palette while retaining the saved legacy accent."""
@@ -271,7 +273,7 @@ def _message_preview(item: dict[str, Any]) -> str:
     return ""
 
 
-def new_contact_card(ui: Any, item: dict[str, Any], is_group: bool) -> ft.Container:
+def new_contact_card(ui: Any, item: dict[str, Any], is_group: bool, *, flight_id: str = "") -> ft.Container:
     p = ui.palette
     name = str(item.get("name") or "群聊") if is_group else ui._chat_display_name(item)
     preview = _message_preview(item)
@@ -288,10 +290,12 @@ def new_contact_card(ui: Any, item: dict[str, Any], is_group: bool) -> ft.Contai
             bgcolor=p.accent, alignment=ft.Alignment.CENTER,
             content=ft.Text(badge, size=10.5, color=p.on_accent, weight=ft.FontWeight.W_600),
         ))
+    avatar, open_contact = contact_avatar_action(ui,
+        ui.avatar(name, str(item.get("avatar") or ""), radius=23, is_group=is_group), item, is_group, flight_id)
     content = ft.Row(
         spacing=12,
         controls=[
-            ui.avatar(name, str(item.get("avatar") or ""), radius=23, is_group=is_group),
+            avatar,
             ft.Container(expand=True, content=ft.Column(tight=True, spacing=5, controls=[
                 ft.Text(name, size=15, color=p.text, weight=ft.FontWeight.W_600,
                         max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
@@ -306,7 +310,7 @@ def new_contact_card(ui: Any, item: dict[str, Any], is_group: bool) -> ft.Contai
         bgcolor="#00000000", ink=False,
         border=ft.Border(bottom=ft.BorderSide(0.7, p.border)),
     )
-    return _press(ui, surface, lambda _, target=dict(item), group=is_group: ui.open_chat(target, group))
+    return _press(ui, surface, open_contact)
 
 
 def new_mine_menu(

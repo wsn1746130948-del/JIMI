@@ -10,6 +10,7 @@ import 'liquid_refresh_budget.dart';
 import 'liquid_surface.dart';
 import 'scene_snapshot.dart';
 import 'advanced_motion.dart';
+import 'chat_avatar_flight.dart';
 
 List<Color> _backgroundColors(Control control) {
   final values = control.get<dynamic>('background_colors');
@@ -40,6 +41,7 @@ class LiquidPageFrameControl extends StatelessWidget {
         animateEntry: control.getBool('animate_entry', true)!,
         advancedMaterial: control.getBool('advanced_material', false)!,
         platformContent: control.getBool('platform_content', false)!,
+        flightId: control.getString('flight_id', '')!,
         target: EdgeInsets.fromLTRB(
           control.getDouble('target_left', 0)!,
           control.getDouble('target_top', 0)!,
@@ -89,6 +91,7 @@ class NativeLiquidPageFrame extends StatefulWidget {
     this.dark = false,
     this.advancedMaterial = false,
     this.platformContent = false,
+    this.flightId = '',
     this.target = EdgeInsets.zero,
     this.targetRadius = 0,
     this.backgroundColors = const [],
@@ -104,6 +107,7 @@ class NativeLiquidPageFrame extends StatefulWidget {
   final double radius;
   final bool advancedMaterial;
   final bool platformContent;
+  final String flightId;
   final EdgeInsets target;
   final double targetRadius;
   final List<Color> backgroundColors;
@@ -122,6 +126,11 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   );
   final _budget = LiquidMotionBudget();
   final _backgroundSnapshot = SceneSnapshotBackdrop();
+  final _pageKey = GlobalKey();
+  ChatAvatarRegistry? _avatarRegistry;
+  ChatAvatarScene? _avatarScene;
+  ChatAvatarFlight? _avatarFlight;
+  late bool _awaitingAvatarLayout;
   int _generation = 0;
   bool _reduceMotion = false;
   bool _retired = false;
@@ -137,6 +146,8 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   @override
   void initState() {
     super.initState();
+    _awaitingAvatarLayout =
+        widget.flightId.isNotEmpty && widget.animateEntry && widget.opened;
     _waitingForBackground =
         widget.animateEntry && widget.opened && widget.backgroundImage != null;
     _snapshotting =
@@ -150,6 +161,8 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _avatarRegistry = ChatAvatarScope.of(context);
+    _avatarScene = ChatAvatarScene.of(context);
     final reduced = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
     if (reduced && !_reduceMotion && _motion.isAnimating) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -207,7 +220,10 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     final onSettled = widget.onSettled;
     final target = opened ? 1.0 : 0.0;
     final velocity = _motion.velocity;
-    if (opened && _motion.value < 1 && widget.backgroundImage != null) {
+    if (opened &&
+        _motion.value < 1 &&
+        widget.backgroundImage != null &&
+        _avatarFlight == null) {
       _motion.stop();
       _budget.setActive(false);
       setState(() {
@@ -219,7 +235,28 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
       await _prepareBackground(widget.backgroundImage!);
       if (!mounted || generation != _generation) return;
     }
+    if (widget.flightId.isNotEmpty &&
+        !_reduceMotion &&
+        (_motion.value - target).abs() > .00001) {
+      final render = _pageKey.currentContext?.findRenderObject();
+      if (_avatarFlight == null &&
+          _avatarScene != null &&
+          render is RenderLiquidPageFrame &&
+          render.hasSize &&
+          render.pageChild != null) {
+        _avatarFlight = _avatarRegistry?.begin(
+          widget.flightId,
+          frame: render,
+          foreground: render.pageChild!,
+          viewport: render.targetRect,
+          scene: _avatarScene!,
+          opening: opened,
+          devicePixelRatio: MediaQuery.devicePixelRatioOf(context),
+        );
+      }
+    }
     setState(() {
+      _awaitingAvatarLayout = false;
       _waitingForBackground = false;
       _snapshotting = true;
       _retired = false;
@@ -229,6 +266,13 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     try {
       if (_reduceMotion || (_motion.value - target).abs() < 0.00001) {
         _motion.value = target;
+      } else if (_avatarFlight != null) {
+        // Only a chat with a pair of visible anchors uses the measured rhythm.
+        // A reversal starts at the current position and scales its duration
+        // with the remaining travel instead of replaying the full route.
+        await _motion
+            .animateWith(_avatarFlight!.travelTo(_motion, opened))
+            .orCancel;
       } else if (!opened && !widget.advancedMaterial) {
         // Match 0.5.5's bounded return: no long spring tail hanging in the card.
         // The client still paints the full-size cached page through the morph.
@@ -261,6 +305,8 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
       if (!mounted || generation != _generation) return;
       _motion.value = target;
       _budget.setActive(false);
+      _avatarFlight?.dispose();
+      _avatarFlight = null;
       // The Python settled round-trip can be arbitrarily delayed. Never leave
       // the miniature painted at the source card while waiting for removal.
       setState(() {
@@ -291,6 +337,8 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   void dispose() {
     ++_generation;
     _cancelPendingBackground?.call();
+    _avatarFlight?.dispose();
+    _avatarFlight = null;
     _motion.dispose();
     _budget.dispose();
     LiquidRefreshBudget.release();
@@ -304,6 +352,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     // Keep the original scene visible while a cold local photo decodes. The
     // still-mounted frame retains its hit-test barrier and image subscriptions.
     final page = _PagePaint(
+      key: widget.flightId.isEmpty ? null : _pageKey,
       motion: _motion,
       source: widget.source,
       target: widget.target,
@@ -346,12 +395,30 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
         ),
       ),
     );
-    return Opacity(opacity: _waitingForBackground ? 0 : 1, child: page);
+    final flight = _avatarFlight;
+    return Opacity(
+      opacity: _waitingForBackground || _awaitingAvatarLayout ? 0 : 1,
+      child: widget.flightId.isEmpty
+          ? page
+          : Stack(
+              fit: StackFit.expand,
+              children: [
+                page,
+                if (flight != null)
+                  IgnorePointer(
+                    child: CustomPaint(
+                      painter: ChatAvatarPainter(flight, _motion),
+                    ),
+                  ),
+              ],
+            ),
+    );
   }
 }
 
 class _PagePaint extends MultiChildRenderObjectWidget {
   _PagePaint({
+    super.key,
     required this.motion,
     required this.source,
     required this.radius,

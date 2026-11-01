@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' as ui;
 import 'package:flet/flet.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -7,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'liquid_refresh_budget.dart';
 import 'keyboard_fixed_viewport.dart';
+import 'chat_avatar_flight.dart';
 
 /// One native viewport owns background, pages and original Backdrop tabs.
 /// Flutter only transports model changes and business actions, never animation frames.
@@ -26,6 +29,13 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
   bool _visible = false;
   bool _refreshHeld = false;
   bool _foreground = true;
+  ui.Image? _avatar;
+  Rect? _avatarRect;
+  String _avatarId = '';
+  int _avatarSerial = 0;
+  bool _stagingTap = false;
+  bool _avatarCovered = false;
+  Timer? _unclaimedAvatar;
   String get _model => widget.control.getString('model', '{}')!;
 
   @override
@@ -51,7 +61,126 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _visible = TickerMode.valuesOf(context).enabled;
+    if (_avatar != null) {
+      if (!_visible) {
+        _avatarCovered = true;
+        _unclaimedAvatar?.cancel();
+      } else if (_avatarCovered) {
+        _avatarCovered = false;
+        final serial = _avatarSerial;
+        WidgetsBinding.instance.addPostFrameCallback(
+          (_) => _releaseAvatar(serial),
+        );
+      }
+    }
     _refreshPreference();
+  }
+
+  static Rect? _localRect(dynamic values) {
+    if (values is! List ||
+        values.length != 4 ||
+        !values.every((v) => v is num && v.isFinite))
+      return null;
+    final rect = Rect.fromLTWH(
+      (values[0] as num).toDouble(),
+      (values[1] as num).toDouble(),
+      (values[2] as num).toDouble(),
+      (values[3] as num).toDouble(),
+    );
+    return rect.isEmpty ? null : rect;
+  }
+
+  void _dropImage() {
+    final old = _avatar;
+    _avatar = null;
+    _avatarId = '';
+    _avatarRect = null;
+    _avatarCovered = false;
+    _unclaimedAvatar?.cancel();
+    if (old != null)
+      WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
+  }
+
+  Future<void> _releaseAvatar(int serial) async {
+    if (!mounted || serial != _avatarSerial || _avatar == null) return;
+    try {
+      await _channel
+          ?.invokeMethod<void>('avatarMask', '')
+          .timeout(const Duration(milliseconds: 140));
+    } on PlatformException {
+      // The platform view may already have been replaced.
+    } on MissingPluginException {
+      // An activity teardown can remove the per-view channel.
+    } on TimeoutException {
+      // The activity can be paused before committing the reveal.
+    } finally {
+      if (mounted && serial == _avatarSerial) setState(_dropImage);
+    }
+  }
+
+  Future<bool> _stageAvatar(Map capture, String id) async {
+    final bytes = capture['rgba'], w = capture['width'], h = capture['height'];
+    final rect = _localRect(capture['bounds']);
+    if (id.isEmpty ||
+        rect == null ||
+        bytes is! Uint8List ||
+        w is! int ||
+        h is! int ||
+        w < 1 ||
+        h < 1 ||
+        w > 512 ||
+        h > 512 ||
+        bytes.length != w * h * 4 ||
+        _avatar != null ||
+        !_visible)
+      return false;
+    final serial = ++_avatarSerial;
+    final ready = Completer<ui.Image?>();
+    final timeout = Timer(
+      const Duration(milliseconds: 80),
+      () => ready.complete(null),
+    );
+    ui.decodeImageFromPixels(bytes, w, h, ui.PixelFormat.rgba8888, (image) {
+      timeout.cancel();
+      if (ready.isCompleted) {
+        image.dispose();
+      } else {
+        ready.complete(image);
+      }
+    });
+    final image = await ready.future;
+    if (image == null) return false;
+    if (!mounted || serial != _avatarSerial || !_visible) {
+      image.dispose();
+      return false;
+    }
+    setState(() {
+      _avatar = image;
+      _avatarId = id;
+      _avatarRect = rect;
+    });
+    // The surrogate must already have painted before the Android portrait
+    // yields and before the Python route can capture its underlay.
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || serial != _avatarSerial) return false;
+    if (!_visible) {
+      await _releaseAvatar(serial);
+      return false;
+    }
+    final current = _localRect(
+      await _channel
+          ?.invokeMethod('avatarMask', id)
+          .timeout(const Duration(milliseconds: 100), onTimeout: () => null),
+    );
+    if (!mounted || serial != _avatarSerial) return false;
+    if (current == null || current != rect) {
+      await _releaseAvatar(serial);
+      return false;
+    }
+    _unclaimedAvatar = Timer(const Duration(seconds: 1), () {
+      if (_visible && !_avatarCovered) _releaseAvatar(serial);
+    });
+    return true;
   }
 
   @override
@@ -62,14 +191,47 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
 
   Future<void> _created(int id) async {
     if (!mounted) return;
+    final viewGeneration = (jsonDecode(_model) as Map)['generation'];
     _channel = MethodChannel('jimi/compose_primary/$id');
     _channel!.setMethodCallHandler((call) async {
-      if (!mounted || call.method != 'action' || call.arguments is! String)
+      if (!mounted) return;
+      if (call.method == 'avatarPosition') {
+        final update = call.arguments;
+        if (update is Map && update['id'] == _avatarId) {
+          setState(() => _avatarRect = _localRect(update['bounds']));
+        }
+        return;
+      }
+      final capture = call.method == 'chatAvatar' && call.arguments is Map
+          ? call.arguments as Map
+          : null;
+      final json = capture == null ? call.arguments : capture['event'];
+      if ((capture == null && call.method != 'action') || json is! String)
         return;
       try {
-        final event = jsonDecode(call.arguments as String);
+        final event = jsonDecode(json);
         if (event is! Map || event['name'] is! String) return;
         final payload = event['payload'];
+        if (payload is Map && event['name'] == 'chat') {
+          if (_stagingTap) return;
+          final id = payload.remove('flight_id');
+          if (capture != null &&
+              id is String &&
+              viewGeneration != null &&
+              event['generation'] == viewGeneration) {
+            _stagingTap = true;
+            try {
+              if (await _stageAvatar(capture, id)) payload['flight_id'] = id;
+            } on PlatformException {
+              await _releaseAvatar(_avatarSerial);
+            } on MissingPluginException {
+              await _releaseAvatar(_avatarSerial);
+            } finally {
+              _stagingTap = false;
+            }
+          }
+          if (!mounted) return;
+        }
         final bounds = payload is Map ? payload['bounds'] : null;
         if (bounds is List &&
             bounds.length == 4 &&
@@ -172,6 +334,19 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
                 return controller;
               },
             ),
+            if (_avatar != null && _avatarRect != null)
+              Positioned.fromRect(
+                rect: _avatarRect!,
+                child: IgnorePointer(
+                  child: ChatAvatarAnchor(
+                    flightId: _avatarId,
+                    destination: false,
+                    child: ClipOval(
+                      child: RawImage(image: _avatar, fit: BoxFit.fill),
+                    ),
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -180,6 +355,8 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
 
   @override
   void dispose() {
+    ++_avatarSerial;
+    _dropImage();
     WidgetsBinding.instance.removeObserver(this);
     if (_refreshHeld) LiquidRefreshBudget.release();
     _channel?.setMethodCallHandler(null);

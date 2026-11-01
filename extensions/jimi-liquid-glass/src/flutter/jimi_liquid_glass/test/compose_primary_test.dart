@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:jimi_liquid_glass/src/compose_primary.dart';
+import 'package:jimi_liquid_glass/src/chat_avatar_flight.dart';
 import 'package:jimi_liquid_glass/src/scene_stack.dart';
 import 'package:jimi_liquid_glass/src/scene_snapshot.dart';
 import 'flet_projection_test.dart' show OfflineBackend;
@@ -60,6 +61,166 @@ void main() {
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     expect((await originalComposeCapabilities())['compose_protocol'], 1);
   });
+
+  testWidgets(
+    'Compose portrait is painted before chat opens, invalid captures fall back',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final backend = OfflineBackend();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      MethodChannel? bridge;
+      const id = 'group:13';
+      const bounds = [10.0, 82.0, 50.0, 50.0];
+      final masks = <String>[];
+      final forwarded = <Map>[];
+      late bool paintReady, actionPending;
+      Rect? maskRect;
+      messenger.setMockMethodCallHandler(SystemChannels.platform_views, (
+        call,
+      ) async {
+        if (call.method == 'create') {
+          bridge = MethodChannel(
+            'jimi/compose_primary/${(call.arguments as Map)['id']}',
+          );
+          messenger.setMockMethodCallHandler(bridge!, (call) async {
+            if (call.method != 'avatarMask') return null;
+            masks.add(call.arguments as String);
+            if (call.arguments != '') {
+              final avatar = find.byType(ChatAvatarAnchor);
+              actionPending = backend.data.length == forwarded.length;
+              final element = avatar.evaluate().singleOrNull;
+              final box = element?.findRenderObject() as RenderBox?;
+              paintReady =
+                  element != null &&
+                  (element.widget as ChatAvatarAnchor).flightId == id &&
+                  box != null &&
+                  !box.debugNeedsPaint &&
+                  box.debugLayer != null &&
+                  find
+                          .descendant(
+                            of: avatar,
+                            matching: find.byType(RawImage),
+                          )
+                          .evaluate()
+                          .length ==
+                      1;
+              if (box != null)
+                maskRect = box.localToGlobal(Offset.zero) & box.size;
+            }
+            return call.arguments == '' ? null : bounds;
+          });
+        }
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(SystemChannels.platform_views, null);
+        if (bridge != null) messenger.setMockMethodCallHandler(bridge!, null);
+        backend.dispose();
+      });
+      final control = Control(
+        id: 706,
+        type: 'JimiComposePrimary',
+        backend: backend,
+        properties: {
+          'model': '{"generation":"g","revision":1}',
+          'on_action': true,
+        },
+      );
+      backend.controlsIndex.set(control.id, control);
+      await tester.pumpWidget(
+        ChangeNotifierProvider<FletBackend>.value(
+          value: backend,
+          child: MaterialApp(
+            home: NativeSceneStack(
+              platformPrimary: true,
+              ids: const [1],
+              children: [ControlWidget(control: control)],
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      expect(bridge, isNotNull);
+
+      Future<Map> send(
+        String method, {
+        String generation = 'g',
+        bool malformed = false,
+      }) async {
+        final event = jsonEncode({
+          'generation': generation,
+          'name': 'chat',
+          'payload': {'flight_id': id, 'key': '13'},
+        });
+        final payload = method == 'action'
+            ? event
+            : {
+                'event': event,
+                'width': 2,
+                'height': 2,
+                'bounds': bounds,
+                'rgba': Uint8List(malformed ? 0 : 16)
+                  ..fillRange(0, malformed ? 0 : 16, 255),
+              };
+        final sending = messenger.handlePlatformMessage(
+          bridge!.name,
+          const StandardMethodCodec().encodeMethodCall(
+            MethodCall(method, payload),
+          ),
+          (_) {},
+        );
+        for (
+          var i = 0;
+          i < 45 && backend.data.length == forwarded.length;
+          ++i
+        ) {
+          // Let the engine decode the tiny real RGBA image and then paint a frame.
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 4)),
+          );
+          await tester.pump();
+        }
+        expect(backend.data.length, forwarded.length + 1);
+        await sending;
+        final action = jsonDecode(backend.data.last['payload']) as Map;
+        forwarded.add(action);
+        expect(action['name'], 'chat');
+        expect(action['payload']['key'], '13');
+        return action['payload'] as Map;
+      }
+
+      expect((await send('action')).containsKey('flight_id'), false);
+      expect(
+        (await send('chatAvatar', malformed: true)).containsKey('flight_id'),
+        false,
+      );
+      expect(
+        (await send('chatAvatar', generation: 'old')).containsKey('flight_id'),
+        false,
+      );
+      expect(masks, isEmpty);
+      expect(
+        (await send('chatAvatar'))['flight_id'],
+        id,
+        reason: 'mask history $masks',
+      );
+      expect(masks, [id]);
+      expect(actionPending, true);
+      expect(maskRect, const Rect.fromLTWH(10, 82, 50, 50));
+      expect(paintReady, true);
+      expect(find.byType(ChatAvatarAnchor), findsOneWidget);
+      await tester.pump(const Duration(seconds: 2));
+      await tester.pump();
+      expect(masks, [id, '']);
+      expect(find.byType(ChatAvatarAnchor), findsNothing);
+      expect(backend.events.length, 4);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      debugDefaultTargetPlatformOverride = null;
+    },
+  );
 
   testWidgets('native model and actions cross a single per-view channel', (
     tester,
