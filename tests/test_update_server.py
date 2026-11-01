@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import random
 import shutil
+import ssl
 import sys
 import tempfile
 import threading
@@ -176,6 +177,44 @@ class HybridServerTests(unittest.TestCase):
         self.assertEqual((self.directory / "jimi_update_trust.json").read_bytes(), public_before)
         self.assertEqual(self.private.read_bytes(), self.private_bytes)
         self.assertFalse(list(self.directory.glob(".jimi-signing-*.tmp")))
+
+    def test_remote_identity_attests_only_server_certificate_and_caches_verified_envelope(self):
+        from jimi_remote_admin import install_remote_admin
+        backend = {"BASE_DIR": str(self.directory), "mobile_update_publisher": self.publisher}
+        service = install_remote_admin(self.app, backend)
+        service.set_enabled(True)
+        endpoint = "/api/admin/v1/secure/identity"
+        with patch.object(self.publisher, "attest_remote_tls_identity", wraps=self.publisher.attest_remote_tls_identity) as sign:
+            identity = self.client.get(endpoint, query_string={"certificate": "untrusted", "purpose": "update"}).json
+            self.assertEqual(self.client.get(endpoint).json, identity)
+            sign.assert_called_once()
+        digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(identity["certificate"])).hexdigest()
+        payload = verify_envelope(identity["attestation"], self.public_key)
+        self.assertEqual(payload, {"schema": 1, "purpose": "jimi.remote-control.tls-identity.v1",
+                                   "certificate_sha256": digest, "issued_at": payload["issued_at"],
+                                   "expires_at": payload["issued_at"] + 86400})
+        with patch("time.time", return_value=payload["expires_at"] - 3600):
+            refreshed = verify_envelope(self.client.get(endpoint).json["attestation"], self.public_key)
+            self.assertEqual(refreshed["issued_at"], payload["expires_at"] - 3600)
+        self.assertFalse(self.publisher.state_path.exists())
+
+    def test_remote_identity_missing_local_key_never_installs_external_key_from_public_request(self):
+        from jimi_remote_admin import install_remote_admin
+        publisher = self.portable_publisher()
+        service = install_remote_admin(self.app, {"BASE_DIR": str(self.directory), "mobile_update_publisher": publisher})
+        service.set_enabled(True)
+        url = "/api/admin/v1/secure/identity"
+        with patch("time.monotonic", return_value=1000):
+            self.assertEqual(self.client.get(url).status_code, 503)
+            self.assertFalse(publisher.private_key_path.exists())
+            publisher.prepare_portable_signing_identity()  # local operator restores original identity
+            self.assertEqual(self.client.get(url).status_code, 503)
+        with patch("time.monotonic", return_value=1011):
+            response = self.client.get(url)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(verify_envelope(response.json["attestation"], self.public_key)["purpose"],
+                             "jimi.remote-control.tls-identity.v1")
+        self.assertFalse(publisher.state_path.exists())
 
     def test_copied_server_folder_keeps_signing_identity_history_and_next_sequence(self):
         publisher = self.portable_publisher()

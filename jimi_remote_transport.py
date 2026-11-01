@@ -1,7 +1,7 @@
 """Standard TLS records carried by the existing HTTP management endpoint.
 
 Only public certificates and TLS ciphertext cross the outer HTTP connection.
-The phone pins a certificate verified against the local server console. TLS,
+The phone pins a certificate authenticated by JIMI's bundled public key. TLS,
 including key agreement, authentication, integrity and replay protection, is
 implemented by OpenSSL through ssl.MemoryBIO, not an application cipher.
 """
@@ -29,6 +29,7 @@ MAX_MESSAGE = 16 * 1024 * 1024
 MAX_WIRE = 24 * 1024 * 1024
 IDLE_SECONDS = 15 * 60
 CHANNEL_LIMIT = 32
+PUBLIC_TRUST_FILE = Path(__file__).with_name("jimi_update_trust.json")
 
 
 class TransportError(Exception):
@@ -123,18 +124,20 @@ def _http(server_url, endpoint, value=None, timeout=15):
                            "User-Agent": "JIMI-Remote-Control/1.0"})
     try:
         with build_opener(ProxyHandler({}), _NoRedirect()).open(req, timeout=timeout) as response:
-            raw = response.read(MAX_WIRE + 1)
-            if len(raw) > MAX_WIRE:
+            limit = 32768 if endpoint == "identity" else MAX_WIRE
+            raw = response.read(limit + 1)
+            if len(raw) > limit:
                 raise TransportError("服务端返回的数据过大。")
             result = json.loads(raw)
     except HTTPError as exc:
         code = exc.code
         exc.close()
         messages = {404: "请更新服务端并开启远程管理。", 429: "管理连接过于频繁，请稍后再试。",
-                    410: "加密连接已过期，请重新登录。"}
+                    410: "加密连接已过期，请重新登录。",
+                    503: "服务端尚未准备好加密管理通道，请在服务端「远程管理」页查看原因。"}
         raise TransportError(messages.get(code, "加密管理通道无法连接，请检查服务端。"), status_code=code) from None
     except (URLError, OSError, ValueError):
-        raise TransportError("无法连接加密管理通道，请检查地址、端口和网络。") from None
+        raise TransportError("无法连接管理服务器，请确认网络正常后重试。") from None
     if not isinstance(result, dict) or result.get("status") != "success":
         raise TransportError("服务端没有返回有效的加密管理通道。")
     return result
@@ -152,15 +155,25 @@ class SecureAdminTransport:
 
     @staticmethod
     def fetch_identity(server_url):
+        from jimi_update_protocol import verify_envelope
         result = _http(server_url, "identity")
         certificate = result.get("certificate")
         try:
             if not isinstance(certificate, str) or len(certificate) > 16384:
-                raise ValueError()
+                raise ValueError("Invalid TLS certificate")
             fingerprint = certificate_fingerprint(certificate)
-        except (ValueError, ssl.SSLError):
-            raise TransportError("服务端证书无效。") from None
-        # Compute locally: never trust a fingerprint supplied next to a changed certificate.
+            trusted_key = json.loads(PUBLIC_TRUST_FILE.read_text(encoding="utf-8"))
+            proof = verify_envelope(result.get("attestation"), trusted_key)
+            now = time.time()
+            if (set(proof) != {"schema", "purpose", "certificate_sha256", "issued_at", "expires_at"}
+                    or proof["purpose"] != "jimi.remote-control.tls-identity.v1"
+                    or proof["certificate_sha256"] != fingerprint.replace(" ", "").lower()
+                    or type(proof["issued_at"]) is not int or type(proof["expires_at"]) is not int
+                    or not 0 < proof["expires_at"] - proof["issued_at"] <= 86400
+                    or not proof["issued_at"] - 300 <= now <= proof["expires_at"] + 300):
+                raise ValueError("Invalid management certificate attestation")
+        except (OSError, ValueError, TypeError, KeyError):
+            raise TransportError("服务器身份验证失败。请检查服务端版本、更新签名配置和设备时间。") from None
         return {"certificate": certificate, "fingerprint": fingerprint}
 
     def _exchange(self):
@@ -270,6 +283,9 @@ class ServerTransport:
     def __init__(self, app, service):
         self.app, self.service = app, service
         self._lock = threading.RLock()
+        self._identity_lock = threading.Lock()
+        self._attestation = None
+        self._sign_retry_at = 0.0
         self._channels, self._rates = {}, {}
         self._error = False
         try:
@@ -280,9 +296,26 @@ class ServerTransport:
     def identity(self):
         if self._error:
             raise ValueError("加密通道证书不可用，请检查服务端文件。")
-        return {"certificate": self._certificate, "fingerprint": certificate_fingerprint(self._certificate)}
+        with self._identity_lock:
+            # TLS proves live possession of the certificate key in every handshake.
+            # Cache only its public, short-lived authorization, never the signing key.
+            now = int(time.time())
+            payload = self._attestation["payload"] if self._attestation else {}
+            if not payload or not (payload["issued_at"] <= now < payload["expires_at"] - 3600):
+                if time.monotonic() < self._sign_retry_at:
+                    raise ValueError("远程身份签名暂不可用，请检查服务端更新签名配置。")
+                try:
+                    der = ssl.PEM_cert_to_DER_cert(self._certificate)
+                    publisher = self.service.backend["mobile_update_publisher"]
+                    self._attestation = publisher.attest_remote_tls_identity(der)
+                except (KeyError, OSError, ValueError, AttributeError) as exc:
+                    self._attestation = None
+                    self._sign_retry_at = time.monotonic() + 10
+                    raise ValueError("远程身份签名不可用，请恢复服务端原有的更新公钥和对应私钥。") from exc
+            return {"certificate": self._certificate, "fingerprint": certificate_fingerprint(self._certificate),
+                    "attestation": self._attestation}
 
-    def _dispatch(self, message, address, channel_id):
+    def _dispatch(self, message, address, channel_id, token_digest=None):
         method, path, params = message.get("method"), message.get("path"), message.get("params", {})
         decoded_path = unquote(path) if isinstance(path, str) else ""
         if (method not in {"GET", "POST", "PUT", "DELETE"} or not isinstance(path, str)
@@ -293,6 +326,14 @@ class ServerTransport:
         token = message.get("token", "")
         if not isinstance(token, str) or (token and not re.fullmatch(r"[0-9a-f]{64}", token)):
             raise ValueError("Invalid session token")
+        if decoded_path in {"auth/login", "auth/logout"} and decoded_path != path:
+            raise ValueError("Invalid authentication route")
+        if method == "POST" and path == "auth/login":
+            if token_digest is not None:
+                return {"status_code": 409, "payload": {"status": "error", "msg": "该连接已经登录。"}}
+        elif not token_digest or not secrets.compare_digest(token_digest, hashlib.sha256(token.encode()).hexdigest()):
+            return {"status_code": 401, "payload": {"status": "error", "code": "ADMIN_UNAUTHORIZED",
+                                                  "msg": "请重新登录管理账号。"}}
         query = urlencode({key: value for key, value in params.items() if value is not None})
         if len(query) > 4096:
             raise ValueError("Query too long")
@@ -312,6 +353,11 @@ class ServerTransport:
                 body = {"status": "error", "msg": "管理接口不可用。"}
             return {"status_code": response.status_code, "payload": body}
 
+    def _drop_channel_locked(self, identifier):
+        entry = self._channels.pop(identifier, None)
+        if entry is not None and entry["token_digest"] is not None:
+            self.service.accounts.revoke_session_digest(entry["token_digest"])
+
     def exchange(self, value, address):
         if self._error or not isinstance(value, dict):
             raise ValueError("TLS unavailable")
@@ -320,10 +366,10 @@ class ServerTransport:
         records = _decode(value.get("records"))
         with self._lock:
             for key, entry in list(self._channels.items()):
-                age = now - (entry["at"] if entry["authenticated"] else entry["created"])
-                limit = IDLE_SECONDS if entry["authenticated"] else 30
+                age = now - (entry["at"] if entry["token_digest"] else entry["created"])
+                limit = IDLE_SECONDS if entry["token_digest"] else 30
                 if age > limit and not entry["lock"].locked():
-                    del self._channels[key]
+                    self._drop_channel_locked(key)
             if not identifier:
                 self._rates = {key: entry for key, entry in self._rates.items() if now - entry[0] < 60}
                 at, count = self._rates.get(address, (now, 0))
@@ -332,20 +378,20 @@ class ServerTransport:
                     raise TransportError("Too many connections", status_code=429)
                 if len(self._channels) >= CHANNEL_LIMIT:
                     anonymous = next((key for key, channel in self._channels.items()
-                                      if not channel["authenticated"] and not channel["lock"].locked()), None)
+                                      if not channel["token_digest"] and not channel["lock"].locked()), None)
                     if anonymous is None:
                         raise TransportError("Too many connections", status_code=429)
                     del self._channels[anonymous]
                 self._rates[address] = (at, count + 1)
                 identifier = secrets.token_hex(32)
                 self._channels[identifier] = {"tls": _TLS(self._context, server=True), "at": now,
-                                              "created": now, "authenticated": False,
+                                              "created": now, "token_digest": None,
                                               "lock": threading.Lock()}
             entry = self._channels.get(identifier) if isinstance(identifier, str) else None
             if entry is None:
                 raise TransportError("Expired channel", status_code=410)
-        if not entry["lock"].acquire(blocking=False):
-            raise TransportError("Channel busy", status_code=409)
+            if not entry["lock"].acquire(blocking=False):
+                raise TransportError("Channel busy", status_code=409)
         try:
             tls = entry["tls"]
             tls.receive(records)
@@ -353,20 +399,20 @@ class ServerTransport:
             if message is not None:
                 if tls.buffer:
                     raise ValueError("Only one message per request")
-                reply = self._dispatch(message, address, identifier)
+                reply = self._dispatch(message, address, identifier, entry["token_digest"])
                 if message.get("path") == "auth/login" and reply["status_code"] == 200:
                     tls.max_message = MAX_MESSAGE
-                    entry["authenticated"] = True
+                    entry["token_digest"] = hashlib.sha256(reply["payload"]["token"].encode()).hexdigest()
                 tls.send(reply)
             entry["at"] = time.monotonic()
             result = {"channel": identifier, "records": base64.b64encode(tls.outgoing.read()).decode("ascii")}
-            if message is not None and message.get("path") == "auth/logout":
+            if message is not None and message.get("path") == "auth/logout" and reply["status_code"] == 200:
                 with self._lock:
-                    self._channels.pop(identifier, None)
+                    self._drop_channel_locked(identifier)
             return result
         except Exception:
             with self._lock:
-                self._channels.pop(identifier, None)
+                self._drop_channel_locked(identifier)
             raise
         finally:
             entry["lock"].release()

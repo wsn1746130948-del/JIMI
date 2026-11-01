@@ -64,6 +64,7 @@ import jimi_browser as browser_design
 from jimi_ui_components import UIComponents
 from jimi_ui_tokens import ACCENT_CHOICES, ThemePalette, _mix_hex, _with_opacity
 from jimi_storage_cleanup import CACHE_GUARD, protect_cache_path
+from jimi_server_connection import DEFAULT_SERVER_URL
 import jimi_performance
 import jimi_ai
 
@@ -72,9 +73,6 @@ APP_NAME = "基米Talk"
 APP_TASK_TITLE = "JIMI"
 APP_VERSION = "1.0.0-mobile"
 UPDATE_CHANNEL = "mobile"
-DEFAULT_SERVER_URL = os.environ.get(
-    "JIMITALK_SERVER_URL", "http://relay.example.invalid:5000"
-).rstrip("/")
 
 AI_NAME = "小基米"
 AI_ID = "__jimi_ai__"

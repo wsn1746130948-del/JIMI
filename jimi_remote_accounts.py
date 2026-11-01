@@ -32,7 +32,7 @@ ACTION_NAMES = {
     "ai.save": "保存 AI 服务", "ai.delete": "删除 AI 服务", "ai.publish": "发布 AI 服务",
     "plus.policy": "修改 Plus 额度", "plus.price": "修改 Plus 价格",
     "plus.code": "更新收款码", "plus.code_delete": "删除收款码",
-    "moderation.save": "修改违禁规则", "moderation.history_delete": "删除违规记录",
+    "moderation.words": "编辑违禁词", "moderation.save": "修改违禁规则", "moderation.history_delete": "删除违规记录",
     "moderation.history_clear": "清空违规记录", "video.save": "保存视频条目",
     "video.delete": "删除视频条目", "update.publish": "发布更新",
     "update.publish_url": "发布更新链接", "update.edit": "修改更新信息",
@@ -206,8 +206,11 @@ class AdminAccounts:
             return dict(principal)
 
     def logout(self, token):
+        self.revoke_session_digest(hashlib.sha256(str(token).encode()).hexdigest())
+
+    def revoke_session_digest(self, digest):
         with self._lock:
-            self._sessions.pop(hashlib.sha256(str(token).encode()).hexdigest(), None)
+            self._sessions.pop(digest, None)
 
     def revoke_all(self):
         with self._lock:

@@ -5,23 +5,41 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from flask import Flask
 from jimi_remote_admin import install_remote_admin
+from jimi_update_server import HybridPublisher
 import jimi_remote_transport as wire
 
 
 class RemoteTransportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
     def setUp(self):
         root = Path("D:/JIMI测试输出")
         root.mkdir(parents=True, exist_ok=True)
         self.folder = tempfile.TemporaryDirectory(prefix="remote-tls-", dir=root)
         self.addCleanup(self.folder.cleanup)
+        folder = Path(self.folder.name)
+        private_path = folder / "fixture-private.pem"
+        private_path.write_bytes(self.signing_key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        public = self.signing_key.public_key().public_numbers()
+        self.public_key = {"n": format(public.n, "x"), "e": public.e}
+        self.trust_path = folder / "jimi_update_trust.json"
+        self.trust_path.write_text(json.dumps(self.public_key), encoding="utf-8")
+        self.enterContext(patch.object(wire, "PUBLIC_TRUST_FILE", self.trust_path))
+        self.publisher = HybridPublisher(folder / "updates", private_key_path=private_path, public_key=self.public_key)
         self.backend = {"BASE_DIR": self.folder.name, "DB_LOCK": threading.RLock(),
                         "USER_DB": "users", "PROFILE_DB": "profiles", "UID_DB": "uids",
-                        "online_users_map": {}, "ONLINE_TIMEOUT": 45}
+                        "mobile_update_publisher": self.publisher, "online_users_map": {}, "ONLINE_TIMEOUT": 45}
         fixtures = {"users": {"a": "ordinary-private-password"}, "profiles": {"a": "甲"},
                     "uids": {"accounts": {"a": "00001"}}}
         self.backend["load_db"] = lambda name, default=None: copy.deepcopy(fixtures.get(name, default or {}))
@@ -93,6 +111,42 @@ class RemoteTransportTests(unittest.TestCase):
             bad.request("POST", "auth/login", values={"username": "远程管理员", "password": "private-admin-password"})
         self.assertEqual(self.service.accounts.audit_page()["items"], [])
 
+    def assert_refused_before_login(self, identity):
+        # Follow the client entry's trust -> TLS -> login ordering. Only the
+        # public identity lookup may leave the phone for any rejected proof.
+        with patch.object(wire, "_http", return_value=identity) as http:
+            with self.assertRaisesRegex(wire.TransportError, "身份验证失败"):
+                verified = wire.SecureAdminTransport.fetch_identity("http://fixture")
+                client = wire.SecureAdminTransport("http://fixture", verified["certificate"])
+                client.request("POST", "auth/login", values={"username": "远程管理员", "password": "private-admin-password"})
+            http.assert_called_once_with("http://fixture", "identity")
+        self.assertEqual(self.service.accounts.audit_page()["items"], [])
+
+    def test_missing_changed_or_wrong_purpose_identity_is_refused(self):
+        real = self.http.get("/api/admin/v1/secure/identity").json
+        proof = real["attestation"]
+        substituted, _ = wire._server_certificate(Path(self.folder.name) / "other-server")
+        cases = {
+            "unsigned": {key: value for key, value in real.items() if key != "attestation"},
+            "changed_certificate": {**real, "certificate": substituted},
+            "corrupt_signature": {**real, "attestation": {**proof, "signature": ""}},
+            "another_signed_document": {**real, "attestation": self.publisher._sign(
+                {**proof["payload"], "purpose": "jimi.update"}, self.signing_key)},
+        }
+        for name, payload in cases.items():
+            with self.subTest(name=name):
+                self.assert_refused_before_login(payload)
+
+    def test_validly_signed_but_expired_identity_and_untrusted_root_are_refused(self):
+        real = self.http.get("/api/admin/v1/secure/identity").json
+        now = int(time.time())
+        stale = {**real["attestation"]["payload"], "issued_at": now - 86400, "expires_at": now - 600}
+        self.assert_refused_before_login({**real, "attestation": self.publisher._sign(stale, self.signing_key)})
+        other = rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key().public_numbers()
+        self.trust_path.write_text(json.dumps({"n": format(other.n, "x"), "e": other.e}), encoding="utf-8")
+        # A network-supplied key must never override the key embedded in the APK.
+        self.assert_refused_before_login({**real, "public_key": self.public_key})
+
     def test_tampered_and_replayed_tls_records_never_execute_again(self):
         self.login()
         self.client.request("GET", "users")
@@ -131,7 +185,7 @@ class RemoteTransportTests(unittest.TestCase):
         identifier = self.client._channel
         channel = self.service.secure_transport._channels[identifier]
         self.assertTrue(channel["tls"].ready)
-        self.assertFalse(channel["authenticated"])
+        self.assertIsNone(channel["token_digest"])
         channel["created"] -= 31
         channel["at"] = wire.time.monotonic()
         with self.assertRaises(wire.TransportError):
@@ -147,7 +201,7 @@ class RemoteTransportTests(unittest.TestCase):
             self.assertNotIn(anonymous_id, self.service.secure_transport._channels)
             self.client = another
             self.login()
-            self.assertTrue(next(iter(self.service.secure_transport._channels.values()))["authenticated"])
+            self.assertIsNotNone(next(iter(self.service.secure_transport._channels.values()))["token_digest"])
             denied = wire.SecureAdminTransport("http://fixture", self.identity["certificate"])
             with self.assertRaises(wire.TransportError):
                 denied._connect()
@@ -156,6 +210,34 @@ class RemoteTransportTests(unittest.TestCase):
         for path in ("%73ecure/exchange", "secure%2fexchange", "%2fsecure/exchange", "status%0a"):
             with self.subTest(path=path), self.assertRaises(ValueError):
                 self.service.secure_transport._dispatch({"method": "POST", "path": path}, "fixture", "fixture")
+
+
+    def test_admin_token_cannot_move_to_another_tls_channel(self):
+        token = self.login()["token"]
+        other = wire.SecureAdminTransport("http://fixture", self.identity["certificate"])
+        self.addCleanup(other.close)
+        other.token = token
+        for method, path in (("GET", "users"), ("POST", "auth/logout")):
+            with self.assertRaises(wire.TransportError) as exc:
+                other.request(method, path)
+            self.assertEqual(exc.exception.status_code, 401)
+        self.assertIsNotNone(self.service.accounts.authenticate(token))
+        self.assertEqual(self.client.request("GET", "users")["items"][0]["nickname"], "甲")
+
+        other.token = ""
+        own_session = other.request("POST", "auth/login", values={"username": "远程管理员",
+                                                                  "password": "private-admin-password"})
+        other.token = token
+        with self.assertRaises(wire.TransportError) as exc:
+            other.request("GET", "users")
+        self.assertEqual(exc.exception.status_code, 401)
+        other.token = own_session["token"]
+        self.assertEqual(other.request("GET", "users")["items"][0]["nickname"], "甲")
+        original = self.service.secure_transport._channels[self.client._channel]
+        original["at"] -= wire.IDLE_SECONDS + 1
+        other.request("GET", "users")
+        self.assertIsNone(self.service.accounts.authenticate(token))
+        self.assertIsNotNone(self.service.accounts.authenticate(other.token))
 
 
 if __name__ == "__main__":

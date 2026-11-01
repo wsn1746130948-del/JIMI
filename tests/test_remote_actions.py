@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unicodedata
 from unittest.mock import Mock
 import uuid
 
@@ -80,7 +81,7 @@ class RemoteActionTests(unittest.TestCase):
 
         self.backend.update(load_db=load, save_db=save, time=time, json=json, uuid=uuid, os=os,
                             calendar=calendar, math=math, datetime=datetime, timedelta=timedelta,
-                            ai_runtime=ai_runtime, tempfile=tempfile)
+                            ai_runtime=ai_runtime, tempfile=tempfile, unicodedata=unicodedata)
         self.backend["load_account_bans"] = lambda: self.read("BAN_DB")
         self.backend["load_plus_store"] = lambda: self.read("PLUS_DB")
         self.backend["load_ai_service_store"] = lambda: self.read("AI_SERVICES_DB")
@@ -91,11 +92,13 @@ class RemoteActionTests(unittest.TestCase):
         self.backend["mobile_update_publisher"] = Mock()
         self.backend["mark_active"] = Mock(side_effect=AssertionError("admin never impersonates online activity"))
         functions = {"account_ban_deadline", "set_account_ban", "release_account_ban", "save_plus_policy", "set_user_plus",
-                     "save_policy_draft", "publish_policies", "save_ai_service_profile", "publish_ai_services", "delete_ai_service"}
+                     "save_policy_draft", "publish_policies", "save_ai_service_profile", "publish_ai_services", "delete_ai_service",
+                     "default_moderation_rules", "load_moderation_rules", "validate_moderation_rules", "normalize_moderation_text"}
         tree = ast.parse((ROOT / "123.py").read_text(encoding="utf-8-sig"))
         nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in functions]
         self.assertEqual({n.name for n in nodes}, functions)
         exec(compile(ast.Module(body=nodes, type_ignores=[]), "isolated-admin-helpers", "exec"), self.backend)
+        self.write("MODERATION_CONFIG", self.backend["default_moderation_rules"]())
         self.app = Flask("isolated-remote-writes")
         self.app.config.update(TESTING=True)
         self.service = install_remote_admin(self.app, self.backend)
@@ -261,6 +264,41 @@ class RemoteActionTests(unittest.TestCase):
         self.assertEqual(self.read("VIDEO_DB")["狗"], ["https://example.test/dog"])
         self.act("videos", "video.delete", {"entry_id": "狗"})
         self.assertNotIn("狗", self.read("VIDEO_DB"))
+
+    def test_remote_ai_rotation_requires_publication_and_keeps_both_keys_private(self):
+        self.service.audit_operation = self.original_audit
+        publish = {"profile_ids": "model-1", "default_id": "model-1"}
+        self.act("ai", "ai.publish", publish)
+        replacement = "another-fake-key-for-isolated-test"
+        change = self.act("ai", "ai.save", {"api_key": replacement}, "model-1")
+        self.assertEqual(self.read("AI_SERVICES_DB")["published"]["profiles"][0]["api_key"], SECRET)
+        self.act("ai", "ai.publish", publish)
+        self.assertEqual(self.read("AI_SERVICES_DB")["published"]["profiles"][0]["api_key"], replacement)
+        for response in [change.json, self.forms("ai", "model-1"),
+                         self.client.get(PREFIX + "/sections/ai", headers=self.headers).json,
+                         self.service.accounts.audit_page()]:
+            for sensitive in [SECRET, replacement]:
+                self.assertNotIn(sensitive, json.dumps(response))
+
+    def test_simple_word_edits_preserve_penalties_and_use_server_validation(self):
+        self.service.audit_operation = self.original_audit
+        rules = self.backend["default_moderation_rules"]()
+        rules["repeated"].update(threshold=41, amount=6, mode="full")
+        rules["light"]["words"] = ["保留词"]
+        rules["medium"]["words"] = ["已有词"]
+        self.write("MODERATION_CONFIG", rules)
+        change = {"level": "medium", "operation": "add", "words": "新词\n已有词\n\n另一词\n 新词 "}
+        self.act("moderation", "moderation.words", change)
+        rules["medium"]["words"] = ["已有词", "新词", "另一词"]
+        self.assertEqual(self.read("MODERATION_CONFIG"), rules)
+        self.act("moderation", "moderation.words", dict(change, operation="remove", words="已有词\n不存在"))
+        rules["medium"]["words"] = ["新词", "另一词"]
+        self.assertEqual(self.read("MODERATION_CONFIG"), rules)
+        self.act("moderation", "moderation.words", dict(change, words="\u200b"), expected=400)
+        self.assertEqual(self.read("MODERATION_CONFIG"), rules)
+        audit = self.service.accounts.audit_page()["items"]
+        self.assertIn("添加中度违禁词", [row["target"] for row in audit])
+        self.assertNotIn("新词", json.dumps(audit, ensure_ascii=False))
 
     def test_history_delete_and_clear_leave_active_ban_in_place(self):
         self.act("users", "user.ban", {"reason": "one"}, "a")

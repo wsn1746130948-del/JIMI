@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -13,6 +14,8 @@ import sys
 ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT / "build" / "remote-control-source"
 OUTPUT = ROOT / "build" / "remote-control-apk"
+CONTROLLER_FILES = ("jimi_remote_control.py", "jimi_remote_transport.py", "jimi_server_connection.py",
+                    "jimi_update_protocol.py", "jimi_update_trust.json")
 CONFIG = '''[project]
 name = "jimi-remote-control"
 version = "0.1.0"
@@ -36,16 +39,19 @@ jni = "1.1.0"
 
 
 def prepare_project(source: Path = ROOT, destination: Path = PROJECT) -> Path:
+    from jimi_update_protocol import key_id
     destination = destination.resolve()
     source = source.resolve()
     if destination == source or source.is_relative_to(destination):
         raise ValueError("Build source must be a separate child directory")
     destination.mkdir(parents=True, exist_ok=True)
-    allowed = {"jimi_remote_control.py", "jimi_remote_transport.py", "pyproject.toml", "build", ".flet", "__pycache__"}
+    allowed = {*CONTROLLER_FILES, "pyproject.toml", "build", ".flet", "__pycache__"}
     if any(child.name not in allowed for child in destination.iterdir()):
         raise ValueError("Unexpected files in the controller build directory; use a clean separate folder")
-    shutil.copy2(source / "jimi_remote_control.py", destination / "jimi_remote_control.py")
-    shutil.copy2(source / "jimi_remote_transport.py", destination / "jimi_remote_transport.py")
+    # Validate the public-only trust file before copying anything into the build.
+    key_id(json.loads((source / "jimi_update_trust.json").read_text(encoding="utf-8")))
+    for name in CONTROLLER_FILES:
+        shutil.copy2(source / name, destination / name)
     (destination / "pyproject.toml").write_text(CONFIG, encoding="utf-8")
     return destination
 

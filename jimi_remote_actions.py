@@ -34,13 +34,14 @@ _SECTIONS = {
     "announcement.save": "announcements", "policy.draft": "policies", "policy.publish": "policies",
     "ai.save": "ai", "ai.delete": "ai", "ai.publish": "ai",
     "plus.policy": "plus", "plus.price": "plus", "plus.code": "plus", "plus.code_delete": "plus",
-    "moderation.save": "moderation", "moderation.history_delete": "moderation",
+    "moderation.words": "moderation", "moderation.save": "moderation", "moderation.history_delete": "moderation",
     "moderation.history_clear": "moderation", "video.save": "videos", "video.delete": "videos",
     "update.publish": "updates", "update.publish_url": "updates", "update.edit": "updates",
     "update.withdraw": "updates",
 }
 _UNITS = [("小时", "小时"), ("天", "天"), ("星期", "星期"), ("月", "月")]
 _MODES = [("chat", "聊天封禁"), ("full", "完全封禁")]
+_WORD_LEVELS = {"light": "轻度", "medium": "中度", "severe": "严重"}
 _CHANNELS = [("mobile", "手机端"), ("desktop", "电脑端"), ("server", "服务端")]
 
 
@@ -212,7 +213,11 @@ class RemoteActions:
                 _form("plus.code_delete", "删除收款码", destructive=True)]
         if section == "moderation":
             rules = self.backend.get("load_moderation_rules", lambda: self._read("MODERATION_CONFIG"))()
-            forms = [_form("moderation.save", "保存违禁词与处罚规则", [f("rules", "四级规则（JSON）", "json", rules, maximum=2 * 1024 * 1024)], True),
+            forms = [_form("moderation.words", "编辑违禁词", [
+                         f("level", "违规级别", "choice", "light", options=_WORD_LEVELS.items()),
+                         f("operation", "操作", "choice", "add", options=[("add", "添加"), ("remove", "移除")]),
+                         f("words", "违禁词（每行一个）", "textarea", maximum=5000 * 201)], True),
+                     _form("moderation.save", "编辑完整处罚规则（JSON）", [f("rules", "四级规则（JSON）", "json", rules, maximum=2 * 1024 * 1024)], True),
                      _form("moderation.history_delete", "删除一条处罚 / 解禁记录", [f("user_id", "用户账号", value=target, maximum=160),
                          f("index", "记录序号（从 1 开始）", "integer", 1, minimum=1, maximum=1000000000)], True),
                      _form("moderation.history_clear", "清空指定用户的处罚 / 解禁记录", [f("user_id", "用户账号", value=target, maximum=160)], True)]
@@ -374,6 +379,9 @@ class RemoteActions:
         # URLs, entered passwords, API keys, message bodies or policy contents.
         if action.startswith("update."):
             target = values["channel"]
+        elif action == "moderation.words":
+            verb = "添加" if values["operation"] == "add" else "移除"
+            target = verb + _WORD_LEVELS[values["level"]] + "违禁词"
         elif action.startswith("moderation.history_"):
             target = values["user_id"]
             if action.endswith("delete"):
@@ -594,6 +602,24 @@ class RemoteActions:
     def _do_moderation_save(self, target, v):
         clean = self._call("validate_moderation_rules", v["rules"])
         self._save("MODERATION_CONFIG", clean)
+
+    def _do_moderation_words(self, target, v):
+        words = dict.fromkeys(line.strip() for line in v["words"].splitlines() if line.strip())
+        if not words or len(words) > 5000 or any(len(word) > 200 for word in words):
+            raise ActionError("请每行填写一个违禁词，每词最多 200 字，一次最多 5000 个。")
+        rules = self._call("load_moderation_rules")
+        rule = rules[v["level"]]
+        previous = rule["words"]
+        if v["operation"] == "add":
+            rule["words"] = list(dict.fromkeys([*previous, *words]))
+            verb = "添加"
+        else:
+            rule["words"] = [item for item in previous if item not in words]
+            verb = "移除"
+        changed = abs(len(rule["words"]) - len(previous))
+        if changed:
+            self._do_moderation_save(target, {"rules": rules})
+        return {"msg": f"已{verb} {changed} 个{_WORD_LEVELS[v['level']]}违禁词。"}
 
     def _history(self, user_id):
         bans = self._read("BAN_DB")

@@ -845,8 +845,15 @@ def build_remote_admin_tab(parent, service):
                              else "无法保存，请检查服务端目录是否可写。", parent=panel.winfo_toplevel())
 
     def refresh_state():
-        state.configure(text="远程管理已开启" if service.enabled else "远程管理已关闭",
-                        text_color="#34C759" if service.enabled else "gray")
+        if not service.enabled:
+            state.configure(text="远程管理已关闭", text_color="gray")
+            return
+        try:
+            service.secure_transport.identity()
+        except ValueError as error:
+            state.configure(text=str(error), text_color="#C44E38")
+            return
+        state.configure(text="远程管理已开启", text_color="#34C759")
 
     def toggle():
         try:
@@ -860,36 +867,6 @@ def build_remote_admin_tab(parent, service):
     switch.pack(anchor="w", pady=10)
     if service.enabled:
         switch.select()
-    ctk.CTkLabel(panel, text="手机连接地址", font=("Microsoft YaHei", 16, "bold")).pack(anchor="w", pady=(12, 4))
-    address = ctk.CTkEntry(panel, placeholder_text="http://你的域名或IP:5000", height=36)
-    address.pack(fill="x", pady=4)
-    address.insert(0, service.public_url)
-    address_state = ctk.CTkLabel(panel, text="", wraplength=700, justify="left")
-    address_state.pack(anchor="w")
-
-    def save_address():
-        try:
-            service.set_public_url(address.get())
-            address_state.configure(text="已保存：" + service.public_url)
-        except (OSError, ValueError) as error:
-            notify_error(error)
-
-    ctk.CTkButton(panel, text="保存连接地址", command=save_address, width=150).pack(anchor="w", pady=6)
-    hints = "、".join(local_connection_addresses()) or "未检测到候选地址"
-    ctk.CTkLabel(panel, text="本机候选：" + hints + "\n可继续使用原 HTTP 穿透地址，端口默认为 5000。",
-                wraplength=700, justify="left", text_color="gray").pack(anchor="w", pady=4)
-    transport = getattr(service, "secure_transport", None)
-    if transport is not None:
-        try:
-            identity = transport.identity()
-            fingerprint = identity.get("fingerprint", "")
-        except (ValueError, OSError):
-            fingerprint = "服务器证书无法读取，已保留原文件；请恢复证书备份后重新连接。"
-        ctk.CTkLabel(panel, text="服务器指纹（首次连接时在手机核对）",
-                    font=("Microsoft YaHei", 16, "bold")).pack(anchor="w", pady=(12, 4))
-        ctk.CTkLabel(panel, text=fingerprint, font=("Consolas", 14), wraplength=700,
-                    justify="left").pack(anchor="w", pady=4)
-
     ctk.CTkLabel(panel, text="管理员账号", font=("Microsoft YaHei", 16, "bold")).pack(anchor="w", pady=(16, 5))
     username = ctk.CTkEntry(panel, placeholder_text="管理员账号（仅用于远程控制）", height=36)
     username.pack(fill="x", pady=4)
@@ -979,7 +956,7 @@ def build_remote_admin_tab(parent, service):
     ctk.CTkButton(buttons, text="查看最新记录", command=lambda: load_audit(True), width=150).pack(side="left", padx=(0, 8))
     more_button = ctk.CTkButton(buttons, text="再加载 10 条", command=load_audit, width=150)
     more_button.pack(side="left")
-    ctk.CTkLabel(panel, text="迁移时复制整个服务端文件夹。请保留管理账号数据库和服务器证书/私钥，手机无需重复信任同一服务器。",
+    ctk.CTkLabel(panel, text="迁移时复制整个服务端文件夹，保留管理账号数据库、更新签名密钥和管理通道证书。",
                 wraplength=700, justify="left", text_color="gray").pack(anchor="w", pady=10)
     refresh_state()
     refresh_accounts()

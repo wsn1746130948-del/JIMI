@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 import jimi_remote_control as remote
+import jimi_remote_transport as wire
 import build_remote_control as remote_build
 
 
@@ -31,29 +32,27 @@ def response(value):
 
 
 class RemoteTransportTests(unittest.TestCase):
-    def test_request_is_bounded_authenticated_and_has_no_environment_proxy(self):
+    def test_identity_request_sends_no_credentials_and_has_no_environment_proxy(self):
         opener = Mock()
-        opener.open.return_value = response({"status": "success", "items": []})
-        client = remote.AdminClient(" https://jimi.invalid/ ", FIXTURE_KEY, timeout=3)
-        with patch.object(remote, "build_opener", return_value=opener) as builder:
-            self.assertEqual(client.get("users", cursor=10, q="测试", ignored=None)["items"], [])
+        opener.open.return_value = response({"status": "success"})
+        with patch.object(wire, "build_opener", return_value=opener) as builder:
+            wire._http("https://jimi.invalid", "identity", timeout=3)
         request = opener.open.call_args.args[0]
-        self.assertEqual(request.get_header("Authorization"), "Bearer " + FIXTURE_KEY)
-        self.assertEqual(request.full_url, "https://jimi.invalid/api/admin/v1/users?cursor=10&q=%E6%B5%8B%E8%AF%95")
+        self.assertIsNone(request.get_header("Authorization"))
+        self.assertIsNone(request.data)
+        self.assertEqual(request.full_url, "https://jimi.invalid/api/admin/v1/secure/identity")
         self.assertEqual(opener.open.call_args.kwargs["timeout"], 3)
         self.assertEqual(builder.call_args.args[0].proxies, {})
-        self.assertIsInstance(builder.call_args.args[1], remote._NoRedirect)
-        self.assertNotIn(FIXTURE_KEY, repr(client))
+        self.assertIsInstance(builder.call_args.args[1], wire._NoRedirect)
 
-    def test_valid_large_ten_message_page_is_readable(self):
-        # Ten Chinese text messages can exceed 2 MiB without violating the
-        # server's per-message limits. The client still enforces a byte cap.
+    def test_decrypted_ten_message_page_reaches_the_ui_without_truncation(self):
         payload = {"status": "success", "items": [{"msg": "测" * 120000} for _ in range(10)],
                    "next_before": None, "has_more": False}
-        opener = Mock()
-        opener.open.return_value = response(payload)
-        with patch.object(remote, "build_opener", return_value=opener):
-            self.assertEqual(len(remote.AdminClient("http://127.0.0.1:5000", FIXTURE_KEY).get("rooms/a/messages")["items"]), 10)
+        channel = Mock()
+        channel.request.return_value = payload
+        client = remote.AdminClient("https://jimi.invalid", FIXTURE_KEY, transport=channel)
+        self.assertEqual(len(client.get("rooms/a/messages")["items"]), 10)
+        self.assertNotIn(FIXTURE_KEY, repr(client))
 
     def test_malformed_or_excessive_response_is_rejected(self):
         for body in (b"<html>not the API</html>", b"[]", b"null", b"\xff",
@@ -61,20 +60,20 @@ class RemoteTransportTests(unittest.TestCase):
             with self.subTest(body=body[:50]):
                 opener = Mock()
                 opener.open.return_value = io.BytesIO(body)
-                with patch.object(remote, "build_opener", return_value=opener), self.assertRaises(remote.RemoteError):
-                    remote.AdminClient("https://jimi.invalid", FIXTURE_KEY).get("status")
+                with patch.object(wire, "build_opener", return_value=opener), self.assertRaises(wire.TransportError):
+                    wire._http("https://jimi.invalid", "identity")
         stream = Mock()
         stream.__enter__ = Mock(return_value=stream)
         stream.__exit__ = Mock(return_value=False)
         stream.read.side_effect = lambda count: b" " * count
         opener = Mock()
         opener.open.return_value = stream
-        with patch.object(remote, "build_opener", return_value=opener), self.assertRaisesRegex(remote.RemoteError, "数据过大"):
-            remote.AdminClient("https://jimi.invalid", FIXTURE_KEY).get("status")
-        self.assertLessEqual(stream.read.call_args.args[0], 16 * 1024 * 1024 + 1)
+        with patch.object(wire, "build_opener", return_value=opener), self.assertRaisesRegex(wire.TransportError, "数据过大"):
+            wire._http("https://jimi.invalid", "identity")
+        self.assertEqual(stream.read.call_args.args[0], 32768 + 1)
 
     def test_invalid_addresses_and_paths_never_open_a_connection(self):
-        with patch.object(remote, "build_opener") as builder:
+        with patch.object(wire, "build_opener") as builder:
             for address in ("file:///secret", "https://user:pass@jimi.invalid", "https://jimi.invalid?key=secret",
                             "https://jimi.invalid/#fragment", "http://jimi.invalid:bad"):
                 with self.subTest(address=address), self.assertRaises(remote.RemoteError):
@@ -92,8 +91,8 @@ class RemoteTransportTests(unittest.TestCase):
                 error = HTTPError("https://secret.invalid/?key=" + FIXTURE_KEY, code, "unsafe", {}, stream)
                 opener = Mock()
                 opener.open.side_effect = error
-                with patch.object(remote, "build_opener", return_value=opener), self.assertRaises(remote.RemoteError) as raised:
-                    remote.AdminClient("https://jimi.invalid", FIXTURE_KEY).get("status")
+                with patch.object(wire, "build_opener", return_value=opener), self.assertRaises(wire.TransportError) as raised:
+                    wire._http("https://jimi.invalid", "identity")
                 self.assertTrue(stream.closed)
                 self.assertNotIn(FIXTURE_KEY, str(raised.exception))
                 self.assertNotIn("secret", str(raised.exception))
@@ -129,8 +128,9 @@ class RemoteTransportTests(unittest.TestCase):
             worker.start()
             workers.append(worker)
         try:
-            with self.assertRaisesRegex(remote.RemoteError, "跳转"):
-                remote.AdminClient(f"http://127.0.0.1:{origin.server_port}", FIXTURE_KEY, timeout=2).get("status")
+            with self.assertRaises(wire.TransportError) as raised:
+                wire._http(f"http://127.0.0.1:{origin.server_port}", "identity", timeout=2)
+            self.assertEqual(raised.exception.status_code, 302)
             self.assertEqual(destination_requests, [])
         finally:
             for server, worker in zip((destination, origin), workers):
@@ -186,7 +186,7 @@ class RemoteAndroidControllerTests(unittest.IsolatedAsyncioTestCase):
         app.list_busy = app.detail_busy = False
         app.query = ""
         app.query_input = SimpleNamespace(value="")
-        app.key_input = SimpleNamespace(value=FIXTURE_KEY)
+        app.password_input = SimpleNamespace(value="fixture-password")
         app._render = Mock()
         return app
 
@@ -268,7 +268,7 @@ class RemoteAndroidControllerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*tasks)
         applied.assert_not_called()
         self.assertEqual(app.pending, 0)
-        self.assertEqual(app.key_input.value, "")
+        self.assertEqual(app.password_input.value, "")
         self.assertIsNone(app.client)
 
     async def test_back_preserves_already_loaded_directory_without_network(self):
@@ -316,14 +316,23 @@ class RemoteAndroidPackagingTests(unittest.TestCase):
             source.mkdir()
             (source / "jimi_remote_control.py").write_text("fixture source", encoding="utf-8")
             (source / "jimi_remote_transport.py").write_text("fixture TLS transport", encoding="utf-8")
-            for name in ("users_db.json", "chat_db.json", "remote_admin_settings.json", "update-signing-private.pem"):
+            for name in ("jimi_server_connection.py", "jimi_update_protocol.py"):
+                (source / name).write_text("public fixture", encoding="utf-8")
+            trust = source / "jimi_update_trust.json"
+            trust.write_bytes((remote_build.ROOT / trust.name).read_bytes())
+            for name in ("users_db.json", "chat_db.json", "remote_admin_settings.json", "update-signing-private.pem", "remote-admin-tls.pem"):
                 (source / name).write_text("fixture secret", encoding="utf-8")
             prepared = remote_build.prepare_project(source, destination)
-            self.assertEqual({p.name for p in prepared.iterdir()}, {"jimi_remote_control.py", "jimi_remote_transport.py", "pyproject.toml"})
+            self.assertEqual({p.name for p in prepared.iterdir()}, {"jimi_remote_control.py", "jimi_remote_transport.py", "jimi_server_connection.py",
+                              "jimi_update_trust.json", "jimi_update_protocol.py", "pyproject.toml"})
             config = tomllib.loads((prepared / "pyproject.toml").read_text(encoding="utf-8"))
             self.assertEqual(config["project"]["dependencies"], ["flet==0.86.5"])
             self.assertEqual(config["tool"]["flet"]["flutter"]["pubspec"]["dependency_overrides"]["jni"], "1.1.0")
             self.assertEqual((prepared / "jimi_remote_control.py").read_text(encoding="utf-8"), "fixture source")
+            trust.write_text('{"private": "fixture secret"}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                remote_build.prepare_project(source, destination)
+            self.assertNotIn("private", (prepared / trust.name).read_text(encoding="utf-8"))
 
     def test_prepare_only_does_not_build_and_build_has_independent_app_identity(self):
         for arguments, should_build in ((["--prepare-only"], False),

@@ -2,7 +2,7 @@
 
 Run with ``python jimi_remote_control.py``. Importing this file never creates
 a window, connects to a server, or loads account/chat data. Passwords and session
-keys are held only in memory. Only verified public server certificates are saved.
+keys are held only in memory.
 """
 from __future__ import annotations
 
@@ -12,18 +12,15 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import ssl
 import time
 import uuid
 from typing import Any, Callable
-from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.parse import quote, urlsplit
+
+from jimi_server_connection import DEFAULT_SERVER_URL
 
 
 PAGE_SIZE = 10
-MAX_RESPONSE_BYTES = 16 * 1024 * 1024
-API_PREFIX = "/api/admin/v1/"
 
 
 class RemoteError(Exception):
@@ -39,18 +36,12 @@ def normalize_server_url(value: str) -> str:
     parsed = urlsplit(value)
     if (parsed.scheme not in {"http", "https"} or not parsed.hostname
             or parsed.username or parsed.password or parsed.query or parsed.fragment):
-        raise RemoteError("请输入完整的服务器地址，例如 http://域名:端口，也支持 https:// 地址；地址中不要填写账号、密钥或查询参数。")
+        raise RemoteError("安装包的服务端入口配置无效。")
     try:
         parsed.port
     except ValueError as exc:
-        raise RemoteError("服务器端口填写有误。") from exc
+        raise RemoteError("安装包的服务端端口配置无效。") from exc
     return value
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # Never forward a management key to an unexpected host or HTTP page.
-        return None
 
 
 @dataclass
@@ -64,7 +55,7 @@ class AdminClient:
         self.server_url = normalize_server_url(self.server_url)
         self.token = self.token.strip()
         if not self.token or "\r" in self.token or "\n" in self.token:
-            raise RemoteError("请填写服务端“远程管理”页面提供的管理密钥。")
+            raise RemoteError("管理登录已失效，请重新登录。")
 
     def get(self, path: str, **params: Any) -> dict:
         return self._request("GET", path, params=params)
@@ -109,85 +100,16 @@ class AdminClient:
                 pass
             raise
 
-    @classmethod
-    def pairing(cls, server_url: str, path: str, values: dict) -> dict:
-        if path not in {"pairing/request", "pairing/status"}:
-            raise RemoteError("配对接口无效。")
-        client = object.__new__(cls)
-        client.server_url = normalize_server_url(server_url)
-        client.token, client.timeout = "", 15.0
-        return client._request("POST", path, values=values, public=True)
-
-    def _request(self, method: str, path: str, *, params=None, values=None,
-                 public=False, binary=None) -> dict:
+    def _request(self, method: str, path: str, *, params=None, values=None, binary=None) -> dict:
+        from jimi_remote_transport import TransportError
         if path.startswith("/") or "://" in path or ".." in path:
             raise RemoteError("管理接口路径无效。")
-        if public and path not in {"pairing/request", "pairing/status"}:
-            raise RemoteError("配对接口无效。")
-        if self.transport is not None:
-            from jimi_remote_transport import TransportError
-            try:
-                return self.transport.request(method, path, params=params,
-                                              values=values, binary=binary)
-            except TransportError as exc:
-                raise RemoteError(str(exc), status_code=getattr(exc, "status_code", None),
-                                  code=getattr(exc, "code", None)) from exc
-        query = urlencode({k: v for k, v in (params or {}).items() if v is not None})
-        url = self.server_url + API_PREFIX + path + ("?" + query if query else "")
-        headers = {"Accept": "application/json", "User-Agent": "JIMI-Remote-Control/1.0"}
-        if not public:
-            headers["Authorization"] = "Bearer " + self.token
-        data = binary
-        if values is not None:
-            data = json.dumps(values, ensure_ascii=False, allow_nan=False).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        elif binary is not None:
-            headers["Content-Type"] = "application/octet-stream"
-        if data is not None and len(data) > MAX_RESPONSE_BYTES:
-            raise RemoteError("提交的数据过大，请分批上传。")
-        request = Request(url, data=data, headers=headers, method=method)
-        # An unrelated desktop proxy must not receive administrator credentials.
-        opener = build_opener(ProxyHandler({}), _NoRedirect())
+        if self.transport is None:
+            raise RemoteError("尚未建立加密管理连接，请重新登录。")
         try:
-            with opener.open(request, timeout=self.timeout) as response:
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_RESPONSE_BYTES:
-                    raise RemoteError("服务器返回的数据过大，已停止读取。")
-                try:
-                    payload = json.loads(raw.decode("utf-8"))
-                except (UnicodeError, ValueError) as exc:
-                    raise RemoteError("该地址没有返回管理接口数据，请确认服务端已更新并开启远程管理。") from exc
-        except HTTPError as exc:
-            detail = {}
-            try:
-                detail = json.loads(exc.read(16384).decode("utf-8"))
-            except (ValueError, UnicodeError, OSError):
-                pass
-            exc.close()
-            messages = {401: "管理密钥不正确或已被轮换，请重新连接。",
-                        403: "服务器拒绝此管理连接，请检查远程管理设置。",
-                        404: "远程管理未开启，或服务器尚未更新到支持此功能的版本。",
-                        429: "请求过于频繁，请稍后重试。"}
-            if 300 <= exc.code < 400:
-                raise RemoteError("服务器要求跳转地址。请直接填写最终的服务器地址，再重新连接。") from exc
-            message = messages.get(exc.code, f"服务器暂时无法处理请求（HTTP {exc.code}）。")
-            if public and exc.code in {401, 403, 404}:
-                message = "配对未完成。请检查服务端已开启远程管理，并重新生成配对码。"
-            if exc.code in {400, 409, 413, 422} and isinstance(detail, dict):
-                message = str(detail.get("msg") or message)[:250]
-            if exc.code == 409:
-                message += " 请刷新管理表单，确认当前内容后再提交。"
-            raise RemoteError(message, status_code=exc.code,
-                              code=detail.get("code") if isinstance(detail, dict) else None) from exc
-        except (URLError, TimeoutError, OSError) as exc:
-            if method != "GET" and not public:
-                raise RemoteError("连接中断，操作结果暂时无法确认。请先刷新查看结果，不要连续重复提交。") from exc
-            raise RemoteError("无法连接服务器或请求超时。请检查地址、端口、防火墙和网络后重试。") from exc
-        if not isinstance(payload, dict):
-            raise RemoteError("管理接口的数据格式不正确。")
-        if payload.get("status") != "success":
-            raise RemoteError(str(payload.get("msg") or "服务器未能完成读取。")[:250])
-        return payload
+            return self.transport.request(method, path, params=params, values=values, binary=binary)
+        except TransportError as exc:
+            raise RemoteError(str(exc), status_code=exc.status_code, code=exc.code) from exc
 
 
 @dataclass
@@ -300,7 +222,7 @@ def format_messages(messages: list[dict]) -> str:
 
 
 class RemoteControlApp:
-    """Independent Android UI; every read is initiated by a user action."""
+    """Android administration UI with automatic server discovery and on-demand data."""
     NAV = ("overview", "users", "rooms", "more")
     TITLES = {"overview": "服务器总览", "users": "用户", "rooms": "聊天记录",
               "more": "更多", "groups": "群聊", "announcements": "公告",
@@ -329,10 +251,9 @@ class RemoteControlApp:
         self.pending = 0
         self._workers = asyncio.Semaphore(2)
         self.login_busy = False
-        self._login_submitting = False
         self.principal = None
-        self._trusted_pins = {}
-        self._preferences = ft.SharedPreferences()
+        self._identity_task = None
+        self._identity_until = 0.0
         self.forms, self.form_inputs, self.form_files = [], {}, {}
         self.form = None
         self.manage_revision = None
@@ -343,13 +264,9 @@ class RemoteControlApp:
         self.job = None
         self._submission_id, self._submission_fingerprint = None, None
         self._submission_uploads = {}
-        self.message = "管理账号只能由管理员在服务端创建。"
+        self.message = "正在连接服务器…"
         self.error = False
         self.query = ""
-        self.url_input = ft.TextField(label="服务器地址", hint_text="http://服务器地址:端口",
-                                      value="http://192.0.2.10:5000",
-                                      keyboard_type=ft.KeyboardType.URL,
-                                      autocorrect=False)
         self.username_input = ft.TextField(label="管理账号", max_length=64,
                                           autocorrect=False, enable_suggestions=False)
         self.password_input = ft.TextField(label="管理密码", password=True,
@@ -425,18 +342,12 @@ class RemoteControlApp:
     def _screen(self):
         ft = self.ft
         if not self.connected:
-            for control in (self.url_input, self.username_input, self.password_input):
+            for control in (self.username_input, self.password_input):
                 control.disabled = self.login_busy
-            return [self._card([self._text("JIMI 远程管理", size=25, bold=True),
-                    self._text("管理用户、群聊、公告、AI 服务和更新。聊天记录每次加载 10 条。"),
-                    self.url_input,
-                    self.username_input, self.password_input,
+            return [self._card([self.username_input, self.password_input,
                     ft.FilledButton("正在登录…" if self.login_busy else "登录",
                                     icon=ft.Icons.LINK,
-                                    disabled=self.pending > 0 or self.login_busy, on_click=self.connect),
-                    ft.TextButton("取消连接", on_click=self.cancel_login, visible=self.login_busy),
-                    ft.Text("预填地址是待确认的 VPS 入口，可修改。支持原有 HTTP 地址；管理登录和操作通过独立加密通道传输。首次连接请核对服务端指纹。",
-                            size=12, color="#657285")])]
+                                    disabled=self.pending > 0 or self.login_busy, on_click=self.connect)])]
         if self.level == "manage":
             return [self._card([self._text("管理操作", size=21, bold=True),
                     self._text(self._target_description())])] + [
@@ -848,114 +759,66 @@ class RemoteControlApp:
         self._render()
         return True
 
-    @staticmethod
-    def _pin_key(server):
-        return "jimi.remote.public_pin." + hashlib.sha256(server.encode("utf-8")).hexdigest()
-
-    async def _read_pin(self, server):
-        if server in self._trusted_pins:
-            return self._trusted_pins[server]
+    async def _verified_certificate(self):
+        """Share an in-flight lookup with the login button. Cache only its verified public certificate."""
+        import asyncio
+        from jimi_remote_transport import SecureAdminTransport
+        task = self._identity_task
+        if task is None or (task.done() and time.monotonic() >= self._identity_until):
+            task = asyncio.create_task(asyncio.to_thread(SecureAdminTransport.fetch_identity, DEFAULT_SERVER_URL))
+            self._identity_task = task
+            self._identity_until = time.monotonic() + 60
         try:
-            value = await self._preferences.get(self._pin_key(server))
-            if isinstance(value, str) and 0 < len(value) < 20000:
-                return value
+            identity = await asyncio.shield(task)
+            certificate = identity.get("certificate")
+            if not isinstance(certificate, str) or not certificate:
+                raise RemoteError("无法验证服务器身份。")
+            return certificate
         except Exception:
-            # Failure to read a pin never falls back to silently trusting a server.
-            pass
-        return None
+            if self._identity_task is task:
+                self._identity_task = None
+            raise
 
-    async def _save_pin(self, server, certificate):
-        self._trusted_pins[server] = certificate
+    async def prepare_server(self):
+        """Reach the configured server on launch without logging in or reading user data."""
+        from jimi_remote_transport import TransportError
+        if self.closed or self.login_busy or self.connected:
+            return
+        stamp = self.context.capture()
         try:
-            await self._preferences.set(self._pin_key(server), certificate)
-        except Exception:
-            # The verified public pin is still usable for this process only.
-            pass
+            await self._verified_certificate()
+            message, error = "服务器身份已验证，请登录。", False
+        except Exception as exc:
+            message = (str(exc) if isinstance(exc, (TransportError, RemoteError))
+                       else "服务器暂时无法连接，登录时将重试。")
+            error = True
+        if self.context.accepts(stamp) and not self.closed and not self.login_busy and not self.connected:
+            self._status(message, error=error)
+            self._render()
 
     async def connect(self, event=None):
-        if self.pending or self.login_busy:
+        import asyncio
+        from jimi_remote_transport import SecureAdminTransport, TransportError
+        if self.pending or self.login_busy or self.closed or self.connected:
             return
-        try:
-            server = normalize_server_url(self.url_input.value or "")
-            username = (self.username_input.value or "").strip()
-            if not username or not self.password_input.value:
-                raise RemoteError("请填写管理账号和管理密码。")
-        except RemoteError as exc:
-            self._status(str(exc), error=True)
+        server = DEFAULT_SERVER_URL
+        username = (self.username_input.value or "").strip()
+        password = self.password_input.value or ""
+        if not username or not password:
+            self._status("请填写管理账号和管理密码。", error=True)
             self._render()
             return
         self.context.change_session()
         stamp = self.context.capture()
         self.login_busy = True
-        self._status("正在核对服务器身份…")
-        self._render()
-        try:
-            from jimi_remote_transport import SecureAdminTransport, TransportError
-            import asyncio
-            identity = await asyncio.to_thread(SecureAdminTransport.fetch_identity, server)
-            if not self.context.accepts(stamp) or self.closed:
-                return
-            certificate = identity.get("certificate")
-            if not isinstance(certificate, str) or len(certificate) > 20000:
-                raise RemoteError("服务器身份信息无效。")
-            try:
-                fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(certificate)).hexdigest().upper()
-            except (ValueError, TypeError) as exc:
-                raise RemoteError("服务器证书无效。") from exc
-            pinned = await self._read_pin(server)
-            if not self.context.accepts(stamp) or self.closed:
-                return
-            if pinned == certificate:
-                await self._account_login(server, username, certificate, stamp)
-                return
-            self._show_server_trust(server, username, certificate, fingerprint, stamp,
-                                    changed=pinned is not None)
-        except Exception as exc:
-            if self.context.accepts(stamp) and not self.closed:
-                from jimi_remote_transport import TransportError
-                self.login_busy = False
-                self.password_input.value = ""
-                self._status(str(exc) if isinstance(exc, (RemoteError, TransportError)) else
-                             "无法验证服务器身份，请检查地址和远程管理服务。", error=True)
-                self._render()
-
-    def _show_server_trust(self, server, username, certificate, fingerprint, stamp, *, changed):
-        ft = self.ft
-        displayed = " ".join(fingerprint[index:index + 8] for index in range(0, len(fingerprint), 8))
-        async def approve(event):
-            if self.context.accepts(stamp) and not self.closed:
-                self.page.pop_dialog()
-                await self._account_login(server, username, certificate, stamp)
-        async def cancel(event):
-            if self.context.accepts(stamp):
-                self.page.pop_dialog()
-                await self.cancel_login()
-        self._status("服务器身份发生变化，请重新核对。" if changed else "首次连接，请核对服务器指纹。")
-        self._render()
-        self.page.show_dialog(ft.AlertDialog(modal=True,
-            title=ft.Text("服务器身份已改变" if changed else "核对服务器身份"),
-            content=ft.Column([
-                ft.Text(server),
-                ft.Text("请打开 VPS 服务端的“远程管理”，核对其服务器指纹与下面完全一致。核对前不会发送账号或密码。"),
-                ft.Text(displayed, selectable=True, size=14),
-                ft.Text("若你未更换服务端身份文件，请取消并检查连接。" if changed else
-                        "确认后只保存公开证书；不保存账号密码或管理会话密钥。", size=12),
-            ], tight=True, spacing=12, scroll=ft.ScrollMode.AUTO),
-            actions=[ft.TextButton("取消", on_click=cancel),
-                     ft.FilledButton("已核对，一致", on_click=approve)]))
-
-    async def _account_login(self, server, username, certificate, stamp):
-        import asyncio
-        from jimi_remote_transport import SecureAdminTransport, TransportError
-        if not self.context.accepts(stamp) or self.closed or self._login_submitting:
-            return
-        self._login_submitting = True
-        password = self.password_input.value or ""
         self.password_input.value = ""
         self._status("正在登录…")
         self._render()
         transport, adopted = None, False
         try:
+            certificate = await self._verified_certificate()
+            if not self.context.accepts(stamp) or self.closed:
+                return
             transport = SecureAdminTransport(server, certificate)
             result = await asyncio.to_thread(transport.request, "POST", "auth/login",
                                              values={"username": username, "password": password})
@@ -968,9 +831,6 @@ class RemoteControlApp:
             if not self.context.accepts(stamp) or self.closed:
                 return
             client = AdminClient(server, token, transport=transport)
-            await self._save_pin(server, certificate)
-            if not self.context.accepts(stamp) or self.closed:
-                return
             self.client, self.connected, self.principal = client, True, principal
             self.current_view, self.level = "overview", "directory"
             self.overview = {}
@@ -985,6 +845,8 @@ class RemoteControlApp:
             await self._request(lambda: client.get("status"), ready)
         except Exception as exc:
             if self.context.accepts(stamp) and not self.closed:
+                if not adopted:
+                    self._identity_task = None
                 self._status(str(exc) if isinstance(exc, (RemoteError, TransportError)) else
                              "登录未完成，请重试。", error=True)
         finally:
@@ -993,7 +855,6 @@ class RemoteControlApp:
                 await asyncio.to_thread(self._retire_transport, transport)
             if self.context.accepts(stamp) and not self.closed:
                 self.login_busy = False
-                self._login_submitting = False
                 self._render()
 
     @staticmethod
@@ -1006,20 +867,12 @@ class RemoteControlApp:
         finally:
             transport.close()
 
-    async def cancel_login(self, event=None):
-        self.context.change_session()
-        self.login_busy = False
-        self._login_submitting = False
-        self.password_input.value = ""
-        self._status("已取消连接。")
-        self._render()
-
     async def disconnect(self, event=None):
         import asyncio
         transport = getattr(self.client, "transport", None)
         self.context.change_session()
         self.login_busy, self.principal = False, None
-        self._login_submitting = False
+        self._identity_task = None
         self.write_busy, self.job, self.upload_progress = False, None, None
         self.forms, self.form_inputs, self.form_files, self.form = [], {}, {}, None
         self.manage_origin, self.manage_revision, self.manage_target = None, None, ""
@@ -1029,7 +882,7 @@ class RemoteControlApp:
         self.selected, self.detail_data, self.overview = None, {}, {}
         self.directory, self.detail_page = PageBuffer(), PageBuffer()
         self.list_busy = self.detail_busy = False
-        for name in ("username_input", "password_input", "key_input"):
+        for name in ("username_input", "password_input"):
             if hasattr(self, name):
                 getattr(self, name).value = ""
         self.current_view, self.level = "overview", "directory"
@@ -1047,14 +900,14 @@ class RemoteControlApp:
         self.closed = True
         self.context.change_session()
         self.login_busy, self.principal = False, None
-        self._login_submitting = False
+        self._identity_task = None
         self.write_busy, self.job, self.upload_progress = False, None, None
         self.forms, self.form_inputs, self.form_files, self.form = [], {}, {}, None
         self.manage_origin, self.manage_revision, self.manage_target = None, None, ""
         self._submission_id, self._submission_fingerprint = None, None
         self._submission_uploads = {}
         self.client, self.connected = None, False
-        for name in ("username_input", "password_input", "key_input"):
+        for name in ("username_input", "password_input"):
             if hasattr(self, name):
                 getattr(self, name).value = ""
         self.directory, self.detail_page = PageBuffer(), PageBuffer()
@@ -1069,6 +922,7 @@ class RemoteControlApp:
         if self.closed:
             self.closed = False
             await self.disconnect()
+            await self.prepare_server()
 
     async def system_back(self, event):
         if self.connected and (self.level != "directory" or self.current_view in self.MORE):
@@ -1227,7 +1081,8 @@ class RemoteControlApp:
 
 
 async def main(page):
-    RemoteControlApp(page)
+    app = RemoteControlApp(page)
+    page.run_task(app.prepare_server)
 
 
 if __name__ == "__main__":

@@ -3,67 +3,42 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import io
-import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
-from urllib.error import HTTPError, URLError
 
 import jimi_remote_control as remote
+from jimi_remote_transport import TransportError
 
 
 TOKEN = "a" * 64
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class Response(io.BytesIO):
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_):
-        self.close()
-
-
 class AdminWritesTransportTests(unittest.TestCase):
-    def test_post_uses_bearer_and_json_but_pairing_only_uses_short_ticket(self):
-        requests = []
-        def open_request(request, **kwargs):
-            requests.append(request)
-            return Response(b'{"status":"success"}')
-        opener = SimpleNamespace(open=open_request)
-        with patch.object(remote, "build_opener", return_value=opener):
-            remote.AdminClient("http://example.invalid:5000", TOKEN).post("actions/user.ban",
-                                                                          {"values": {"reason": "测试"}})
-            remote.AdminClient.pairing("http://example.invalid:5000", "pairing/request",
-                                      {"code": "12345678", "device_name": "fixture phone"})
-        self.assertEqual(requests[0].get_header("Authorization"), "Bearer " + TOKEN)
-        self.assertEqual(json.loads(requests[0].data)["values"], {"reason": "测试"})
-        self.assertIsNone(requests[1].get_header("Authorization"))
-        self.assertEqual(requests[1].get_method(), "POST")
-        with self.assertRaises(remote.RemoteError):
-            remote.AdminClient.pairing("http://example.invalid", "actions/user.ban", {})
+    def test_writes_require_an_encrypted_connection(self):
+        with patch("jimi_remote_transport.build_opener") as opener:
+            with self.assertRaisesRegex(remote.RemoteError, "加密管理连接"):
+                remote.AdminClient("http://example.invalid", TOKEN).post("actions/user.ban", {"reason": "测试"})
+        opener.assert_not_called()
 
-    def test_unknown_write_result_is_not_retried_or_reported_as_unexecuted(self):
-        opener = Mock()
-        opener.open.side_effect = URLError("fixture disconnect")
-        with patch.object(remote, "build_opener", return_value=opener):
-            with self.assertRaisesRegex(remote.RemoteError, "结果暂时无法确认"):
-                remote.AdminClient("http://example.invalid", TOKEN).post("actions/user.plus", {})
-        self.assertEqual(opener.open.call_count, 1)
+    def test_unknown_write_result_is_not_retried(self):
+        channel = Mock()
+        channel.request.side_effect = TransportError("操作结果暂时无法确认")
+        with self.assertRaisesRegex(remote.RemoteError, "结果暂时无法确认"):
+            remote.AdminClient("http://example.invalid", TOKEN, transport=channel).post("actions/user.plus", {})
+        self.assertEqual(channel.request.call_count, 1)
 
     def test_conflict_can_be_handled_without_resubmitting(self):
-        opener = Mock()
-        stream = io.BytesIO(json.dumps({"status": "error", "code": "CONFLICT", "msg": "内容已更新"}).encode())
-        opener.open.side_effect = HTTPError("http://example.invalid", 409, "fixture", {}, stream)
-        with patch.object(remote, "build_opener", return_value=opener):
-            with self.assertRaisesRegex(remote.RemoteError, "刷新管理表单") as raised:
-                remote.AdminClient("http://example.invalid", TOKEN).post("actions/announcement.save", {})
+        channel = Mock()
+        channel.request.side_effect = TransportError("请刷新管理表单", status_code=409, code="CONFLICT")
+        with self.assertRaisesRegex(remote.RemoteError, "刷新管理表单") as raised:
+            remote.AdminClient("http://example.invalid", TOKEN, transport=channel).post("actions/announcement.save", {})
         self.assertEqual(raised.exception.status_code, 409)
         self.assertEqual(raised.exception.code, "CONFLICT")
-        self.assertTrue(stream.closed)
+        self.assertEqual(channel.request.call_count, 1)
 
     def test_large_update_file_is_sent_in_bounded_chunks_and_can_cancel(self):
         with tempfile.TemporaryDirectory(prefix=".remote-chunks-", dir=ROOT) as folder:
@@ -183,8 +158,6 @@ class RemoteControlsUITests(unittest.IsolatedAsyncioTestCase):
         app.connected, app.client = False, None
         app.username_input.value = "admin-fixture"
         app.password_input.value = "fixture-secret"
-        app._preferences = SimpleNamespace(get=AsyncMock(return_value=None),
-                                           set=AsyncMock(return_value=True))
         return app
 
     @staticmethod
@@ -205,83 +178,111 @@ class RemoteControlsUITests(unittest.IsolatedAsyncioTestCase):
         transport.request.side_effect = request
         return transport
 
-    async def test_first_login_never_sends_password_before_identity_confirmation(self):
-        app, certificate, transport = self.login_app(), self.public_certificate(), self.transport()
+    async def test_launch_schedules_automatic_lookup_and_displays_only_login_fields(self):
+        import flet as ft
+        page = SimpleNamespace(controls=[], update=Mock(), run_task=Mock())
+        await remote.main(page)
+        prepare = page.run_task.call_args.args[0]
+        app = prepare.__self__
+        controls = app._screen()[0].content.controls
+        self.assertEqual([type(c) for c in controls], [ft.TextField, ft.TextField, ft.FilledButton])
+        self.assertEqual([c.label for c in controls[:2]], ["管理账号", "管理密码"])
         with patch("jimi_remote_transport.SecureAdminTransport") as transport_type:
-            transport_type.fetch_identity.return_value = {"certificate": certificate}
-            transport_type.return_value = transport
-            await app.connect()
-            self.assertFalse(app.connected)
+            transport_type.fetch_identity.return_value = {"certificate": self.public_certificate()}
+            await prepare()
+            transport_type.fetch_identity.assert_called_once_with(remote.DEFAULT_SERVER_URL)
             transport_type.assert_not_called()
+        self.assertFalse(app.connected)
+        self.assertFalse(app.error)
+
+    async def test_login_waits_for_shared_verification_and_cannot_double_submit(self):
+        app, certificate, transport = self.login_app(), self.public_certificate(), self.transport()
+        verified = asyncio.get_running_loop().create_future()
+        started = asyncio.Event()
+        def fetch(server):
+            started.set()
+            return verified
+        with patch("jimi_remote_transport.SecureAdminTransport") as transport_type, \
+             patch("asyncio.to_thread", new=self.deferred):
+            transport_type.fetch_identity.side_effect = fetch
+            transport_type.return_value = transport
+            warmup = asyncio.create_task(app.prepare_server())
+            await started.wait()
+            login = asyncio.create_task(app.connect())
+            await asyncio.sleep(0)
+            await app.connect()
             transport.request.assert_not_called()
-            dialog = app.page.show_dialog.call_args.args[0]
-            self.assertEqual(dialog.title.value, "核对服务器身份")
-            await dialog.actions[1].on_click(None)
+            self.assertEqual(app.password_input.value, "")
+            verified.set_result({"certificate": certificate})
+            await asyncio.gather(warmup, login)
+        app.page.show_dialog.assert_not_called()
+        transport_type.fetch_identity.assert_called_once_with(remote.DEFAULT_SERVER_URL)
+        transport_type.assert_called_once_with(remote.DEFAULT_SERVER_URL, certificate)
         self.assertTrue(app.connected)
         self.assertEqual(app.principal["username"], "admin-fixture")
-        self.assertEqual(app.password_input.value, "")
         self.assertIs(app.client.transport, transport)
         self.assertEqual(transport.token, TOKEN)
         transport.request.assert_any_call("POST", "auth/login",
             values={"username": "admin-fixture", "password": "fixture-secret"})
-        app._preferences.set.assert_awaited_once_with(app._pin_key(app.url_input.value), certificate)
-        self.assertNotIn("fixture-secret", str(app._preferences.set.call_args))
-        self.assertNotIn("admin-fixture", str(app._preferences.set.call_args))
+        self.assertEqual(sum(call.args[1] == "auth/login" for call in transport.request.call_args_list), 1)
 
-    async def test_saved_public_pin_skips_prompt_but_changed_pin_never_silently_replaces(self):
-        certificate, transport = self.public_certificate(), self.transport()
-        app = self.login_app()
-        app._preferences.get.return_value = certificate
+    async def test_unverifiable_server_never_receives_credentials_retry_can_recover(self):
+        from jimi_remote_transport import TransportError
+        app, transport = self.login_app(), self.transport()
         with patch("jimi_remote_transport.SecureAdminTransport") as transport_type:
-            transport_type.fetch_identity.return_value = {"certificate": certificate}
+            transport_type.fetch_identity.side_effect = [TransportError("无法验证服务器身份。"),
+                                                        {"certificate": self.public_certificate()}]
             transport_type.return_value = transport
+            await app.connect()
+            self.assertFalse(app.connected)
+            self.assertFalse(app.login_busy)
+            self.assertEqual(app.password_input.value, "")
+            transport_type.assert_not_called()
+            transport.request.assert_not_called()
+            app.password_input.value = "fixture-secret"
             await app.connect()
         self.assertTrue(app.connected)
         app.page.show_dialog.assert_not_called()
-        changed = self.login_app()
-        changed._preferences.get.return_value = "old-server-certificate"
-        with patch("jimi_remote_transport.SecureAdminTransport") as transport_type:
-            transport_type.fetch_identity.return_value = {"certificate": certificate}
-            await changed.connect()
-            dialog = changed.page.show_dialog.call_args.args[0]
-            self.assertEqual(dialog.title.value, "服务器身份已改变")
-            transport_type.assert_not_called()
-            changed._preferences.set.assert_not_called()
-            await dialog.actions[0].on_click(None)
-        self.assertFalse(changed.connected)
-        self.assertFalse(changed.login_busy)
-        self.assertEqual(changed.password_input.value, "")
 
-    async def test_cancelled_identity_check_cannot_reopen_trust_or_send_credentials(self):
+    async def test_disconnect_during_identity_verification_cannot_send_credentials(self):
         app = self.login_app()
-        future = asyncio.get_running_loop().create_future()
+        verified = asyncio.get_running_loop().create_future()
+        started = asyncio.Event()
+        def fetch(server):
+            started.set()
+            return verified
         with patch("jimi_remote_transport.SecureAdminTransport") as transport_type, \
              patch("asyncio.to_thread", new=self.deferred):
-            transport_type.fetch_identity.return_value = future
-            task = asyncio.create_task(app.connect())
-            await asyncio.sleep(0)
-            await app.cancel_login()
-            future.set_result({"certificate": self.public_certificate()})
-            await task
-        app.page.show_dialog.assert_not_called()
+            transport_type.fetch_identity.side_effect = fetch
+            login = asyncio.create_task(app.connect())
+            await started.wait()
+            await app.on_disconnect()
+            verified.set_result({"certificate": self.public_certificate()})
+            await login
+            transport_type.assert_not_called()
         self.assertFalse(app.connected)
         self.assertIsNone(app.client)
 
     async def test_password_cleared_while_login_is_running_and_late_session_is_revoked(self):
         app, certificate, transport = self.login_app(), self.public_certificate(), self.transport()
-        app._preferences.get.return_value = certificate
-        future = asyncio.get_running_loop().create_future()
-        transport.request.side_effect = lambda method, path, **kwargs: future if path == "auth/login" else {}
+        reply = asyncio.get_running_loop().create_future()
+        sent = asyncio.Event()
+        def request(method, path, **kwargs):
+            if path == "auth/login":
+                sent.set()
+                return reply
+            return {}
+        transport.request.side_effect = request
         with patch("jimi_remote_transport.SecureAdminTransport") as transport_type, \
              patch("asyncio.to_thread", new=self.deferred):
             transport_type.fetch_identity.return_value = {"certificate": certificate}
             transport_type.return_value = transport
-            task = asyncio.create_task(app.connect())
-            await asyncio.sleep(0)
+            login = asyncio.create_task(app.connect())
+            await sent.wait()
             self.assertEqual(app.password_input.value, "")
-            await app.cancel_login()
-            future.set_result({"token": TOKEN, "principal": {"id": "fixture", "username": "admin"}})
-            await task
+            await app.on_disconnect()
+            reply.set_result({"token": TOKEN, "principal": {"id": "fixture", "username": "admin"}})
+            await login
         self.assertFalse(app.connected)
         self.assertIsNone(app.client)
         transport.request.assert_any_call("POST", "auth/logout", values={})
@@ -290,7 +291,6 @@ class RemoteControlsUITests(unittest.IsolatedAsyncioTestCase):
     async def test_status_failure_does_not_repeat_successful_login(self):
         from jimi_remote_transport import TransportError
         app, certificate, transport = self.login_app(), self.public_certificate(), self.transport()
-        app._preferences.get.return_value = certificate
         original = transport.request.side_effect
         transport.request.side_effect = lambda method, path, **kwargs: (
             original(method, path, **kwargs) if path != "status" else
@@ -303,26 +303,6 @@ class RemoteControlsUITests(unittest.IsolatedAsyncioTestCase):
             await app.refresh()
         self.assertEqual(sum(call.args[1] == "auth/login" for call in transport.request.call_args_list), 1)
         self.assertEqual(app.password_input.value, "")
-
-    async def test_double_confirmation_cannot_create_two_login_sessions(self):
-        app, certificate, transport = self.login_app(), self.public_certificate(), self.transport()
-        future = asyncio.get_running_loop().create_future()
-        transport.request.side_effect = lambda method, path, **kwargs: (
-            future if path == "auth/login" else {"status": "success", "server": {}})
-        with patch("jimi_remote_transport.SecureAdminTransport") as transport_type, \
-             patch("asyncio.to_thread", new=self.deferred):
-            transport_type.fetch_identity.return_value = {"certificate": certificate}
-            transport_type.return_value = transport
-            await app.connect()
-            approve = app.page.show_dialog.call_args.args[0].actions[1].on_click
-            first = asyncio.create_task(approve(None))
-            await asyncio.sleep(0)
-            await approve(None)
-            self.assertEqual(transport.request.call_count, 1)
-            future.set_result({"token": TOKEN, "principal": {"id": "fixture", "username": "admin"}})
-            await first
-        self.assertTrue(app.connected)
-        self.assertEqual(sum(call.args[1] == "auth/login" for call in transport.request.call_args_list), 1)
 
     async def test_audit_pages_require_manual_click_and_have_no_management_form(self):
         app = self.app("audit")

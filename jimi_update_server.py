@@ -3,6 +3,7 @@
 import base64
 import contextlib
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -108,13 +109,13 @@ class HybridPublisher:
         self._signing_key()
         return {"private_key_path": str(self.private_key_path), "key_id": key_id(self._trust())}
 
-    def _signing_key(self):
+    def _signing_key(self, *, retain_portable=True):
         if self.portable:
             if self.private_key_path.is_symlink():
                 raise UpdatePublicationError(
                     "服务端目录中的签名私钥不能使用外部文件链接，请放入原私钥文件以便整目录迁移。"
                 )
-            if not self.private_key_path.exists():
+            if retain_portable and not self.private_key_path.exists():
                 private_key = self._load_signing_key(self._configured_private_key_path)
                 self._retain_portable_private_key(private_key)
         return self._load_signing_key(self.private_key_path)
@@ -349,6 +350,14 @@ class HybridPublisher:
                     )).decode("ascii")}
         verify_envelope(envelope, self._trust())
         return envelope
+
+    def attest_remote_tls_identity(self, certificate_der):
+        """Attest the running admin TLS certificate, without creating or replacing any key."""
+        issued_at = int(time.time())
+        payload = {"schema": 1, "purpose": "jimi.remote-control.tls-identity.v1",
+                   "certificate_sha256": hashlib.sha256(certificate_der).hexdigest(),
+                   "issued_at": issued_at, "expires_at": issued_at + 86400}
+        return self._sign(payload, self._signing_key(retain_portable=False))
 
     def withdraw(self, commit_callback=None, *, legacy_fallback=False):
         """Publish a signed cancellation; an empty installation has nothing to cancel."""
