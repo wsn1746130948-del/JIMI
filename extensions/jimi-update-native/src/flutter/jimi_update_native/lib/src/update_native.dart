@@ -13,6 +13,17 @@ class UpdateNativeBridge {
   final MethodChannel _channel;
   final bool _isAndroid;
 
+  void listenMessageClick(VoidCallback listener) {
+    if (_isAndroid)
+      _channel.setMethodCallHandler((call) async {
+        if (call.method == 'background_messages_click') listener();
+      });
+  }
+
+  void dispose() {
+    if (_isAndroid) _channel.setMethodCallHandler(null);
+  }
+
   Future<Map<String, dynamic>> showWelcome(
     String path,
     String edition, {
@@ -39,6 +50,11 @@ class UpdateNativeBridge {
 
   Future<Map<String, dynamic>> launcherIconState() =>
       _invoke('launcher_icon_state');
+
+  Future<Map<String, dynamic>> backgroundMessages(
+    String method, [
+    Map<String, dynamic>? arguments,
+  ]) => _invoke(method, arguments);
 
   Future<Map<String, dynamic>> setLauncherIcon(String icon) {
     if (!const {'classic', 'cat'}.contains(icon)) {
@@ -139,11 +155,41 @@ class UpdateNativeService extends FletService {
   @override
   void init() {
     super.init();
+    _bridge.listenMessageClick(() => control.triggerEvent('message_click', {}));
     control.addInvokeMethodListener(_invoke);
   }
 
   Future<dynamic> _invoke(String method, dynamic arguments) async {
     switch (method) {
+      case 'background_messages_state':
+      case 'background_messages_request_permission':
+      case 'background_messages_pending_click':
+        return _bridge.backgroundMessages(method);
+      case 'background_messages_open_settings':
+        if (arguments is! Map ||
+            !const {
+              'notifications',
+              'autostart',
+              'battery',
+            }.contains(arguments['kind'])) {
+          return {'available': false, 'reason': 'invalid_arguments'};
+        }
+        return _bridge.backgroundMessages(method, {'kind': arguments['kind']});
+      case 'background_messages_configure':
+        if (arguments is! Map ||
+            arguments['enabled'] is! bool ||
+            (arguments.containsKey('clear') && arguments['clear'] is! bool) ||
+            (arguments.containsKey('visible') &&
+                arguments['visible'] is! bool) ||
+            ['base_url', 'phone', 'token', 'cursor', 'active_conversation'].any(
+              (key) => arguments.containsKey(key) && arguments[key] is! String,
+            )) {
+          return {'available': false, 'reason': 'invalid_arguments'};
+        }
+        return _bridge.backgroundMessages(
+          method,
+          Map<String, dynamic>.from(arguments),
+        );
       case 'show_welcome':
         if (arguments is! Map ||
             arguments['path'] is! String ||
@@ -188,6 +234,7 @@ class UpdateNativeService extends FletService {
 
   @override
   void dispose() {
+    _bridge.dispose();
     control.removeInvokeMethodListener(_invoke);
     super.dispose();
   }

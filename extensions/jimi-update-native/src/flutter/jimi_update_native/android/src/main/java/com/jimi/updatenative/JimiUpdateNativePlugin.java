@@ -1,6 +1,7 @@
 package com.jimi.updatenative;
 
 import android.app.Activity;
+import android.app.Application;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
@@ -10,6 +11,7 @@ import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
@@ -35,26 +37,40 @@ import io.flutter.embedding.engine.plugins.activity.ActivityAware;
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
+import io.flutter.plugin.common.PluginRegistry;
 
 /** Standard, user-confirmed Android self-update from an app-private APK only. */
 public final class JimiUpdateNativePlugin
-        implements FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler {
+        implements FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler, PluginRegistry.NewIntentListener {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicBoolean installing = new AtomicBoolean();
     private MethodChannel channel;
     private Context context;
     private Activity activity;
+    private ActivityPluginBinding activityBinding;
+    private final Application.ActivityLifecycleCallbacks messageLifecycle = new Application.ActivityLifecycleCallbacks() {
+        @Override public void onActivityStopped(Activity value) { if (value == activity) BackgroundMessages.visible = false; }
+        @Override public void onActivityDestroyed(Activity value) { if (value == activity) BackgroundMessages.visible = false; }
+        @Override public void onActivityCreated(Activity value, Bundle state) { }
+        @Override public void onActivityStarted(Activity value) { }
+        @Override public void onActivityResumed(Activity value) { }
+        @Override public void onActivityPaused(Activity value) { }
+        @Override public void onActivitySaveInstanceState(Activity value, Bundle state) { }
+    };
     private ExecutorService worker;
     private ExecutorService launcherWorker;
     private ExecutorService cacheWorker;
+    private ExecutorService messageWorker;
     private WelcomeIntro welcome;
     private volatile int generation;
 
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
         context = binding.getApplicationContext();
+        ((Application) context).registerActivityLifecycleCallbacks(messageLifecycle);
         worker = Executors.newSingleThreadExecutor(r -> new Thread(r, "jimi-update-native"));
         launcherWorker = Executors.newSingleThreadExecutor(r -> new Thread(r, "jimi-launcher-native"));
         cacheWorker = Executors.newSingleThreadExecutor(r -> new Thread(r, "jimi-cache-info"));
+        messageWorker = Executors.newSingleThreadExecutor(r -> new Thread(r, "jimi-message-settings"));
         generation++;
         channel = new MethodChannel(binding.getBinaryMessenger(), "jimi/update_native");
         channel.setMethodCallHandler(this);
@@ -67,6 +83,41 @@ public final class JimiUpdateNativePlugin
         boolean cacheCall = "cache_storage_info".equals(call.method);
         final Context app = context;
         final int requestGeneration = generation;
+        if (call.method.startsWith("background_messages_")) {
+            if (app == null) { result.success(unavailable("engine_detached")); return; }
+            if ("background_messages_open_settings".equals(call.method)) {
+                try { result.success(BackgroundMessages.settings(activity, call.argument("kind"))); }
+                catch (RuntimeException error) { result.success(unavailable("invalid_arguments")); }
+                return;
+            }
+            if ("background_messages_request_permission".equals(call.method)) {
+                if (activity != null && Build.VERSION.SDK_INT >= 33 && !BackgroundMessages.permission(app))
+                    activity.requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 8012);
+                result.success(BackgroundMessages.state(app));
+                return;
+            }
+            final ExecutorService messages = messageWorker;
+            if (messages == null || messages.isShutdown()) { result.success(unavailable("engine_detached")); return; }
+            try { messages.execute(() -> {
+                Map<String, Object> value;
+                try {
+                    if ("background_messages_state".equals(call.method)) value = BackgroundMessages.state(app);
+                    else if ("background_messages_pending_click".equals(call.method)) value = BackgroundMessages.pending(app);
+                    else if ("background_messages_configure".equals(call.method) && call.arguments instanceof Map)
+                        value = BackgroundMessages.configure(app, (Map<?, ?>) call.arguments);
+                    else value = unavailable("invalid_arguments");
+                } catch (IllegalArgumentException error) { value = unavailable("invalid_arguments"); }
+                catch (Exception error) { value = unavailable("receiver_configuration_failed"); }
+                final Map<String, Object> answer = value;
+                main.post(() -> {
+                    if (context != null && requestGeneration == generation) {
+                        answer.put("welcome_active", welcome != null && welcome.isActive());
+                        result.success(answer);
+                    }
+                });
+            }); } catch (RejectedExecutionException detached) { result.success(unavailable("engine_detached")); }
+            return;
+        }
         if ("show_welcome".equals(call.method)) {
             Object path = call.argument("path"), edition = call.argument("edition"), replay = call.argument("replay");
             if (app == null || !(path instanceof String) || !(edition instanceof String) || !(replay instanceof Boolean)) {
@@ -404,6 +455,8 @@ public final class JimiUpdateNativePlugin
     }
 
     @Override public void onAttachedToActivity(ActivityPluginBinding binding) {
+        activityBinding = binding;
+        binding.addOnNewIntentListener(this);
         activity = binding.getActivity();
         if (welcome != null) welcome.attach(activity);
         final Activity attachedActivity = activity;
@@ -431,6 +484,9 @@ public final class JimiUpdateNativePlugin
         }
     }
     @Override public void onDetachedFromActivityForConfigChanges() {
+        if (activityBinding != null) activityBinding.removeOnNewIntentListener(this);
+        activityBinding = null;
+        BackgroundMessages.visible = false;
         if (welcome != null) welcome.detach(true);
         activity = null;
     }
@@ -438,11 +494,18 @@ public final class JimiUpdateNativePlugin
         onAttachedToActivity(binding);
     }
     @Override public void onDetachedFromActivity() {
+        if (activityBinding != null) activityBinding.removeOnNewIntentListener(this);
+        activityBinding = null;
+        BackgroundMessages.visible = false;
         if (welcome != null) welcome.detach(false);
         activity = null;
     }
 
     @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
+        if (context instanceof Application) ((Application) context).unregisterActivityLifecycleCallbacks(messageLifecycle);
+        if (activityBinding != null) activityBinding.removeOnNewIntentListener(this);
+        activityBinding = null;
+        BackgroundMessages.visible = false;
         generation++;
         if (channel != null) channel.setMethodCallHandler(null);
         channel = null;
@@ -456,6 +519,14 @@ public final class JimiUpdateNativePlugin
         launcherWorker = null;
         if (cacheWorker != null) cacheWorker.shutdownNow();
         cacheWorker = null;
+        if (messageWorker != null) messageWorker.shutdownNow();
+        messageWorker = null;
         installing.set(false);
+    }
+
+    @Override public boolean onNewIntent(Intent intent) {
+        if (!intent.getBooleanExtra(BackgroundMessages.CLICK, false)) return false;
+        if (channel != null) channel.invokeMethod("background_messages_click", null);
+        return true;
     }
 }

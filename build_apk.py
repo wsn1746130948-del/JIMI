@@ -39,6 +39,7 @@ REQUIRED_APP_FILES = (
     "jimi_update_client.py", "jimi_update_protocol.py",
     "jimi_storage_cleanup.py", "jimi_storage_ui.py", "jimi_server_connection.py",
     "jimi_browser.py", "jimi_compose_ui.py", "jimi_ai.py", "jimi_plus_ui.py", "jimi_group_assistant_ui.py",
+    "jimi_background_messages.py",
     "jimi_update_trust.json", "pyproject.toml",
 )
 
@@ -51,6 +52,8 @@ def packaging_exclusions(root: Path) -> list[str]:
     excluded.update({"extensions", "previews", "build", "build_apk.py",
                      "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin",
                      "jimi_group_assistant.py", "jimi_server_runtime.py", "jimi_remote_admin.py",
+                     "jimi_background_inbox.py", "background_messages.sqlite3", "background_messages.sqlite3-journal",
+                     "background_messages.sqlite3-wal", "background_messages.sqlite3-shm",
                      "jimi_remote_control.py", "jimi_remote_actions.py", "jimi_remote_accounts.py", "jimi_remote_transport.py",
                      "build_remote_control.py", "remote_admin_settings.json", "remote_admin_accounts.sqlite3", "remote_admin_accounts.sqlite3-journal", "remote-admin-tls.pem", "logs"})
     for child in root.iterdir():

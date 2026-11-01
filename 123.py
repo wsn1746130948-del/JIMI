@@ -5,6 +5,7 @@ import threading
 import time
 import logging
 import shutil
+import sqlite3
 import base64
 import io
 import atexit
@@ -20,6 +21,7 @@ from datetime import datetime, timedelta
 from urllib.parse import unquote, urlparse
 from flask import Flask, request, jsonify, send_from_directory, send_file, redirect
 from jimi_update_server import HybridPublisher, install_update_routes
+from jimi_background_inbox import install_background_inbox
 import jimi_server_runtime as server_runtime
 import jimi_ai as ai_runtime
 import jimi_group_assistant as group_ai_runtime
@@ -174,6 +176,17 @@ def save_db(file_name, data):
         finally:
             if os.path.exists(temp_path):
                 os.remove(temp_path)
+        inbox = globals().get("background_message_inbox")
+        if inbox is not None:
+            kind = {USER_DB: "users", BAN_DB: "bans", POLICY_DB: "policies", FRIEND_DB: "friends",
+                    GROUP_DB: "groups", CHAT_DB: "chats"}.get(file_name)
+            if kind:
+                try:
+                    inbox.database_saved(kind, data)
+                except Exception:
+                    # The chat write has already committed. A failed optional
+                    # inbox index must not turn it into a failed send/retry.
+                    runtime_logger.exception("background_inbox_commit_failed")
 
 
 def ensure_group_numbers(groups=None):
@@ -1695,6 +1708,7 @@ def mobile_capabilities():
         "api_version": 1,
         "capabilities": {
             "incremental_messages": True,
+            "background_messages": globals().get("background_message_inbox") is not None,
             "server_ai_search": True,
             "server_group_ai": True,
             "web_search": True
@@ -3074,6 +3088,22 @@ def upload_photo():
         with open(filename, "wb") as f: f.write(base64.b64decode(img_b64))
         print(f"\n[合规系统] ✅ 已接收到终端 {phone} 的实人核验照片：{filename}")
     return jsonify({"status": "success"})
+
+
+def background_inbox_snapshot():
+    with DB_LOCK:
+        return {"users": load_db(USER_DB), "bans": load_account_bans(),
+                "policies": load_policy_store(), "friends": load_db(FRIEND_DB),
+                "groups": load_db(GROUP_DB), "chats": load_db(CHAT_DB)}
+
+
+try:
+    background_message_inbox = install_background_inbox(
+        app, os.path.join(BASE_DIR, "background_messages.sqlite3"), background_inbox_snapshot)
+    atexit.register(background_message_inbox.close)
+except (OSError, ValueError, sqlite3.Error):
+    background_message_inbox = None
+    runtime_logger.exception("background_inbox_start_failed")
 
 
 def run_flask():

@@ -64,6 +64,8 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
     private String edition;
     private int position;
     private boolean active, prepared, ended, foreground = true, leaving, registered, hasFocus;
+
+    boolean isActive() { return active; }
     private boolean frameRendered, endFrameReady, renderingEnding, seeking, focusInterrupted, focusRequested;
     private int focusEpoch;
     private AudioManager.OnAudioFocusChangeListener focusListener;

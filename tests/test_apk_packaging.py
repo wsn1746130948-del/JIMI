@@ -115,6 +115,17 @@ class PackagingTests(unittest.TestCase):
         self.assertTrue(remote_files <= set(config["app"]["exclude"]))
         self.assertTrue(remote_files <= set(config["cleanup"]["app_files"]))
 
+    def test_background_inbox_server_and_private_journal_stay_out_of_mobile_packages(self):
+        config = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+        private = {"jimi_background_inbox.py", "background_messages.sqlite3",
+                   "background_messages.sqlite3-wal", "background_messages.sqlite3-shm",
+                   "background_messages.sqlite3-journal"}
+        self.assertTrue(private <= set(config["tool"]["flet"]["app"]["exclude"]))
+        self.assertTrue(private <= set(build_apk.packaging_exclusions(self.root)))
+        cleanup = config["tool"]["flet"]["cleanup"]["app_files"]
+        self.assertIn("jimi_background_inbox.py", cleanup)
+        self.assertIn("background_messages.sqlite3-*", cleanup)
+
     def test_check_only_does_not_start_a_build(self):
         with mock.patch.object(build_apk, "ROOT", self.root), \
              mock.patch.object(build_apk.subprocess, "run") as run, \

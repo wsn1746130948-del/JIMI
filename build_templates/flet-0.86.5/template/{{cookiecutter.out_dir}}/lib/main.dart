@@ -310,12 +310,23 @@ class _BootOverlayState extends State<_BootOverlay> {
   }
 }
 
+String? _redactBackgroundMessageLog(String? message) =>
+    message?.contains(".background_messages_configure(") == true
+        ? "JIMI background receipt configuration [redacted]"
+        : message;
+
 Future prepareApp() async {
   if (!_args.contains("--debug") && isRelease) {
     // ignore: avoid_returning_null_for_void
     debugPrint = (String? message, {int? wrapWidth}) => null;
   } else {
     _args.remove("--debug");
+    // Flet logs invoke arguments before dispatch. Keep the read-only inbox
+    // credential out of profile/debug logs as well as the quiet release build.
+    final output = debugPrint;
+    debugPrint = (String? message, {int? wrapWidth}) {
+      output(_redactBackgroundMessageLog(message), wrapWidth: wrapWidth);
+    };
   }
 
   // Linux desktop integration tests run under xvfb; waiting for the native

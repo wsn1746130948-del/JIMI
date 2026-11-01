@@ -6,6 +6,53 @@ from jimi_update_native import UpdateNative
 
 
 class UpdateNativeContractTests(unittest.TestCase):
+    def test_background_receipt_passes_only_explicit_scoped_configuration(self):
+        service = UpdateNative()
+        with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:
+            invoke.return_value = {"available": True, "credential_ready": True, "enabled": False}
+            result = asyncio.run(service.background_messages_configure(
+                False, base_url="http://127.0.0.1:5000/", phone="000",
+                token="opaque-read-only-credential", cursor="17",
+                active_conversation="friend:222", visible=True))
+            self.assertTrue(result["credential_ready"])
+            self.assertEqual(invoke.call_args.args, ("background_messages_configure", {
+                "enabled": False, "base_url": "http://127.0.0.1:5000", "phone": "000",
+                "token": "opaque-read-only-credential", "cursor": "17",
+                "active_conversation": "friend:222", "visible": True, "clear": False,
+            }))
+            asyncio.run(service.background_messages_configure(False, clear=True))
+            self.assertNotIn("token", invoke.call_args.args[1])
+            self.assertTrue(invoke.call_args.args[1]["clear"])
+            invoke.reset_mock()
+            for arguments in (
+                {"enabled": 1}, {"enabled": True}, {"enabled": True, "clear": True},
+                {"enabled": False, "base_url": "http://user:password@host"},
+                {"enabled": False, "base_url": "http://host:invalid"},
+                {"enabled": False, "token": "credential\nheader"},
+                {"enabled": False, "cursor": 23},
+            ):
+                with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                    asyncio.run(service.background_messages_configure(**arguments))
+            invoke.assert_not_awaited()
+
+    def test_background_receipt_handles_older_native_clients_and_settings(self):
+        service = UpdateNative()
+        with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:
+            invoke.side_effect = RuntimeError("method unavailable")
+            for call in (service.background_messages_state,
+                         service.background_messages_request_permission,
+                         service.background_messages_pending_click):
+                self.assertFalse(asyncio.run(call())["available"])
+            invoke.side_effect = None
+            invoke.return_value = {"available": True, "opened": True}
+            for kind in ("notifications", "autostart", "battery"):
+                self.assertTrue(asyncio.run(service.background_messages_open_settings(kind))["opened"])
+                self.assertEqual(invoke.call_args.args, ("background_messages_open_settings", {"kind": kind}))
+            invoke.reset_mock()
+            with self.assertRaises(ValueError):
+                asyncio.run(service.background_messages_open_settings("unrelated"))
+            invoke.assert_not_awaited()
+
     def test_cache_info_is_read_only_and_validates_android_roots_and_counts(self):
         service = UpdateNative()
         valid = {"available": True, "cache_roots": ["/data/user/0/com.jimi/cache", "/storage/emulated/0/Android/data/com.jimi/cache"],

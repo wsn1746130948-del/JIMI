@@ -1,6 +1,7 @@
 """Android package metadata, system installation and selectable launcher icons."""
 
 from typing import Any
+from urllib.parse import urlsplit
 
 import flet as ft
 
@@ -13,6 +14,72 @@ class UpdateNative(ft.Service):
     It does not mean installation finished. Reconcile ``install_status`` with
     the actual installed package and its source hash after the app next opens.
     """
+
+    on_message_click: ft.EventHandler[ft.Event["UpdateNative"]] | None = None
+
+    async def _background_messages(self, method: str, arguments: dict | None = None,
+                                   *, timeout: float = 15) -> dict[str, Any]:
+        try:
+            result = await self._invoke_method(method, arguments, timeout=timeout)
+        except Exception:
+            return {"available": False, "reason": "background_messages_unavailable"}
+        if not isinstance(result, dict) or type(result.get("available")) is not bool:
+            return {"available": False, "reason": "invalid_native_result"}
+        return result
+
+    async def background_messages_state(self) -> dict[str, Any]:
+        return await self._background_messages("background_messages_state")
+
+    async def background_messages_configure(
+        self, enabled: bool, *, base_url: str = "", phone: str = "",
+        token: str | None = None, active_conversation: str = "", visible: bool = True,
+        clear: bool = False, cursor: str | None = None,
+    ) -> dict[str, Any]:
+        """Hand a read-only inbox credential to Android's encrypted storage."""
+        if any(type(value) is not bool for value in (enabled, visible, clear)):
+            raise ValueError("enabled, visible and clear must be booleans")
+        if not isinstance(phone, str) or len(phone) > 128 or "\n" in phone or "\r" in phone:
+            raise ValueError("invalid account")
+        if (not isinstance(active_conversation, str) or len(active_conversation) > 256
+                or any(c in active_conversation for c in "\r\n\0")):
+            raise ValueError("invalid conversation")
+        if token is not None and (not isinstance(token, str) or not token
+                                  or len(token) > 2048 or any(c in token for c in "\r\n\0")):
+            raise ValueError("invalid inbox credential")
+        if cursor is not None and (not isinstance(cursor, str) or len(cursor) > 256
+                                   or any(c in cursor for c in "\r\n\0")):
+            raise ValueError("invalid inbox cursor")
+        if not isinstance(base_url, str) or any(c in base_url for c in "\r\n\0"):
+            raise ValueError("invalid server address")
+        try:
+            address = urlsplit(base_url)
+            _ = address.port
+        except ValueError as exc:
+            raise ValueError("invalid server address") from exc
+        if base_url and (address.scheme not in {"http", "https"} or not address.hostname
+                         or address.username is not None or address.password is not None
+                         or address.query or address.fragment):
+            raise ValueError("invalid server address")
+        if enabled and (not base_url or not phone.strip() or clear):
+            raise ValueError("background receipt requires an account and server")
+        arguments = {"enabled": enabled, "base_url": base_url.rstrip("/"), "phone": phone.strip(),
+                     "active_conversation": active_conversation, "visible": visible, "clear": clear}
+        if token is not None:
+            arguments["token"] = token
+        if cursor is not None:
+            arguments["cursor"] = cursor
+        return await self._background_messages("background_messages_configure", arguments)
+
+    async def background_messages_open_settings(self, kind: str) -> dict[str, Any]:
+        if kind not in {"notifications", "autostart", "battery"}:
+            raise ValueError("invalid background setting")
+        return await self._background_messages("background_messages_open_settings", {"kind": kind})
+
+    async def background_messages_request_permission(self) -> dict[str, Any]:
+        return await self._background_messages("background_messages_request_permission", timeout=60)
+
+    async def background_messages_pending_click(self) -> dict[str, Any]:
+        return await self._background_messages("background_messages_pending_click")
 
     async def show_welcome(self, path: str, edition: str, *, replay: bool = False) -> dict[str, Any]:
         """Show a local first-use movie; Android owns the real start button."""

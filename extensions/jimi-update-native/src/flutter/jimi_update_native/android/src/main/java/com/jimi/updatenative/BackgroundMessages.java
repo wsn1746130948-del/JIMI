@@ -1,0 +1,245 @@
+package com.jimi.updatenative;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
+import java.net.URI;
+import java.security.KeyStore;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
+
+/** User-controlled receiver configuration, independent of a Flutter Activity. */
+final class BackgroundMessages {
+    static final String PREFS = "jimi-background-messages-v1";
+    static final String INCOMING = "jimi-messages-v1";
+    static final String ONGOING = "jimi-background-receiver-v1";
+    static final String CLICK = "jimi_background_message";
+    static final Object LOCK = new Object();
+    static volatile boolean visible;
+    static volatile String activeConversation = "";
+    static volatile long generation;
+    static volatile boolean running;
+    private static final String KEY = "jimi-background-messages-key-v1";
+
+    static SharedPreferences prefs(Context app) { return app.getSharedPreferences(PREFS, Context.MODE_PRIVATE); }
+
+    static void channels(Context app) {
+        if (Build.VERSION.SDK_INT < 26) return;
+        NotificationManager manager = app.getSystemService(NotificationManager.class);
+        NotificationChannel messages = new NotificationChannel(INCOMING, "聊天消息", NotificationManager.IMPORTANCE_HIGH);
+        messages.setDescription("好友与群聊的新消息");
+        messages.enableVibration(true);
+        manager.createNotificationChannel(messages);
+        NotificationChannel service = new NotificationChannel(ONGOING, "后台收信状态", NotificationManager.IMPORTANCE_LOW);
+        service.setDescription("用户开启的持续消息接收服务");
+        service.setShowBadge(false);
+        manager.createNotificationChannel(service);
+    }
+
+    static boolean permission(Context app) {
+        NotificationManager manager = app.getSystemService(NotificationManager.class);
+        return manager.areNotificationsEnabled() && (Build.VERSION.SDK_INT < 33 ||
+                app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED);
+    }
+
+    static Map<String, Object> state(Context app) {
+        SharedPreferences p = prefs(app);
+        Map<String, Object> result = new HashMap<>();
+        result.put("available", true);
+        result.put("enabled", p.getBoolean("enabled", false));
+        result.put("running", running);
+        result.put("credential_ready", !p.getString("token", "").isEmpty());
+        result.put("phone", p.getString("phone", ""));
+        result.put("base_url", p.getString("base_url", ""));
+        result.put("notification_granted", permission(app));
+        PowerManager power = app.getSystemService(PowerManager.class);
+        result.put("battery_unrestricted", power != null && power.isIgnoringBatteryOptimizations(app.getPackageName()));
+        result.put("manufacturer", Build.MANUFACTURER);
+        result.put("reason", p.getString("reason", ""));
+        result.put("requires_auth", p.getString("token", "").isEmpty() || p.getString("reason", "").startsWith("credential_"));
+        result.put("pending_click", !p.getString("click_conversation", "").isEmpty());
+        return result;
+    }
+
+    static String base(String input) {
+        try {
+            URI url = URI.create(input.trim());
+            if (!("http".equals(url.getScheme()) || "https".equals(url.getScheme())) ||
+                    url.getHost() == null || url.getRawUserInfo() != null || url.getRawQuery() != null || url.getRawFragment() != null)
+                throw new IllegalArgumentException("invalid_server");
+            String value = url.toString();
+            while (value.endsWith("/")) value = value.substring(0, value.length() - 1);
+            return value;
+        } catch (RuntimeException error) { throw new IllegalArgumentException("invalid_server"); }
+    }
+
+    private static SecretKey key() throws Exception {
+        KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+        store.load(null);
+        if (!store.containsAlias(KEY)) {
+            KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            generator.init(new KeyGenParameterSpec.Builder(KEY, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
+            generator.generateKey();
+        }
+        return ((KeyStore.SecretKeyEntry) store.getEntry(KEY, null)).getSecretKey();
+    }
+
+    static String encrypt(String token, String base, String phone) throws Exception {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, key());
+        cipher.updateAAD((base + "\n" + phone).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP) + "." +
+                Base64.encodeToString(cipher.doFinal(token.getBytes(java.nio.charset.StandardCharsets.UTF_8)), Base64.NO_WRAP);
+    }
+
+    static String token(Context app) throws Exception {
+        SharedPreferences p = prefs(app);
+        String[] parts = p.getString("token", "").split("\\.");
+        if (parts.length != 2) throw new IllegalStateException("credential_missing");
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)));
+        cipher.updateAAD((p.getString("base_url", "") + "\n" + p.getString("phone", "")).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return new String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    static Map<String, Object> configure(Context app, Map<?, ?> args) throws Exception {
+        synchronized (LOCK) {
+            if (!(args.get("enabled") instanceof Boolean)) throw new IllegalArgumentException("invalid_enabled");
+            SharedPreferences p = prefs(app);
+            boolean clear = Boolean.TRUE.equals(args.get("clear"));
+            boolean enabled = Boolean.TRUE.equals(args.get("enabled"));
+            String server = clear ? "" : args.get("base_url") instanceof String ? base((String) args.get("base_url")) : p.getString("base_url", "");
+            String phone = clear ? "" : args.get("phone") instanceof String ? ((String) args.get("phone")).trim() : p.getString("phone", "");
+            if (!clear && enabled && (server.isEmpty() || phone.isEmpty() || phone.length() > 100)) throw new IllegalArgumentException("invalid_account");
+            Object rawToken = args.get("token");
+            String incoming = rawToken instanceof String ? (String) rawToken : "";
+            if (incoming.length() > 4096) throw new IllegalArgumentException("invalid_token");
+            boolean same = server.equals(p.getString("base_url", "")) && phone.equals(p.getString("phone", ""));
+            boolean tokenChanged = !incoming.isEmpty();
+            if (same && tokenChanged) {
+                try { tokenChanged = !incoming.equals(token(app)); } catch (Exception missing) { /* Replace unavailable keys. */ }
+            }
+            boolean changed = clear || !same || tokenChanged || (enabled && paused(p));
+            if (!same || clear) cancelMessages(app);
+            SharedPreferences.Editor edit = p.edit();
+            if (!same || clear) edit.clear();
+            edit.putString("base_url", server).putString("phone", phone).putBoolean("enabled", enabled && !clear).putString("reason", "");
+            if (!incoming.isEmpty()) edit.putString("token", encrypt(incoming, server, phone));
+            if (args.get("cursor") instanceof String && (changed || p.getString("cursor", "").isEmpty()))
+                edit.putString("cursor", (String) args.get("cursor"));
+            if (!edit.commit()) throw new IllegalStateException("configuration_not_saved");
+            visible = Boolean.TRUE.equals(args.get("visible"));
+            activeConversation = args.get("active_conversation") instanceof String ? (String) args.get("active_conversation") : "";
+            if (changed || !enabled || clear) {
+                ++generation;
+                BackgroundMessageService.reconfigure();
+                if (!enabled || clear) app.stopService(new Intent(app, BackgroundMessageService.class));
+            }
+            if (enabled && !clear) start(app);
+            return state(app);
+        }
+    }
+
+    static void start(Context app) {
+        if (!prefs(app).getBoolean("enabled", false) || !permission(app) || paused(prefs(app))) return;
+        if (running) return;
+        channels(app);
+        try {
+            Intent intent = new Intent(app, BackgroundMessageService.class);
+            if (Build.VERSION.SDK_INT >= 26) app.startForegroundService(intent); else app.startService(intent);
+        } catch (RuntimeException blocked) {
+            prefs(app).edit().putString("reason", "background_start_restricted").apply();
+        }
+    }
+
+    static void stop(Context app, boolean clearToken, String reason) {
+        synchronized (LOCK) {
+            ++generation;
+            BackgroundMessageService.reconfigure();
+            SharedPreferences.Editor edit = prefs(app).edit().putBoolean("enabled", false).putString("reason", reason);
+            if (clearToken) {
+                edit.remove("token").remove("click_conversation").remove("click_group").remove("click_account").remove("click_base_url");
+                cancelMessages(app);
+            }
+            edit.commit();
+            app.stopService(new Intent(app, BackgroundMessageService.class));
+        }
+    }
+
+    static Map<String, Object> pending(Context app) {
+        synchronized (LOCK) {
+            SharedPreferences p = prefs(app);
+            Map<String, Object> result = new HashMap<>();
+            result.put("available", true);
+            result.put("conversation_id", p.getString("click_conversation", ""));
+            result.put("group", p.getBoolean("click_group", false));
+            result.put("account", p.getString("click_account", ""));
+            result.put("base_url", p.getString("click_base_url", ""));
+            p.edit().remove("click_conversation").remove("click_group").remove("click_account").remove("click_base_url").commit();
+            return result;
+        }
+    }
+
+    static Map<String, Object> settings(Activity activity, String kind) {
+        Map<String, Object> result = new HashMap<>();
+        result.put("available", activity != null);
+        if (activity == null) return result;
+        Intent intent;
+        if ("notifications".equals(kind)) {
+            intent = Build.VERSION.SDK_INT >= 26 ? new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, activity.getPackageName()) : details(activity);
+        } else if ("battery".equals(kind)) {
+            intent = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+        } else if ("autostart".equals(kind)) {
+            String brand = Build.MANUFACTURER.toLowerCase(Locale.ROOT);
+            String component = brand.contains("xiaomi") || brand.contains("redmi") ?
+                    "com.miui.securitycenter/com.miui.permcenter.autostart.AutoStartManagementActivity" :
+                    brand.contains("huawei") || brand.contains("honor") ? "com.huawei.systemmanager/.startupmgr.ui.StartupNormalAppListActivity" :
+                    brand.contains("vivo") ? "com.vivo.permissionmanager/.activity.BgStartUpManagerActivity" :
+                    brand.contains("oppo") || brand.contains("oneplus") || brand.contains("realme") ?
+                    "com.coloros.safecenter/com.coloros.safecenter.permission.startup.StartupAppListActivity" : "";
+            intent = component.isEmpty() ? details(activity) : new Intent().setComponent(ComponentName.unflattenFromString(component));
+        } else throw new IllegalArgumentException("invalid_setting");
+        try { activity.startActivity(intent); result.put("opened", true); }
+        catch (RuntimeException missing) {
+            try { activity.startActivity(details(activity)); result.put("opened", true); result.put("fallback", true); }
+            catch (RuntimeException unavailable) { result.put("opened", false); }
+        }
+        return result;
+    }
+
+    private static Intent details(Context app) { return new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + app.getPackageName())); }
+
+    static void cancelMessages(Context app) {
+        NotificationManager manager = app.getSystemService(NotificationManager.class);
+        for (android.service.notification.StatusBarNotification notification : manager.getActiveNotifications()) {
+            if (notification.getTag() != null && notification.getTag().startsWith("jimi-chat:")
+                    && notification.getNotification().extras.containsKey("jimi_event"))
+                manager.cancel(notification.getTag(), notification.getId());
+        }
+    }
+
+    static boolean paused(SharedPreferences prefs) {
+        String reason = prefs.getString("reason", "");
+        return "policy_required".equals(reason) || "full_ban".equals(reason);
+    }
+}

@@ -1,0 +1,412 @@
+"""Read-only device inbox for the optional Android background receiver.
+
+Chat JSON remains authoritative. A bounded durable event journal is updated
+after commits, so waiting requests neither reload history nor hold DB_LOCK.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+import os
+import secrets
+import sqlite3
+import threading
+import time
+from typing import Any, Callable
+
+from flask import jsonify, request
+
+
+class InboxError(Exception):
+    def __init__(self, code: str, message: str, status: int = 403):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
+class BackgroundInbox:
+    MAX_EVENTS = 20000
+    RETENTION_SECONDS = 7 * 86400
+    TOKEN_LIFETIME = 180 * 86400
+
+    def __init__(self, path: str, snapshot: Callable[[], dict], *, max_waiters: int = 6):
+        self._snapshot = snapshot
+        self._changed = threading.Condition(threading.RLock())
+        self._waiters = threading.BoundedSemaphore(max_waiters)
+        self._closed = False
+        self._dirty = False
+        self._state: dict[str, Any] = {}
+        self._current: set[tuple[str, str]] = set()
+        self._attempts: dict[str, tuple[float, int]] = {}
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self._db = sqlite3.connect(path, check_same_thread=False, timeout=5)
+        self._db.executescript("""
+            PRAGMA journal_mode=DELETE;
+            PRAGMA synchronous=FULL;
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS tokens (
+                digest TEXT PRIMARY KEY, phone TEXT NOT NULL, password_tag TEXT NOT NULL,
+                created REAL NOT NULL, expires REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS tokens_phone ON tokens(phone, created);
+            CREATE TABLE IF NOT EXISTS seen (room TEXT NOT NULL, message TEXT NOT NULL,
+                PRIMARY KEY(room, message));
+            CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, message TEXT NOT NULL,
+                sender TEXT NOT NULL, sender_name TEXT NOT NULL, text TEXT NOT NULL, created REAL NOT NULL,
+                removed INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS events_message ON events(room, message);
+            CREATE TABLE IF NOT EXISTS recipients (
+                seq INTEGER NOT NULL, phone TEXT NOT NULL, PRIMARY KEY(seq, phone));
+            CREATE INDEX IF NOT EXISTS recipients_phone ON recipients(phone, seq);
+        """)
+        if "removed" not in {row[1] for row in self._db.execute("PRAGMA table_info(events)")}:
+            self._db.execute("ALTER TABLE events ADD COLUMN removed INTEGER NOT NULL DEFAULT 0")
+        self._db.execute("INSERT OR IGNORE INTO meta VALUES ('generation', ?)", (secrets.token_hex(12),))
+        self._db.execute("INSERT OR IGNORE INTO meta VALUES ('secret', ?)", (secrets.token_hex(32),))
+        self._db.commit()
+        self._generation = self._db.execute("SELECT value FROM meta WHERE key='generation'").fetchone()[0]
+        self._secret = bytes.fromhex(self._db.execute("SELECT value FROM meta WHERE key='secret'").fetchone()[0])
+        self._seen = set(self._db.execute("SELECT room,message FROM seen"))
+        self._current = set(self._db.execute("SELECT room,message FROM events"))
+        try:
+            self.refresh()
+        except Exception:
+            self._db.close()
+            raise
+
+    def close(self) -> None:
+        with self._changed:
+            if self._closed:
+                return
+            self._closed = True
+            self._changed.notify_all()
+            self._db.close()
+
+    def refresh(self) -> None:
+        # The callback acquires the app's DB_LOCK before our journal lock.
+        # No waiter ever takes those locks in the reverse order.
+        self.reconcile(self._snapshot())
+
+    def reconcile(self, state: dict) -> None:
+        with self._changed:
+            if self._closed:
+                return
+            self._state = {key: value for key, value in state.items() if key != "chats"}
+            if self._dirty:
+                self._seen = set(self._db.execute("SELECT room,message FROM seen"))
+                self._current = set(self._db.execute("SELECT room,message FROM events"))
+            initialized = self._db.execute("SELECT 1 FROM meta WHERE key='initialized'").fetchone() is not None
+            self._index(state.get("chats", {}), emit=initialized)
+            self._db.execute("INSERT OR IGNORE INTO meta VALUES ('initialized', '1')")
+            self._db.commit()
+            self._dirty = False
+            self._changed.notify_all()
+
+    def database_saved(self, kind: str, data: Any) -> None:
+        with self._changed:
+            if self._closed:
+                return
+            try:
+                if kind == "chats":
+                    self._index(data, emit=True)
+                else:
+                    # The JSON caller can continue mutating its object after
+                    # save_db returns. Freeze just the relatively small ACLs.
+                    self._state[kind] = json.loads(json.dumps(data, ensure_ascii=False))
+                self._db.commit()
+                self._changed.notify_all()
+            except Exception:
+                self._db.rollback()
+                self._dirty = True
+                raise
+
+    def _password_tag(self, password: str) -> str:
+        return hmac.new(self._secret, password.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def _allowed(self, phone: str) -> None:
+        if phone not in self._state.get("users", {}):
+            raise InboxError("BACKGROUND_AUTH_REQUIRED", "账号凭据已失效，请重新登录")
+        ban = self._state.get("bans", {}).get(phone) or {}
+        if ban.get("mode") == "full" and not ban.get("revoked_at"):
+            try:
+                active = float(ban.get("until", 0)) > time.time()
+            except (ValueError, TypeError):
+                active = True
+            if active:
+                raise InboxError("ACCOUNT_FULL_BANNED", "账号已被完全封禁，后台收信已暂停")
+
+    def _policy_allowed(self, phone: str) -> None:
+        policies = self._state.get("policies", {})
+        published = policies.get("published") or {}
+        accepted = policies.get("acceptances", {}).get(phone) or {}
+        if published.get("version") and accepted.get("version") != published["version"]:
+            raise InboxError("POLICY_REQUIRED", "请打开 JIMI 阅读并同意新版协议")
+
+    def _latest(self) -> int:
+        row = self._db.execute("SELECT seq FROM sqlite_sequence WHERE name='events'").fetchone()
+        return int(row[0]) if row else 0
+
+    def _cursor(self, number: int) -> str:
+        return f"{self._generation}:{number}"
+
+    def _register(self, phone: str, password: str) -> dict:
+        current = self._state.get("users", {}).get(phone)
+        if not isinstance(current, str) or not hmac.compare_digest(current.encode("utf-8"), password.encode("utf-8")):
+            raise InboxError("BACKGROUND_AUTH_REQUIRED", "账号或密码错误")
+        self._allowed(phone)
+        token = secrets.token_urlsafe(32)
+        now = time.time()
+        self._db.execute("DELETE FROM tokens WHERE expires <= ?", (now,))
+        self._db.execute("INSERT INTO tokens VALUES (?,?,?,?,?)", (
+            hashlib.sha256(token.encode()).hexdigest(), phone, self._password_tag(current), now, now + self.TOKEN_LIFETIME))
+        self._db.execute("DELETE FROM tokens WHERE phone=? AND digest NOT IN "
+                         "(SELECT digest FROM tokens WHERE phone=? ORDER BY created DESC LIMIT 8)", (phone, phone))
+        self._db.commit()
+        return {"status": "success", "token": token, "phone": phone, "cursor": self._cursor(self._latest())}
+
+    def register(self, phone: Any, password: Any, *, source: str = "") -> dict:
+        if not isinstance(phone, str) or not phone or len(phone) > 80 or not isinstance(password, str) or not password or len(password) > 4096:
+            raise InboxError("BACKGROUND_AUTH_REQUIRED", "请填写账号和密码", 400)
+        if self._dirty:
+            self.refresh()
+        with self._changed:
+            if self._closed:
+                raise InboxError("BACKGROUND_UNAVAILABLE", "后台收信服务暂时不可用", 503)
+            key = hashlib.sha256((source + "\n" + phone).encode()).hexdigest()
+            now = time.time()
+            start, attempts = self._attempts.get(key, (now, 0))
+            if now - start >= 600:
+                start, attempts = now, 0
+            if attempts >= 10:
+                raise InboxError("BACKGROUND_RATE_LIMIT", "尝试过于频繁，请稍后再试", 429)
+            if len(self._attempts) >= 1024:
+                self._attempts = {k: v for k, v in self._attempts.items() if now - v[0] < 600}
+                if len(self._attempts) >= 1024:
+                    self._attempts.pop(next(iter(self._attempts)))
+            self._attempts[key] = (start, attempts + 1)
+            result = self._register(phone, password)
+            self._attempts.pop(key, None)
+            return result
+
+    def _authenticate(self, token: str) -> str:
+        if self._closed:
+            raise InboxError("BACKGROUND_UNAVAILABLE", "后台收信服务暂时不可用", 503)
+        if not isinstance(token, str) or not 32 <= len(token) <= 128:
+            raise InboxError("BACKGROUND_AUTH_REQUIRED", "后台收信凭据已失效，请重新登录")
+        row = self._db.execute("SELECT phone,password_tag,expires FROM tokens WHERE digest=?",
+                               (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+        if not row or row[2] <= time.time():
+            raise InboxError("BACKGROUND_AUTH_REQUIRED", "后台收信凭据已失效，请重新登录")
+        phone, tag, _ = row
+        self._allowed(phone)
+        password = self._state["users"][phone]
+        if not isinstance(password, str) or not hmac.compare_digest(tag, self._password_tag(password)):
+            raise InboxError("BACKGROUND_AUTH_REQUIRED", "密码已修改，请重新登录")
+        return phone
+
+    def revoke(self, token: str) -> None:
+        with self._changed:
+            if self._closed:
+                raise InboxError("BACKGROUND_UNAVAILABLE", "后台收信服务暂时不可用", 503)
+            if not isinstance(token, str) or not 32 <= len(token) <= 128:
+                raise InboxError("BACKGROUND_AUTH_REQUIRED", "缺少后台收信凭据")
+            # Possession is sufficient to discard a credential, including
+            # after a ban or password change made it unusable for reads.
+            self._db.execute("DELETE FROM tokens WHERE digest=?", (hashlib.sha256(token.encode()).hexdigest(),))
+            self._db.commit()
+            self._changed.notify_all()
+
+    def _private_peer(self, room: str, sender: str) -> str | None:
+        candidates = set()
+        if room.startswith(sender + "_"):
+            candidates.add(room[len(sender) + 1:])
+        if room.endswith("_" + sender):
+            candidates.add(room[:-(len(sender) + 1)])
+        candidates = {p for p in candidates if p != sender and p in self._state.get("users", {})
+                      and room == f"{min(p, sender)}_{max(p, sender)}"}
+        return next(iter(candidates)) if len(candidates) == 1 else None
+
+    def _recipients(self, room: str, sender: str) -> set[str]:
+        users, friends = self._state.get("users", {}), self._state.get("friends", {})
+        if room.startswith("group:"):
+            group = self._state.get("groups", {}).get(room[6:]) or {}
+            return {p for p in group.get("members", []) if p in users and p != sender}
+        peer = self._private_peer(room, sender)
+        if peer and sender in users and sender in friends.get(peer, []) and peer in friends.get(sender, []):
+            return {peer}
+        return set()
+
+    @staticmethod
+    def _summary(message: dict) -> str:
+        kind = message.get("type", "text")
+        if kind == "image":
+            return "[图片]"
+        if kind == "share":
+            return "[分享]"
+        return str(message.get("msg") or "新消息").replace("\x00", "")[:240]
+
+    def _index(self, chats: dict, *, emit: bool) -> None:
+        current: set[tuple[str, str]] = set()
+        present: set[tuple[str, str]] = set()
+        fresh = []
+        discovered = set()
+        for room, messages in chats.items():
+            if not isinstance(room, str) or not isinstance(messages, list):
+                continue
+            for message in messages:
+                if not isinstance(message, dict):
+                    continue
+                identifier = message.get("id")
+                if not isinstance(identifier, str) or not identifier:
+                    continue
+                key = (room, identifier)
+                present.add(key)
+                if message.get("type", "text") not in {"text", "image", "share", "system"}:
+                    continue
+                current.add(key)
+                if key not in self._seen and key not in discovered:
+                    discovered.add(key)
+                    fresh.append((key, message))
+        now = time.time()
+        for (room, identifier), message in fresh:
+            self._db.execute("INSERT OR IGNORE INTO seen VALUES (?,?)", (room, identifier))
+            if not emit:
+                continue
+            sender = str(message.get("sender") or "")
+            recipients = self._recipients(room, sender)
+            if not recipients:
+                continue
+            row = self._db.execute("INSERT INTO events(room,message,sender,sender_name,text,created) VALUES (?,?,?,?,?,?)",
+                                  (room, identifier, sender, str(message.get("sender_name") or sender)[:100],
+                                   self._summary(message), now))
+            self._db.executemany("INSERT INTO recipients VALUES (?,?)", ((row.lastrowid, p) for p in recipients))
+        # Keep the set aligned with the transaction only after SQL succeeds.
+        self._seen.update(key for key, _ in fresh)
+        self._db.executemany("UPDATE events SET removed=1,text='',sender_name='' WHERE room=? AND message=?",
+                             self._current - current)
+        self._current = current
+        latest = self._latest()
+        self._db.execute("DELETE FROM events WHERE seq <= ? OR created < ?", (latest - self.MAX_EVENTS, now - self.RETENTION_SECONDS))
+        self._db.execute("DELETE FROM recipients WHERE NOT EXISTS (SELECT 1 FROM events WHERE events.seq=recipients.seq)")
+        absent = self._seen - present
+        if absent:
+            retained = set(self._db.execute("SELECT room,message FROM events"))
+            obsolete = absent - retained
+            self._db.executemany("DELETE FROM seen WHERE room=? AND message=?", obsolete)
+            self._seen.difference_update(obsolete)
+
+    def _read(self, phone: str, after: int, limit: int) -> tuple[int, list[dict]]:
+        latest = self._latest()
+        rows = self._db.execute("SELECT e.seq,e.room,e.message,e.sender,e.sender_name,e.text,e.removed FROM events e "
+                                "JOIN recipients r ON r.seq=e.seq WHERE r.phone=? AND e.seq>? ORDER BY e.seq LIMIT ?",
+                                (phone, after, limit)).fetchall()
+        events = []
+        cursor = after
+        for seq, room, message, sender, name, text, removed in rows:
+            cursor = seq
+            if removed or (room, message) not in self._current or phone not in self._recipients(room, sender):
+                continue
+            group = room.startswith("group:")
+            target = room[6:] if group else sender
+            group_info = self._state.get("groups", {}).get(target) or {}
+            events.append({"id": f"{self._generation}:{seq}", "conversation_id": target,
+                           "conversation_name": str(group_info.get("name") or name)[:100],
+                           "group": group, "sender_name": name, "text": text})
+        if len(rows) < limit:
+            cursor = latest
+        return cursor, events
+
+    def poll(self, token: str, *, cursor: Any = "", wait: Any = 25, limit: Any = 50) -> dict:
+        if (not isinstance(cursor, str) or len(cursor) > 100 or isinstance(wait, bool)
+                or not isinstance(wait, (float, int)) or not math.isfinite(wait) or not 0 <= wait <= 25
+                or type(limit) is not int or not 1 <= limit <= 50):
+            raise InboxError("BACKGROUND_INVALID_REQUEST", "收信参数无效", 400)
+        if self._dirty:
+            self.refresh()
+        with self._changed:
+            phone = self._authenticate(token)
+            self._policy_allowed(phone)
+            latest = self._latest()
+            prefix, _, digits = cursor.partition(":")
+            if prefix != self._generation or not digits.isascii() or not digits.isdigit() or int(digits) > latest:
+                return {"status": "success", "cursor": self._cursor(latest), "events": [], "reset": True}
+            after = int(digits)
+        acquired = self._waiters.acquire(blocking=False)
+        if not acquired:
+            wait = 0  # Keep HTTP workers available for sends and interactive UI.
+        deadline = time.monotonic() + wait
+        try:
+            with self._changed:
+                while True:
+                    phone = self._authenticate(token)
+                    self._policy_allowed(phone)
+                    after, events = self._read(phone, after, limit)
+                    if not events and after < self._latest():
+                        continue  # Skip filtered/deleted rows without delaying a later valid message.
+                    remaining = deadline - time.monotonic()
+                    if events or remaining <= 0:
+                        return {"status": "success", "cursor": self._cursor(after), "events": events,
+                                "retry_after": 0 if acquired else 3}
+                    self._changed.wait(remaining)
+        finally:
+            if acquired:
+                self._waiters.release()
+
+
+def install_background_inbox(app, path: str, snapshot: Callable[[], dict]) -> BackgroundInbox:
+    inbox = BackgroundInbox(path, snapshot)
+
+    def bearer() -> str:
+        auth = request.headers.get("Authorization", "")
+        return auth[7:] if auth.startswith("Bearer ") else ""
+
+    def result(action):
+        try:
+            return jsonify(action())
+        except InboxError as exc:
+            return jsonify(status="error", code=exc.code, msg=str(exc)), exc.status
+        except (OSError, sqlite3.Error):
+            app.logger.exception("background_inbox_unavailable")
+            return jsonify(status="error", code="BACKGROUND_UNAVAILABLE", msg="后台收信服务暂时不可用"), 503
+
+    def register():
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            data = {}
+        return result(lambda: inbox.register(data.get("phone"), data.get("password"), source=request.remote_addr or ""))
+
+    def messages():
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            data = {}
+        return result(lambda: inbox.poll(bearer(), cursor=data.get("cursor", ""), wait=data.get("wait", 25), limit=data.get("limit", 50)))
+
+    def revoke():
+        def action():
+            inbox.revoke(bearer())
+            return {"status": "success"}
+        return result(action)
+
+    app.add_url_rule("/api/background/register", "background_register", register, methods=["POST"])
+    app.add_url_rule("/api/background/messages", "background_messages", messages, methods=["POST"])
+    app.add_url_rule("/api/background/revoke", "background_revoke", revoke, methods=["POST"])
+
+    @app.after_request
+    def attach_login_grant(response):
+        if request.endpoint != "login" or response.status_code != 200 or not response.is_json:
+            return response
+        payload, credentials = response.get_json(), request.get_json(silent=True)
+        if not isinstance(payload, dict) or payload.get("status") != "success" or not isinstance(credentials, dict):
+            return response
+        try:
+            payload["background_messages"] = inbox.register(credentials.get("phone"), credentials.get("password"))
+            response.set_data(app.json.dumps(payload))
+            response.headers["Cache-Control"] = "no-store"
+        except InboxError:
+            pass  # Account login remains available even when fully banned.
+        except (OSError, sqlite3.Error):
+            app.logger.exception("background_login_grant_unavailable")
+        return response
+
+    return inbox

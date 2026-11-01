@@ -67,6 +67,7 @@ from jimi_storage_cleanup import CACHE_GUARD, protect_cache_path
 from jimi_server_connection import DEFAULT_SERVER_URL
 import jimi_performance
 import jimi_ai
+from jimi_background_messages import BackgroundMessages
 
 
 APP_NAME = "基米Talk"
@@ -1363,6 +1364,7 @@ class MobileUI:
         self._checking_mobile_update = False
         self._hybrid_updater = None
         self._native_updater = None
+        self._background_messages = BackgroundMessages(self)
         self.app_icon = str(self.store.settings.get("app_icon") or "classic")
         if self.app_icon not in {"classic", "cat"}:
             self.app_icon = "classic"
@@ -2102,6 +2104,8 @@ class MobileUI:
             self.page.run_task(self.dismiss_search_input)
 
     def stop(self) -> None:
+        self._background_messages.visible = False
+        self._background_messages.schedule()
         browser_design.detach(self)
         self._performance.suspend()
         cleanup = getattr(self, "_storage_cleanup_ui", None)
@@ -2146,6 +2150,10 @@ class MobileUI:
 
     async def _resume_online_tasks(self, _: Any = None) -> None:
         self._last_exit_back_at = None
+        self._background_messages.visible = True
+        self._background_messages.schedule()
+        self.page.run_task(self._background_messages.consume_click)
+        self.page.run_task(self._background_messages.startup)
         was_stopped = self._stopped
         self._stopped = False
         self._performance.resume()
@@ -2178,6 +2186,8 @@ class MobileUI:
         if event.state in (ft.AppLifecycleState.RESUME, ft.AppLifecycleState.SHOW):
             await self._resume_online_tasks()
         else:
+            self._background_messages.visible = False
+            self._background_messages.schedule()
             self._performance.suspend()
 
     async def heartbeat_loop(self, generation: int, wakeup: asyncio.Event) -> None:
@@ -2272,6 +2282,7 @@ class MobileUI:
         # This path also runs after registration/login and policy acceptance.
         from jimi_welcome import show_startup_welcome
         self.page.run_task(show_startup_welcome, self)
+        self.page.run_task(self._background_messages.startup)
         self._mark_update_ui_ready()
         self.page.run_task(self._allow_system_orientation)
         if not self._contacts_poll_started:
@@ -2822,6 +2833,7 @@ class MobileUI:
     def _show_policy_gate(self) -> None:
         if not self._policy_pending() or self._full_account_ban:
             return
+        self._background_messages.schedule()
         self._performance.cancel()
         self._performance.sync_native()
         if not self._policy_gate_visible:
@@ -3092,6 +3104,7 @@ class MobileUI:
     def _show_full_ban_page(self) -> None:
         if not self._full_account_ban:
             return
+        self._background_messages.schedule()
         self._performance.cancel()
         self._performance.sync_native()
         message = _account_ban_message(self._full_account_ban)
@@ -3887,6 +3900,7 @@ class MobileUI:
                     "uid": str(result.get("uid") or ""),
                 }
                 self.store.settings.update(self.session)
+                self._background_messages.remember_login(result.get("background_messages"))
                 self.store.save_settings()
                 self._startup_access_ready = True
                 self.api.account_phone = self.phone
@@ -4901,6 +4915,7 @@ class MobileUI:
             self._scene_host.controls = [self._root_scene]
         self._secondary_stack.clear()
         self._secondary_closing = False
+        self._background_messages.schedule()
         if update:
             self.page.update()
 
@@ -4940,6 +4955,7 @@ class MobileUI:
 
     def _sync_chat_input_focus(self, next_kind: str | None = None) -> None:
         """Covered composers keep their draft, but cannot summon the keyboard."""
+        self._background_messages.schedule(next_kind=next_kind)
         field = self.chat_input
         if field is None:
             return
@@ -11356,6 +11372,10 @@ class MobileUI:
                                     ),
                                     padding=14,
                                 ),
+                                self.mine_menu_card(
+                                    "后台收信", "", ft.Icons.NOTIFICATIONS_OUTLINED,
+                                    lambda _: self.page.run_task(self._background_messages.open_page),
+                                ),
                                 self.primary_button(
                                     "退出登录",
                                     lambda _: self.logout(),
@@ -11445,6 +11465,7 @@ class MobileUI:
             self.show_snack(str(exc), True)
 
     def logout(self) -> None:
+        self.page.run_task(self._background_messages.clear, self.phone, self.api.base_url)
         self.stop()
         for pending in self._chat_cache_pending.values():
             pending["host"] = None

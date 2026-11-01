@@ -14,6 +14,14 @@ class OfflineBackend extends FletBackend {
       );
 }
 
+class MessageBackend extends OfflineBackend {
+  final events = <String>[];
+  @override
+  void triggerControlEvent(Control control, String eventName, [dynamic data]) {
+    events.add(eventName);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('jimi/update_native');
@@ -24,6 +32,78 @@ void main() {
     messenger.setMockMethodCallHandler(channel, null);
     debugDefaultTargetPlatformOverride = null;
   });
+
+  test(
+    'background receiver routes opt-in settings and immediate clicks through its own service',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        return {'available': true, 'enabled': false, 'credential_ready': true};
+      });
+      final backend = MessageBackend();
+      final control = Control(
+        id: 81,
+        type: 'JimiUpdateNative',
+        properties: {'on_message_click': true},
+        backend: backend,
+      );
+      final service = Extension().createService(control)!;
+      service.init();
+      final config = {
+        'enabled': false,
+        'base_url': 'http://127.0.0.1:5000',
+        'phone': '100',
+        'token': 'read-only-token',
+        'cursor': 'epoch:0',
+      };
+      await control.invokeMethod(
+        'background_messages_configure',
+        config,
+        const Duration(seconds: 2),
+      );
+      expect(calls.single.method, 'background_messages_configure');
+      expect(calls.single.arguments, config);
+      expect(
+        (await control.invokeMethod('background_messages_configure', {
+              'enabled': 'yes',
+            }, const Duration(seconds: 2))
+            as Map)['available'],
+        false,
+      );
+      expect(calls.length, 1);
+      await control.invokeMethod('background_messages_open_settings', {
+        'kind': 'autostart',
+      }, const Duration(seconds: 2));
+      expect(calls.last.arguments, {'kind': 'autostart'});
+      await messenger.handlePlatformMessage(
+        channel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('background_messages_click'),
+        ),
+        (_) {},
+      );
+      expect(backend.events, ['message_click']);
+      service.dispose();
+      await messenger.handlePlatformMessage(
+        channel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('background_messages_click'),
+        ),
+        (_) {},
+      );
+      expect(backend.events.length, 1);
+      backend.dispose();
+      messenger.setMockMethodCallHandler(channel, null);
+      expect(
+        (await UpdateNativeBridge(
+          isAndroid: true,
+        ).backgroundMessages('background_messages_state'))['reason'],
+        'native_plugin_missing',
+      );
+    },
+  );
 
   test(
     'first-use welcome stays local and handles older renderers safely',
