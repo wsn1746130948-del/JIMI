@@ -800,12 +800,13 @@ class RemoteControlApp:
             raise
 
     async def prepare_server(self):
+        import asyncio
         if self.closed or self.login_busy or self.connected:
             return
         stamp = self.context.capture()
         if self.lock_pref is not None:
             try:
-                locked = await self.lock_pref.get("remote.device.locked")
+                locked = await asyncio.wait_for(self.lock_pref.get("remote.device.locked"), 5)
                 if self.context.accepts(stamp):
                     self.manually_locked = self.manually_locked or locked is True
             except Exception:
@@ -970,7 +971,7 @@ class RemoteControlApp:
             if not self.context.accepts(stamp) or self.closed:
                 return
             if self.manually_locked and self.lock_pref is not None:
-                await self.lock_pref.set("remote.device.locked", False)
+                await asyncio.wait_for(self.lock_pref.set("remote.device.locked", False), 5)
                 if not self.context.accepts(stamp) or self.closed:
                     return
             self.manually_locked = False
@@ -1079,7 +1080,7 @@ class RemoteControlApp:
             try:
                 await self.device_key.forget()
                 if self.lock_pref is not None:
-                    await self.lock_pref.set("remote.device.locked", False)
+                    await asyncio.wait_for(self.lock_pref.set("remote.device.locked", False), 5)
                 self._status("本机已解绑。可输入新的六位配对码。")
             except Exception:
                 self._status("服务端已解除绑定，但本地密钥清理未完成。", error=True)
@@ -1120,7 +1121,7 @@ class RemoteControlApp:
         self._render()
         if lock and self.lock_pref is not None:
             try:
-                await self.lock_pref.set("remote.device.locked", True)
+                await asyncio.wait_for(self.lock_pref.set("remote.device.locked", True), 5)
             except Exception:
                 self._status("本次会话已结束，未能保存下次启动时需手动连接的设置。", error=True)
                 self._render()
