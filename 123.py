@@ -3639,20 +3639,70 @@ def schedule_server_refresh(callback, interval):
                 pass
     tick()
 
-tabview = customtkinter.CTkTabview(root, width=810, height=630)
-tabview.pack(pady=10, padx=10, fill="both", expand=True)
+def build_console_navigation(parent):
+    groups = {
+        "总览": ("服务器总览",),
+        "内容与发布": ("强推全网公告", "视频库管理", "更新发布"),
+        "AI 与会员": ("AI 服务", "Plus开通状况"),
+        "审查与运维": ("实时审查中心", "状态监测", "远程管理"),
+    }
+    bar = customtkinter.CTkFrame(parent, fg_color="transparent")
+    bar.pack(fill="x", padx=12, pady=(10, 4))
+    bar.grid_columnconfigure(0, weight=1)
+    host = customtkinter.CTkFrame(parent)
+    host.pack(fill="both", expand=True, padx=10, pady=(0, 10))
+    host.grid_columnconfigure(0, weight=1)
+    host.grid_rowconfigure(0, weight=1)
+    pages = {name: customtkinter.CTkFrame(host, fg_color="transparent")
+             for names in groups.values() for name in names}
+    last_page = {group: names[0] for group, names in groups.items()}
+    active = None
 
-tab_dashboard = tabview.add("🌐 服务器总览")
-tab_monitor = tabview.add("👁️ 实时审查中心")
-tab_announce = tabview.add("📢 强推全网公告")
-tab_videodb = tabview.add("🎬 视频库管理")
-tab_update = tabview.add("🚀 更新发布")
-tab_compliance = tabview.add("🛡️ 状态监测")
-tab_ai_services = tabview.add("AI 服务")
+    def show_page(name):
+        nonlocal active
+        if name == active:
+            return
+        if active is not None:
+            pages[active].grid_remove()
+        pages[name].grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+        active = name
+        last_page[group_bar.get()] = name
+
+    def place_selector(_event=None):
+        if len(groups[group_bar.get()]) == 1:
+            selector.grid_remove()
+            return
+        stacked = bar.winfo_width() < group_bar.winfo_reqwidth() + selector.winfo_reqwidth() + 12
+        selector.grid(row=1 if stacked else 0, column=0 if stacked else 1,
+                      sticky="w" if stacked else "e", pady=(4 if stacked else 0, 0))
+
+    def show_group(group):
+        selector.configure(values=list(groups[group]))
+        selector.set(last_page[group])
+        place_selector()
+        show_page(last_page[group])
+
+    group_bar = customtkinter.CTkSegmentedButton(bar, values=list(groups), command=show_group)
+    group_bar.grid(row=0, column=0, sticky="w")
+    selector = customtkinter.CTkOptionMenu(bar, width=156, dynamic_resizing=False, command=show_page)
+    group_bar.set("总览")
+    show_group("总览")
+    bar.bind("<Configure>", place_selector, add="+")
+    return pages
+
+
+console_pages = build_console_navigation(root)
+tab_dashboard = console_pages["服务器总览"]
+tab_monitor = console_pages["实时审查中心"]
+tab_announce = console_pages["强推全网公告"]
+tab_videodb = console_pages["视频库管理"]
+tab_update = console_pages["更新发布"]
+tab_compliance = console_pages["状态监测"]
+tab_ai_services = console_pages["AI 服务"]
 build_ai_services_tab(tab_ai_services)
-tab_plus_status = tabview.add("Plus开通状况")
+tab_plus_status = console_pages["Plus开通状况"]
 build_plus_status_tab(tab_plus_status)
-tab_remote_admin = tabview.add("远程管理")
+tab_remote_admin = console_pages["远程管理"]
 build_remote_admin_tab(tab_remote_admin, remote_admin)
 
 # -----------------------------------------------------------
