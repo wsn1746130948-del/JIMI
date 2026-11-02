@@ -159,7 +159,8 @@ class ComposePrimaryTests(unittest.TestCase):
                              "search_preferences": "open_search_preferences_page",
                              "favorites": "open_favorites_page", "add_friend": "open_add_friend_dialog",
                              "create_group": "open_create_group_dialog", "history": "open_history_page",
-                             "cleanup": "open_storage_cleanup", "policies": "open_policies_page"}.items():
+                             "cleanup": "open_storage_cleanup", "policies": "open_policies_page",
+                             "feedback": "open_feedback_page"}.items():
             with patch.object(ui, method) as action:
                 asyncio.run(self.send(ui, name))
                 action.assert_called_once_with()

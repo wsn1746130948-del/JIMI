@@ -93,14 +93,14 @@ class AdminAccountTests(unittest.TestCase):
             self.store.login("*", "fixture-star-password")
         self.assertEqual(result.exception.status, 429)
 
-    def test_each_session_has_one_view_and_operations_are_deduplicated(self):
+    def test_each_session_has_one_login_and_operations_are_deduplicated(self):
         result = self.login()
         principal = self.store.authenticate(result["token"])
         for _ in range(10):
             self.store.authenticate(result["token"])
             self.store.audit_page()
         self.assertEqual(len(self.store.audit_page()["items"]), 1)
-        self.assertEqual(self.store.audit_page()["items"][0]["message"], "管理员甲 查看了服务器")
+        self.assertEqual(self.store.audit_page()["items"][0]["message"], "管理员甲 登录了远程管理")
         for _ in range(2):
             self.store.audit_operation(principal, "user.password", "user-123", True, "a" * 32)
         events = self.store.audit_page()["items"]
@@ -108,6 +108,9 @@ class AdminAccountTests(unittest.TestCase):
         self.assertEqual(events[0]["action"], "user.password")
         self.assertEqual(events[0]["target"], "user-123")
         self.assertNotIn("fixture-secret-password", json.dumps(events))
+        self.login()
+        self.assertEqual([item["kind"] for item in self.store.audit_page()["items"]],
+                         ["login", "operation", "login"])
 
     def test_audit_keyset_pages_remain_stable_when_new_events_arrive(self):
         principal = self.store.authenticate(self.login()["token"])

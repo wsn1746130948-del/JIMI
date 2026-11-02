@@ -38,6 +38,8 @@ _SECTIONS = {
     "moderation.history_clear": "moderation", "video.save": "videos", "video.delete": "videos",
     "update.publish": "updates", "update.publish_url": "updates", "update.edit": "updates",
     "update.withdraw": "updates",
+    "feedback.accept": "feedback", "feedback.resolve": "feedback",
+    "appeal.approve": "appeals", "appeal.reject": "appeals",
 }
 _UNITS = [("小时", "小时"), ("天", "天"), ("星期", "星期"), ("月", "月")]
 _MODES = [("chat", "聊天封禁"), ("full", "完全封禁")]
@@ -102,6 +104,13 @@ class RemoteActions:
         return store[target]
 
     def _snapshot(self, section, target):
+        if section in ("feedback", "appeals"):
+            if not target:
+                return {}
+            try:
+                return self.service.review_record(section, target)
+            except (LookupError, ValueError) as exc:
+                raise ActionError("找不到对应记录。", 404, "TARGET_NOT_FOUND") from exc
         if section == "users":
             return {name: self._read(name).get(target) for name in
                     ("USER_DB", "PROFILE_DB", "BAN_DB", "FRIEND_DB")} | {
@@ -135,6 +144,17 @@ class RemoteActions:
 
     def _forms(self, section, target):
         f = _field
+        if section in ("feedback", "appeals"):
+            state = self._snapshot(section, target).get("status")
+            if state == "new" and section == "feedback":
+                return [_form("feedback.accept", "受理反馈")]
+            if state == "pending" and section == "feedback":
+                return [_form("feedback.resolve", "已解决", [f("resolution", "处理说明", "textarea", maximum=5000)], True)]
+            if state == "pending" and section == "appeals":
+                field = f("reason", "处理理由", "textarea", maximum=1000)
+                return [_form("appeal.approve", "同意并解封", [field], True),
+                        _form("appeal.reject", "不同意", [field], True)]
+            return []
         if section == "users":
             if not target:
                 return []
@@ -413,6 +433,18 @@ class RemoteActions:
                 del self._receipts[key]
         while len(self._receipts) >= 256:
             self._receipts.popitem(last=False)
+
+    def _do_feedback_accept(self, target, v):
+        self.backend["feedback_service"].accept(target)
+
+    def _do_feedback_resolve(self, target, v):
+        self.backend["feedback_service"].resolve(target, v["resolution"])
+
+    def _do_appeal_approve(self, target, v):
+        self._call("review_ban_appeal", target, "approved", v["reason"])
+
+    def _do_appeal_reject(self, target, v):
+        self._call("review_ban_appeal", target, "rejected", v["reason"])
 
     def _do_user_rename(self, target, v):
         self._target(target, self._read("USER_DB"))

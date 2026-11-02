@@ -29,6 +29,8 @@ PROOF_PREFIX = b"JIMI-REMOTE-DEVICE-LOGIN-V1\n"
 _TOKEN = re.compile(r"[0-9a-f]{64}\Z")
 _REQUEST = re.compile(r"[0-9a-f]{32}\Z")
 ACTION_NAMES = {
+    "feedback.accept": "受理反馈", "feedback.resolve": "解决反馈",
+    "appeal.approve": "同意申诉并解封", "appeal.reject": "拒绝申诉",
     "user.rename": "修改用户昵称", "user.password": "重置用户密码",
     "user.ban": "封禁用户", "user.unban": "解除封禁", "user.plus": "调整 Plus 权限",
     "user.delete": "删除用户", "message.delete": "删除消息", "room.clear": "清空聊天记录",
@@ -444,7 +446,7 @@ class AdminAccounts:
         token, session_id = secrets.token_hex(32), secrets.token_hex(16)
         public = {"id": row["id"], "username": row["username"], "nickname": row["nickname"]}
         principal = {**public, "generation": row["generation"], "session_id": session_id, "expires_at": now + SESSION_SECONDS}
-        self._insert_audit(db, principal, "view", "view", "", True, row["nickname"] + " 查看了服务器", "view:" + session_id)
+        self._insert_audit(db, principal, "login", "login", "", True, row["nickname"] + " 登录了远程管理", "login:" + session_id)
         db.commit()
         self._sessions[hashlib.sha256(token.encode()).hexdigest()] = principal
         return {"token": token, "principal": public, "expires_at": principal["expires_at"]}

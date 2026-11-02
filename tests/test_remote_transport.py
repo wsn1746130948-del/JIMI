@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives import serialization, hashes
@@ -100,16 +101,55 @@ class RemoteTransportTests(unittest.TestCase):
         self.assertNotIn("ordinary-private-password", json.dumps(response))
         self.assertGreaterEqual(len(self.outer), 8)
 
-    def test_view_log_once_not_every_read_and_logout_revokes(self):
+    def test_one_login_event_and_no_read_events_on_browsing(self):
         result = self.login()
         for _ in range(3):
             self.client.request("GET", "users")
         entries = self.client.request("GET", "audit")["items"]
-        views = [entry for entry in entries if "查看了服务器" in entry.get("message", "")]
-        self.assertEqual(len(views), 1)
+        self.assertEqual([(entry["kind"], entry["action"]) for entry in entries], [("login", "login")])
         self.client.request("POST", "auth/logout", values={})
         self.assertIsNone(self.service.accounts.authenticate(result["token"]))
         self.assertEqual(len(self.service.secure_transport._channels), 0)
+
+    def test_encrypted_reviews_record_login_and_writes_only(self):
+        from jimi_ban_appeals_server import BanAppeals
+        from jimi_feedback_server import FeedbackService
+        common = dict(lock=self.backend["DB_LOCK"], users=lambda: {"a": "fixture"},
+                      uids=lambda: {"a": "00001"})
+        feedback = FeedbackService(Path(self.folder.name) / "feedback.sqlite3", **common,
+                                   account_ban=lambda _: None, policy=lambda _: {})
+        proof = dict(phone="a", password="fixture")
+        ticket = feedback._handle("submit", dict(proof, request_id=uuid.uuid4().hex,
+            category="bug", content="private feedback", diagnostics="private logs"))["feedback"]["id"]
+        record = dict(mode="full", until=9999999999, ban_id=uuid.uuid4().hex)
+        appeals = BanAppeals(**common, bans=lambda: {"a": record}, save_bans=lambda _: None,
+            details=lambda row: dict(mode=row["mode"], until=row["until"], reason="fixture"))
+        ban_id = appeals.handle(proof, submit=False)["account_ban"]["ban_id"]
+        appeal = appeals.handle(dict(proof, ban_id=ban_id, reason="private appeal"), submit=True)["appeal"]["id"]
+        self.backend.update(feedback_service=feedback, list_ban_appeals=appeals.list_appeals,
+                            review_ban_appeal=appeals.review)
+        self.login()
+        request = self.client.request
+        for section, target, steps in [
+            ("feedback", ticket, [("feedback.accept", {}), ("feedback.resolve", {"resolution": "reviewed"})]),
+            ("appeals", appeal, [("appeal.approve", {"reason": "checked"})]),
+        ]:
+            self.assertIn(target, [row["id"] for row in request("GET", "sections/" + section)["items"]])
+            detail = request("GET", f"sections/{section}/{target}")["item"]
+            self.assertNotIn("diagnostics", detail)
+            if section == "feedback":
+                self.assertEqual(request("GET", f"sections/feedback/{target}/diagnostics")["diagnostics"], "private logs")
+            for action, values in steps:
+                management = request("GET", "manage/" + section, params={"target_id": target})
+                request("POST", "actions/" + action, values=dict(revision=management["revision"],
+                        request_id=uuid.uuid4().hex, target_id=target, values=values, confirmed=True))
+        self.assertEqual(feedback.admin_detail(ticket)["status"], "resolved")
+        self.assertTrue(record["revoked_at"])
+        audit = request("GET", "audit")["items"]
+        self.assertEqual([item["action"] for item in audit], ["appeal.approve", "feedback.resolve", "feedback.accept", "login"])
+        for secret in ("private feedback", "private logs", "private appeal"):
+            self.assertNotIn(secret, "".join(self.outer))
+            self.assertNotIn(secret, json.dumps(audit))
 
     def test_plain_login_bearer_and_forged_marker_headers_are_denied(self):
         result = self.login()

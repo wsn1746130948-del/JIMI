@@ -147,6 +147,14 @@ class PackagingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Server appeal file"):
             build_apk.verify_apk(apk)
 
+    def test_feedback_phone_ships_without_private_console_or_databases(self):
+        config = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text("utf-8"))
+        private = {"jimi_feedback_server.py", "jimi_feedback_admin.py", "feedback.sqlite3",
+                   "feedback.sqlite3-wal", "feedback-diagnostics.sqlite3"}
+        self.assertTrue(private <= set(build_apk.packaging_exclusions(self.root)))
+        self.assertTrue(private <= set(config["tool"]["flet"]["app"]["exclude"]))
+        self.assertTrue({"jimi_feedback_ui.py", "jimi_feedback_log.py"} <= set(build_apk.REQUIRED_APP_FILES))
+
     def test_check_only_does_not_start_a_build(self):
         with mock.patch.object(build_apk, "ROOT", self.root), \
              mock.patch.object(build_apk.subprocess, "run") as run, \

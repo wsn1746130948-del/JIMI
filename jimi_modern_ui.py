@@ -379,11 +379,7 @@ def new_mine_page(ui: Any, version: str = "") -> ft.Control:
                         ft.Container(alignment=ft.Alignment.CENTER, padding=ft.Padding(0, 8, 0, 0),
                             content=ft.Text(f"JIMI · {version}" if version else "JIMI", size=11,
                                             color=p.subtext, text_align=ft.TextAlign.CENTER)),
-                        ft.Container(alignment=ft.Alignment.CENTER,
-                            content=ft.TextButton(
-                                content=ft.Text("用户协议与隐私政策", size=11, color="#3478C8"),
-                                on_click=ui.open_policies_page,
-                                style=ft.ButtonStyle(padding=ft.Padding(4, 0, 4, 0)))),
+                        *ui._mine_footer_links(),
                     ])),
         ]),
     )

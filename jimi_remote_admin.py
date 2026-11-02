@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 from flask import Blueprint, g, jsonify, request
 
 from jimi_remote_accounts import AdminAccounts, AccountError
+from jimi_feedback_server import FeedbackError
 
 
 PAGE_SIZE = 10
@@ -39,7 +40,8 @@ MAX_PAIRING_REQUESTS = 8
 _MISSING = object()
 _SECTION_TITLES = {"announcements": "公告", "policies": "用户协议与隐私政策",
                    "updates": "更新发布", "ai": "AI 服务", "plus": "Plus 状态",
-                   "moderation": "违禁词与封禁记录", "videos": "视频与信息库"}
+                   "moderation": "违禁词与封禁记录", "videos": "视频与信息库",
+                   "feedback": "意见与反馈", "appeals": "封禁申述"}
 
 
 class _InvalidQuery(ValueError):
@@ -614,9 +616,45 @@ class RemoteAdminService:
         if name not in _SECTION_TITLES:
             raise _NotFound()
         cursor = _query_index()
+        if name == "feedback":
+            state = request.args.get("status", "new")
+            if state not in ("new", "pending", "resolved"):
+                raise _InvalidQuery()
+            rows = self.backend["feedback_service"].admin_list(state, cursor, PAGE_SIZE + 1, query=_query_text())
+            more = len(rows) > PAGE_SIZE
+            return {"title": _SECTION_TITLES[name], "items": rows[:PAGE_SIZE], "has_more": more,
+                    "next_cursor": cursor + PAGE_SIZE if more else None}
+        if name == "appeals":
+            state, query = request.args.get("status", "pending"), _query_text()
+            if state not in ("pending", "approved", "rejected", "expired", "all", "history"):
+                raise _InvalidQuery()
+            records = self.backend["list_ban_appeals"]()
+            items = ({key: row[key] for key in ("id", "phone", "mode", "status", "submitted_at")}
+                     for row in records if (row["status"] == state or state == "all"
+                     or (state == "history" and row["status"] != "pending"))
+                     and _matches(query, row["phone"], row["id"]))
+            return {"title": _SECTION_TITLES[name], **_page(items, cursor)}
         with self._db_lock():
             page = _page(self._section_records(name), cursor)
         return {"title": _SECTION_TITLES[name], **page}
+
+    def review_record(self, section, identifier):
+        if section == "feedback":
+            return self.backend["feedback_service"].admin_detail(identifier, photos=False)
+        if section == "appeals":
+            for item in self.backend["list_ban_appeals"]():
+                if item["id"] == identifier:
+                    return item
+        raise _NotFound()
+
+    def review_detail(self, section, identifier):
+        return {"item": self.review_record(section, identifier)}
+
+    def feedback_image(self, identifier, position):
+        return {"image": self.backend["feedback_service"].admin_image(identifier, position)}
+
+    def feedback_diagnostics(self, identifier):
+        return {"diagnostics": self.backend["feedback_service"].admin_log(identifier)}
 
     def _section_records(self, name):
         if name == "videos":
@@ -762,6 +800,8 @@ def install_remote_admin(app, backend):
                 return _error(error.code, error.message, error.status)
             except AccountError as error:
                 return _error(error.code, error.message, error.status)
+            except FeedbackError as error:
+                return _error(error.code, str(error), error.status)
             except _InvalidQuery:
                 return _error("INVALID_QUERY", "分页或搜索参数无效", 400)
             except _NotFound:
@@ -775,7 +815,10 @@ def install_remote_admin(app, backend):
               ("/users/<identifier>", service.user), ("/rooms", service.rooms),
               ("/rooms/<path:identifier>/messages", service.messages), ("/groups", service.groups),
               ("/groups/<identifier>", service.group), ("/sections/<name>", service.sections),
-              ("/sections/policies/<kind>", service.policy)]
+              ("/sections/policies/<kind>", service.policy),
+              ("/sections/<section>/<identifier>", service.review_detail),
+              ("/sections/feedback/<identifier>/images/<int:position>", service.feedback_image),
+              ("/sections/feedback/<identifier>/diagnostics", service.feedback_diagnostics)]
     for index, (path, callback) in enumerate(routes):
         blueprint.add_url_rule(path, f"read_{index}", endpoint(callback), methods=["GET"])
 
@@ -1104,7 +1147,7 @@ def build_remote_admin_tab(parent, service):
     devices = _RemoteDeviceConsole(panel, service, ctk, messagebox)
 
     ctk.CTkLabel(panel, text="管理记录", font=("Microsoft YaHei", 16, "bold")).pack(anchor="w", pady=(16, 5))
-    ctk.CTkLabel(panel, text="每次登录只记录一条查看服务器；实际操作记录账号、操作、对象和结果，不记录密码、密钥和聊天正文。",
+    ctk.CTkLabel(panel, text="每次成功登录记录一次；实际操作记录账号、操作、对象和结果。",
                 wraplength=700, justify="left", text_color="gray").pack(anchor="w", pady=4)
     audit_text = ctk.CTkTextbox(panel, height=220)
     audit_text.pack(fill="x", pady=5)

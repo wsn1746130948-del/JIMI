@@ -21,6 +21,10 @@ from jimi_server_connection import DEFAULT_SERVER_URL
 
 
 PAGE_SIZE = 10
+REVIEW_FILTERS = {"feedback": {"new": "新反馈", "pending": "待处理反馈", "resolved": "已解决"},
+                  "appeals": {"pending": "待处理", "history": "处理记录"}}
+FEEDBACK_TYPES = {"ui": "软件UI相关", "performance": "软件流畅度相关", "bug": "软件bug相关"}
+APPEAL_STATES = {"pending": "待处理", "approved": "已同意", "rejected": "未同意", "expired": "已失效"}
 
 
 class RemoteError(Exception):
@@ -228,9 +232,10 @@ class RemoteControlApp:
               "more": "更多", "groups": "群聊", "announcements": "公告",
               "policies": "用户协议与隐私政策", "updates": "更新状态",
               "ai": "AI 服务", "plus": "Plus", "moderation": "封禁与违规",
+              "feedback": "意见与反馈", "appeals": "封禁申述",
               "videos": "视频与信息库", "audit": "管理记录"}
     MORE = ("groups", "announcements", "policies", "updates", "ai", "plus",
-            "moderation", "videos", "audit")
+            "moderation", "appeals", "feedback", "videos", "audit")
 
     def __init__(self, page, ft=None):
         if ft is None:
@@ -275,6 +280,8 @@ class RemoteControlApp:
         self.message = "正在连接服务器…"
         self.error = False
         self.query = ""
+        self.review_filters = {"feedback": "new", "appeals": "pending"}
+        self._asset_ticket = None
         self.pairing_code = ft.TextField(label="六位配对码", max_length=6,
                                          keyboard_type=ft.KeyboardType.NUMBER,
                                          autocorrect=False, enable_suggestions=False,
@@ -392,6 +399,11 @@ class RemoteControlApp:
                 self._card([ft.ListTile(title=ft.Text("退出并解除绑定"), leading=ft.Icon(ft.Icons.PHONELINK_ERASE),
                                         on_click=self.confirm_unbind)])]
         controls = []
+        if self.current_view in REVIEW_FILTERS:
+            controls.append(ft.Row([
+                (ft.FilledButton if self.review_filters[self.current_view] == state else ft.OutlinedButton)(
+                    label, on_click=self._review_filter_handler(state))
+                for state, label in REVIEW_FILTERS[self.current_view].items()], wrap=True))
         if self.current_view in {"users", "rooms", "groups"}:
             controls.append(self.query_input)
         for item in self.directory.items:
@@ -401,9 +413,12 @@ class RemoteControlApp:
             elif self.current_view in {"rooms", "groups"}:
                 title = item.get("title") or item.get("name") or item.get("id") or "未命名"
                 sub = f"{item.get('message_count', 0)} 条消息" if self.current_view == "rooms" else str(item.get("id") or "")
+            elif self.current_view in REVIEW_FILTERS:
+                title = self._review_title(item)
+                sub = str(item.get("phone") or "")
             else:
                 title, sub = item.get("title") or item.get("name") or "", ""
-            if self.current_view in {"users", "rooms", "groups", "policies"}:
+            if self.current_view in {"users", "rooms", "groups", "policies", *REVIEW_FILTERS}:
                 controls.append(self._card([ft.ListTile(
                     title=ft.Text(str(title), weight=ft.FontWeight.W_600),
                     subtitle=ft.Text(sub) if sub else None,
@@ -426,6 +441,8 @@ class RemoteControlApp:
     def _detail_controls(self):
         ft = self.ft
         key = self.current_view
+        if key in REVIEW_FILTERS:
+            return self._review_controls()
         title = (self.selected or {}).get("nickname") or (self.selected or {}).get("title") or (self.selected or {}).get("name") or ""
         controls = [self._text(title, size=21, bold=True)]
         if key == "users":
@@ -449,19 +466,120 @@ class RemoteControlApp:
                 disabled=self.detail_busy or not self.detail_page.has_more, on_click=self.load_detail))
         return controls
 
+    def _review_filter_handler(self, state):
+        category = self.current_view
+        async def handler(_):
+            key = self.current_view
+            if key == category and key in REVIEW_FILTERS and state in REVIEW_FILTERS[key] and self.review_filters[key] != state:
+                self.review_filters[key] = state
+                await self.show_category(key)
+        return handler
+
+    def _review_title(self, item):
+        if self.current_view == "feedback":
+            return FEEDBACK_TYPES.get(item.get("category"), "意见与反馈")
+        return "完全封禁申诉" if item.get("mode") == "full" else "聊天封禁申诉"
+
+    def _review_controls(self):
+        ft, key, item = self.ft, self.current_view, self.detail_data
+        if not item:
+            return [self._text("正在读取…" if self.detail_busy else "读取失败，请点击刷新。")]
+        controls = [self._text(self._review_title(item), size=21, bold=True),
+                    self._text(f"账号 {item.get('phone', '')}")]
+        if key == "appeals":
+            controls += [self._text(APPEAL_STATES.get(item.get("status"), "未知状态")),
+                         self._card([self._text("封禁原因", bold=True), self._text(item.get("ban_reason") or "未填写"),
+                                     self._text("申诉理由", bold=True), self._text(item.get("reason") or "未填写")])]
+            if item.get("decision_reason"):
+                controls.append(self._card([self._text("审核理由", bold=True), self._text(item["decision_reason"])]))
+            if item.get("status") == "pending":
+                controls.extend(self._review_button(label, action)
+                                for label, action in (("同意", "appeal.approve"), ("不同意", "appeal.reject")))
+            return controls
+        controls += [self._text(REVIEW_FILTERS["feedback"].get(item.get("status"), "未知状态")),
+                     self._card([self._text("反馈内容", bold=True), self._text(item.get("content") or "")])]
+        for index in range(min(3, max(0, int(item.get("image_count") or 0)))):
+            controls.append(ft.OutlinedButton(f"查看图片 {index + 1}", on_click=self._asset_handler(index)))
+        if item.get("_image") is not None:
+            controls.append(ft.InteractiveViewer(content=ft.Image(src=item["_image"], fit=ft.BoxFit.CONTAIN,
+                                                                 height=350), max_scale=5))
+        if item.get("category") == "bug":
+            controls.append(ft.OutlinedButton("复制日志", disabled=not item.get("has_diagnostics"),
+                                              on_click=self._asset_handler(None)))
+        if item.get("resolution"):
+            controls.append(self._card([self._text("处理说明", bold=True), self._text(item["resolution"])]))
+        if item.get("status") == "new":
+            controls.append(self._review_button("受理", "feedback.accept"))
+        elif item.get("status") == "pending":
+            controls.append(self._review_button("已解决", "feedback.resolve"))
+        return controls
+
+    def _review_button(self, label, action):
+        stamp = self.context.capture()
+        async def handler(_):
+            if self.context.accepts(stamp):
+                await self.open_manage(action_id=action)
+        return self.ft.FilledButton(label, on_click=handler)
+
+    def _asset_handler(self, index):
+        stamp = self.context.capture()
+        async def handler(_):
+            if (not self.context.accepts(stamp) or self.level != "detail"
+                    or self.current_view != "feedback" or not self.selected):
+                return
+            if self._asset_ticket == stamp:
+                return
+            self._asset_ticket = stamp
+            prefix = "sections/feedback/" + quote(str(self.selected["id"]), safe="") + "/"
+            client = self.client
+            result = {}
+            try:
+                suffix = "diagnostics" if index is None else f"images/{index}"
+                ok = await self._request(lambda: client.get(prefix + suffix), result.update, scope=stamp)
+                if not ok or not self.context.accepts(stamp):
+                    return
+                if index is None:
+                    log = result.get("diagnostics")
+                    if not isinstance(log, str) or not log or len(log.encode("utf-8")) > 65536:
+                        raise ValueError
+                    await self.ft.Clipboard().set(log)
+                    if self.context.accepts(stamp):
+                        self._status("日志已复制。")
+                else:
+                    encoded = result.get("image")
+                    if not isinstance(encoded, str) or not 0 < len(encoded) <= 2_796_204:
+                        raise ValueError
+                    self.detail_data["_image"] = base64.b64decode(encoded, validate=True)
+                    self._status(f"已打开图片 {index + 1}。")
+            except Exception:
+                if self.context.accepts(stamp):
+                    self._status("日志未能复制。" if index is None else "图片无法显示。", error=True)
+            finally:
+                if self._asset_ticket == stamp:
+                    self._asset_ticket = None
+                if self.context.accepts(stamp):
+                    self._render()
+        return handler
+
     def _category_handler(self, key):
         async def handler(event):
             await self.show_category(key)
         return handler
 
     def _item_handler(self, item):
+        scope = (self.context.session, self.context.view, None)
         async def handler(event):
-            await self.select_item(item)
+            if self.context.accepts(scope):
+                await self.select_item(item)
         return handler
 
     def _can_manage(self):
         if not self.connected or self.current_view in {"overview", "more", "audit"}:
             return False
+        if self.current_view in REVIEW_FILTERS:
+            return self.level in {"manage", "form"} or (
+                self.level == "detail" and self.detail_data.get("status") in
+                ({"pending"} if self.current_view == "appeals" else {"new", "pending"}))
         return self.current_view not in {"users", "rooms", "groups"} or self.level != "directory"
 
     def _target_description(self):
@@ -480,7 +598,7 @@ class RemoteControlApp:
             self.choose_form(form)
         return handler
 
-    async def open_manage(self, event=None, *, target_id=None):
+    async def open_manage(self, event=None, *, target_id=None, action_id=None):
         if not self.connected or getattr(self, "write_busy", False) or not self._can_manage():
             return
         if self.level not in {"manage", "form"}:
@@ -501,6 +619,12 @@ class RemoteControlApp:
                 raise RemoteError("服务端的管理表单格式不正确。")
             self.forms, self.manage_revision = forms, payload.get("revision")
             self._status("选择需要执行的管理操作。" if forms else "当前没有可用操作。")
+            if action_id:
+                form = next((entry for entry in forms if entry.get("id") == action_id), None)
+                if form is not None:
+                    self.choose_form(form)
+                else:
+                    self._status("此项状态已变更，请刷新详情。", error=True)
         await self._request(lambda: client.get("manage/" + section, target_id=target), ready)
 
     def choose_form(self, form):
@@ -1239,7 +1363,8 @@ class RemoteControlApp:
             self.directory.apply(payload)
             self._status(f"已加载 {len(self.directory.items)} 条；详情按点击读取。")
         path = key if key in {"users", "rooms", "groups", "audit"} else "sections/" + key
-        await self._request(lambda: client.get(path, cursor=cursor, q=query), ready,
+        params = {"status": self.review_filters[key]} if key in REVIEW_FILTERS else {"q": query}
+        await self._request(lambda: client.get(path, cursor=cursor, **params), ready,
                             scope=(self.context.session, self.context.view, None), done=done)
 
     async def select_item(self, item):
@@ -1262,6 +1387,8 @@ class RemoteControlApp:
         item_id = quote(str(self.selected["id"]), safe="")
         if key == "users":
             action = lambda: client.get("users/" + item_id)
+        elif key in REVIEW_FILTERS:
+            action = lambda: client.get("sections/" + key + "/" + item_id)
         elif key == "rooms":
             action = lambda: client.get("rooms/" + item_id + "/messages", before=cursor)
         else:
@@ -1269,7 +1396,13 @@ class RemoteControlApp:
         def done():
             self.detail_busy = False
         def ready(payload):
-            if key == "users":
+            if key in REVIEW_FILTERS:
+                item = payload.get("item")
+                if not isinstance(item, dict) or str(item.get("id")) != str(self.selected["id"]):
+                    raise RemoteError("服务端没有返回所选记录。")
+                self.detail_data = item
+                self.detail_page.has_more = False
+            elif key == "users":
                 self.detail_data = payload.get("user") or {}
                 self.detail_page.has_more = False
             elif key == "rooms":

@@ -529,26 +529,25 @@ def decorate_primary_view(ui: Any, view: ft.Control, tab: str) -> ft.Control:
     if not isinstance(column, ft.Column) or len(column.controls) < 2:
         return view
     listing = column.controls[1]
-    if not isinstance(listing, ft.ListView) or len(listing.controls) < 2:
+    if not isinstance(listing, ft.ListView) or len(listing.controls) < 3:
         return view
     for card in listing.controls:
         _soft_list_card(ui, card)
-    version, policies = listing.controls[-2:]
-    if not isinstance(version, ft.Text) or not isinstance(policies, ft.Container):
+    version, *links = listing.controls[-3:]
+    if not isinstance(version, ft.Text) or not all(
+            isinstance(link, ft.Container) and isinstance(link.content, ft.TextButton) for link in links):
         return view
-    if not isinstance(policies.content, ft.TextButton):
-        return view
-    # Preserve both original controls, their spacing, and the policy callback.
     # A tiny text-only halo keeps the small blue link legible over the photo.
-    for text in (version, policies.content.content):
+    for text in (version, *(link.content.content for link in links)):
         if isinstance(text, ft.Text):
             text.style = ft.TextStyle(height=1.22, shadow=[
                 ft.BoxShadow(color="#D9FFFFFF", blur_radius=2, offset=ft.Offset(0, 0)),
             ])
-    policies.bgcolor = _CLEAR
-    policies.gradient = policies.border = policies.shadow = None
-    if policies.content.style is not None:
-        policies.content.style.bgcolor = _CLEAR
+    for link in links:
+        link.bgcolor = _CLEAR
+        link.gradient = link.border = link.shadow = None
+        if link.content.style is not None:
+            link.content.style.bgcolor = _CLEAR
     return view
 
 

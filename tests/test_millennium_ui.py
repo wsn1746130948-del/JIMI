@@ -238,12 +238,16 @@ class MillenniumUITests(unittest.TestCase):
         before = copy.deepcopy((ui.store.settings, ui.session))
         view = ui.build_mine_page()
         listing = view.content.controls[1]
-        version, policies = listing.controls[-2:]
+        version, policies, feedback = listing.controls[-3:]
         callback = policies.content.on_click
         app.millennium_design.decorate_primary_view(ui, view, "mine")
         app.millennium_design.normalize_tree(ui, view)
-        self.assertIs(listing.controls[-2], version)
-        self.assertIs(listing.controls[-1], policies)
+        self.assertIs(listing.controls[-3], version)
+        self.assertIs(listing.controls[-2], policies)
+        self.assertEqual(feedback.content.content.value, "意见与反馈")
+        self.assertEqual(feedback.content.content.color, "#3478C8")
+        self.assertEqual(feedback.content.on_click, ui.open_feedback_page)
+        self.assertEqual(feedback.bgcolor, "#00000000")
         self.assertEqual(version.value, f"JIMI · {app.APP_VERSION}")
         self.assertEqual(version.size, 11)
         self.assertEqual(policies.content.content.value, "用户协议与隐私政策")

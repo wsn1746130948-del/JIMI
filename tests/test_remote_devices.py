@@ -67,7 +67,7 @@ class DeviceAccountsTests(unittest.TestCase):
         self.assertEqual(self.store.audit_page()['items'], [])
         token = self.login()['token']
         self.assertEqual(self.store.authenticate(token)['nickname'], '小林')
-        self.assertEqual([i['message'] for i in self.store.audit_page()['items']], ['小林 查看了服务器'])
+        self.assertEqual([i['message'] for i in self.store.audit_page()['items']], ['小林 登录了远程管理'])
 
     def test_replay_wrong_key_channel_or_expired_proof_cannot_login(self):
         self.bind()
@@ -169,7 +169,7 @@ class DeviceAccountsTests(unittest.TestCase):
         row = self.store.list_accounts()[0]
         self.assertTrue(row['ever_bound'])
         self.assertFalse(row['paired'])
-        self.assertEqual([(i['actor'], i['action']) for i in self.store.audit_page()['items']], [('新昵称', 'device.unbind'), ('小林', 'view')])
+        self.assertEqual([(i['actor'], i['action']) for i in self.store.audit_page()['items']], [('新昵称', 'device.unbind'), ('小林', 'login')])
         self.bind()
         self.store.set_enabled(self.admin, False)
         with self.assertRaises(AccountError) as exc:

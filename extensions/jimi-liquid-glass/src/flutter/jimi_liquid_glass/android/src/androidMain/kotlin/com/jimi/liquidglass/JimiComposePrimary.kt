@@ -593,6 +593,7 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                     Text("JIMI", fontSize = 12.sp)
                     Text(model.optString("version"), fontSize = 11.sp)
                     TextButton(onClick = { dispatch("policies", null) }) { Text("用户协议与隐私政策", fontSize = 11.sp, color = Color(0xff2878cd)) }
+                    TextButton(onClick = { dispatch("feedback", null) }) { Text("意见与反馈", fontSize = 11.sp, color = Color(0xff2878cd)) }
                 }
             }
         }

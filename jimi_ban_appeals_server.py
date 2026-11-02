@@ -21,28 +21,31 @@ def _reason(value):
     return value.strip()
 
 
-class BanAppeals:
-    def __init__(self, *, lock, users, uids, bans, save_bans, details, now=time.time):
+class AccountProof:
+    """Give each service its own narrowly scoped login grant."""
+    def __init__(self, lock, users, uids, *, scope, error_code, error_type):
         self.lock, self.users, self.uids = lock, users, uids
-        self.bans, self.save_bans, self.details, self.now = bans, save_bans, details, now
-        # This short-lived credential can only be used by these two routes.
+        self.field = scope + "_token"
+        self.error_code, self.error_type = error_code, error_type
         self._secret = secrets.token_bytes(32)
-        self._tokens = URLSafeTimedSerializer(self._secret, salt="jimi-ban-appeal-session")
+        self._tokens = URLSafeTimedSerializer(self._secret, salt="jimi-" + scope + "-session")
 
-    def _authenticate(self, data):
+    def authenticate(self, data):
+        def invalid():
+            return self.error_type("请验证当前账号密码。", self.error_code, 401)
         phone = data.get("phone")
         if not isinstance(phone, str) or not 1 <= len(phone) <= 160:
-            raise AppealError("请验证当前账号密码。", "APPEAL_AUTH_REQUIRED", 401)
+            raise invalid()
         password = self.users().get(phone)
         uid = self.uids().get(phone)
         if not isinstance(password, str) or not password or not isinstance(uid, str) or not uid:
-            raise AppealError("请验证当前账号密码。", "APPEAL_AUTH_REQUIRED", 401)
+            raise invalid()
         stamp = hmac.digest(self._secret, password.encode(), "sha256").hex()
         claim = [phone, uid, stamp]
         supplied = data.get("password")
         if isinstance(supplied, str) and hmac.compare_digest(supplied.encode(), password.encode()):
             return phone, uid, self._tokens.dumps(claim)
-        token = data.get("appeal_token")
+        token = data.get(self.field)
         if isinstance(token, str) and 0 < len(token) <= 2048:
             try:
                 signed = self._tokens.loads(token, max_age=24 * 60 * 60)
@@ -50,7 +53,34 @@ class BanAppeals:
                     return phone, uid, token
             except BadSignature:
                 pass
-        raise AppealError("请验证当前账号密码。", "APPEAL_AUTH_REQUIRED", 401)
+        raise invalid()
+
+    def install(self, app):
+        @app.after_request
+        def attach_grant(response):
+            if request.endpoint != "login" or not response.is_json or response.status_code != 200:
+                return response
+            payload = response.get_json()
+            if isinstance(payload, dict) and payload.get("status") == "success":
+                try:
+                    with self.lock:
+                        _, _, token = self.authenticate(request.get_json())
+                    payload[self.field] = token
+                    response.set_data(app.json.dumps(payload))
+                    response.headers["Cache-Control"] = "no-store"
+                except self.error_type:
+                    pass
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    app.logger.exception("scoped_login_grant_unavailable")
+            return response
+
+
+class BanAppeals:
+    def __init__(self, *, lock, users, uids, bans, save_bans, details, now=time.time):
+        self.lock, self.users, self.uids = lock, users, uids
+        self.bans, self.save_bans, self.details, self.now = bans, save_bans, details, now
+        self.proof = AccountProof(lock, users, uids, scope="appeal",
+                                  error_code="APPEAL_AUTH_REQUIRED", error_type=AppealError)
 
     @staticmethod
     def _episode(record, uid):
@@ -86,7 +116,7 @@ class BanAppeals:
         if not isinstance(data, dict):
             raise AppealError("请求格式无效。")
         with self.lock:
-            phone, uid, token = self._authenticate(data)
+            phone, uid, token = self.proof.authenticate(data)
             bans = self.bans()
             record = bans.get(phone) or {}
             state = self._state(phone, uid, record, token)
@@ -162,20 +192,4 @@ class BanAppeals:
         app.add_url_rule("/api/ban_appeals/submit", "ban_appeal_submit",
                          lambda: respond(submit=True), methods=["POST"])
 
-        @app.after_request
-        def attach_appeal_token(response):
-            if request.endpoint != "login" or not response.is_json or response.status_code != 200:
-                return response
-            payload = response.get_json()
-            if isinstance(payload, dict) and payload.get("status") == "success":
-                try:
-                    with self.lock:
-                        _, _, token = self._authenticate(request.get_json())
-                    payload["appeal_token"] = token
-                    response.set_data(app.json.dumps(payload))
-                    response.headers["Cache-Control"] = "no-store"
-                except AppealError:
-                    pass
-                except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                    app.logger.exception("ban_appeal_login_grant_unavailable")
-            return response
+        self.proof.install(app)

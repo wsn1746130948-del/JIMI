@@ -390,6 +390,7 @@ class Controller:
             "search_preferences": ui.open_search_preferences_page,
             "history": ui.open_history_page, "favorites": ui.open_favorites_page,
             "cleanup": ui.open_storage_cleanup, "policies": ui.open_policies_page,
+            "feedback": ui.open_feedback_page,
             "plus": ui.open_plus_page,
             "add_friend": ui.open_add_friend_dialog, "create_group": ui.open_create_group_dialog}
         if name in actions:

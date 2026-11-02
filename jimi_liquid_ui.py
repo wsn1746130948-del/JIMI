@@ -392,16 +392,12 @@ def mine_page(ui: Any, version: str = "") -> ft.Control:
     footer = ft.Container(alignment=ft.Alignment.CENTER, padding=ft.Padding(0, 8, 0, 0),
         content=ft.Text(f"JIMI · {version}" if version else "JIMI", size=11,
                         color=p.subtext, text_align=ft.TextAlign.CENTER))
-    policies = ft.Container(alignment=ft.Alignment.CENTER, content=ft.TextButton(
-        content=ft.Text("用户协议与隐私政策", size=11, color=p.accent),
-        on_click=ui.open_policies_page,
-        style=ft.ButtonStyle(padding=ft.Padding(4, 0, 4, 0))))
     view = ft.Container(expand=True, bgcolor=_CLEAR,
         padding=ft.Padding(0, 0, 0, ui._primary_navigation_clearance()),
         content=ft.Column(expand=True, spacing=0, controls=[header(ui, "我的"),
             ft.Container(expand=True, padding=ft.Padding(18, 4, 18, 20),
                 content=ft.ListView(expand=True, spacing=11,
-                    controls=[profile, *menus, ui.plus_menu_card(), footer, policies]))]))
+                    controls=[profile, *menus, ui.plus_menu_card(), footer, *ui._mine_footer_links()]))]))
     return (ui._float_mine_header(view, horizontal_padding=18, bottom_gap=20)
             if getattr(ui, "_header_viewport_ready", False) else view)
 

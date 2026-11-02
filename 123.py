@@ -23,6 +23,7 @@ from flask import Flask, request, jsonify, send_from_directory, send_file, redir
 from jimi_update_server import HybridPublisher, install_update_routes
 from jimi_background_inbox import install_background_inbox
 from jimi_ban_appeals_server import BanAppeals
+from jimi_feedback_server import FeedbackService
 import jimi_server_runtime as server_runtime
 import jimi_ai as ai_runtime
 import jimi_group_assistant as group_ai_runtime
@@ -879,6 +880,12 @@ def policy_status(phone):
         version = (store.get("published") or {}).get("version", "")
         accepted = store["acceptances"].get(phone, {}).get("version", "")
         return {"policy_version": version, "policy_required": bool(version and accepted != version)}
+
+
+feedback_service = FeedbackService(os.path.join(BASE_DIR, "feedback.sqlite3"), lock=DB_LOCK,
+                                   users=lambda: load_db(USER_DB), uids=lambda: load_db(UID_DB).get("accounts", {}),
+                                   account_ban=account_ban_status, policy=policy_status)
+feedback_service.install(app)
 
 
 @app.route('/api/policies', methods=['GET'])
@@ -3777,6 +3784,11 @@ def open_users_window():
     root.after(1000, tick)
 
 
+def open_feedback_window():
+    from jimi_feedback_admin import open_window
+    open_window(root, feedback_service)
+
+
 def open_ban_appeals_window():
     from tkinter import Listbox
 
@@ -4122,6 +4134,8 @@ moderation_actions.pack(pady=6)
 customtkinter.CTkButton(moderation_actions, text="违禁词与封禁管理", command=open_moderation_window,
                        height=34).pack(side="left", padx=4)
 customtkinter.CTkButton(moderation_actions, text="封禁申述", command=open_ban_appeals_window,
+                       height=34).pack(side="left", padx=4)
+customtkinter.CTkButton(moderation_actions, text="意见与反馈", command=open_feedback_window,
                        height=34).pack(side="left", padx=4)
 export_txt_btn = customtkinter.CTkButton(user_row_frame, text="💾 导出记事本", width=110, height=28, fg_color="#FF9500",
                                          hover_color="#D97D00", command=export_to_txt).pack(side="left", padx=(10, 0))

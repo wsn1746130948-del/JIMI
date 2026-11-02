@@ -39,7 +39,7 @@ REQUIRED_APP_FILES = (
     "jimi_update_client.py", "jimi_update_protocol.py",
     "jimi_storage_cleanup.py", "jimi_storage_ui.py", "jimi_server_connection.py",
     "jimi_browser.py", "jimi_compose_ui.py", "jimi_ai.py", "jimi_plus_ui.py", "jimi_group_assistant_ui.py",
-    "jimi_background_messages.py", "jimi_ban_appeals_ui.py",
+    "jimi_background_messages.py", "jimi_ban_appeals_ui.py", "jimi_feedback_ui.py", "jimi_feedback_log.py",
     "jimi_update_trust.json", "pyproject.toml",
 )
 
@@ -53,6 +53,10 @@ def packaging_exclusions(root: Path) -> list[str]:
                      "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin",
                      "jimi_group_assistant.py", "jimi_server_runtime.py", "jimi_remote_admin.py",
                      "jimi_ban_appeals_server.py", "bans_db.json",
+                     "jimi_feedback_server.py", "jimi_feedback_admin.py", "feedback.sqlite3",
+                     "feedback.sqlite3-journal", "feedback.sqlite3-shm", "feedback.sqlite3-wal",
+                     "feedback-diagnostics.sqlite3", "feedback-diagnostics.sqlite3-journal",
+                     "feedback-diagnostics.sqlite3-shm", "feedback-diagnostics.sqlite3-wal",
                      "jimi_background_inbox.py", "background_messages.sqlite3", "background_messages.sqlite3-journal",
                      "background_messages.sqlite3-wal", "background_messages.sqlite3-shm",
                      "jimi_remote_control.py", "jimi_remote_actions.py", "jimi_remote_accounts.py", "jimi_remote_transport.py",
@@ -109,6 +113,9 @@ def verify_apk(path: Path, *, architectures: tuple[str, ...] | None = None) -> d
         with zipfile.ZipFile(io.BytesIO(data)) as app:
             names = set(app.namelist())
             for member in app.infolist():
+                if (member.filename in {"jimi_feedback_server.py", "jimi_feedback_admin.py", "feedback.sqlite3"}
+                        or member.filename.startswith(("feedback.sqlite3-", "feedback-diagnostics.sqlite3"))):
+                    raise ValueError(f"Private feedback file leaked into APK: {member.filename}")
                 if (member.filename in {"jimi_ban_appeals_server.py", "bans_db.json"}
                         or member.filename.startswith("bans_db.json.history-backup-")):
                     raise ValueError(f"Server appeal file leaked into APK: {member.filename}")

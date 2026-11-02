@@ -69,6 +69,8 @@ import jimi_performance
 import jimi_ai
 from jimi_background_messages import BackgroundMessages
 from jimi_ban_appeals_ui import BanAppeals
+from jimi_feedback_log import FeedbackLog, capture_flet_errors
+from jimi_feedback_ui import Feedback
 
 
 APP_NAME = "基米Talk"
@@ -981,6 +983,15 @@ class ApiClient:
     def ban_appeal_status(self, phone: str, proof: dict[str, str]) -> dict[str, Any]:
         return self.post("/api/ban_appeals/status", {**proof, "phone": phone})
 
+    def list_feedback(self, phone: str, proof: dict[str, str], offset: int = 0) -> dict[str, Any]:
+        return self.post("/api/feedback/list", {**proof, "phone": phone, "offset": offset})
+
+    def feedback_detail(self, phone: str, proof: dict[str, str], identifier: str) -> dict[str, Any]:
+        return self.post("/api/feedback/detail", {**proof, "phone": phone, "id": identifier})
+
+    def submit_feedback(self, phone: str, proof: dict[str, str], feedback: dict) -> dict[str, Any]:
+        return self.request("POST", "/api/feedback/submit", payload={**feedback, **proof, "phone": phone}, timeout=40)
+
     def submit_ban_appeal(self, phone: str, proof: dict[str, str],
                           ban_id: str, reason: str) -> dict[str, Any]:
         return self.post("/api/ban_appeals/submit", {
@@ -1378,6 +1389,7 @@ class MobileUI:
         self._native_updater = None
         self._background_messages = BackgroundMessages(self)
         self._ban_appeals = BanAppeals(self)
+        self._feedback = Feedback(self)
         self.app_icon = str(self.store.settings.get("app_icon") or "classic")
         if self.app_icon not in {"classic", "cat"}:
             self.app_icon = "classic"
@@ -1586,6 +1598,10 @@ class MobileUI:
     @property
     def phone(self) -> str:
         return self.session.get("phone", "")
+
+    @property
+    def _feedback_log(self) -> FeedbackLog:
+        return FeedbackLog(self.store.root, self._cache_scope(), APP_VERSION)
 
     def _cache_scope(self) -> str:
         # 同一手机号在不同服务器也不能共用联系人和消息。
@@ -2840,6 +2856,9 @@ class MobileUI:
             ]), padding=16) for key, title in (("agreement", "用户协议"), ("privacy", "隐私政策"))],
         ]
 
+    def open_feedback_page(self, _: Any = None) -> None:
+        self._feedback.open()
+
     def open_policies_page(self, _: Any = None) -> None:
         if self._reopen_advanced_secondary("policies"):
             return
@@ -3045,6 +3064,8 @@ class MobileUI:
             else:
                 result = await asyncio.to_thread(function, *args)
         except ApiError as exc:
+            if phone and scope == self._cache_scope():
+                await asyncio.to_thread(self._feedback_log.error, name, exc)
             if server_request and not self._is_connection_error(exc):
                 self._server_reachable(scope)
             if exc.code == "POLICY_REQUIRED":
@@ -3934,6 +3955,8 @@ class MobileUI:
                 self.store.settings.update(self.session)
                 self._background_messages.remember_login(result.get("background_messages"))
                 self._ban_appeals.remember_login(result.get("appeal_token"))
+                await asyncio.to_thread(self._feedback_log.started, self.ui_version)
+                self._feedback.remember_login(result.get("feedback_token"))
                 self.store.save_settings()
                 self._startup_access_ready = True
                 self.api.account_phone = self.phone
@@ -10952,6 +10975,13 @@ class MobileUI:
         from jimi_plus_ui import open_page
         open_page(self)
 
+    def _mine_footer_links(self) -> list[ft.Container]:
+        return [ft.Container(alignment=ft.Alignment.CENTER, content=ft.TextButton(
+            content=ft.Text(label, size=11, color="#3478C8"), on_click=action,
+            style=ft.ButtonStyle(padding=ft.Padding(4, 0, 4, 0))))
+            for label, action in (("用户协议与隐私政策", self.open_policies_page),
+                                  ("意见与反馈", self.open_feedback_page))]
+
     def build_mine_page(self) -> ft.Control:
         if self.liquid_ui:
             return liquid_design.mine_page(self, APP_VERSION)
@@ -11062,11 +11092,7 @@ class MobileUI:
                                 color=self.palette.subtext,
                                 text_align=ft.TextAlign.CENTER,
                             ),
-                            ft.Container(alignment=ft.Alignment.CENTER,
-                                content=ft.TextButton(
-                                    content=ft.Text("用户协议与隐私政策", size=11, color="#3478C8"),
-                                    on_click=self.open_policies_page,
-                                    style=ft.ButtonStyle(padding=ft.Padding(4, 0, 4, 0)))),
+                            *self._mine_footer_links(),
                         ],
                     ),
                 ],
@@ -11513,6 +11539,7 @@ class MobileUI:
             self.show_snack(str(exc), True)
 
     def logout(self) -> None:
+        self._feedback.reset()
         self._ban_appeals.reset()
         self.page.run_task(self._background_messages.clear, self.phone, self.api.base_url)
         self.stop()
@@ -12459,6 +12486,10 @@ class MobileUI:
 async def main(page: ft.Page) -> None:
     ui = MobileUI(page)
     page.data = ui
+    capture_flet_errors(ui)
+    page.on_error = lambda event: ui._feedback_log.page_error(event.data) if ui.phone else None
+    if ui.phone:
+        await asyncio.to_thread(ui._feedback_log.started, ui.ui_version)
     if ui._requested_ui_version == "liquid":
         page.add(ft.Container(expand=True, alignment=ft.Alignment.CENTER,
             content=ft.ProgressRing(width=32, height=32, stroke_width=3)))

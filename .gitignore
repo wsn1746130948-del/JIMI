@@ -41,6 +41,8 @@ plus_payment_code.*
 *uids*.json
 remote_admin_accounts.sqlite3-*
 background_messages.sqlite3-*
+feedback.sqlite3-*
+feedback-diagnostics.sqlite3-*
 # Update releases, wire caches and private signing material are runtime data.
 updates/
 jimi_updates/

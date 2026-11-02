@@ -460,7 +460,7 @@ class RemoteActionTests(unittest.TestCase):
         self.assertEqual(self.read("PLUS_DB")["users"]["a"]["expires_at"], expiry)
         self.assertEqual(self.audit.call_count, 1)
 
-    def test_real_audit_has_one_view_and_one_operation_without_secret_or_read_noise(self):
+    def test_real_audit_has_one_login_and_one_operation_without_secret_or_read_noise(self):
         self.service.audit_operation = self.original_audit
         body = self.body("users", "user.password", {"password": SECRET}, "a")
         for _ in range(2):
@@ -472,7 +472,7 @@ class RemoteActionTests(unittest.TestCase):
         self.assertEqual(records[0]["actor"], "fixtureadmin")
         self.assertEqual(records[0]["action"], "user.password")
         self.assertEqual(records[0]["target"], "a")
-        self.assertEqual(records[1]["message"], "fixtureadmin 查看了服务器")
+        self.assertEqual(records[1]["message"], "fixtureadmin 登录了远程管理")
         self.assertNotIn(SECRET, json.dumps(records))
 
 
