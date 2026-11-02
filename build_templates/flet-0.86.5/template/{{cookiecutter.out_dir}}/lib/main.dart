@@ -310,10 +310,15 @@ class _BootOverlayState extends State<_BootOverlay> {
   }
 }
 
-String? _redactBackgroundMessageLog(String? message) =>
-    message?.contains(".background_messages_configure(") == true
-        ? "JIMI background receipt configuration [redacted]"
-        : message;
+String? _redactBackgroundMessageLog(String? message) {
+  if (message?.contains(".background_messages_configure(") == true) {
+    return "JIMI background receipt configuration [redacted]";
+  }
+  if (message?.contains(".private_chat_") == true) {
+    return "JIMI private bridge [redacted]";
+  }
+  return message;
+}
 
 Future prepareApp() async {
   if (!_args.contains("--debug") && isRelease) {

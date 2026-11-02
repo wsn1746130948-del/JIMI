@@ -68,6 +68,7 @@ from jimi_server_connection import DEFAULT_SERVER_URL, publication_time_label
 import jimi_performance
 import jimi_ai
 from jimi_background_messages import BackgroundMessages
+from jimi_private_chat_ui import PrivateChat
 from jimi_ban_appeals_ui import BanAppeals
 from jimi_feedback_log import FeedbackLog, capture_flet_errors
 from jimi_feedback_ui import Feedback
@@ -1394,6 +1395,7 @@ class MobileUI:
         self._hybrid_updater = None
         self._native_updater = None
         self._background_messages = BackgroundMessages(self)
+        self._private_chat = PrivateChat(self)
         self._ban_appeals = BanAppeals(self)
         self._feedback = Feedback(self)
         self.app_icon = str(self.store.settings.get("app_icon") or "classic")
@@ -2205,6 +2207,7 @@ class MobileUI:
         self.page.run_task(self._background_messages.startup)
         was_stopped = self._stopped
         self._stopped = False
+        self._private_chat.resume(reattached=was_stopped)
         self._performance.resume()
         cleanup = getattr(self, "_storage_cleanup_ui", None)
         if cleanup is not None:
@@ -2316,6 +2319,7 @@ class MobileUI:
         self._auth_policy_changed = None
         self._policy_gate_visible = False
         self._full_ban_screen = False
+        self._private_chat.schedule()
         self._clear_secondary_views(update=False)
         self.page.clean()
         self.page.bgcolor = self.palette.bg
@@ -2830,6 +2834,7 @@ class MobileUI:
         elif result.get("policy_required") is True:
             self._policy_accepted_version = ""
         if before != (self._policy_target_version, self._policy_accepted_version):
+            self._private_chat.schedule()
             try:
                 self._save_policy_state()
             except OSError:
@@ -2920,6 +2925,7 @@ class MobileUI:
     def _show_policy_gate(self) -> None:
         if not self._policy_pending() or self._full_account_ban:
             return
+        self._private_chat.schedule()
         self._background_messages.schedule()
         self._performance.cancel()
         self._performance.sync_native()
@@ -3176,6 +3182,8 @@ class MobileUI:
             ban["message"] = _account_ban_message(ban)
         previous = self._full_account_ban
         self._full_account_ban = ban
+        self._private_chat.account_scope = self._cache_scope()
+        self._private_chat.schedule()
         if previous != ban:
             saved = self.store.settings.get("full_account_bans", {})
             saved = dict(saved) if isinstance(saved, dict) else {}
@@ -4011,6 +4019,7 @@ class MobileUI:
                 }
                 self.store.settings.update(self.session)
                 self._background_messages.remember_login(result.get("background_messages"))
+                self._private_chat.remember_login(result.get("private_chat_token"))
                 self._ban_appeals.remember_login(result.get("appeal_token"))
                 await asyncio.to_thread(self._feedback_log.started, self.ui_version)
                 self._feedback.remember_login(result.get("feedback_token"))
@@ -6431,6 +6440,7 @@ class MobileUI:
             groups = self._cached_records(result.get("groups"))
             changed = friends != self.friends or groups != self.groups
             self.friends, self.groups = friends, groups
+            self._private_chat.contacts_checked(friends)
             requests = self._cached_records(result.get("friend_requests"))
             requests.extend(dict(record, kind="group") for record in self._cached_records(result.get("group_requests")))
             requests_changed = requests != self.pending_friend_requests()
@@ -7050,6 +7060,8 @@ class MobileUI:
                 deleted = True
                 if profile_scope != self._cache_scope():
                     return
+                self._private_chat.drop_friend(phone)
+                self._contacts_local_revision[profile_scope] = self._contacts_local_revision.get(profile_scope, 0) + 1
                 await self.refresh_contacts(True)
             except ApiError as exc:
                 error = exc
@@ -7085,6 +7097,21 @@ class MobileUI:
                 )
             )
         if is_friend and phone not in {self.phone, AI_ID}:
+            if self._private_chat.supported:
+                def profile_current():
+                    return (not self._stopped and profile_scope == self._cache_scope() and self._secondary_stack
+                            and self._secondary_stack[-1] is profile_entry and not profile_entry.get("closing"))
+
+                async def invite_encrypted(_):
+                    if ban_label.visible:
+                        self.show_snack("该好友已被封禁，暂时无法发起密聊。", True)
+                        return
+                    await self._private_chat.invite(phone, profile_current)
+
+                actions.append(self.card(ft.Column(tight=True, spacing=4, controls=[
+                    ft.Text("临时加密聊天", size=15, weight=ft.FontWeight.W_600, color=self.palette.text),
+                    ft.Text("可先接通语音，再打开密聊核对安全码；离开密聊画面会结束会话。", size=12, color=self.palette.subtext),
+                ]), on_click=invite_encrypted, padding=14, radius=16))
             actions.append(
                 self.card(
                     ft.Row(
@@ -11459,6 +11486,7 @@ class MobileUI:
             try:
                 await self.call_api(self.api.change_nickname, self.phone, value)
                 self.session["nickname"] = value
+                self._private_chat.schedule()
                 self.store.settings["nickname"] = value
                 self.store.save_settings()
                 self._refresh_mine_profile()
@@ -11666,6 +11694,7 @@ class MobileUI:
             self.show_snack(str(exc), True)
 
     def logout(self) -> None:
+        self._private_chat.reset()
         self._feedback.reset()
         self._ban_appeals.reset()
         self.page.run_task(self._background_messages.clear, self.phone, self.api.base_url)

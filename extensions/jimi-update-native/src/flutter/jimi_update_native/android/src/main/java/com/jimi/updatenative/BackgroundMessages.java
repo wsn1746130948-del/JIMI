@@ -116,11 +116,15 @@ final class BackgroundMessages {
 
     static String token(Context app) throws Exception {
         SharedPreferences p = prefs(app);
-        String[] parts = p.getString("token", "").split("\\.");
+        return decrypt(p.getString("token", ""), p.getString("base_url", ""), p.getString("phone", ""));
+    }
+
+    static String decrypt(String encrypted, String base, String phone) throws Exception {
+        String[] parts = encrypted.split("\\.");
         if (parts.length != 2) throw new IllegalStateException("credential_missing");
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)));
-        cipher.updateAAD((p.getString("base_url", "") + "\n" + p.getString("phone", "")).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        cipher.updateAAD((base + "\n" + phone).getBytes(java.nio.charset.StandardCharsets.UTF_8));
         return new String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), java.nio.charset.StandardCharsets.UTF_8);
     }
 

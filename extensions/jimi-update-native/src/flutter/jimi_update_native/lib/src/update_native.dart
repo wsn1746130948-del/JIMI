@@ -56,6 +56,9 @@ class UpdateNativeBridge {
     Map<String, dynamic>? arguments,
   ]) => _invoke(method, arguments);
 
+  Future<Map<String, dynamic>> privateChat(String method, Map<String, dynamic> arguments) =>
+      _invoke(method, arguments);
+
   Future<Map<String, dynamic>> setLauncherIcon(String icon) {
     if (!const {'classic', 'cat'}.contains(icon)) {
       return Future.value({'available': false, 'reason': 'invalid_icon'});
@@ -161,6 +164,21 @@ class UpdateNativeService extends FletService {
 
   Future<dynamic> _invoke(String method, dynamic arguments) async {
     switch (method) {
+      case 'private_chat_configure':
+        if (arguments is! Map || arguments['account'] is! String ||
+            arguments['nickname'] is! String || arguments['friends'] is! Map ||
+            arguments['server_url'] is! String || arguments['credential'] is! String) {
+          return {'available': false, 'reason': 'invalid_arguments'};
+        }
+        return _bridge.privateChat(method, {
+          'account': arguments['account'], 'nickname': arguments['nickname'], 'friends': arguments['friends'],
+          'server_url': arguments['server_url'], 'credential': arguments['credential'],
+        });
+      case 'private_chat_invite':
+        if (arguments is! Map || arguments['peer'] is! String) {
+          return {'available': false, 'reason': 'invalid_arguments'};
+        }
+        return _bridge.privateChat(method, {'peer': arguments['peer']});
       case 'background_messages_state':
       case 'background_messages_request_permission':
       case 'background_messages_pending_click':

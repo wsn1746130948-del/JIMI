@@ -25,6 +25,7 @@ from jimi_server_connection import publication_time_label
 from jimi_background_inbox import install_background_inbox
 from jimi_ban_appeals_server import BanAppeals
 from jimi_feedback_server import FeedbackService
+from jimi_private_relay import PrivateRelay, RelayDirectory
 import jimi_server_runtime as server_runtime
 import jimi_ai as ai_runtime
 import jimi_group_assistant as group_ai_runtime
@@ -795,6 +796,10 @@ PUBLIC_BOOTSTRAP_ENDPOINTS = frozenset({
 
 @app.before_request
 def enforce_account_ban():
+    if request.endpoint == "private_chat_relay":
+        # The relay authenticates both endpoints itself. Do not parse unbounded
+        # or unauthenticated frame bodies in the normal chat moderation hooks.
+        return None
     # Remote administration has its own credential, independent of app accounts.
     if request.blueprint == "jimi_remote_admin":
         return None
@@ -888,6 +893,12 @@ feedback_service = FeedbackService(os.path.join(BASE_DIR, "feedback.sqlite3"), l
                                    account_ban=account_ban_status, policy=policy_status)
 feedback_service.install(app)
 
+private_directory = RelayDirectory(users=USER_DB, uids=UID_DB, friends=FRIEND_DB, bans=BAN_DB, policies=POLICY_DB)
+private_relay = PrivateRelay(db_lock=DB_LOCK, users=private_directory.users, uids=private_directory.uids,
+                             friends=private_directory.friends, allowed=private_directory.allowed)
+private_relay.install(app)
+atexit.register(private_relay.close)
+
 
 @app.route('/api/policies', methods=['GET'])
 def get_policies():
@@ -916,6 +927,8 @@ def accept_policies():
 
 @app.before_request
 def enforce_policy_acceptance():
+    if request.endpoint == "private_chat_relay":
+        return None  # The relay checks both accounts' current policies inside the operation.
     if request.blueprint == "jimi_remote_admin":
         return None
     if request.endpoint in PUBLIC_BOOTSTRAP_ENDPOINTS:

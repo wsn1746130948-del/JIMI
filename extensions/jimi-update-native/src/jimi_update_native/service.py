@@ -17,6 +17,26 @@ class UpdateNative(ft.Service):
 
     on_message_click: ft.EventHandler[ft.Event["UpdateNative"]] | None = None
 
+    async def private_chat_configure(self, *, server_url: str, account: str, nickname: str,
+                                     friends: dict[str, str], credential: str = "") -> dict:
+        return await self._private_chat("private_chat_configure", {
+            "server_url": server_url, "account": account, "nickname": nickname,
+            "friends": friends, "credential": credential})
+
+    async def private_chat_invite(self, peer: str) -> dict:
+        return await self._private_chat("private_chat_invite", {"peer": peer})
+
+    async def _private_chat(self, method: str, arguments: dict) -> dict:
+        # This channel only configures reachability and opens the native window.
+        # Chat messages, verification codes and session keys never cross it.
+        try:
+            result = await self._invoke_method(method, arguments, timeout=5)
+        except Exception:
+            return {"available": False, "reason": "private_chat_unavailable"}
+        if not isinstance(result, dict) or type(result.get("available")) is not bool:
+            return {"available": False, "reason": "invalid_native_result"}
+        return result
+
     async def _background_messages(self, method: str, arguments: dict | None = None,
                                    *, timeout: float = 15) -> dict[str, Any]:
         try:

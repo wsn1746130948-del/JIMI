@@ -6,6 +6,20 @@ from jimi_update_native import UpdateNative
 
 
 class UpdateNativeContractTests(unittest.TestCase):
+    def test_private_channel_only_configures_account_or_starts_an_invitation(self):
+        service = UpdateNative()
+        with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:
+            invoke.return_value = {"available": True}
+            self.assertEqual(asyncio.run(service.private_chat_configure(server_url="http://fixture.invalid",
+                account="100", nickname="诗", friends={"200":"云"}, credential="scoped")), {"available":True})
+            self.assertEqual(invoke.call_args.args, ("private_chat_configure", {
+                "server_url":"http://fixture.invalid", "account":"100", "nickname":"诗",
+                "friends":{"200":"云"}, "credential":"scoped"}))
+            self.assertTrue(asyncio.run(service.private_chat_invite("200"))["available"])
+            self.assertEqual(invoke.call_args.args, ("private_chat_invite", {"peer":"200"}))
+            invoke.return_value = {"available": "yes"}
+            self.assertFalse(asyncio.run(service.private_chat_invite("200"))["available"])
+
     def test_background_receipt_passes_only_explicit_scoped_configuration(self):
         service = UpdateNative()
         with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:

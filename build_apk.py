@@ -39,7 +39,7 @@ REQUIRED_APP_FILES = (
     "jimi_update_client.py", "jimi_update_protocol.py",
     "jimi_storage_cleanup.py", "jimi_storage_ui.py", "jimi_server_connection.py",
     "jimi_browser.py", "jimi_compose_ui.py", "jimi_ai.py", "jimi_plus_ui.py", "jimi_group_assistant_ui.py",
-    "jimi_background_messages.py", "jimi_ban_appeals_ui.py", "jimi_feedback_ui.py", "jimi_feedback_log.py",
+    "jimi_background_messages.py", "jimi_private_chat_ui.py", "jimi_ban_appeals_ui.py", "jimi_feedback_ui.py", "jimi_feedback_log.py",
     "jimi_update_trust.json", "pyproject.toml",
 )
 
@@ -52,7 +52,7 @@ def packaging_exclusions(root: Path) -> list[str]:
     excluded.update({"extensions", "previews", "build", "build_apk.py",
                      "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin",
                      "jimi_group_assistant.py", "jimi_server_runtime.py", "jimi_remote_admin.py",
-                     "jimi_ban_appeals_server.py", "bans_db.json",
+                     "jimi_ban_appeals_server.py", "jimi_private_relay.py", "bans_db.json",
                      "jimi_feedback_server.py", "jimi_feedback_admin.py", "feedback.sqlite3",
                      "feedback.sqlite3-journal", "feedback.sqlite3-shm", "feedback.sqlite3-wal",
                      "feedback-diagnostics.sqlite3", "feedback-diagnostics.sqlite3-journal",
@@ -122,7 +122,7 @@ def verify_apk(path: Path, *, architectures: tuple[str, ...] | None = None) -> d
                 if (member.filename == "ai_services_db.json" or member.filename.startswith("plus_payment_code.")
                         or member.filename.startswith(("ai_services/", "ai_question_counts/", "plus_state/"))):
                     raise ValueError(f"Private AI configuration leaked into APK: {member.filename}")
-                if member.filename == "jimi_group_assistant.py" or member.filename.startswith(("extensions/", "previews/", "tests/")):
+                if member.filename in {"jimi_group_assistant.py", "jimi_private_relay.py"} or member.filename.startswith(("extensions/", "previews/", "tests/")):
                     raise ValueError(f"Build/source directory leaked into APK: {member.filename}")
                 if member.file_size > MAX_FILE_SIZE:
                     raise ValueError(

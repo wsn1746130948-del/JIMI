@@ -48,12 +48,21 @@ public final class JimiUpdateNativePlugin
     private Context context;
     private Activity activity;
     private ActivityPluginBinding activityBinding;
+    private PrivateChatHost privateChat;
+    private int privateConfigEpoch;
     private final Application.ActivityLifecycleCallbacks messageLifecycle = new Application.ActivityLifecycleCallbacks() {
-        @Override public void onActivityStopped(Activity value) { if (value == activity) BackgroundMessages.visible = false; }
+        @Override public void onActivityStopped(Activity value) {
+            if (value == activity) {
+                BackgroundMessages.visible = false;
+                if (privateChat != null) privateChat.stopped(value);
+            }
+        }
         @Override public void onActivityDestroyed(Activity value) { if (value == activity) BackgroundMessages.visible = false; }
         @Override public void onActivityCreated(Activity value, Bundle state) { }
         @Override public void onActivityStarted(Activity value) { if (value == activity) BackgroundMessages.taskRemoved = false; }
-        @Override public void onActivityResumed(Activity value) { }
+        @Override public void onActivityResumed(Activity value) {
+            if (value == activity && privateChat != null) privateChat.attach(value);
+        }
         @Override public void onActivityPaused(Activity value) { }
         @Override public void onActivitySaveInstanceState(Activity value, Bundle state) { }
     };
@@ -66,6 +75,7 @@ public final class JimiUpdateNativePlugin
 
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
         context = binding.getApplicationContext();
+        privateChat = new PrivateChatHost(context);
         ((Application) context).registerActivityLifecycleCallbacks(messageLifecycle);
         worker = Executors.newSingleThreadExecutor(r -> new Thread(r, "jimi-update-native"));
         launcherWorker = Executors.newSingleThreadExecutor(r -> new Thread(r, "jimi-launcher-native"));
@@ -83,6 +93,43 @@ public final class JimiUpdateNativePlugin
         boolean cacheCall = "cache_storage_info".equals(call.method);
         final Context app = context;
         final int requestGeneration = generation;
+        if (call.method.equals("private_chat_configure") || call.method.equals("private_chat_invite")) {
+            final PrivateChatHost host = privateChat;
+            if (host == null || app == null) { result.success(unavailable("engine_detached")); return; }
+            if (call.method.equals("private_chat_invite")) {
+                Object peer = call.argument("peer");
+                result.success(peer instanceof String ? host.invite((String) peer) : unavailable("invalid_arguments"));
+                return;
+            }
+            Object server = call.argument("server_url"), owner = call.argument("account"),
+                    nickname = call.argument("nickname"), friends = call.argument("friends"),
+                    token = call.argument("credential");
+            if (!(server instanceof String && owner instanceof String && nickname instanceof String
+                    && friends instanceof Map && token instanceof String)) {
+                result.success(unavailable("invalid_arguments")); return;
+            }
+            int revision = ++privateConfigEpoch;
+            host.changingScope((String) server, (String) owner);
+            try {
+                messageWorker.execute(() -> {
+                    String grant;
+                    try {
+                        grant = PrivateChatGrant.resolve(app, (String) server, (String) owner, (String) token);
+                    } catch (Exception unavailable) {
+                        grant = "";
+                    }
+                    final String resolved = grant;
+                    main.post(() -> {
+                        if (privateChat != host || privateConfigEpoch != revision) {
+                            result.success(unavailable("configuration_changed")); return;
+                        }
+                        result.success(host.configure((String) server, (String) owner, (String) nickname,
+                                (Map<?, ?>) friends, resolved));
+                    });
+                });
+            } catch (RejectedExecutionException detached) { result.success(unavailable("engine_detached")); }
+            return;
+        }
         if (call.method.startsWith("background_messages_")) {
             if (app == null) { result.success(unavailable("engine_detached")); return; }
             if ("background_messages_open_settings".equals(call.method)) {
@@ -459,6 +506,7 @@ public final class JimiUpdateNativePlugin
         activityBinding = binding;
         binding.addOnNewIntentListener(this);
         activity = binding.getActivity();
+        if (privateChat != null) privateChat.attach(activity);
         if (welcome != null) welcome.attach(activity);
         final Activity attachedActivity = activity;
         final Context app = context;
@@ -485,6 +533,7 @@ public final class JimiUpdateNativePlugin
         }
     }
     @Override public void onDetachedFromActivityForConfigChanges() {
+        if (privateChat != null) privateChat.detach();
         if (activityBinding != null) activityBinding.removeOnNewIntentListener(this);
         activityBinding = null;
         BackgroundMessages.visible = false;
@@ -495,6 +544,7 @@ public final class JimiUpdateNativePlugin
         onAttachedToActivity(binding);
     }
     @Override public void onDetachedFromActivity() {
+        if (privateChat != null) privateChat.detach();
         if (activityBinding != null) activityBinding.removeOnNewIntentListener(this);
         activityBinding = null;
         BackgroundMessages.visible = false;
@@ -503,6 +553,8 @@ public final class JimiUpdateNativePlugin
     }
 
     @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
+        if (privateChat != null) privateChat.dispose();
+        privateChat = null;
         if (context instanceof Application) ((Application) context).unregisterActivityLifecycleCallbacks(messageLifecycle);
         if (activityBinding != null) activityBinding.removeOnNewIntentListener(this);
         activityBinding = null;

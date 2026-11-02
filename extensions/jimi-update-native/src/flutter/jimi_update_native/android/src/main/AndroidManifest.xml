@@ -6,6 +6,11 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <application android:usesCleartextTraffic="true">
+        <activity android:name="com.jimi.updatenative.PrivateChatActivity"
+            android:exported="false" android:excludeFromRecents="true"
+            android:noHistory="true" android:allowTaskReparenting="false"
+            android:windowSoftInputMode="adjustResize|stateAlwaysHidden"
+            android:theme="@style/JimiPrivateChatTheme" />
         <service android:name="com.jimi.updatenative.BackgroundMessageService"
             android:exported="false" android:stopWithTask="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"

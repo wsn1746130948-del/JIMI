@@ -33,6 +33,24 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
+  test('private chat bridge forwards the friend only, without text or session content', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return {'available': true};
+    });
+    final control = Control(id: 99, type: 'JimiUpdateNative', properties: {}, backend: OfflineBackend());
+    final service = Extension().createService(control)!;
+    service.init();
+    await control.invokeMethod('private_chat_invite', {'peer': '200', 'text': 'unused'}, const Duration(seconds: 2));
+    expect(calls.single.arguments, {'peer':'200'});
+    final invalid = await control.invokeMethod('private_chat_configure', {}, const Duration(seconds: 2));
+    expect(invalid['available'], false);
+    expect(calls.length, 1);
+    service.dispose();
+  });
+
   test(
     'background receiver routes opt-in settings and immediate clicks through its own service',
     () async {
