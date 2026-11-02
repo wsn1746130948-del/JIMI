@@ -14,7 +14,7 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPOSITORY))
 from cryptography.hazmat.primitives.asymmetric import rsa
 import jimi_update_boot as boot
-from jimi_update_client import atomic_json, runtime_stamp
+from jimi_update_client import UpdateError, atomic_json, runtime_stamp
 from test_update_client import Fixture
 
 
@@ -36,9 +36,34 @@ class BootstrapTests(unittest.TestCase):
         self.assertIsNone(boot.select_slot(self.f.engine, runtime))
         state = self.f.engine.state()
         self.assertEqual(state["notice"], "rollback")
-        self.assertIn(self.record["hot_id"], state["failed_hot_ids"])
+        self.assertIn(self.record["slot"], state["failed_release_ids"])
         self.assertNotIn("pending", state)
         self.assertFalse(self.f.engine.is_current(self.envelope["payload"]))
+
+    def test_republishing_identical_bytes_allows_one_new_launch_attempt(self):
+        engine = self.f.engine
+        runtime = engine.state()["runtime"]
+        engine.fetch_manifest()
+        self.assertIsNotNone(boot.select_slot(engine, runtime))
+        self.assertIsNone(boot.select_slot(engine, runtime))
+        with self.assertRaises(UpdateError):
+            engine.stage_hot(engine.fetch_manifest())
+        self.f.publisher.publish(self.new, "retry identical bytes")
+        next_record = engine.stage_hot(engine.fetch_manifest())
+        self.assertNotEqual(self.record["slot"], next_record["slot"])
+        self.assertEqual(self.record["hot_id"], next_record["hot_id"])
+        self.assertIsNotNone(boot.select_slot(engine, runtime))
+        self.assertIsNone(boot.select_slot(engine, runtime))
+        self.assertIn(next_record["slot"], engine.state()["failed_release_ids"])
+
+    def test_legacy_offline_cache_keeps_previous_fingerprint_block(self):
+        engine = self.f.engine
+        state = engine.state()
+        state.pop("current_release_id", None)
+        state["failed_hot_ids"] = [self.record["hot_id"]]
+        engine._save(state)
+        self.assertIsNone(boot.select_slot(engine, state["runtime"]))
+        self.assertNotIn("launched", engine.state())
 
     def test_success_confirmation_is_only_once(self):
         boot.select_slot(self.f.engine, self.f.engine.state()["runtime"])
@@ -56,12 +81,60 @@ class BootstrapTests(unittest.TestCase):
         runtime["sha256"] = "a" * 64
         self.assertIsNone(boot.select_slot(self.f.engine, runtime))
 
-    def test_newer_release_prevents_pending_older_launch(self):
+    def test_superseded_or_withdrawn_batch_prevents_pending_launch(self):
         state = self.f.engine.state()
+        for observed in ("f" * 32, ""):
+            with self.subTest(observed=observed):
+                self.f.engine._save(dict(state, current_release_id=observed))
+                self.assertIsNone(boot.select_slot(self.f.engine, state["runtime"]))
+                self.assertNotIn("pending", self.f.engine.state())
+
+    def test_current_or_legacy_pending_launches_even_below_old_numeric_watermark(self):
+        state = self.f.engine.state()
+        state.pop("current_release_id", None)
         state["highest_sequence"] = self.envelope["payload"]["sequence"] + 1
+        for saved in (state, dict(state, current_release_id=self.record["slot"])):
+            with self.subTest(observed=saved.get("current_release_id")):
+                self.f.engine._save(saved)
+                self.assertIsNotNone(boot.select_slot(self.f.engine, state["runtime"]))
+                self.assertEqual(self.f.engine.state()["active"], self.record)
+
+    def test_cancelled_pending_does_not_disable_an_identical_active_slot(self):
+        state = self.f.engine.state()
+        state.update(active=self.record, current_release_id="")
         self.f.engine._save(state)
-        self.assertIsNone(boot.select_slot(self.f.engine, state["runtime"]))
-        self.assertNotIn("pending", self.f.engine.state())
+        self.assertIsNotNone(boot.select_slot(self.f.engine, state["runtime"]))
+        after = self.f.engine.state()
+        self.assertNotIn("launched", after)
+        self.assertNotIn("pending", after)
+        self.assertEqual(after["active"], self.record)
+
+    def test_current_batch_can_return_to_the_bundled_apk_offline(self):
+        state = self.f.engine.state()
+        runtime = state["runtime"]
+        current = "c" * 32
+        state.update(current_release_id=current, active=self.record, previous=self.record,
+                     launched={"record": self.record, "previous": self.record},
+                     pending_base={"release_id": current, "base_sha256": runtime["sha256"]})
+        self.f.engine._save(state)
+        self.assertIsNone(boot.select_slot(self.f.engine, runtime))
+        after = self.f.engine.state()
+        self.assertFalse({"pending_base", "active", "pending", "previous", "launched"} & after.keys())
+        self.assertEqual(after["notice"], "updated")
+        self.assertIsNone(boot.select_slot(self.f.engine, runtime))
+
+    def test_stale_bundled_request_leaves_confirmed_overlay_active(self):
+        state = self.f.engine.state()
+        runtime = state["runtime"]
+        state.pop("pending")
+        state.update(active=self.record, current_release_id="d" * 32)
+        for batch, base in (("e" * 32, runtime["sha256"]), ("d" * 32, "0" * 64)):
+            with self.subTest(batch=batch, base=base):
+                self.f.engine._save(dict(state, pending_base={"release_id": batch, "base_sha256": base}))
+                self.assertIsNotNone(boot.select_slot(self.f.engine, runtime))
+                after = self.f.engine.state()
+                self.assertNotIn("pending_base", after)
+                self.assertEqual(after["active"], self.record)
 
     def test_previous_confirmed_snapshot_restored_after_second_failure(self):
         boot.select_slot(self.f.engine, self.f.engine.state()["runtime"])

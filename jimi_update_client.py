@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import tempfile
 import threading
@@ -20,8 +21,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from jimi_update_protocol import (apk_inventory, apply_apk_delta, canonical_json,
-                                  is_hot_path, sha256_file, verify_envelope)
+from jimi_update_protocol import (CURRENT_CHALLENGE_HEADER, apk_inventory, apply_apk_delta,
+                                  canonical_json, current_proof_payload, is_hot_path,
+                                  sha256_file, verify_envelope)
 
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_FILE = 32 * 1024 * 1024
@@ -31,6 +33,7 @@ _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _RELEASE = re.compile(r"[0-9a-f]{32}\Z")
 _ARTIFACT = re.compile(r"/api/mobile_update/artifact/[0-9a-f]{32}/[A-Za-z0-9][A-Za-z0-9._-]{0,159}\Z")
 _LOCKS: dict[str, threading.RLock] = {}
+_CHECK_LOCKS: dict[str, threading.Lock] = {}
 _LOCK_GUARD = threading.Lock()
 _CACHE_USERS: dict[str, int] = {}
 _PINNED_SLOTS: dict[str, set[str]] = {}
@@ -93,7 +96,7 @@ def safe_hot_path(value: str) -> str:
 
 def _number(value, maximum, *, minimum=0):
     if type(value) is not int or not minimum <= value <= maximum:
-        raise UpdateError("更新文件大小或序号无效")
+        raise UpdateError("更新文件大小无效")
     return value
 
 
@@ -116,7 +119,6 @@ def _file_descriptor(value: dict, maximum=MAX_APK, *, minimum=1) -> dict:
 def validate_payload(payload: dict) -> dict:
     if not isinstance(payload, dict) or payload.get("schema") != 1:
         raise UpdateError("更新协议不受支持")
-    _number(payload.get("sequence"), 2**63 - 1, minimum=1)
     if type(payload.get("enabled")) is not bool:
         raise UpdateError("更新发布状态无效")
     if not payload["enabled"]:
@@ -174,6 +176,13 @@ def runtime_stamp(path: Path) -> list:
     return [str(path.resolve()), info.st_size, info.st_mtime_ns, info.st_ino]
 
 
+def hot_release_failed(state, release_id, hot_id):
+    if release_id in state.get("failed_release_ids", []):
+        return True
+    # Before a fresh check, keep old offline crash protection for legacy slots.
+    return "current_release_id" not in state and hot_id in state.get("failed_hot_ids", [])
+
+
 class HybridUpdateClient:
     def __init__(self, storage_root, server_url, public_key, *, opener=None):
         self.root = Path(storage_root).resolve() / "jimi_updates"
@@ -192,6 +201,7 @@ class HybridUpdateClient:
         self._cache_key = str(self.root.resolve())
         with _LOCK_GUARD:
             self.lock = _LOCKS.setdefault(self._cache_key, threading.RLock())
+            self._check_lock = _CHECK_LOCKS.setdefault(self._cache_key, threading.Lock())
 
     @contextlib.contextmanager
     def _cache_use(self):
@@ -252,35 +262,83 @@ class HybridUpdateClient:
         return response
 
     def fetch_manifest(self):
+        # Two requests for the same install must not commit in reverse order.
+        # Keep manifest I/O separate from the staging and installation lock.
+        with self._check_lock:
+            return self._fetch_manifest()
+
+    def _fetch_manifest(self):
         self._check_cancel()
-        request = urllib.request.Request(self.server_url + "/api/mobile_update/manifest",
-                                         headers={"Accept": "application/json"})
+        headers = {"Accept": "application/json", "Cache-Control": "no-cache, no-store"}
+        nonce = None
+        if urllib.parse.urlsplit(self.server_url).scheme == "http":
+            nonce = secrets.token_hex(16)
+            headers[CURRENT_CHALLENGE_HEADER] = nonce
+        request = urllib.request.Request(self.server_url + "/api/mobile_update/manifest", headers=headers)
+        limit = MAX_MANIFEST + (8192 if nonce else 0)
         try:
             with self._open(request) as response:
                 if getattr(response, "status", 200) == 204:
+                    if nonce:
+                        raise UpdateError("服务端未确认当前发布，请先升级服务端并重新检查")
+                    self._observe_release("")
                     return None
-                raw = response.read(MAX_MANIFEST + 1)
+                raw = response.read(limit + 1)
         except urllib.error.HTTPError as exc:
             if exc.code in (404, 204):
+                if nonce:
+                    raise UpdateError("服务端未确认当前发布，请先升级服务端并重新检查") from exc
                 return None
             raise UpdateError(f"更新服务器返回 {exc.code}") from exc
-        if len(raw) > MAX_MANIFEST:
+        if len(raw) > limit:
             raise UpdateError("更新描述过大")
         try:
-            envelope = json.loads(raw)
-            payload = validate_payload(verify_envelope(envelope, self.public_key))
+            data = json.loads(raw)
+            envelope = data
+            if nonce:
+                if not isinstance(data, dict) or "proof" not in data or "manifest" not in data:
+                    raise UpdateError("服务端未确认当前发布，请先升级服务端并重新检查")
+                envelope = data["manifest"]
+                if verify_envelope(data["proof"], self.public_key) != current_proof_payload(nonce, envelope):
+                    raise UpdateError("服务端返回的发布确认与本次检查不匹配，请重新检查")
+            payload = validate_payload(verify_envelope(envelope, self.public_key)) if envelope is not None else None
+            if payload is None and not nonce:
+                raise ValueError("invalid empty manifest")
+        except UpdateError:
+            raise
         except (ValueError, KeyError, TypeError) as exc:
             raise UpdateError("更新签名或内容校验失败") from exc
+        release = payload["release_id"] if payload and payload["enabled"] else ""
+        self._observe_release(release, (payload.get("hot") or {}).get("id") if release else None)
+        return envelope
+
+    def _observe_release(self, release, hot_id=None):
         with self.lock:
             state = self.state()
-            if payload["sequence"] < state.get("highest_sequence", 0):
-                raise UpdateError("拒绝过期的更新发布")
-            state["highest_sequence"] = payload["sequence"]
-            if not payload["enabled"]:
-                state.pop("pending", None)
-            self._save(state)
+            if (state.get("current_release_id") != release or "highest_sequence" in state or
+                    "failed_hot_ids" in state):
+                state.pop("highest_sequence", None)
+                # Relate a legacy bad fingerprint to this batch only when its
+                # slot was actually staged locally. A re-publication gets a new slot.
+                old_failures = state.pop("failed_hot_ids", [])
+                if (hot_id in old_failures and release and
+                        (self.root / "releases" / release / "envelope.json").is_file()):
+                    failures = state.get("failed_release_ids", [])
+                    if release not in failures:
+                        state["failed_release_ids"] = (failures + [release])[-32:]
+                state["current_release_id"] = release
+                if (state.get("pending") or {}).get("slot") != release:
+                    state.pop("pending", None)
+                if (state.get("pending_base") or {}).get("release_id") != release:
+                    state.pop("pending_base", None)
+                self._save(state)
         self.prune_cache()
-        return envelope
+
+    @staticmethod
+    def _require_current_release(state, release):
+        # Older stores have no observed batch until the first successful check.
+        if "current_release_id" in state and state["current_release_id"] != release:
+            raise UpdateError("此更新已被撤回或发布已改变，请重新检查")
 
     def set_runtime(self, apk_path):
         """Called with Android's sourceDir, not a downloaded or user-selected APK."""
@@ -322,7 +380,7 @@ class HybridUpdateClient:
         with self.lock:
             state = self.state()
             if inventory_error is not None or state.get("runtime", {}).get("sha256") != runtime["sha256"]:
-                for key in ("active", "pending", "previous", "launched"):
+                for key in ("active", "pending", "pending_base", "previous", "launched"):
                     state.pop(key, None)
             if state.get("requested_apk_sha") == runtime["sha256"]:
                 state.pop("requested_apk_sha", None)
@@ -337,17 +395,38 @@ class HybridUpdateClient:
     def is_current(self, payload):
         state = self.state()
         runtime = state.get("runtime", {})
-        if runtime.get("sha256") == payload["apk"]["sha256"]:
-            return True
         active = state.get("active") or {}
         hot = payload.get("hot")
-        if (hot and runtime.get("native_id") == payload["native_id"] and
-                runtime.get("bundle_fingerprint") == hot["id"]):
+        same_apk = runtime.get("sha256") == payload["apk"]["sha256"]
+        if (active and active.get("base_sha256") == runtime.get("sha256")
+                and self.verify_slot(active)):
+            if not hot and not same_apk:
+                return False
+            target = hot["id"] if hot else payload["apk"]["bundle_fingerprint"]
+            return runtime.get("native_id") == payload["native_id"] and active["hot_id"] == target
+        if same_apk:
             return True
         return bool(hot and runtime.get("native_id") == payload["native_id"] and
-                    active.get("hot_id") == hot["id"] and
-                    active.get("base_sha256") == runtime.get("sha256") and
-                    self.verify_slot(active))
+                    runtime.get("bundle_fingerprint") == hot["id"])
+
+    def stage_bundled_if_needed(self, envelope):
+        """A republished installed APK can supersede an active hot snapshot."""
+        payload = validate_payload(verify_envelope(envelope, self.public_key))
+        if not payload["enabled"] or payload.get("hot"):
+            return False
+        with self.lock:
+            state = self.state()
+            self._require_current_release(state, payload["release_id"])
+            runtime = state.get("runtime", {})
+            if (payload["apk"]["sha256"] != runtime.get("sha256")
+                    or not state.get("active") or self.is_current(payload)):
+                return False
+            marker = {"release_id": payload["release_id"], "base_sha256": runtime["sha256"]}
+            if state.get("pending_base") != marker or state.get("pending"):
+                state["pending_base"] = marker
+                state.pop("pending", None)
+                self._save(state)
+            return True
 
     def can_hot_update(self, payload):
         runtime = self.state().get("runtime", {})
@@ -471,19 +550,21 @@ class HybridUpdateClient:
 
     def _stage_hot(self, envelope):
         payload = validate_payload(verify_envelope(envelope, self.public_key))
+        if not payload["enabled"]:
+            raise UpdateError("更新已经撤下")
         if not self.can_hot_update(payload):
             raise UpdateError("此更新需要安装APK")
-        if payload["hot"]["id"] in self.state().get("failed_hot_ids", []):
+        if hot_release_failed(self.state(), payload["release_id"], payload["hot"]["id"]):
             raise UpdateError("此局部更新上次启动失败，等待修复版本")
         release = payload["release_id"]
         runtime = self.state()["runtime"]
         record = {"slot": release, "hot_id": payload["hot"]["id"],
                   "native_id": payload["native_id"], "base_sha256": runtime["sha256"]}
         with self.lock:
-            if payload["sequence"] < self.state().get("highest_sequence", 0):
-                raise UpdateError("拒绝过期的更新发布")
+            state = self.state()
+            self._require_current_release(state, release)
+            checked_online = "current_release_id" in state
             if self.verify_slot(record):
-                state = self.state()
                 state["pending"] = record
                 self._save(state)
                 return record
@@ -527,10 +608,15 @@ class HybridUpdateClient:
                     raise UpdateError("局部更新内容校验失败")
             atomic_json(temporary / "envelope.json", envelope)
             self._check_cancel()
+            if checked_online:
+                latest = self.fetch_manifest()
+                if not latest or latest["signature"] != envelope["signature"]:
+                    raise UpdateError("下载期间更新发布已改变，请重新检查")
             with self.lock:
-                current = self.state()
-                if payload["sequence"] < current.get("highest_sequence", 0):
-                    raise UpdateError("此更新已被新的发布替代")
+                state = self.state()
+                self._require_current_release(state, release)
+                if state.get("runtime", {}).get("sha256") != runtime["sha256"]:
+                    raise UpdateError("应用安装版本已改变，请重新检查")
                 self._check_cancel()
                 destination = releases / release
                 if destination.exists():
@@ -539,11 +625,7 @@ class HybridUpdateClient:
                         raise UpdateError("局部更新缓存无效")
                     shutil.rmtree(destination)
                 os.replace(temporary, destination)
-                state = self.state()
-                if state.get("runtime", {}).get("sha256") != runtime["sha256"]:
-                    raise UpdateError("应用安装版本已改变，请重新检查")
                 state["pending"] = record
-                state["highest_sequence"] = max(payload["sequence"], state.get("highest_sequence", 0))
                 self._save(state)
             return record
         finally:
@@ -571,9 +653,11 @@ class HybridUpdateClient:
     def prepare_apk(self, envelope, progress=None, *, allow_full_fallback=False):
         try:
             with self._cache_use():
-                result = self._prepare_apk(envelope, progress, allow_full_fallback=allow_full_fallback)
+                payload = validate_payload(verify_envelope(envelope, self.public_key))
+                result = self._prepare_apk(payload, progress, allow_full_fallback=allow_full_fallback)
                 with self.lock:
                     state = self.state()
+                    self._require_current_release(state, payload["release_id"])
                     # Preserve the returned installer before control is yielded
                     # to the UI/native bridge; cleanup cannot race this handoff.
                     state["prepared_apk_sha"] = result.stem
@@ -582,12 +666,10 @@ class HybridUpdateClient:
         finally:
             self.prune_cache()
 
-    def _prepare_apk(self, envelope, progress=None, *, allow_full_fallback=False):
-        payload = validate_payload(verify_envelope(envelope, self.public_key))
+    def _prepare_apk(self, payload, progress=None, *, allow_full_fallback=False):
         if not payload["enabled"]:
             raise UpdateError("更新已经撤下")
-        if payload["sequence"] < self.state().get("highest_sequence", 0):
-            raise UpdateError("拒绝过期的更新发布")
+        self._require_current_release(self.state(), payload["release_id"])
         runtime = self.state().get("runtime", {})
         output = self.root / "apk" / (payload["apk"]["sha256"] + ".apk")
         self._own_path(output)
@@ -608,27 +690,24 @@ class HybridUpdateClient:
                 apply_apk_delta(source, patch, output, expected_sha256=payload["apk"]["sha256"])
                 if output.stat().st_size != payload["apk"]["size"]:
                     raise UpdateError("差分还原大小不一致")
-                if payload["sequence"] < self.state().get("highest_sequence", 0):
-                    raise UpdateError("下载期间更新发布已改变")
                 return output
             except (OSError, ValueError, urllib.error.URLError):
                 self._check_cancel()
-                if payload["sequence"] < self.state().get("highest_sequence", 0):
-                    raise UpdateError("下载期间更新发布已改变") from None
+                self._require_current_release(self.state(), payload["release_id"])
                 # Try the other authenticated format before asking whether to
                 # download a verified full APK. Never silently spend full size.
                 continue
         self._check_cancel()
+        self._require_current_release(self.state(), payload["release_id"])
         if candidates and allow_full_fallback is not True:
             raise FullApkFallbackRequired(payload["apk"]["size"])
-        result = self._download(payload["apk"], output, progress)
-        if payload["sequence"] < self.state().get("highest_sequence", 0):
-            raise UpdateError("下载期间更新发布已改变")
-        return result
+        return self._download(payload["apk"], output, progress)
 
-    def record_install_request(self, expected_hash):
+    def record_install_request(self, expected_hash, release_id=None):
         with self.lock:
             state = self.state()
+            if release_id is not None:
+                self._require_current_release(state, release_id)
             state["requested_apk_sha"] = _hash(expected_hash)
             self._save(state)
 

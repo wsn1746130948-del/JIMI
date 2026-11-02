@@ -3331,7 +3331,7 @@ class MobileUI:
     async def _check_hybrid_mobile_update(self, silent: bool) -> bool:
         """Signed channel first; old servers/developer preview keep legacy behavior."""
         from jimi_update_boot import public_key
-        from jimi_update_client import HybridUpdateClient, UpdateError
+        from jimi_update_client import HybridUpdateClient, UpdateError, hot_release_failed
         if self._native_updater is None:
             try:
                 from jimi_update_native import UpdateNative
@@ -3376,6 +3376,11 @@ class MobileUI:
         if self._stopped:
             return True
         if envelope is None:
+            # HTTP only returns None after verifying a fresh signed empty reply.
+            if urllib.parse.urlsplit(updater.server_url).scheme == "http":
+                if not silent:
+                    self.show_snack("当前没有发布更新")
+                return True
             return False
         payload = envelope["payload"]  # Already authenticated and strictly validated.
         if not payload["enabled"]:
@@ -3390,9 +3395,13 @@ class MobileUI:
             if not silent and not self._stopped:
                 self.show_snack("已经是最新版本")
             return True
+        if not payload.get("hot") and await asyncio.to_thread(updater.stage_bundled_if_needed, envelope):
+            if not self._stopped:
+                self.show_snack("更新已准备好，下次打开生效")
+            return True
         if updater.can_hot_update(payload):
             state = updater.state()
-            if payload["hot"]["id"] in state.get("failed_hot_ids", []):
+            if hot_release_failed(state, payload["release_id"], payload["hot"]["id"]):
                 if not silent:
                     self.show_snack("此更新上次启动失败，已回退，等待修复版本", True)
                 return True
@@ -3404,7 +3413,9 @@ class MobileUI:
             await asyncio.to_thread(updater.stage_hot, envelope)
             if not self._stopped:
                 self.show_snack("更新已准备好，下次打开生效")
-        elif not self._stopped:
+        elif not self._stopped and not (
+            silent and self.store.settings.get("opened_mobile_release") == payload["release_id"]
+        ):
             self.show_hybrid_update_dialog(envelope)
         return True
 
@@ -3498,9 +3509,13 @@ class MobileUI:
                     return
                 status.value = "正在校验并交给系统安装…"
                 status.update()
-                await asyncio.to_thread(self._hybrid_updater.record_install_request, payload["apk"]["sha256"])
+                await asyncio.to_thread(
+                    self._hybrid_updater.record_install_request, payload["apk"]["sha256"], payload["release_id"]
+                )
                 result = await self._native_updater.install_apk(str(path), payload["apk"]["sha256"])
                 if result.get("status") == "submitted":
+                    self.store.settings["opened_mobile_release"] = payload["release_id"]
+                    self.store.save_settings()
                     self.show_snack("安装请求已提交，请完成系统确认")
                 elif result.get("status") == "permission_required":
                     self.show_snack("请允许 JIMI 安装更新，然后再次点击更新")

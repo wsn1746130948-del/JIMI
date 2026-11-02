@@ -56,6 +56,7 @@ class UpdateUITests(unittest.TestCase):
         self.ui.call_api = AsyncMock(return_value={"channel": "mobile", "update_available": False})
         self.updater = SimpleNamespace(cancel=threading.Event(), server_url="http://127.0.0.1:1",
             fetch_manifest=MagicMock(return_value=envelope()), is_current=MagicMock(return_value=False),
+            stage_bundled_if_needed=MagicMock(return_value=False),
             can_hot_update=MagicMock(return_value=False), state=MagicMock(return_value={}),
             stage_hot=MagicMock(), prepare_apk=MagicMock(return_value=Path(self.scratch.name) / "prepared.apk"),
             record_install_request=MagicMock(), set_runtime=MagicMock(), consume_notice=MagicMock(return_value=""))
@@ -75,11 +76,18 @@ class UpdateUITests(unittest.TestCase):
         dialog = self.page._dialogs.controls[-1]
         return dialog.actions[-1].on_click
 
-    def test_missing_signed_endpoint_falls_back_to_legacy(self):
+    def test_missing_https_signed_endpoint_falls_back_to_legacy(self):
+        self.ui.api.base_url = "https://fixture.invalid"
         self.updater.fetch_manifest.return_value = None
         self.run_check()
         self.ui.call_api.assert_awaited_once()
         self.ui.show_snack.assert_called_with("已经是最新版本")
+
+    def test_signed_empty_http_publication_does_not_open_unsigned_legacy_channel(self):
+        self.updater.fetch_manifest.return_value = None
+        self.run_check()
+        self.ui.call_api.assert_not_awaited()
+        self.ui.show_snack.assert_called_once_with("当前没有发布更新")
 
     def test_native_unavailable_falls_back_to_legacy(self):
         self.ui._hybrid_runtime_ready = False
@@ -168,10 +176,28 @@ class UpdateUITests(unittest.TestCase):
                                                          "slot": value["payload"]["release_id"]}}
         self.run_check(silent=True)
         self.updater.stage_hot.assert_not_called()
-        self.updater.state.return_value = {"failed_hot_ids": [value["payload"]["hot"]["id"]]}
+        failed_release = value["payload"]["release_id"]
+        self.updater.state.return_value = {"current_release_id": failed_release, "failed_release_ids": [failed_release]}
         self.run_check()
         self.updater.stage_hot.assert_not_called()
         self.assertIn("启动失败", self.ui.show_snack.call_args.args[0])
+        republished = copy.deepcopy(value)
+        republished["payload"].update(release_id="a" * 32, sequence=1)
+        self.updater.fetch_manifest.return_value = republished
+        self.updater.state.return_value = {"current_release_id": republished["payload"]["release_id"],
+                                           "failed_release_ids": [failed_release]}
+        self.run_check()
+        self.updater.stage_hot.assert_called_once_with(republished)
+
+    def test_republished_installed_apk_can_restore_bundled_code_from_a_hot_overlay(self):
+        value = envelope()
+        self.updater.fetch_manifest.return_value = value
+        self.updater.stage_bundled_if_needed.return_value = True
+        with patch.object(self.ui, "show_hybrid_update_dialog") as dialog:
+            self.run_check()
+            dialog.assert_not_called()
+        self.updater.stage_bundled_if_needed.assert_called_once_with(value)
+        self.ui.show_snack.assert_called_with("更新已准备好，下次打开生效")
 
     def test_runtime_is_initialized_using_native_installed_source(self):
         self.ui._hybrid_runtime_ready = False
@@ -191,14 +217,34 @@ class UpdateUITests(unittest.TestCase):
             ({"status": "unsupported", "reason": "fixture"}, "无法安装更新：fixture"),
         ):
             with self.subTest(status=native_result["status"]):
+                self.ui.store.settings.pop("opened_mobile_release", None)
                 self.native.install_apk.return_value = native_result
                 before = copy.deepcopy(self.ui.store.settings)
                 action = self.install_action()
                 asyncio.run(action(None))
                 self.assertFalse(self.ui._installing_mobile_update)
+                self.updater.record_install_request.assert_called_with("d" * 64, "b" * 32)
+                if native_result["status"] == "submitted":
+                    before["opened_mobile_release"] = envelope()["payload"]["release_id"]
                 self.assertEqual(self.ui.store.settings, before)
                 self.assertEqual(self.ui.show_snack.call_args.args[0], expected_notice)
         self.assertEqual(self.native.install_apk.await_count, 3)
+
+    def test_submitted_batch_still_allows_manual_retry_and_a_new_batch_with_same_apk(self):
+        original = envelope()
+        self.ui.store.settings["opened_mobile_release"] = original["payload"]["release_id"]
+        self.updater.fetch_manifest.return_value = original
+        with patch.object(self.ui, "show_hybrid_update_dialog") as dialog:
+            self.run_check(silent=True)
+            dialog.assert_not_called()
+            self.run_check()
+            dialog.assert_called_once_with(original)
+            published = copy.deepcopy(original)
+            published["payload"].update(release_id="a" * 32, sequence=1)
+            self.updater.fetch_manifest.return_value = published
+            self.run_check(silent=True)
+            self.assertEqual(dialog.call_count, 2)
+            dialog.assert_called_with(published)
 
     def test_changed_release_does_not_download_or_install(self):
         action = self.install_action()
@@ -207,6 +253,18 @@ class UpdateUITests(unittest.TestCase):
         self.updater.prepare_apk.assert_not_called()
         self.native.install_apk.assert_not_awaited()
         self.assertFalse(self.ui._installing_mobile_update)
+        self.assertIn("发布已改变", self.ui.show_snack.call_args.args[0])
+
+    def test_equal_sequence_replacement_after_download_never_reaches_android(self):
+        original = envelope()
+        published = copy.deepcopy(original)
+        published["payload"]["release_id"] = "a" * 32
+        action = self.install_action(original)
+        self.updater.fetch_manifest.side_effect = [original, published]
+        asyncio.run(action(None))
+        self.updater.prepare_apk.assert_called_once()
+        self.updater.record_install_request.assert_not_called()
+        self.native.install_apk.assert_not_awaited()
         self.assertIn("发布已改变", self.ui.show_snack.call_args.args[0])
 
     def test_progress_dialog_failure_releases_install_guard(self):

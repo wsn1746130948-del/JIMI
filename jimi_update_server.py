@@ -16,8 +16,8 @@ import uuid
 from datetime import datetime, timezone
 
 from jimi_update_protocol import (
-    apk_inventory, canonical_json, create_apk_delta, key_id, sha256_file,
-    verify_envelope,
+    CURRENT_CHALLENGE_HEADER, apk_inventory, canonical_json, create_apk_delta,
+    current_proof_payload, key_id, sha256_file, verify_envelope,
 )
 
 
@@ -95,6 +95,7 @@ class HybridPublisher:
             if self.portable else self._configured_private_key_path
         )
         self._public_key = _public_numbers(public_key) if public_key is not None else None
+        self._proof_key = None
         with _LOCKS_GUARD:
             self._lock = _LOCKS.setdefault(str(self.directory), threading.RLock())
 
@@ -324,6 +325,19 @@ class HybridPublisher:
                 return None
             return self._read_release(state["current"])
 
+    def current_manifest_with_proof(self, nonce):
+        with self._lock:
+            envelope = self.latest_manifest()
+            payload = current_proof_payload(nonce, envelope)
+            if self.portable and self.private_key_path.is_symlink():
+                raise UpdatePublicationError("服务端目录中的签名私钥不能使用外部文件链接。")
+            stat = self.private_key_path.stat()
+            identity = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size,
+                        key_id(self._trust()))
+            if self._proof_key is None or self._proof_key[0] != identity:
+                self._proof_key = (identity, self._signing_key(retain_portable=False))
+            return {"manifest": envelope, "proof": self._sign(payload, self._proof_key[1])}
+
     def artifact_path(self, release_id, filename):
         """Resolve only an immutable file explicitly listed by a signed manifest."""
         if (not isinstance(filename, str) or not _FILENAME.fullmatch(filename)
@@ -370,15 +384,17 @@ class HybridPublisher:
         return self._sign(payload, self._signing_key(retain_portable=False))
 
     def withdraw(self, commit_callback=None, *, legacy_fallback=False):
-        """Publish a signed cancellation; an empty installation has nothing to cancel."""
+        """Publish a signed cancellation or authorize an explicit external update."""
         with self._publication_lock():
             state = self._state()
-            if state["current"]:
-                previous = self._read_release(state["current"])["payload"]
-                if not previous.get("enabled") and bool(previous.get("legacy_fallback")) == bool(legacy_fallback):
+            if state["current"] or (legacy_fallback and commit_callback is not None):
+                current = self._read_release(state["current"]) if state["current"] else None
+                previous = current["payload"] if current else {}
+                if (current and not previous.get("enabled")
+                        and bool(previous.get("legacy_fallback")) == bool(legacy_fallback)):
                     if commit_callback is not None:
-                        commit_callback(self._read_release(state["current"]), None)
-                    return self._read_release(state["current"])
+                        commit_callback(current, None)
+                    return current
                 private_key = self._signing_key()
                 release_id = uuid.uuid4().hex
                 payload = {
@@ -399,9 +415,11 @@ class HybridPublisher:
                     os.replace(stage, final_directory)
                     if commit_callback is not None:
                         rollback = commit_callback(envelope, None)
+                    revoked = state["revoked"]
+                    if state["current"] and state["current"] not in revoked:
+                        revoked = revoked + [state["current"]]
                     next_state = dict(state, sequence=payload["sequence"], current=release_id,
-                                      releases=state["releases"] + [release_id],
-                                      revoked=list(dict.fromkeys(state["revoked"] + [state["current"]])))
+                                      releases=state["releases"] + [release_id], revoked=revoked)
                     _atomic_json(self.state_path, next_state)
                     committed = True
                     return envelope
@@ -543,21 +561,27 @@ class HybridPublisher:
 
 def install_update_routes(app, publisher):
     """Register isolated Flask routes without importing the admin GUI or databases."""
-    from flask import Response, abort, jsonify, send_file
+    from flask import Response, abort, jsonify, request, send_file
 
     @app.get("/api/mobile_update/manifest")
     def mobile_update_manifest():
+        nonce = request.headers.get(CURRENT_CHALLENGE_HEADER)
+        if nonce is not None:
+            try:
+                current_proof_payload(nonce, None)
+            except ValueError:
+                return Response(status=400, headers={"Cache-Control": "no-store"})
         try:
-            envelope = publisher.latest_manifest()
+            body = publisher.latest_manifest() if nonce is None else publisher.current_manifest_with_proof(nonce)
         except (OSError, ValueError, KeyError, TypeError):
             app.logger.warning("Mobile update descriptor unavailable or failed verification")
             # This channel exists but is temporarily broken, not an old server
             # without hybrid updates. A 204 would invite unsigned legacy/full
             # fallback on phones instead of preserving the signed retry path.
             return Response(status=503, headers={"Cache-Control": "no-store", "Retry-After": "30"})
-        if envelope is None:
+        if body is None:
             return Response(status=204, headers={"Cache-Control": "no-store"})
-        response = jsonify(envelope)
+        response = jsonify(body)
         response.headers["Cache-Control"] = "no-store"
         return response
 

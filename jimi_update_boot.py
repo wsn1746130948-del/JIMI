@@ -69,6 +69,19 @@ def select_slot(engine, runtime):
     """Pure selection plus an atomic launch transaction; exposed for offline tests."""
     with engine.lock:
         state = engine.state()
+        if "pending_base" in state:
+            request = state.pop("pending_base")
+            if (runtime and isinstance(request, dict) and request.get("release_id")
+                    and request["release_id"] == state.get("current_release_id")
+                    and request.get("base_sha256") == runtime["sha256"]):
+                # The currently published release is the physical Android APK.
+                # Retire overlays together so a previous slot cannot resurface.
+                for key in ("pending", "active", "previous", "launched"):
+                    state.pop(key, None)
+                state["notice"] = "updated"
+                engine._save(state)
+                return None
+            engine._save(state)
         if not runtime:
             return None
         if state.get("launched"):
@@ -76,26 +89,27 @@ def select_slot(engine, runtime):
             state["active"] = failed.get("previous")
             state.pop("pending", None)
             state["notice"] = "rollback"
-            blocked = state.setdefault("failed_hot_ids", [])
-            hot_id = failed.get("record", {}).get("hot_id")
-            if hot_id and hot_id not in blocked:
-                blocked.append(hot_id)
-            state["failed_hot_ids"] = blocked[-32:]
+            blocked = state.setdefault("failed_release_ids", [])
+            release_id = failed.get("record", {}).get("slot")
+            if release_id and release_id not in blocked:
+                blocked.append(release_id)
+            state["failed_release_ids"] = blocked[-32:]
             engine._save(state)
-        pending = state.get("pending")
-        candidates = [pending, state.get("active"), state.get("previous")]
-        for record in candidates:
+        for key in ("pending", "active", "previous"):
+            record = state.get(key)
             if not isinstance(record, dict) or record.get("base_sha256") != runtime.get("sha256"):
                 continue
             if record.get("native_id") != runtime.get("native_id"):
                 continue
-            if record.get("hot_id") in state.get("failed_hot_ids", []):
+            if update_client.hot_release_failed(state, record.get("slot"), record.get("hot_id")):
                 continue
             payload = engine.verify_slot(record)
             if not payload:
                 continue
-            if record == pending:
-                if payload["sequence"] < state.get("highest_sequence", 0):
+            if key == "pending":
+                # Older installs may already have a verified pending slot but
+                # no saved publication ID. Only a known replacement cancels it.
+                if "current_release_id" in state and state["current_release_id"] != payload["release_id"]:
                     state.pop("pending", None)
                     engine._save(state)
                     continue

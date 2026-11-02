@@ -36,6 +36,7 @@ MAX_ZIP_MEMBERS = 20000
 MAX_ZIP_TOTAL = 2 * MAX_APK_SIZE
 MAX_COMMANDS = 20000
 MAX_MANIFEST_SIZE = 8 * 1024 * 1024
+CURRENT_CHALLENGE_HEADER = "X-JIMI-Update-Challenge"
 MAX_LITERAL_SIZE = 16 * 1024 * 1024
 _BLOCK = 1024 * 1024
 # Publisher-only bounded matching. Content anchors survive insertions/removals
@@ -136,6 +137,17 @@ def verify_envelope(envelope, public_key) -> dict:
     if not hmac.compare_digest(actual, expected):
         raise ValueError("Invalid envelope signature")
     return payload
+
+
+def current_proof_payload(nonce, envelope):
+    """Bind a client's fresh challenge to the exact signed publication (or no release)."""
+    if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
+        raise ValueError("Invalid update challenge")
+    signature = "" if envelope is None else envelope["signature"]
+    if envelope is not None and (not isinstance(signature, str) or not signature):
+        raise ValueError("Invalid publication signature")
+    return {"schema": 1, "purpose": "jimi.mobile-update.current.v1",
+            "nonce": nonce, "manifest_signature": signature}
 
 
 def _hash_stream(stream, limit=None):

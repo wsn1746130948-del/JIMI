@@ -12,8 +12,10 @@ from pathlib import Path, PurePosixPath
 import py_compile
 import sys
 import tempfile
+import threading
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import jimi_update_boot as boot
@@ -151,7 +153,7 @@ class ClientSecurityTests(unittest.TestCase):
         self.assertFalse(result)
         state = self.engine.state()
         self.assertNotIn("pending", state)
-        self.assertIn(record["hot_id"], state["failed_hot_ids"])
+        self.assertIn(record["slot"], state["failed_release_ids"])
 
     def test_failed_unconfirmed_launch_restores_previous_verified_slot(self):
         first = self.envelope()
@@ -163,27 +165,57 @@ class ClientSecurityTests(unittest.TestCase):
         self.assertIsNotNone(boot.select_slot(self.engine, self.runtime))
         selected = boot.select_slot(self.engine, self.runtime)
         self.assertEqual(selected.parent.name, old["slot"])
-        self.assertIn(new["hot_id"], self.engine.state()["failed_hot_ids"])
+        self.assertIn(new["slot"], self.engine.state()["failed_release_ids"])
         self.assertNotIn("pending", self.engine.state())
+
+    def test_failed_release_cannot_retry_until_server_publishes_new_batch(self):
+        broken = b"if :\n"
+        initial = self.envelope(broken)
+        url = "/api/mobile_update/manifest"
+        self.responses[url] = protocol.canonical_json(initial)
+        self.engine.stage_hot(self.engine.fetch_manifest())
+        self.assertFalse(self.dispatch()[0])
+        with self.assertRaises(client.UpdateError):
+            self.engine.stage_hot(self.engine.fetch_manifest())
+        self.assertNotIn("pending", self.engine.state())
+
+        retry = self.envelope(broken, release="2" * 32)
+        self.assertEqual(retry["payload"]["hot"]["id"], initial["payload"]["hot"]["id"])
+        self.responses[url] = protocol.canonical_json(retry)
+        pending = self.engine.stage_hot(self.engine.fetch_manifest())
+        self.assertEqual(pending["slot"], retry["payload"]["release_id"])
+        self.assertTrue(self.engine.verify_slot(pending))
+        self.assertIn(initial["payload"]["release_id"], self.engine.state()["failed_release_ids"])
+
+    def test_legacy_failed_fingerprint_protects_offline_until_verified_batch(self):
+        current = self.envelope()
+        state = self.engine.state()
+        state["failed_hot_ids"] = [current["payload"]["hot"]["id"]]
+        self.engine._save(state)
+        with self.assertRaises(client.UpdateError):
+            self.engine.stage_hot(current)
+        self.responses["/api/mobile_update/manifest"] = protocol.canonical_json(current)
+        pending = self.engine.stage_hot(self.engine.fetch_manifest())
+        self.assertEqual(pending["slot"], current["payload"]["release_id"])
 
     def test_withdrawal_or_newer_manifest_during_download_cannot_commit_stale_slot(self):
         envelope = self.envelope()
         def supersede():
             state = self.engine.state()
-            state["highest_sequence"] = 2
+            state["current_release_id"] = "2" * 32
             state.pop("pending", None)
             self.engine._save(state)
         self.on_read = supersede
         with self.assertRaises(client.UpdateError):
             self.engine.stage_hot(envelope)
         self.assertNotIn("pending", self.engine.state())
-        self.assertEqual(self.engine.state()["highest_sequence"], 2)
+        self.assertEqual(self.engine.state()["current_release_id"], "2" * 32)
 
     def test_boot_rejects_stale_pending_slot_but_preserves_active_availability(self):
         envelope = self.envelope()
         self.engine.stage_hot(envelope)
         state = self.engine.state()
-        state["highest_sequence"] = 2
+        state["current_release_id"] = "2" * 32
         self.engine._save(state)
         self.assertIsNone(boot.select_slot(self.engine, self.runtime))
         self.assertNotIn("pending", self.engine.state())
@@ -233,19 +265,85 @@ class ClientSecurityTests(unittest.TestCase):
             self.engine._download(descriptor, destination)
         self.assertFalse(destination.exists())
 
-    def test_invalid_manifest_signature_and_rollback_sequence_are_rejected(self):
-        envelope = self.envelope()
+    def test_invalid_manifest_signature_does_not_replace_current_release(self):
+        current = self.envelope()
+        manifest_url = "/api/mobile_update/manifest"
+        self.responses[manifest_url] = protocol.canonical_json(current)
+        self.assertEqual(self.engine.fetch_manifest(), current)
+        pending = self.engine.stage_hot(current)
+        envelope = self.envelope(release="2" * 32)
         envelope["signature"] = "0" * len(envelope["signature"])
-        self.responses["/api/mobile_update/manifest"] = json.dumps(envelope).encode()
+        self.responses[manifest_url] = json.dumps(envelope).encode()
         with self.assertRaises(client.UpdateError):
             self.engine.fetch_manifest()
-        valid = self.envelope(sequence=2)
-        self.responses["/api/mobile_update/manifest"] = protocol.canonical_json(valid)
-        self.assertEqual(self.engine.fetch_manifest(), valid)
-        self.responses["/api/mobile_update/manifest"] = protocol.canonical_json(self.envelope(sequence=1))
-        with self.assertRaises(client.UpdateError):
-            self.engine.fetch_manifest()
-        self.assertEqual(self.engine.state()["highest_sequence"], 2)
+        self.assertEqual(self.engine.state()["current_release_id"], current["payload"]["release_id"])
+        self.assertEqual(self.engine.state()["pending"], pending)
+
+    def test_latest_signed_batches_accept_lower_equal_and_missing_sequence(self):
+        state = self.engine.state()
+        state["highest_sequence"] = 2**62  # Left by an older installed client.
+        self.engine._save(state)
+        old = None
+        for index, sequence in enumerate((70, 1, 1, None), start=1):
+            with self.subTest(index=index, sequence=sequence):
+                current = self.envelope(code=f"MARKER = {index}".encode(),
+                                        release=str(index) * 32, sequence=sequence)
+                if sequence is None:
+                    payload = current["payload"].copy()
+                    del payload["sequence"]
+                    current = signed(payload)
+                self.responses["/api/mobile_update/manifest"] = protocol.canonical_json(current)
+                self.assertEqual(self.engine.fetch_manifest(), current)
+                self.assertEqual(self.engine.state()["current_release_id"], current["payload"]["release_id"])
+                if old:
+                    self.assertNotIn("pending", self.engine.state())
+                    with self.assertRaises(client.UpdateError):
+                        self.engine.stage_hot(old)
+                pending = self.engine.stage_hot(current)
+                self.assertTrue(self.engine.verify_slot(pending))
+                requests = len(self.requests)
+                self.assertEqual(self.engine.fetch_manifest(), current)
+                self.assertEqual(self.engine.state()["pending"], pending)
+                self.assertEqual(self.engine.stage_hot(current), pending)
+                self.assertEqual(len(self.requests), requests + 1)
+                old = current
+
+    def test_overlapping_checks_on_two_instances_leave_the_newer_batch_current(self):
+        older = self.envelope(sequence=80)
+        newer = self.envelope(release="2" * 32, sequence=1)
+        older_opened, finish_older = threading.Event(), threading.Event()
+        newer_started, newer_opened = threading.Event(), threading.Event()
+
+        def delayed_response(request, timeout):
+            older_opened.set()
+            if not finish_older.wait(5):
+                raise TimeoutError("old manifest test stalled")
+            return Response(protocol.canonical_json(older), request.full_url)
+
+        def current_response(request, timeout):
+            newer_opened.set()
+            return Response(protocol.canonical_json(newer), request.full_url)
+
+        other = client.HybridUpdateClient(self.root / "storage", self.engine.server_url,
+                                          _PUBLIC, opener=current_response)
+        self.engine.opener = delayed_response
+
+        def second_check():
+            newer_started.set()
+            return other.fetch_manifest()
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            first = workers.submit(self.engine.fetch_manifest)
+            try:
+                self.assertTrue(older_opened.wait(5))
+                second = workers.submit(second_check)
+                self.assertTrue(newer_started.wait(5))
+                self.assertFalse(newer_opened.wait(0.1))
+            finally:
+                finish_older.set()
+            self.assertEqual(first.result(timeout=5), older)
+            self.assertEqual(second.result(timeout=5), newer)
+        self.assertEqual(self.engine.state()["current_release_id"], newer["payload"]["release_id"])
 
 
 if __name__ == "__main__":

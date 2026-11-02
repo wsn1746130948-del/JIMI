@@ -23,7 +23,7 @@ from jimi_update_client import (FullApkFallbackRequired, HybridUpdateClient,
                                 UpdateError, atomic_json, validate_payload)
 from jimi_update_protocol import canonical_json, key_id, sha256_file
 from jimi_update_server import HybridPublisher
-from jimi_update_boot import select_slot
+from jimi_update_boot import confirm_started, select_slot
 
 
 class Response(io.BytesIO):
@@ -130,6 +130,47 @@ class UpdateClientTests(unittest.TestCase):
         fresh = HybridUpdateClient(Path(self.temp.name) / "fresh", "https://fixture.invalid", self.f.public)
         fresh.set_runtime(new)
         self.assertTrue(fresh.is_current(envelope["payload"]))
+
+    def test_republished_installed_base_replaces_different_active_hot_code(self):
+        base, _, changed = self.f.setup()
+        engine = self.f.engine
+        engine.stage_hot(engine.fetch_manifest())
+        runtime = engine.state()["runtime"]
+        activated = select_slot(engine, runtime)
+        confirm_started(engine.root.parent)
+        self.assertTrue(engine.is_current(changed["payload"]))
+        self.assertEqual(activated.read_bytes(), b"MARKER='new'\n" * 50)
+
+        republished = self.f.publisher.publish(base, "恢复原内容")
+        checked = engine.fetch_manifest()
+        self.assertEqual(checked, republished)
+        self.assertFalse(engine.is_current(checked["payload"]))
+        self.f.calls.clear()
+        engine.stage_hot(checked)
+        restored = select_slot(engine, runtime)
+        self.assertEqual(restored.read_bytes(), b"MARKER='one'\n")
+        self.assertTrue(engine.is_current(checked["payload"]))
+        self.assertFalse(any("/artifact/" in url for url, _ in self.f.calls))
+
+    def test_full_only_republication_can_return_to_installed_base_without_download(self):
+        base, updated_apk, _ = self.f.setup()
+        engine = self.f.engine
+        engine.stage_hot(engine.fetch_manifest())
+        runtime = engine.state()["runtime"]
+        self.assertIsNotNone(select_slot(engine, runtime))
+        confirm_started(engine.root.parent)
+
+        full_only = self.f.publisher.publish(updated_apk, "安装完整 APK", allow_hot=False)
+        self.assertFalse(engine.is_current(full_only["payload"]))
+        release = self.f.publisher.publish(base, "恢复初始安装包", allow_hot=False)
+        self.assertEqual(engine.fetch_manifest(), release)
+        self.assertFalse(engine.is_current(release["payload"]))
+        self.f.calls.clear()
+        engine.stage_bundled_if_needed(release)
+        self.assertTrue(engine.state().get("pending_base"))
+        self.assertIsNone(select_slot(engine, runtime))
+        self.assertTrue(engine.is_current(release["payload"]))
+        self.assertFalse(any("/artifact/" in url for url, _ in self.f.calls))
 
     def test_oversized_legacy_app_member_can_upgrade_without_hot_execution(self):
         old = self.f.make_apk("legacy-cache.apk", assets={
@@ -290,14 +331,13 @@ class UpdateClientTests(unittest.TestCase):
         _, _, envelope = self.f.setup(native=b"native changed")
         def superseded(*args, **kwargs):
             state = self.f.engine.state()
-            state["highest_sequence"] = envelope["payload"]["sequence"] + 1
+            state["current_release_id"] = "1" * 32
             self.f.engine._save(state)
             raise urllib.error.URLError("connection loss")
         with patch.object(self.f.engine, "_download", side_effect=superseded) as download:
             with self.assertRaises(UpdateError) as caught:
                 self.f.engine.prepare_apk(envelope, allow_full_fallback=True)
         self.assertNotIsInstance(caught.exception, FullApkFallbackRequired)
-        self.assertIn("改变", str(caught.exception))
         self.assertEqual(download.call_count, 1)
 
     def residual_release(self):
@@ -401,6 +441,23 @@ class UpdateClientTests(unittest.TestCase):
                 self.f.engine.stage_hot(envelope)
         self.assertNotIn("pending", self.f.engine.state())
 
+    def test_server_withdrawal_during_transfer_needs_no_second_phone_checker(self):
+        _, _, published = self.f.setup()
+        engine = self.f.engine
+        self.assertEqual(engine.fetch_manifest(), published)
+        download = engine._download
+
+        def withdraw_at_server(*args, **kwargs):
+            path = download(*args, **kwargs)
+            self.f.publisher.withdraw()
+            return path
+
+        with patch.object(engine, "_download", side_effect=withdraw_at_server):
+            with self.assertRaisesRegex(UpdateError, "发布已改变"):
+                engine.stage_hot(published)
+        self.assertNotIn("pending", engine.state())
+        self.assertEqual(engine.state()["current_release_id"], "")
+
     def test_corrupt_hot_download_never_commits_and_chat_data_untouched(self):
         _, _, envelope = self.f.setup()
         user_file = self.f.engine.root.parent / "chats.json"
@@ -430,17 +487,21 @@ class UpdateClientTests(unittest.TestCase):
         (folder / "jimitalk_phone.py").write_text("changed")
         self.assertIsNone(self.f.engine.verify_slot(record))
 
-    def test_cancel_and_anti_rollback(self):
+    def test_cancel_and_signed_withdrawal_block_an_old_download(self):
         _, _, old = self.f.setup()
         self.f.engine.cancel.set()
         with self.assertRaises(UpdateError):
             self.f.engine.stage_hot(old)
         self.f.engine.cancel.clear()
-        self.f.publisher.withdraw()
         self.f.engine.fetch_manifest()
-        with patch.object(self.f.publisher, "latest_manifest", return_value=old):
-            with self.assertRaises(UpdateError):
-                self.f.engine.fetch_manifest()
+        self.f.engine.stage_hot(old)
+        self.assertIn("pending", self.f.engine.state())
+        cancellation = self.f.publisher.withdraw()
+        self.assertEqual(self.f.engine.fetch_manifest(), cancellation)
+        self.assertNotIn("pending", self.f.engine.state())
+        self.assertEqual(self.f.engine.state()["current_release_id"], "")
+        with self.assertRaises(UpdateError):
+            self.f.engine.stage_hot(old)
 
     def test_install_notice_requires_actual_hash_and_is_once(self):
         old, new, envelope = self.f.setup()

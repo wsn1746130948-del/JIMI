@@ -350,18 +350,18 @@ class HybridServerTests(unittest.TestCase):
         self.assertTrue(engine.verify_slot(pending))
         entry = next(item for item in checked["payload"]["hot"]["files"]
                      if item["path"] == "jimitalk_phone.py")
-        self.assertEqual(calls, [entry["url"]])
+        self.assertEqual(calls, [entry["url"], "/api/mobile_update/manifest"])
         self.assertEqual(engine.state()["runtime"]["sha256"], sha256_file(installed))
         self.assertEqual(engine.state()["pending"], pending)
 
-    def test_phone_with_old_history_recovers_after_migrated_server_republishes(self):
+    def test_phone_with_old_history_updates_from_first_signed_vps_release(self):
         from jimi_update_client import UpdateError
 
         installed = self.make_apk("installed.apk")
         engine, _ = self.phone_engine(installed)
         # A phone that has already seen sequence 80 on the old server.
         with patch.object(server.time, "time_ns", return_value=80_000_000):
-            self.publisher.publish(installed, "old")
+            original = self.publisher.publish(installed, "old")
         self.assertEqual(engine.fetch_manifest()["payload"]["sequence"], 80)
 
         # The VPS has the same key but no historical update database. Its
@@ -373,20 +373,13 @@ class HybridServerTests(unittest.TestCase):
         self.client = vps_app.test_client()
         target_apk = self.make_apk("vps-release.apk", code=b"print('migrated')\n")
         with patch.object(server.time, "time_ns", return_value=1_000_000):
-            stale = migrated.publish(target_apk, "new")
-        with self.assertRaisesRegex(UpdateError, "过期"):
-            engine.fetch_manifest()
-        self.assertEqual(engine.state()["highest_sequence"], 80)
-
-        with patch.object(server.time, "time_ns", return_value=1793600000000000000):
-            fresh = migrated.publish(target_apk, "new")
-        self.assertEqual(fresh["payload"]["apk"]["sha256"], stale["payload"]["apk"]["sha256"])
-        self.assertEqual(engine.fetch_manifest(), fresh)
-        self.assertTrue(engine.verify_slot(engine.stage_hot(fresh)))
-        with patch.object(migrated, "latest_manifest", return_value=stale):
-            with self.assertRaisesRegex(UpdateError, "过期"):
-                engine.fetch_manifest()
-        self.assertEqual(engine.state()["highest_sequence"], fresh["payload"]["sequence"])
+            current = migrated.publish(target_apk, "new")
+        self.assertEqual(current["payload"]["sequence"], 1)
+        self.assertEqual(engine.fetch_manifest(), current)
+        with self.assertRaises(UpdateError):
+            engine.stage_hot(original)
+        self.assertTrue(engine.verify_slot(engine.stage_hot(current)))
+        self.assertEqual(engine.state()["current_release_id"], current["payload"]["release_id"])
 
     def test_returning_native_lineage_can_hot_update_its_compatible_phones(self):
         original = self.publish("native-one.apk")
@@ -404,7 +397,7 @@ class HybridServerTests(unittest.TestCase):
         self.assertTrue(engine.verify_slot(pending))
         entry = next(item for item in checked["payload"]["hot"]["files"]
                      if item["path"] == "jimitalk_phone.py")
-        self.assertEqual(calls, [entry["url"]])
+        self.assertEqual(calls, [entry["url"], "/api/mobile_update/manifest"])
 
         incompatible, _ = self.phone_engine(self.directory / "native-two.apk", "other-phone")
         self.assertFalse(incompatible.can_hot_update(checked["payload"]))
