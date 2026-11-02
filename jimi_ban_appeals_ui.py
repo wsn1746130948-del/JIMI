@@ -1,0 +1,202 @@
+"""Account-scoped appeal form, available even above the full-ban gate."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import flet as ft
+
+
+class BanAppeals:
+    route_prefix = "/ban-appeal/"
+
+    def __init__(self, ui: Any):
+        self.ui = ui
+        self.view: ft.View | None = None
+        self._serial = 0
+        self._token = ""
+        self._token_scope = ""
+        self.chat_scope = ""
+
+    def remember_login(self, token: Any) -> None:
+        self._token = token if isinstance(token, str) else ""
+        self._token_scope = self.ui._cache_scope()
+
+    def has_record(self) -> bool:
+        scopes = self.ui.store.settings.get("ban_appeal_records", {})
+        return isinstance(scopes, dict) and scopes.get(self.ui._cache_scope()) is True
+
+    def _mark_record(self) -> None:
+        if self.has_record():
+            return
+        scopes = self.ui.store.settings.get("ban_appeal_records", {})
+        scopes = dict(scopes) if isinstance(scopes, dict) else {}
+        scopes[self.ui._cache_scope()] = True
+        self.ui.store.settings["ban_appeal_records"] = scopes
+        try:
+            self.ui.store.save_settings()
+        except OSError:
+            pass  # The server retains the authoritative appeal.
+
+    def button(self, *, from_dialog: bool = False) -> ft.FilledButton:
+        def open_form(_):
+            if from_dialog:
+                self.ui.close_dialog()
+            self.open()
+
+        return ft.FilledButton("申诉", on_click=open_form,
+                               style=ft.ButtonStyle(bgcolor="#B42332", color="#FFFFFF"))
+
+    def close(self, *, update: bool = True) -> None:
+        view, self.view = self.view, None
+        if view is not None and any(item is view for item in self.ui.page.views):
+            self.ui.page.views[:] = [item for item in self.ui.page.views if item is not view]
+            if update:
+                self.ui.page.update()
+
+    def reset(self) -> None:
+        self.close(update=False)
+        self._token = self._token_scope = self.chat_scope = ""
+
+    def handle_pop(self, route: str) -> bool:
+        if not route.startswith(self.route_prefix):
+            return False
+        if self.view is not None and self.view.route == route:
+            self.close()
+        return True  # Ignore a delayed pop from an already-closed appeal.
+
+    def open(self, _: Any = None) -> None:
+        ui = self.ui
+        if self.view is not None or not ui.phone:
+            return
+        scope, phone = ui._cache_scope(), ui.phone
+        if self._token_scope != scope:
+            self.remember_login(None)
+        self._serial += 1
+        view = ft.View(route=self.route_prefix + str(self._serial), bgcolor=ui.palette.bg,
+                       padding=0, spacing=0)
+        self.view = view
+        password = ui.input_field("当前账号密码", password=True)
+        password.visible = not self._token
+        reason = ui.input_field("请说明申诉理由", multiline=True)
+        reason.max_length = 1000
+        reason.min_lines = 3
+        summary = ft.Text("", color=ui.palette.text, visible=False)
+        feedback = ft.Text("", color=ui.palette.subtext)
+        submit = ft.FilledButton("提交申诉", disabled=True)
+        refresh = ft.TextButton("刷新状态" if self._token else "验证账号")
+        ban_id = ""
+        busy = False
+
+        def current() -> bool:
+            return self.view is view and scope == ui._cache_scope() and not ui._stopped
+
+        def apply_state(result: dict) -> None:
+            nonlocal ban_id
+            if "account_ban" not in result or "appeal" not in result:
+                raise ValueError("服务器未返回申诉状态")
+            ban, appeal = result["account_ban"], result["appeal"]
+            if ban is not None and (not isinstance(ban, dict) or not ban.get("ban_id")):
+                raise ValueError("封禁状态无效，请刷新")
+            if appeal is not None and not isinstance(appeal, dict):
+                raise ValueError("申诉状态无效，请刷新")
+            new_id = str(ban["ban_id"]) if ban else ""
+            if ban_id and ban_id != new_id:
+                reason.value = ""
+            ban_id = new_id
+            summary.value = (f"封禁原因：{ban.get('reason') or '未提供'}" if ban else "当前账号没有生效中的封禁")
+            summary.visible = True
+            reason.visible = bool(ban) and appeal is None
+            feedback.color = ui.palette.text
+            if appeal:
+                states = {"pending": "已提交，等待管理员审核。", "approved": "申诉已通过，封禁已解除。",
+                          "rejected": "申诉未通过。", "expired": "原封禁已结束或已变更，本次申诉已失效。"}
+                feedback.value = states.get(appeal.get("status"), "请刷新查看处理状态。")
+                if appeal.get("reason"):
+                    feedback.value += "\n\n申诉理由：" + str(appeal["reason"])
+                if appeal.get("decision_reason"):
+                    feedback.value += "\n\n处理理由：" + str(appeal["decision_reason"])
+                self._mark_record()
+            else:
+                feedback.value = "" if ban else "暂无申诉记录。"
+            if result.get("appeal_token"):
+                self.remember_login(result["appeal_token"])
+            password.visible = not self._token
+            refresh.content = "验证账号" if password.visible else "刷新状态"
+
+        async def request_state(send: bool):
+            nonlocal busy, ban_id
+            if busy or not current() or (send and submit.disabled):
+                return
+            explanation = str(reason.value or "").strip()
+            if send and (not ban_id or not 1 <= len(explanation) <= 1000):
+                feedback.value = "请输入 1 至 1000 字的申诉理由。"
+                ui.page.update()
+                return
+            secret = {"appeal_token": self._token} if self._token else {"password": password.value or ""}
+            if not any(secret.values()):
+                feedback.value = "请验证当前账号密码后查看或提交申诉。"
+                ui.page.update()
+                return
+            busy = True
+            submit.disabled = refresh.disabled = True
+            password.value = ""
+            feedback.color = ui.palette.subtext
+            feedback.value = "正在提交申诉…" if send else "正在读取申诉状态…"
+            ui.page.update()
+            previous_ban = ui._full_account_ban
+            try:
+                if send:
+                    # Keep a path back to the result if the submission succeeds
+                    # on the server but its reply never reaches this phone.
+                    self._mark_record()
+                    result = await ui.call_api(ui.api.submit_ban_appeal, phone, secret, ban_id, explanation)
+                else:
+                    result = await ui.call_api(ui.api.ban_appeal_status, phone, secret)
+                if not current():
+                    return
+                apply_state(result)
+                if previous_ban == ui._full_account_ban:
+                    ui._apply_account_ban(result["account_ban"])
+            except (RuntimeError, ValueError, OSError) as exc:
+                if not current():
+                    return
+                code = getattr(exc, "code", "")
+                if code == "APPEAL_AUTH_REQUIRED":
+                    self.remember_login(None)
+                    password.visible = True
+                    refresh.content = "验证账号"
+                    ban_id = ""
+                elif code == "APPEAL_STALE_BAN":
+                    ban_id = ""
+                feedback.color = ui.palette.danger
+                feedback.value = str(exc)
+            finally:
+                busy = False
+                if current():
+                    refresh.disabled = False
+                    submit.disabled = not (ban_id and reason.visible and not password.visible)
+                    ui.page.update()
+
+        async def reload(_: Any = None):
+            await request_state(False)
+
+        async def send(_: Any = None):
+            await request_state(True)
+
+        refresh.on_click = reload
+        submit.on_click = send
+        view.controls = [ft.SafeArea(expand=True, content=ft.Column(expand=True, spacing=0, controls=[
+            ui.page_header("封禁申诉", back=lambda _: self.close()),
+            ft.Container(expand=True, padding=16, content=ft.Column(
+                scroll=ft.ScrollMode.HIDDEN, expand=True, spacing=12,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                controls=[summary, password, reason, feedback, submit, refresh])),
+        ]))]
+        ui.page.views.append(view)
+        ui.page.update()
+        if self._token:
+            ui.page.run_task(reload)
+        else:
+            feedback.value = "请先验证当前账号密码。"
+            ui.page.update()

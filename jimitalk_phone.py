@@ -68,6 +68,7 @@ from jimi_server_connection import DEFAULT_SERVER_URL
 import jimi_performance
 import jimi_ai
 from jimi_background_messages import BackgroundMessages
+from jimi_ban_appeals_ui import BanAppeals
 
 
 APP_NAME = "基米Talk"
@@ -318,8 +319,10 @@ def _account_ban_message(status: dict[str, Any], fallback: str = "") -> str:
     """Keep the reason and deadline visible even with a short server message."""
     full = status.get("mode") == "full"
     message = str(status.get("message") or fallback or (
-        "您已被完全封禁，仅可登录和注销账号。" if full else "聊天功能已被封禁。"
+        "您已被完全封禁，可提交申诉或注销账号。" if full else "聊天功能已被封禁。"
     )).strip()
+    if full:
+        message = message.replace("仅可登录和注销账号。", "可提交申诉或注销账号。")
     reason = str(status.get("reason") or "").strip()
     if reason and f"封禁原因：{reason}" not in message:
         message += f"\n封禁原因：{reason}"
@@ -975,6 +978,14 @@ class ApiClient:
         return self.request("GET", "/api/ai_config", query={
             "revision": revision, "schema": "2", "plus": "1", "device_id": self.plus_device_id}, timeout=6)
 
+    def ban_appeal_status(self, phone: str, proof: dict[str, str]) -> dict[str, Any]:
+        return self.post("/api/ban_appeals/status", {**proof, "phone": phone})
+
+    def submit_ban_appeal(self, phone: str, proof: dict[str, str],
+                          ban_id: str, reason: str) -> dict[str, Any]:
+        return self.post("/api/ban_appeals/submit", {
+            **proof, "phone": phone, "ban_id": ban_id, "reason": reason})
+
     def sync_plus(self, phone: str, device_id: str, usage: dict[str, Any] | None) -> dict[str, Any]:
         return self.request("POST", "/api/plus_sync", {
             "phone": phone, "device_id": device_id, "plus_usage": usage}, timeout=6)
@@ -1366,6 +1377,7 @@ class MobileUI:
         self._hybrid_updater = None
         self._native_updater = None
         self._background_messages = BackgroundMessages(self)
+        self._ban_appeals = BanAppeals(self)
         self.app_icon = str(self.store.settings.get("app_icon") or "classic")
         if self.app_icon not in {"classic", "cat"}:
             self.app_icon = "classic"
@@ -2039,6 +2051,10 @@ class MobileUI:
     async def _handle_root_confirm_pop(self, event: Any) -> None:
         """二级页先返回；一级页两秒内连续两次系统返回才退出。"""
         root_view = event.control
+        if self._ban_appeals.view is not None:
+            await root_view.confirm_pop(False)
+            self._ban_appeals.close()
+            return
         if self._secondary_stack:
             self._last_exit_back_at = None
             await root_view.confirm_pop(False)
@@ -2988,8 +3004,10 @@ class MobileUI:
         if self._stopped:
             raise ApiError("程序已暂停请求", code="CLIENT_STOPPED")
         name = getattr(function, "__name__", "")
-        allowed = name in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies",
-                           "check_mobile_update"}
+        allowed = (name in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies",
+                            "check_mobile_update"}
+                   or (getattr(function, "__self__", None) is self.api and
+                       getattr(function, "__func__", None) in (ApiClient.ban_appeal_status, ApiClient.submit_ban_appeal)))
         if self._policy_pending() and not allowed:
             raise ApiError("请先阅读并同意新版用户协议与隐私政策", code="POLICY_REQUIRED")
         if self._full_account_ban and not allowed:
@@ -3052,7 +3070,8 @@ class MobileUI:
                 self._apply_account_ban(ban)
                 if exc.code == "CONTENT_FULL_BANNED":
                     self.show_dialog("违规处理", ft.Text(str(exc), color=self.palette.text),
-                                     [ft.TextButton("我知道了", on_click=lambda _: self.close_dialog())],
+                                     [self._ban_appeals.button(from_dialog=True),
+                                      ft.TextButton("我知道了", on_click=lambda _: self.close_dialog())],
                                      scrollable=True)
             raise
         finally:
@@ -3061,7 +3080,7 @@ class MobileUI:
                 self._queue_plus_sync()
         if server_request:
             self._server_reachable(scope)
-        if name == "heartbeat" and phone and phone == self.phone and isinstance(result, dict) and "account_ban" in result:
+        if name == "heartbeat" and phone and scope == self._cache_scope() and isinstance(result, dict) and "account_ban" in result:
             self._apply_account_ban(result["account_ban"])
         if name == "heartbeat" and phone and phone == self.phone and isinstance(result, dict):
             self._apply_policy_status(result)
@@ -3089,6 +3108,7 @@ class MobileUI:
     def _apply_account_ban(self, status: Any, *, render: bool = True) -> None:
         if status is not None and (not isinstance(status, dict) or status.get("mode") not in {"chat", "full"}):
             return  # 无效状态不能解除已知封禁。
+        self._ban_appeals.chat_scope = self._cache_scope() if status and status["mode"] == "chat" else ""
         ban = dict(status) if isinstance(status, dict) and status.get("mode") == "full" else None
         if ban is not None:
             ban["message"] = _account_ban_message(ban)
@@ -3149,6 +3169,7 @@ class MobileUI:
                 ft.Text("账号已完全封禁", size=24, weight=ft.FontWeight.W_700),
                 self._full_ban_label,
                 ft.Text("到期或管理员解除后自动恢复。", color=self.palette.subtext),
+                self._ban_appeals.button(),
                 ft.OutlinedButton("注销账号", on_click=lambda _: self.confirm_delete_account()),
             ]))))
         self.page.update()
@@ -3912,6 +3933,7 @@ class MobileUI:
                 }
                 self.store.settings.update(self.session)
                 self._background_messages.remember_login(result.get("background_messages"))
+                self._ban_appeals.remember_login(result.get("appeal_token"))
                 self.store.save_settings()
                 self._startup_access_ready = True
                 self.api.account_phone = self.phone
@@ -5014,7 +5036,9 @@ class MobileUI:
         self._performance.schedule()
         return True
 
-    def _handle_system_view_pop(self, _: Any = None) -> None:
+    def _handle_system_view_pop(self, event: Any = None) -> None:
+        if self._ban_appeals.handle_pop(str(getattr(event, "route", ""))):
+            return
         if not self._secondary_stack and self.active_tab == "search" and self.aurora_active:
             self.page.run_task(self.dismiss_search_input)
         else:
@@ -8586,10 +8610,14 @@ class MobileUI:
             title = {"ACCOUNT_BANNED": "聊天功能已被封禁", "CONTENT_WARNING": "违规警告",
                      "CONTENT_BANNED": "违规处理", "CONTENT_REJECTED": "消息未发送",
                      "MODERATION_UNAVAILABLE": "消息未发送"}[code]
+            actions = [ft.TextButton("我知道了", on_click=lambda _: self.close_dialog())]
+            if code in {"ACCOUNT_BANNED", "CONTENT_BANNED"}:
+                self._ban_appeals.chat_scope = self._cache_scope()
+                actions.insert(0, self._ban_appeals.button(from_dialog=True))
             self.show_dialog(
                 title,
                 ft.Text(str(exc), color=self.palette.text),
-                actions=[ft.TextButton("我知道了", on_click=lambda _: self.close_dialog())],
+                actions=actions,
                 scrollable=True,
             )
         else:
@@ -11242,6 +11270,12 @@ class MobileUI:
     def open_account_page(self) -> None:
         if self._reopen_advanced_secondary("account"):
             return
+        appeal_entries = []
+        if self._ban_appeals.chat_scope == self._cache_scope():
+            appeal_entries.append(self._ban_appeals.button())
+        elif self._ban_appeals.has_record():
+            appeal_entries.append(self.mine_menu_card("封禁申诉", "", ft.Icons.HISTORY_ROUNDED,
+                                                      self._ban_appeals.open))
         uid_label = ft.Text(
             f"UID：{self.session.get('uid') or '待同步'}",
             size=13, color=self.palette.subtext, selectable=False,
@@ -11389,6 +11423,7 @@ class MobileUI:
                                     "后台收信", "", ft.Icons.NOTIFICATIONS_OUTLINED,
                                     lambda _: self.page.run_task(self._background_messages.open_page),
                                 ),
+                                *appeal_entries,
                                 self.primary_button(
                                     "退出登录",
                                     lambda _: self.logout(),
@@ -11478,6 +11513,7 @@ class MobileUI:
             self.show_snack(str(exc), True)
 
     def logout(self) -> None:
+        self._ban_appeals.reset()
         self.page.run_task(self._background_messages.clear, self.phone, self.api.base_url)
         self.stop()
         for pending in self._chat_cache_pending.values():

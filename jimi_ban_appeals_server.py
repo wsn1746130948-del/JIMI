@@ -1,0 +1,181 @@
+"""Owner-authenticated ban appeals. Decisions are available only to the local console."""
+import hashlib
+import hmac
+import secrets
+import time
+import uuid
+
+from flask import jsonify, request
+from itsdangerous import BadSignature, URLSafeTimedSerializer
+
+
+class AppealError(ValueError):
+    def __init__(self, message, code="INVALID_APPEAL", status=400):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
+def _reason(value):
+    if not isinstance(value, str) or not 1 <= len(value.strip()) <= 1000:
+        raise AppealError("理由请填写 1 至 1000 个字。")
+    return value.strip()
+
+
+class BanAppeals:
+    def __init__(self, *, lock, users, uids, bans, save_bans, details, now=time.time):
+        self.lock, self.users, self.uids = lock, users, uids
+        self.bans, self.save_bans, self.details, self.now = bans, save_bans, details, now
+        # This short-lived credential can only be used by these two routes.
+        self._secret = secrets.token_bytes(32)
+        self._tokens = URLSafeTimedSerializer(self._secret, salt="jimi-ban-appeal-session")
+
+    def _authenticate(self, data):
+        phone = data.get("phone")
+        if not isinstance(phone, str) or not 1 <= len(phone) <= 160:
+            raise AppealError("请验证当前账号密码。", "APPEAL_AUTH_REQUIRED", 401)
+        password = self.users().get(phone)
+        uid = self.uids().get(phone)
+        if not isinstance(password, str) or not password or not isinstance(uid, str) or not uid:
+            raise AppealError("请验证当前账号密码。", "APPEAL_AUTH_REQUIRED", 401)
+        stamp = hmac.digest(self._secret, password.encode(), "sha256").hex()
+        claim = [phone, uid, stamp]
+        supplied = data.get("password")
+        if isinstance(supplied, str) and hmac.compare_digest(supplied.encode(), password.encode()):
+            return phone, uid, self._tokens.dumps(claim)
+        token = data.get("appeal_token")
+        if isinstance(token, str) and 0 < len(token) <= 2048:
+            try:
+                signed = self._tokens.loads(token, max_age=24 * 60 * 60)
+                if signed == claim:
+                    return phone, uid, token
+            except BadSignature:
+                pass
+        raise AppealError("请验证当前账号密码。", "APPEAL_AUTH_REQUIRED", 401)
+
+    @staticmethod
+    def _episode(record, uid):
+        # Accounts registered again with the same number get a new UID. Even
+        # if an old ban is retained, a pending appeal cannot cross that boundary.
+        sanction = record.get("ban_id") or repr((
+            record.get("started_at"), record.get("until"), record.get("mode", "chat")))
+        return hashlib.sha256(f"{uid}\0{sanction}".encode()).hexdigest()
+
+    def _active(self, record):
+        return bool(record and not record.get("revoked_at")
+                    and float(record.get("until", 0)) > self.now())
+
+    def _view(self, appeal, record, uid):
+        result = {key: value for key, value in appeal.items() if key != "owner_uid"}
+        if result["status"] == "pending" and (
+            not uid or appeal["owner_uid"] != uid or not self._active(record)
+            or self._episode(record, uid) != result["ban_id"]
+        ):
+            result["status"] = "expired"
+        return result
+
+    def _state(self, phone, uid, record, token):
+        ban = None
+        if self._active(record):
+            ban = {**self.details(record), "ban_id": self._episode(record, uid)}
+        latest = next((item for item in reversed(record.get("appeals", []))
+                       if item["owner_uid"] == uid and (not ban or item["ban_id"] == ban["ban_id"])), None)
+        return {"status": "success", "account_ban": ban, "appeal_token": token,
+                "appeal": self._view(latest, record, uid) if latest else None}
+
+    def handle(self, data, *, submit):
+        if not isinstance(data, dict):
+            raise AppealError("请求格式无效。")
+        with self.lock:
+            phone, uid, token = self._authenticate(data)
+            bans = self.bans()
+            record = bans.get(phone) or {}
+            state = self._state(phone, uid, record, token)
+            if not submit:
+                return state
+            reason = _reason(data.get("reason"))
+            requested = data.get("ban_id")
+            if not isinstance(requested, str) or not requested:
+                raise AppealError("请先刷新封禁状态。", "APPEAL_STALE_BAN", 409)
+            if state["appeal"] and state["appeal"]["ban_id"] == requested:
+                # A response may have been lost, or the admin already reviewed it.
+                return state
+            ban = state["account_ban"]
+            if not ban or ban["ban_id"] != requested:
+                raise AppealError("封禁已结束或发生变化，请刷新。", "APPEAL_STALE_BAN", 409)
+            appeal = {
+                "id": uuid.uuid4().hex, "phone": phone, "owner_uid": uid, "ban_id": requested,
+                "mode": ban["mode"], "ban_reason": ban["reason"], "until": ban["until"],
+                "reason": reason, "submitted_at": self.now(), "status": "pending",
+                "decision_reason": "", "reviewed_at": None,
+            }
+            record["appeals"] = [*record.get("appeals", [])[-99:], appeal]
+            self.save_bans(bans)
+            return self._state(phone, uid, record, token)
+
+    def list_appeals(self):
+        with self.lock:
+            users, uids = self.users(), self.uids()
+            items = [self._view(item, record, uids.get(phone) if phone in users else None)
+                     for phone, record in self.bans().items() for item in record.get("appeals", [])]
+        return sorted(items, key=lambda item: item["submitted_at"], reverse=True)
+
+    def review(self, appeal_id, decision, reason):
+        if decision not in ("approved", "rejected"):
+            raise AppealError("请选择同意或不同意。")
+        reason = _reason(reason)
+        with self.lock:
+            bans = self.bans()
+            for phone, record in bans.items():
+                appeal = next((item for item in record.get("appeals", []) if item["id"] == appeal_id), None)
+                if appeal is None:
+                    continue
+                uid = self.uids().get(phone) if phone in self.users() else None
+                if self._view(appeal, record, uid)["status"] != "pending":
+                    raise AppealError("这条申诉已处理或对应封禁已失效，请刷新。")
+                now = self.now()
+                appeal.update(status=decision, decision_reason=reason, reviewed_at=now)
+                if decision == "approved":
+                    record["revoked_at"] = now
+                record.setdefault("history", []).append({
+                    "at": now, "action": "解除封禁" if decision == "approved" else "申诉未通过",
+                    "source": "管理员审核申诉", "reason": reason, "appeal_id": appeal_id,
+                })
+                # One atomic replacement for both the decision and any release.
+                self.save_bans(bans)
+                return self._view(appeal, record, uid)
+        raise AppealError("申诉记录不存在，请刷新。")
+
+    def install(self, app):
+        def respond(submit=False):
+            try:
+                body = request.get_json(silent=True)
+                result = jsonify(self.handle(body, submit=submit))
+                result.headers["Cache-Control"] = "no-store"
+                return result
+            except AppealError as exc:
+                return jsonify(status="error", code=exc.code, msg=str(exc)), exc.status
+            except (OSError, ValueError, KeyError, TypeError):
+                app.logger.exception("ban_appeal_unavailable")
+                return jsonify(status="error", msg="申诉记录暂时无法读取或保存，请稍后重试。"), 503
+
+        app.add_url_rule("/api/ban_appeals/status", "ban_appeal_status", respond, methods=["POST"])
+        app.add_url_rule("/api/ban_appeals/submit", "ban_appeal_submit",
+                         lambda: respond(submit=True), methods=["POST"])
+
+        @app.after_request
+        def attach_appeal_token(response):
+            if request.endpoint != "login" or not response.is_json or response.status_code != 200:
+                return response
+            payload = response.get_json()
+            if isinstance(payload, dict) and payload.get("status") == "success":
+                try:
+                    with self.lock:
+                        _, _, token = self._authenticate(request.get_json())
+                    payload["appeal_token"] = token
+                    response.set_data(app.json.dumps(payload))
+                    response.headers["Cache-Control"] = "no-store"
+                except AppealError:
+                    pass
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    app.logger.exception("ban_appeal_login_grant_unavailable")
+            return response

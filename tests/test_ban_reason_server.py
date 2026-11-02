@@ -10,6 +10,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unicodedata
+import uuid
 import unittest
 
 from flask import Flask, jsonify, request
@@ -53,7 +54,7 @@ def isolated_server():
         "DB_LOCK": threading.RLock(), "USER_DB": "users", "UID_DB": "uids", "BAN_DB": "bans",
         "time": SimpleNamespace(time=lambda: NOW, localtime=time.localtime, strftime=time.strftime),
         "calendar": calendar, "datetime": datetime, "timedelta": timedelta,
-        "hashlib": hashlib, "unicodedata": unicodedata, "online_users_map": {},
+        "hashlib": hashlib, "unicodedata": unicodedata, "uuid": uuid, "online_users_map": {},
         "load_db": load, "save_db": save, "load_account_bans": lambda: load("bans"),
         "mark_active": lambda phone: None, "ONLINE_TIMEOUT": 45,
         "user_summary": lambda phone: {"phone": phone, "nickname": "测试用户"},

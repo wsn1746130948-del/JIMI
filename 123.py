@@ -22,6 +22,7 @@ from urllib.parse import unquote, urlparse
 from flask import Flask, request, jsonify, send_from_directory, send_file, redirect
 from jimi_update_server import HybridPublisher, install_update_routes
 from jimi_background_inbox import install_background_inbox
+from jimi_ban_appeals_server import BanAppeals
 import jimi_server_runtime as server_runtime
 import jimi_ai as ai_runtime
 import jimi_group_assistant as group_ai_runtime
@@ -537,7 +538,8 @@ def set_account_ban(phone, amount, unit, now=None, mode="chat", reason="管理�
         history = list(record.get("history") or [])
         history.append({"at": now, "action": "封禁", "reason": reason, "source": source,
                         "mode": mode, "until": until})
-        record.update({"started_at": now, "until": until, "amount": int(str(amount).strip()),
+        record.update({"ban_id": uuid.uuid4().hex,
+                       "started_at": now, "until": until, "amount": int(str(amount).strip()),
                        "unit": unit, "mode": mode, "reason": reason, "source": source,
                        "notice": notice, "history": history,
                        "uid": load_db(UID_DB).get("accounts", {}).get(phone, "")})
@@ -579,7 +581,7 @@ def account_ban_details(record):
     until = float(record["until"])
     until_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(until))
     reason = account_ban_reason(record)
-    message = ("您已被完全封禁，仅可登录和注销账号。" if full else "您已被封禁，暂时无法使用聊天功能。")
+    message = ("您已被完全封禁，可登录、申诉或注销账号。" if full else "您已被封禁，暂时无法使用聊天功能。")
     if record.get("notice"):
         message = str(record["notice"]).strip() + "\n" + message
     message += f"\n封禁原因：{reason}"
@@ -595,6 +597,15 @@ def account_ban_details(record):
 def account_ban_status(phone):
     record = active_account_ban(phone)
     return account_ban_details(record) if record else None
+
+
+ban_appeals = BanAppeals(lock=DB_LOCK, users=lambda: load_db(USER_DB),
+                         uids=lambda: load_db(UID_DB).get("accounts", {}),
+                         bans=load_account_bans, save_bans=lambda data: save_db(BAN_DB, data),
+                         details=account_ban_details)
+ban_appeals.install(app)
+list_ban_appeals = ban_appeals.list_appeals
+review_ban_appeal = ban_appeals.review
 
 
 def public_account_ban(phone):
@@ -788,7 +799,8 @@ def enforce_account_ban():
     if request.endpoint in PUBLIC_BOOTSTRAP_ENDPOINTS:
         return None
     # 登录、注销及后台状态检查始终可用；心跳不开放任何业务操作。
-    if request.endpoint in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies", "get_ai_config", "plus_sync"}:
+    if request.endpoint in {"login", "delete_account", "heartbeat", "get_policies", "accept_policies", "get_ai_config", "plus_sync",
+                            "ban_appeal_status", "ban_appeal_submit"}:
         return None
     field = BAN_ACTOR_FIELDS.get(request.endpoint)
     data = request.get_json(silent=True) if request.is_json else request.form
@@ -900,7 +912,8 @@ def enforce_policy_acceptance():
         return None
     if request.endpoint in PUBLIC_BOOTSTRAP_ENDPOINTS:
         return None
-    if request.endpoint in {"login", "register", "delete_account", "heartbeat", "get_policies", "accept_policies", "ping", "get_ai_config", "plus_sync"}:
+    if request.endpoint in {"login", "register", "delete_account", "heartbeat", "get_policies", "accept_policies", "ping", "get_ai_config", "plus_sync",
+                            "ban_appeal_status", "ban_appeal_submit"}:
         return None
     data = request.get_json(silent=True) if request.is_json else request.form
     data = data if hasattr(data, "get") else {}
@@ -1757,9 +1770,11 @@ def register():
 
 @app.route('/api/login', methods=['POST'])
 def login():
-    phone, pwd = request.json.get('phone'), request.json.get('password')
+    body = request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    phone, pwd = body.get('phone'), body.get('password')
     users = load_db(USER_DB)
-    if users.get(phone) == pwd:
+    if isinstance(phone, str) and phone and isinstance(pwd, str) and pwd and users.get(phone) == pwd:
         mark_active(phone)
         profile = user_summary(phone)
         return jsonify({"status": "success", **profile, "account_ban": account_ban_status(phone), **policy_status(phone)})
@@ -3705,7 +3720,7 @@ def open_users_window():
         unit = customtkinter.CTkOptionMenu(row, values=["小时", "天", "星期", "月"], width=100)
         unit.set("天")
         unit.pack(side="left")
-        customtkinter.CTkLabel(dialog, text="聊天封禁：仅限制聊天。完全封禁：仅可登录和注销账号。\n重复封禁重设类型和时长，月按自然月计算。\n到期自动恢复，也可以在用户卡片提前解封。",
+        customtkinter.CTkLabel(dialog, text="聊天封禁：仅限制聊天。完全封禁：仅可登录、申诉和注销账号。\n重复封禁重设类型和时长，月按自然月计算。\n到期自动恢复，也可以在用户卡片提前解封。",
                               font=("Microsoft YaHei", 12), text_color="#AAAAAA", wraplength=370).pack(pady=18)
 
         def confirm():
@@ -3760,6 +3775,123 @@ def open_users_window():
             root.after(1000, tick)
 
     root.after(1000, tick)
+
+
+def open_ban_appeals_window():
+    from tkinter import Listbox
+
+    top = customtkinter.CTkToplevel(root)
+    top.title("封禁申述")
+    top.geometry("680x620")
+    top.minsize(520, 520)
+    top.transient(root)
+    labels = {"pending": "待处理", "approved": "已同意", "rejected": "未同意", "expired": "已失效"}
+    visible = []
+    selected_id = None
+
+    def stamp(value):
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(value)) if value else "—"
+
+    toolbar = customtkinter.CTkFrame(top, fg_color="transparent")
+    toolbar.pack(fill="x", padx=16, pady=(16, 8))
+    tabs = customtkinter.CTkSegmentedButton(toolbar, values=["待处理", "处理记录"], command=lambda _: refresh())
+    tabs.pack(side="left")
+    tabs.set("待处理")
+    customtkinter.CTkButton(toolbar, text="刷新", width=70, command=lambda: refresh()).pack(side="right")
+    count = customtkinter.CTkLabel(toolbar, text="")
+    count.pack(side="right", padx=12)
+
+    list_frame = customtkinter.CTkFrame(top)
+    list_frame.pack(fill="x", padx=16)
+    listing = Listbox(list_frame, height=5, exportselection=False, activestyle="none", relief="flat",
+                      bg="#252525", fg="#EEEEEE", selectbackground="#246EAA", selectforeground="white")
+    scrollbar = customtkinter.CTkScrollbar(list_frame, command=listing.yview)
+    scrollbar.pack(side="right", fill="y")
+    listing.configure(yscrollcommand=scrollbar.set)
+    listing.pack(fill="both", expand=True, padx=4, pady=4)
+    details = customtkinter.CTkTextbox(top, wrap="word", height=150)
+    details.pack(fill="both", expand=True, padx=16, pady=10)
+    customtkinter.CTkLabel(top, text="处理理由（申请人可见）", anchor="w").pack(fill="x", padx=16)
+    editor = customtkinter.CTkTextbox(top, height=75, wrap="word")
+    editor.pack(fill="x", padx=16, pady=(2, 8))
+    actions = customtkinter.CTkFrame(top, fg_color="transparent")
+    actions.pack(fill="x", padx=16, pady=(0, 16))
+    approve = customtkinter.CTkButton(actions, text="同意", fg_color="#258B4B", command=lambda: decide("approved"))
+    approve.pack(side="left")
+    reject = customtkinter.CTkButton(actions, text="不同意", fg_color="#B43C3C", command=lambda: decide("rejected"))
+    reject.pack(side="left", padx=8)
+
+    def selected():
+        index = listing.curselection()
+        return visible[index[0]] if index and index[0] < len(visible) else None
+
+    def show_selected(_=None):
+        nonlocal selected_id
+        item = selected()
+        active = bool(item and item["status"] == "pending")
+        new_id = item["id"] if item else None
+        if new_id != selected_id or not active:
+            editor.configure(state="normal")
+            editor.delete("1.0", "end")
+        selected_id = new_id
+        state = "normal" if active else "disabled"
+        for control in (editor, approve, reject):
+            control.configure(state=state)
+        if item:
+            mode = "完全封禁" if item.get("mode") == "full" else "聊天封禁"
+            text = (f"账号 {item['phone']}  ·  {mode}  ·  {labels.get(item['status'], '未知状态')}\n"
+                    f"解封时间：{stamp(item.get('until'))}\n封禁原因：{item.get('ban_reason') or '未填写'}\n\n"
+                    f"申诉时间：{stamp(item.get('submitted_at'))}\n申诉理由：{item['reason']}")
+            if item.get("reviewed_at"):
+                text += f"\n\n处理时间：{stamp(item['reviewed_at'])}\n处理理由：{item.get('decision_reason') or '—'}"
+            elif item["status"] == "expired":
+                text += "\n\n这条申诉对应的封禁已失效。"
+        else:
+            text = "暂无待处理申诉。" if tabs.get() == "待处理" else "暂无处理记录。"
+        details.configure(state="normal")
+        details.delete("1.0", "end")
+        details.insert("1.0", text)
+        details.configure(state="disabled")
+
+    def refresh():
+        try:
+            records = list_ban_appeals()
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            messagebox.showerror("无法读取申诉", str(exc), parent=top)
+            return
+        pending = tabs.get() == "待处理"
+        visible[:] = [item for item in records if (item["status"] == "pending") == pending]
+        listing.delete(0, "end")
+        for item in visible:
+            listing.insert("end", f"  {item['phone']}    {stamp(item.get('submitted_at'))}    {labels.get(item['status'], '未知状态')}")
+        if visible:
+            index = next((i for i, item in enumerate(visible) if item["id"] == selected_id), 0)
+            listing.selection_set(index)
+            listing.see(index)
+        count.configure(text=f"{len(visible)} 条")
+        show_selected()
+
+    def decide(decision):
+        item = selected()
+        if not item or item["status"] != "pending" or item["id"] != selected_id:
+            return
+        reason = editor.get("1.0", "end").strip()
+        if not reason:
+            messagebox.showwarning("请填写处理理由", "请先写明理由，再提交审核决定。", parent=top)
+            editor.focus_set()
+            return
+        try:
+            review_ban_appeal(item["id"], decision, reason)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            messagebox.showerror("处理失败", str(exc), parent=top)
+            refresh()
+            return
+        refresh()
+        result = "已同意申诉并解除封禁" if decision == "approved" else "已拒绝申诉，原封禁继续生效"
+        messagebox.showinfo("处理完成", f"账号 {item['phone']}：{result}。", parent=top)
+
+    listing.bind("<<ListboxSelect>>", show_selected)
+    refresh()
 
 
 def open_moderation_window():
@@ -3985,8 +4117,12 @@ def export_to_txt():
 
 view_users_btn = customtkinter.CTkButton(user_row_frame, text="👁️ 查看详情", width=90, height=28,
                                          command=open_users_window).pack(side="left")
-customtkinter.CTkButton(tab_dashboard, text="违禁词与封禁管理", command=open_moderation_window,
-                       height=34).pack(pady=6)
+moderation_actions = customtkinter.CTkFrame(tab_dashboard, fg_color="transparent")
+moderation_actions.pack(pady=6)
+customtkinter.CTkButton(moderation_actions, text="违禁词与封禁管理", command=open_moderation_window,
+                       height=34).pack(side="left", padx=4)
+customtkinter.CTkButton(moderation_actions, text="封禁申述", command=open_ban_appeals_window,
+                       height=34).pack(side="left", padx=4)
 export_txt_btn = customtkinter.CTkButton(user_row_frame, text="💾 导出记事本", width=110, height=28, fg_color="#FF9500",
                                          hover_color="#D97D00", command=export_to_txt).pack(side="left", padx=(10, 0))
 

@@ -126,6 +126,27 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("jimi_background_inbox.py", cleanup)
         self.assertIn("background_messages.sqlite3-*", cleanup)
 
+    def test_appeal_screen_ships_without_server_review_data(self):
+        config = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text("utf-8"))
+        backup = "bans_db.json.history-backup-123.json"
+        (self.root / backup).touch()
+        exclusions = set(build_apk.packaging_exclusions(self.root))
+        private = {"jimi_ban_appeals_server.py", "bans_db.json"}
+        self.assertTrue(private | {backup} <= exclusions)
+        self.assertTrue(private <= set(config["tool"]["flet"]["app"]["exclude"]))
+        self.assertIn("bans_db.json.history-backup-*.json", config["tool"]["flet"]["cleanup"]["app_files"])
+        self.assertIn("jimi_ban_appeals_ui.py", build_apk.REQUIRED_APP_FILES)
+        self.assertNotIn("jimi_ban_appeals_ui.py", exclusions)
+
+        app_zip = io.BytesIO()
+        with zipfile.ZipFile(app_zip, "w") as app:
+            app.writestr(backup, "{}")
+        apk = self.root / "fixture.apk"
+        with zipfile.ZipFile(apk, "w") as archive:
+            archive.writestr("assets/app.zip", app_zip.getvalue())
+        with self.assertRaisesRegex(ValueError, "Server appeal file"):
+            build_apk.verify_apk(apk)
+
     def test_check_only_does_not_start_a_build(self):
         with mock.patch.object(build_apk, "ROOT", self.root), \
              mock.patch.object(build_apk.subprocess, "run") as run, \
