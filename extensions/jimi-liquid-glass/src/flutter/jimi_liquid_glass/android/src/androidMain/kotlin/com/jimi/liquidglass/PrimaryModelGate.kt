@@ -14,6 +14,16 @@ internal class PrimaryModelGate(initial: JSONObject) {
     private var latest = initial
     private var pending: JSONObject? = null
 
+    fun acceptShell(shell: JSONObject): JSONObject? {
+        if (shell.optString("generation") != latest.optString("generation") ||
+            shell.optLong("content_revision") != latest.optLong("content_revision")) return null
+        val next = copy(latest)
+        for (name in IMMEDIATE_FIELDS) {
+            if (shell.has(name)) next.put(name, shell.get(name))
+        }
+        return accept(next)
+    }
+
     fun accept(next: JSONObject): JSONObject? {
         val generationChanged = next.optString("generation") != latest.optString("generation")
         if (!generationChanged && next.optLong("revision") < latest.optLong("revision")) return null

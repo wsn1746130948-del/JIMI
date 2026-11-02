@@ -993,9 +993,11 @@ class ApiClient:
         return self.request("POST", "/api/feedback/submit", payload={**feedback, **proof, "phone": phone}, timeout=40)
 
     def submit_ban_appeal(self, phone: str, proof: dict[str, str],
-                          ban_id: str, reason: str) -> dict[str, Any]:
+                          ban_id: str, reason: str, after_appeal_id: str = "", receipt: str = "") -> dict[str, Any]:
         return self.post("/api/ban_appeals/submit", {
-            **proof, "phone": phone, "ban_id": ban_id, "reason": reason})
+            **proof, "phone": phone, "ban_id": ban_id, "reason": reason,
+            **({"after_appeal_id": after_appeal_id} if after_appeal_id else {}),
+            **({"receipt": receipt} if receipt else {})})
 
     def sync_plus(self, phone: str, device_id: str, usage: dict[str, Any] | None) -> dict[str, Any]:
         return self.request("POST", "/api/plus_sync", {
@@ -1191,10 +1193,10 @@ class ApiClient:
                 messages.append(dict(message, _sync_recall=True))
         return messages, int(next_index)
 
-    def mark_read(self, phone: str, target_id: str, target_type: str) -> None:
-        self.post(
+    def mark_read(self, phone: str, target_id: str, target_type: str, through_index: int) -> dict:
+        return self.post(
             "/api/mark_read",
-            {"phone": phone, "target_id": target_id, "target_type": target_type},
+            {"phone": phone, "target_id": target_id, "target_type": target_type, "through_index": through_index},
         )
 
     def group_ai_begin(self, requester: str, group_id: str) -> dict[str, Any]:
@@ -1283,6 +1285,9 @@ class MobileUI:
         self._chat_avatar_flight_ready = False
         self._header_viewport_ready = False
         self._floating_dialog_ready = False
+        self._center_tip_ready = False
+        self._tip_layer = None
+        self._tip_timeout = None
         self._keyboard_fixed_viewport_ready = False
         self._native_primary_motion_scope = False
         self._native_direct_primary_motion = False
@@ -1328,6 +1333,7 @@ class MobileUI:
         self.chat_messages: list[dict[str, Any]] = []
         self.chat_next_index = 0
         self.chat_epoch = 0
+        self._read_ack: tuple[int, int] | None = None
         self.chat_list: ft.ListView | None = None
         self.chat_input: ft.TextField | None = None
         self._last_chat_anchor_key = ""
@@ -1467,6 +1473,7 @@ class MobileUI:
                 and liquid_design.supports_chat_avatar_flight())
             self._header_viewport_ready = result.get("header_viewport") is True
             self._floating_dialog_ready = result.get("floating_dialog_actions") is True
+            self._center_tip_ready = result.get("center_tip") is True
             self._keyboard_fixed_viewport_ready = result.get("keyboard_fixed_viewport") is True
             self._native_primary_motion_scope = (result.get("primary_motion_scope") is True
                 and liquid_design.supports_primary_motion_scope())
@@ -1481,6 +1488,7 @@ class MobileUI:
             self._chat_avatar_flight_ready = False
             self._header_viewport_ready = False
             self._floating_dialog_ready = False
+            self._center_tip_ready = False
             self._keyboard_fixed_viewport_ready = False
             self._native_primary_motion_scope = False
             self._advanced_material_ready = False
@@ -1512,6 +1520,7 @@ class MobileUI:
                 raise ValueError("组件没有返回有效的渲染能力信息")
             self._compose_primary_ready = bool(isinstance(result, dict)
                 and result.get("compose_primary") is True and result.get("compose_protocol") == 1)
+            self._compose_shell_model_ready = self._compose_primary_ready and result.get("compose_shell_model") is True
             self._compose_edge_to_edge_ready = bool(self._compose_primary_ready
                 and result.get("compose_edge_to_edge") is True)
             self._embedded_browser_ready = result.get("embedded_browser") is True
@@ -1531,6 +1540,7 @@ class MobileUI:
                 and liquid_design.supports_chat_avatar_flight())
             self._header_viewport_ready = result.get("header_viewport") is True
             self._floating_dialog_ready = result.get("floating_dialog_actions") is True
+            self._center_tip_ready = result.get("center_tip") is True
             self._keyboard_fixed_viewport_ready = result.get("keyboard_fixed_viewport") is True
             self._native_primary_motion_scope = bool(isinstance(result, dict)
                 and result.get("primary_motion_scope") is True
@@ -1543,6 +1553,7 @@ class MobileUI:
             self._chat_avatar_flight_ready = False
             self._header_viewport_ready = False
             self._floating_dialog_ready = False
+            self._center_tip_ready = False
             self._compose_primary_ready = False
             self._compose_edge_to_edge_ready = False
             self._liquid_ready = False
@@ -2141,6 +2152,7 @@ class MobileUI:
             self.page.run_task(self.dismiss_search_input)
 
     def stop(self) -> None:
+        self._clear_tip()
         self._background_messages.visible = False
         self._background_messages.schedule()
         browser_design.detach(self)
@@ -2233,6 +2245,8 @@ class MobileUI:
                 wakeup.clear()
                 try:
                     await self.call_api(self.api.heartbeat, self.phone)
+                    if generation == self._heartbeat_generation and not self._stopped:
+                        await self._ban_appeals.check_result()
                 except ApiError:
                     # Cached membership can expire while the server is offline.
                     self._refresh_plus_quota_ui()
@@ -2694,15 +2708,42 @@ class MobileUI:
             # 桌面预览和不支持此能力的平台无需处理。
             pass
 
-    def show_snack(self, message: str, error: bool = False) -> None:
-        bar = ft.SnackBar(
-            content=ft.Text(message, color=self.palette.on_accent),
-            bgcolor=self.palette.danger if error else _mix_hex(self.palette.accent, "#111827", 0.20),
-            show_close_icon=True,
-            duration=3500,
-            margin=16,
+    def _clear_tip(self) -> None:
+        if self._tip_timeout is not None:
+            self._tip_timeout.cancel()
+            self._tip_timeout = None
+        if self._tip_layer is not None:
+            if self._tip_layer in self.page.overlay:
+                self.page.overlay.remove(self._tip_layer)
+            self._tip_layer = None
+
+    def show_snack(self, message: str, error: bool = False, *, neutral: bool = False) -> None:
+        if self._stopped or not message:
+            return
+        self._clear_tip()
+        pill = ft.Container(
+            border_radius=22, padding=ft.Padding.symmetric(horizontal=20, vertical=13),
+            bgcolor="#D9DADF" if neutral else self.palette.danger if error else "#34373D",
+            content=ft.Text(message, size=14, text_align=ft.TextAlign.CENTER,
+                            color="#202124" if neutral else "#FFFFFF"),
         )
-        self.page.show_dialog(bar)
+        if self._center_tip_ready:
+            from jimi_liquid_glass import CenterTip
+            layer = CenterTip(content=pill)
+        else:
+            layer = ft.TransparentPointer(top=0, bottom=0, left=0, right=0,
+                content=ft.Container(alignment=ft.Alignment.CENTER, padding=16, content=pill))
+        self._tip_layer = layer
+        self.page.overlay.append(layer)
+        self.page._overlay.update()
+
+        async def dismiss():
+            await asyncio.sleep(3.5)
+            if self._tip_layer is layer:
+                self._tip_timeout = None
+                self._clear_tip()
+                self.page._overlay.update()
+        self._tip_timeout = self.page.run_task(dismiss)
 
     def close_dialog(self) -> None:
         self._refresh_friend_requests_dialog = None
@@ -3781,10 +3822,11 @@ class MobileUI:
         self, content: ft.Control, *, padding: int | ft.Padding = 16,
         radius: int = 18, height: int | None = None,
         on_click: Callable[..., Any] | None = None,
-        border_color: str | None = None,
+        border_color: str | None = None, backdrop_grouped: bool = False,
     ) -> ft.Container:
+        glass = {"backdrop_grouped": True} if backdrop_grouped else {}
         return self._ui_components.card(content, padding=padding, radius=radius,
-            height=height, on_click=on_click, border_color=border_color)
+            height=height, on_click=on_click, border_color=border_color, **glass)
 
     def round_icon_button(
         self, icon: Any, on_click: Callable[..., Any], *,
@@ -4076,14 +4118,54 @@ class MobileUI:
         self._nav_selector = None
         self._orb_flow = self._orb_drift = None
         self._liquid_navigation = None
+        self._modern_segment = None
         self._liquid_primary_target = None
         if compose_design.enabled(self):
             return ft.Container(visible=False)
         if self.liquid_ui:
             return self._build_liquid_navigation()
+        if self.modern_ui and self._native_scene_motion:
+            return self._build_modern_segment()
         if self.effective_navigation_style == "orb":
             return self._build_orb_navigation()
         return self._build_dock_navigation()
+
+    def _build_modern_segment(self) -> ft.Container:
+        """Keep pointer tracking, pressed scale and thumb spring in Flutter."""
+        p = self.palette
+        self._nav_tabs = ("chat", "search", "mine")
+        self._nav_palette_key = (self.dark, p.accent, "dock", self.ui_version)
+        labels = ("聊天", "搜索", "我的")
+        icons = (ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED, ft.Icons.SEARCH_ROUNDED,
+                 ft.Icons.PERSON_OUTLINE_ROUNDED)
+        glyphs = []
+        for tab, label, icon in zip(self._nav_tabs, labels, icons):
+            layers = []
+            for active in (False, True):
+                color = p.accent if active else p.subtext
+                layers.append(ft.Container(opacity=float((tab == self.active_tab) == active),
+                    animate_opacity=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Column(tight=True, spacing=3, horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        controls=[modern_design.line_icon(icon, size=22, color=color),
+                                  ft.Text(label, size=11.5, color=color, weight=ft.FontWeight.W_600)])))
+            glyphs.append(ft.Semantics(label=label, exclude_semantics=True,
+                content=ft.Stack(height=54, controls=layers)))
+
+        async def selected(event: Any) -> None:
+            if segment is self._modern_segment and not self._secondary_stack and not self._ui_switch_pending:
+                index = int(event.data)
+                if 0 <= index < len(self._nav_tabs):
+                    await self.navigate_primary(self._nav_tabs[index])
+
+        segment = self._modern_segment = ft.CupertinoSlidingSegmentedButton(
+            controls=glyphs, selected_index=self._nav_tabs.index(self.active_tab),
+            bgcolor="#00000000", thumb_color=p.active, padding=ft.Padding.all(3),
+            on_change=selected)
+        return ft.Container(left=14, right=14, bottom=10, height=70, padding=4,
+            border_radius=28, clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            blur=ft.Blur(18, 18), bgcolor=_with_opacity(0.90, p.card),
+            border=ft.Border.all(0.5, _with_opacity(0.45, p.border)), content=segment)
 
     def _build_liquid_navigation(self) -> ft.Container:
         """The reference's springs, hit testing and GPU lenses live in Dart."""
@@ -4275,6 +4357,13 @@ class MobileUI:
         return navigation
 
     def _set_navigation_selection(self, tab: str) -> None:
+        if self.modern_ui and self._modern_segment is not None:
+            index = self._nav_tabs.index(tab)
+            self._modern_segment.selected_index = index
+            for i, glyph in enumerate(self._modern_segment.controls):
+                inactive, active = glyph.content.controls
+                inactive.opacity, active.opacity = float(i != index), float(i == index)
+            return
         if self.liquid_ui:
             navigation = getattr(self, "_liquid_navigation", None)
             if navigation is not None:
@@ -4360,7 +4449,7 @@ class MobileUI:
             pass
 
     def _navigation_resized(self, event: Any) -> None:
-        if self.effective_navigation_style != "dock":
+        if self._nav_selector is None or self.effective_navigation_style != "dock":
             return
         width = float(getattr(event, "width", 0) or 0)
         if width > 0 and abs(width - self._nav_track_width) > 0.5:
@@ -4374,7 +4463,7 @@ class MobileUI:
         return float(local.x) if local is not None else (self._nav_position + 0.5) * self._nav_track_width / 3
 
     def _navigation_press(self, event: Any) -> None:
-        if self.effective_navigation_style != "dock" or self._secondary_stack or self._stopped:
+        if self._nav_selector is None or self._secondary_stack or self._stopped:
             return
         self._nav_gesture_token += 1
         self._nav_pressed = True
@@ -4386,13 +4475,13 @@ class MobileUI:
         self._update_navigation()
 
     async def _navigation_tap(self, event: Any) -> None:
-        if self.effective_navigation_style != "dock" or self._nav_dragging:
+        if self._nav_selector is None or self._nav_dragging:
             return
         index = max(0, min(2, int(self._navigation_touch_x(event) // (self._nav_track_width / 3))))
         await self._commit_navigation(self._nav_tabs[index])
 
     def _navigation_drag_start(self, event: Any) -> None:
-        if self.effective_navigation_style != "dock" or self._secondary_stack or self._stopped:
+        if self._nav_selector is None or self._secondary_stack or self._stopped:
             return
         if not self._nav_pressed:
             self._navigation_press(event)
@@ -4434,7 +4523,7 @@ class MobileUI:
             self._set_navigation_selection(self.active_tab)
             self.page.update()
             return
-        if self.effective_navigation_style != "dock":
+        if self._nav_selector is None or self.effective_navigation_style != "dock":
             return
         self._nav_gesture_token += 1
         self._nav_dragging = self._nav_pressed = False
@@ -4442,7 +4531,7 @@ class MobileUI:
         self._update_navigation()
 
     async def _commit_navigation(self, tab: str) -> None:
-        if self.effective_navigation_style != "dock":
+        if self._nav_selector is None or self.effective_navigation_style != "dock":
             return
         self._nav_gesture_token += 1
         self._nav_dragging = self._nav_pressed = False
@@ -6112,11 +6201,16 @@ class MobileUI:
             self.contacts_tabs = tabs
         else:
             segment = self.build_contact_segment()
+            if self._floating_contact_lists:
+                # Move the margins with each page; padding the whole pager
+                # clips moving cards and removes its edge gesture targets.
+                for host in (self.friends_list_host, self.groups_list_host):
+                    host.padding = ft.Padding(16, 0, 16, 0)
             pager = ft.TabBarView(expand=True, clip_behavior=ft.ClipBehavior.HARD_EDGE,
                                   controls=[self.friends_list_host, self.groups_list_host])
             if self._header_viewport_ready:
                 contact_layout = self._primary_header_viewport(header, pager,
-                    toolbar=segment, horizontal_padding=16, top_gap=0, bottom_gap=16,
+                    toolbar=segment, horizontal_padding=0, top_gap=0, bottom_gap=16,
                     blur_boundary_inset=(header.padding.bottom + 6
                                          if isinstance(header.padding, ft.Padding) else 14))
             elif self._floating_contact_lists:
@@ -6125,7 +6219,7 @@ class MobileUI:
                     header=ft.Column(tight=True, spacing=0,
                         controls=[header, *([] if inline_status else [self._contacts_status]), segment]),
                     composer=ft.Container(height=self._primary_navigation_clearance()),
-                    horizontal_padding=16, content_top_padding=0, content_bottom_padding=16)
+                    horizontal_padding=0, content_top_padding=0, content_bottom_padding=16)
             else:
                 contact_layout = ft.Column(expand=True, spacing=0, controls=[segment, pager])
             self.contacts_tabs = ft.Tabs(
@@ -6535,6 +6629,11 @@ class MobileUI:
             on_click=open_contact,
         )
 
+    def _dialog_member_list(self, controls: list[ft.Control]) -> ft.ListView:
+        return ft.ListView(height=192, width=max(160, (self.page.width or 390) - 96),
+                           spacing=4, scroll=ft.ScrollMode.HIDDEN,
+                           build_controls_on_demand=True, controls=controls)
+
     def open_add_friend_dialog(self, _: Any = None) -> None:
         scope = self._cache_scope()
         field = self.input_field(
@@ -6549,9 +6648,8 @@ class MobileUI:
         group_requesting = False
         sent_targets: set[str] = set()
         sent_groups: set[str] = set()
-        # The dialog owns scrolling and the short action fade. A nested fixed
-        # viewport reserves an empty panel even when there are no requests.
-        pending_list = ft.Column(tight=True, spacing=8)
+        pending_list = self._dialog_member_list([])
+        pending_list.spacing = 8
 
         def request_key(record: dict[str, Any]) -> tuple[str, str]:
             return str(record.get("kind") or "friend"), str(record.get("id") or "")
@@ -6630,6 +6728,7 @@ class MobileUI:
                 pending_list.controls.append(ft.Column(tight=True, spacing=2, controls=[
                     ft.Text(description, size=13, color=self.palette.text),
                     ft.Row(controls=[*visuals['buttons'], visuals['spinner']])]))
+            pending_list.height = 192 if pending_list.controls else 28
             if not pending_list.controls:
                 pending_list.controls = [ft.Text("暂无待处理的好友或入群申请", size=13, color=self.palette.subtext)]
         row_busy = {}
@@ -6903,7 +7002,7 @@ class MobileUI:
                 controls=[
                     group_name,
                     ft.Text("选择群成员", size=13, color=self.palette.subtext),
-                    ft.Column(tight=True, spacing=4, controls=chooser_controls),
+                    self._dialog_member_list(chooser_controls),
                     status,
                 ],
             ),
@@ -7567,12 +7666,10 @@ class MobileUI:
                 self._save_current_chat()
             if changed:
                 self.render_chat_messages()
-            self.page.run_task(
-                self.mark_chat_read_safely,
-                self.phone,
-                str(chat["id"]),
-                str(chat["type"]),
-            )
+            if (self._background_messages.visible and self._background_messages.conversation()
+                    and self._read_ack != (epoch, next_index)):
+                self.page.run_task(self.mark_chat_read_safely, phone, str(chat["id"]),
+                                   str(chat["type"]), epoch, next_index)
             own_message_arrived = (not initial) and any(
                 str(item.get("sender") or "") == self.phone for item in appended
             )
@@ -7611,14 +7708,29 @@ class MobileUI:
         return "legacy:" + json.dumps(message, ensure_ascii=False, sort_keys=True)
 
     async def mark_chat_read_safely(
-        self, phone: str, target_id: str, target_type: str
+        self, phone: str, target_id: str, target_type: str, epoch: int, through_index: int
     ) -> None:
+        scope = self._cache_scope()
+        if self.phone != phone or self._stopped:
+            return
         try:
-            await self.call_api(
-                self.api.mark_read, phone, target_id, target_type
-            )
+            result = await self.call_api(self.api.mark_read, phone, target_id, target_type, through_index)
         except ApiError:
-            pass
+            return
+        if scope != self._cache_scope() or (self._read_ack and self._read_ack > (epoch, through_index)):
+            return
+        self._read_ack = (epoch, through_index)
+        group = target_type == "group"
+        field = "mention_count" if group else "unread_count"
+        value = result.get(field, 0)
+        self._contacts_local_revision[scope] = self._contacts_local_revision.get(scope, 0) + 1
+        for item in self.groups if group else self.friends:
+            if str(item.get("id" if group else "phone")) == target_id and item.get(field, 0) != value:
+                item[field] = value
+                self._queue_cache("contacts", {"friends": self.friends, "groups": self.groups})
+                if self.active_tab == "chat":
+                    self.render_contact_list(update=self.active_chat is None)
+                break
 
     def render_chat_messages(self, *, normalize: bool = True) -> None:
         if self.chat_list is None:
@@ -9303,8 +9415,8 @@ class MobileUI:
                 key=key, data=key, content=content, padding=padding,
                 bgcolor=section_fill,
                 border=ft.Border(left=section_edge, right=section_edge,
-                    top=section_edge if first else ft.BorderSide(0, "#00000000"),
-                    bottom=section_edge if last else ft.BorderSide(0, "#00000000")),
+                    top=section_edge if first else ft.BorderSide(0, style=ft.BorderStyle.NONE),
+                    bottom=section_edge if last else ft.BorderSide(0, style=ft.BorderStyle.NONE)),
                 border_radius=ft.BorderRadius(18 if first else 0, 18 if first else 0,
                                              18 if last else 0, 18 if last else 0),
             )
@@ -9322,7 +9434,7 @@ class MobileUI:
             row, key=str(row.data), padding=ft.Padding(14, 0, 14, 8),
         ) for row in member_cards)
         member_section.append(member_section_piece(
-            None, key="group-members-footer", padding=ft.Padding(0, 0, 0, 6), last=True,
+            None, key="group-members-footer", padding=ft.Padding(0, 0, 0, 18), last=True,
         ))
         scroller = ft.ListView(
             expand=True, spacing=0, scroll=ft.ScrollMode.HIDDEN,
@@ -9598,7 +9710,7 @@ class MobileUI:
 
         self.show_dialog(
             "邀请成员",
-            ft.Column(tight=True, controls=controls, spacing=4),
+            self._dialog_member_list(controls),
             [
                 ft.TextButton("取消", on_click=lambda _: self.close_dialog()),
                 ft.TextButton("邀请", on_click=invite),

@@ -52,7 +52,7 @@ public final class JimiUpdateNativePlugin
         @Override public void onActivityStopped(Activity value) { if (value == activity) BackgroundMessages.visible = false; }
         @Override public void onActivityDestroyed(Activity value) { if (value == activity) BackgroundMessages.visible = false; }
         @Override public void onActivityCreated(Activity value, Bundle state) { }
-        @Override public void onActivityStarted(Activity value) { }
+        @Override public void onActivityStarted(Activity value) { if (value == activity) BackgroundMessages.taskRemoved = false; }
         @Override public void onActivityResumed(Activity value) { }
         @Override public void onActivityPaused(Activity value) { }
         @Override public void onActivitySaveInstanceState(Activity value, Bundle state) { }
@@ -455,6 +455,7 @@ public final class JimiUpdateNativePlugin
     }
 
     @Override public void onAttachedToActivity(ActivityPluginBinding binding) {
+        BackgroundMessages.taskRemoved = false;
         activityBinding = binding;
         binding.addOnNewIntentListener(this);
         activity = binding.getActivity();

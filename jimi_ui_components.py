@@ -86,9 +86,10 @@ class UIComponents:
     def card(self, content: ft.Control, *, padding: int | ft.Padding = 16,
              radius: int = 18, height: int | None = None,
              on_click: Callable[..., Any] | None = None,
-             border_color: str | None = None) -> ft.Container:
+             border_color: str | None = None, backdrop_grouped: bool = False) -> ft.Container:
+        glass = {"backdrop_grouped": True} if backdrop_grouped and self.host.ui_version == "liquid" else {}
         return self._build("card", content, padding=padding, radius=radius,
-                           height=height, on_click=on_click, border_color=border_color)
+                           height=height, on_click=on_click, border_color=border_color, **glass)
 
     def icon_button(self, icon: Any, on_click: Callable[..., Any], *,
                     color: str | None = None, bgcolor: str | None = None,

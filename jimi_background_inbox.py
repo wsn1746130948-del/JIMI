@@ -37,7 +37,7 @@ class BackgroundInbox:
         self._closed = False
         self._dirty = False
         self._state: dict[str, Any] = {}
-        self._current: set[tuple[str, str]] = set()
+        self._current: dict[tuple[str, str], int] = {}
         self._attempts: dict[str, tuple[float, int]] = {}
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self._db = sqlite3.connect(path, check_same_thread=False, timeout=5)
@@ -68,7 +68,7 @@ class BackgroundInbox:
         self._generation = self._db.execute("SELECT value FROM meta WHERE key='generation'").fetchone()[0]
         self._secret = bytes.fromhex(self._db.execute("SELECT value FROM meta WHERE key='secret'").fetchone()[0])
         self._seen = set(self._db.execute("SELECT room,message FROM seen"))
-        self._current = set(self._db.execute("SELECT room,message FROM events"))
+        self._current = dict.fromkeys(self._db.execute("SELECT room,message FROM events"), 0)
         try:
             self.refresh()
         except Exception:
@@ -95,7 +95,7 @@ class BackgroundInbox:
             self._state = {key: value for key, value in state.items() if key != "chats"}
             if self._dirty:
                 self._seen = set(self._db.execute("SELECT room,message FROM seen"))
-                self._current = set(self._db.execute("SELECT room,message FROM events"))
+                self._current = dict.fromkeys(self._db.execute("SELECT room,message FROM events"), 0)
             initialized = self._db.execute("SELECT 1 FROM meta WHERE key='initialized'").fetchone() is not None
             self._index(state.get("chats", {}), emit=initialized)
             self._db.execute("INSERT OR IGNORE INTO meta VALUES ('initialized', '1')")
@@ -247,14 +247,14 @@ class BackgroundInbox:
         return str(message.get("msg") or "新消息").replace("\x00", "")[:240]
 
     def _index(self, chats: dict, *, emit: bool) -> None:
-        current: set[tuple[str, str]] = set()
+        current: dict[tuple[str, str], int] = {}
         present: set[tuple[str, str]] = set()
         fresh = []
         discovered = set()
         for room, messages in chats.items():
             if not isinstance(room, str) or not isinstance(messages, list):
                 continue
-            for message in messages:
+            for position, message in enumerate(messages, start=1):
                 if not isinstance(message, dict):
                     continue
                 identifier = message.get("id")
@@ -264,7 +264,7 @@ class BackgroundInbox:
                 present.add(key)
                 if message.get("type", "text") not in {"text", "image", "share", "system"}:
                     continue
-                current.add(key)
+                current[key] = position
                 if key not in self._seen and key not in discovered:
                     discovered.add(key)
                     fresh.append((key, message))
@@ -284,7 +284,7 @@ class BackgroundInbox:
         # Keep the set aligned with the transaction only after SQL succeeds.
         self._seen.update(key for key, _ in fresh)
         self._db.executemany("UPDATE events SET removed=1,text='',sender_name='' WHERE room=? AND message=?",
-                             self._current - current)
+                             self._current.keys() - current.keys())
         self._current = current
         latest = self._latest()
         self._db.execute("DELETE FROM events WHERE seq <= ? OR created < ?", (latest - self.MAX_EVENTS, now - self.RETENTION_SECONDS))
@@ -305,7 +305,13 @@ class BackgroundInbox:
         cursor = after
         for seq, room, message, sender, name, text, removed in rows:
             cursor = seq
-            if removed or (room, message) not in self._current or phone not in self._recipients(room, sender):
+            position = self._current.get((room, message), 0)
+            read_to = self._state.get("reads", {}).get(phone, {}).get(room, 0)
+            try:
+                read_to = int(read_to or 0)
+            except (ValueError, TypeError):
+                read_to = 0
+            if removed or position <= read_to or not position or phone not in self._recipients(room, sender):
                 continue
             group = room.startswith("group:")
             target = room[6:] if group else sender

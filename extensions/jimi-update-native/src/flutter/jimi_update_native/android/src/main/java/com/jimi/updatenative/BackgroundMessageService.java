@@ -71,10 +71,13 @@ public final class BackgroundMessageService extends Service {
     private Notification status() {
         Intent stop = new Intent(this, BackgroundMessageService.class).setAction(STOP);
         PendingIntent stopAction = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-        return builder(BackgroundMessages.ONGOING).setSmallIcon(icon()).setContentTitle("JIMI 后台收信中")
-                .setContentText("保持接收好友与群聊消息").setOngoing(true).setOnlyAlertOnce(true)
+        Notification.Builder marker = builder(BackgroundMessages.ONGOING).setSmallIcon(icon()).setContentTitle("JIMI")
+                .setContentText("后台消息服务已开启").setOngoing(true).setOnlyAlertOnce(true)
                 .setCategory(Notification.CATEGORY_SERVICE).setPriority(Notification.PRIORITY_LOW)
-                .addAction(new Notification.Action.Builder(null, "停止收信", stopAction).build()).build();
+                .addAction(new Notification.Action.Builder(null, "停止收信", stopAction).build());
+        if (Build.VERSION.SDK_INT >= 31)
+            marker.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_DEFERRED);
+        return marker.build();
     }
 
     private boolean current(long epoch, String account, String server) {
@@ -112,19 +115,22 @@ public final class BackgroundMessageService extends Service {
     private void receiveSession(long epoch, String account, String server, String token) {
         final SharedPreferences p = BackgroundMessages.prefs(this);
         long retry = 2000;
+        long quickPollUntil = 0;
             while (current(epoch, account, server) && BackgroundMessages.permission(this)) {
                 try {
                     HttpURLConnection request = (HttpURLConnection) new URL(server + "/api/background/messages").openConnection();
                     connection = request;
                     request.setConnectTimeout(12000);
-                    request.setReadTimeout(35000);
+                    request.setReadTimeout(20000);
                     request.setInstanceFollowRedirects(false);
                     request.setRequestMethod("POST");
                     request.setRequestProperty("Authorization", "Bearer " + token);
                     request.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    request.setRequestProperty("Accept", "application/json");
                     request.setDoOutput(true);
+                    boolean quickPoll = android.os.SystemClock.elapsedRealtime() < quickPollUntil;
                     byte[] body = new JSONObject().put("cursor", p.getString("cursor", ""))
-                            .put("wait", 25).put("limit", 50).toString().getBytes(StandardCharsets.UTF_8);
+                            .put("wait", quickPoll ? 0 : 12).put("limit", 50).toString().getBytes(StandardCharsets.UTF_8);
                     request.setFixedLengthStreamingMode(body.length);
                     try (java.io.OutputStream output = request.getOutputStream()) { output.write(body); }
                     int status = request.getResponseCode();
@@ -174,11 +180,14 @@ public final class BackgroundMessageService extends Service {
                     retry = 2000;
                     // A legacy server/proxy could answer empty long polls
                     // immediately. Never turn that into a busy background loop.
-                    if (events.length() == 0) Thread.sleep(Math.max(750,
+                    if (events.length() == 0) Thread.sleep(Math.max(quickPoll ? 5000 : 750,
                             Math.min(60000, response.optLong("retry_after", 0) * 1000)));
                 } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); break; }
                 catch (Exception unavailable) {
                     if (!current(epoch, account, server)) break;
+                    // A tunnel may time out a held HTTP request even when short
+                    // requests are usable. Resume from the same durable cursor.
+                    quickPollUntil = android.os.SystemClock.elapsedRealtime() + 120000;
                     p.edit().putString("reason", "connection_retry").apply();
                     try { Thread.sleep(retry + (long) (Math.random() * 500)); }
                     catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); break; }
@@ -199,7 +208,7 @@ public final class BackgroundMessageService extends Service {
         if (BackgroundMessages.visible && key.equals(BackgroundMessages.activeConversation)) return;
         NotificationManager manager = getSystemService(NotificationManager.class);
         final String server = BackgroundMessages.prefs(this).getString("base_url", "");
-        final String tag = "jimi-chat:" + new JSONArray().put(server).put(account).put(key).toString();
+        final String tag = BackgroundMessages.notificationTag(server, account, key);
         final int notificationId = 700121;
         // Stable per-conversation IDs group bursts and prevent a process restart
         // between notify and cursor commit from ringing for the same event twice.
@@ -231,6 +240,19 @@ public final class BackgroundMessageService extends Service {
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
+
+    @Override public void onTaskRemoved(Intent rootIntent) {
+        // Android can remove the Activity without delivering a final Flutter
+        // visibility callback. The service owns the connection independently.
+        synchronized (BackgroundMessages.LOCK) {
+            BackgroundMessages.taskRemoved = true;
+            BackgroundMessages.visible = false;
+            BackgroundMessages.activeConversation = "";
+            ++BackgroundMessages.generation;
+            reconfigure();
+        }
+        super.onTaskRemoved(rootIntent);
+    }
 
     @Override public void onDestroy() {
         stopped = true;

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flet/flet.dart';
 import 'package:flutter/foundation.dart';
@@ -12,6 +13,50 @@ import 'package:jimi_liquid_glass/src/scene_snapshot.dart';
 import 'flet_projection_test.dart' show OfflineBackend;
 
 void main() {
+  testWidgets('replacement platform view receives full model and shell despite late old reply', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    final backend = OfflineBackend();
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final delayed = Completer<void>();
+    final oldMethods = <String>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform_views, (call) async {
+      if (call.method == 'create') {
+        final old = MethodChannel('jimi/compose_primary/${(call.arguments as Map)['id']}');
+        messenger.setMockMethodCallHandler(old, (call) async {
+          oldMethods.add(call.method);
+          if (call.method == 'model') await delayed.future;
+          return null;
+        });
+        return 0;
+      }
+      return null;
+    });
+    const model = '{"generation":"s","revision":1,"friends":["A"]}';
+    const shell = '{"generation":"s","revision":2,"nav_ack":1,"tab":2}';
+    final node = Control.fromMap({'_c':'JimiComposePrimary', '_i':100, 'model':model,
+      'shell_model':shell}, backend);
+    await tester.pumpWidget(ChangeNotifierProvider<FletBackend>.value(value: backend,
+        child: MaterialApp(home: Scaffold(body: ComposePrimaryControl(control: node)))));
+    await tester.pump();
+    expect(oldMethods, ['model']);
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(const MethodChannel('jimi/compose_primary/987'), (call) async {
+      calls.add(call);
+      return null;
+    });
+    final dynamic state = tester.state(find.byType(ComposePrimaryControl));
+    await state.attachPlatformView(987);
+    expect(calls.map((call) => [call.method, call.arguments]), [['model', model], ['shell', shell]]);
+    delayed.complete();
+    await tester.pump();
+    expect(oldMethods, ['model']);
+    expect(calls, hasLength(2));
+    await tester.pumpWidget(const SizedBox());
+    backend.dispose();
+    debugDefaultTargetPlatformOverride = null;
+  });
+
   testWidgets('platform primary is live, never a black Flutter snapshot', (
     tester,
   ) async {

@@ -140,6 +140,14 @@ class RemoteTransportTests(unittest.TestCase):
 
 
 class RemotePagingTests(unittest.TestCase):
+    def test_audit_and_account_times_render_in_beijing_time_without_converting_ids(self):
+        data = {"at": 1767225600, "last_active": 1767225600000, "until": 0, "uid": "1767225600"}
+        result = remote.readable(data)
+        self.assertEqual(result.count("2026-01-01 08:00:00"), 2)
+        self.assertIn("截止时间：未设置", result)
+        self.assertIn("UID：1767225600", result)
+        self.assertEqual(remote.readable({"uptime_seconds": 3665}), "运行时长：1小时 1分 5秒")
+
     def test_publication_time_is_shown_in_beijing_time_without_touching_notes(self):
         for raw in ("2026-11-01T20:30:00+00:00", "2026-11-01T20:30:00Z",
                     "2026-11-02T04:30:00+08:00", "2026-11-01T15:30:00-05:00",

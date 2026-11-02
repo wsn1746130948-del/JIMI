@@ -61,6 +61,31 @@ class AdminWritesTransportTests(unittest.TestCase):
 
 
 class RemoteControlsUITests(unittest.IsolatedAsyncioTestCase):
+    async def test_foreground_review_badges_update_without_rebuilding_page(self):
+        app = self.app("more")
+        app.level = "directory"
+        app._screen()
+        wake = asyncio.Event()
+        painted = asyncio.Event()
+        app.page.update.side_effect = lambda *args: painted.set()
+        app.client.get.return_value = {"feedback": {"new": 1, "pending": 2}, "appeals": {"pending": 1}}
+        task = asyncio.create_task(app._watch_review_counts(app.client, app.context.session, wake))
+        try:
+            await asyncio.wait_for(painted.wait(), 3)
+            badges = {key: control.badge.label for control, key in app._badge_targets}
+            self.assertEqual(badges, {"feedback": "3", "appeals": "1"})
+            self.assertEqual(app.review_counts["all"], 4)
+            painted.clear()
+            app.client.get.return_value = {"feedback": {"new": 0, "pending": 0}, "appeals": {"pending": 0}}
+            wake.set()
+            await asyncio.wait_for(painted.wait(), 3)
+            self.assertTrue(all(control.badge is None for control, _ in app._badge_targets))
+            app._render.assert_not_called()
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
     def app(self, section="users"):
         import flet as ft
         page = SimpleNamespace(controls=[], update=Mock(), show_dialog=Mock(), pop_dialog=Mock())

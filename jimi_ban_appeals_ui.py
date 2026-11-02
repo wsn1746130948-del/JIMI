@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from typing import Any
 
 import flet as ft
@@ -17,26 +18,70 @@ class BanAppeals:
         self._token = ""
         self._token_scope = ""
         self.chat_scope = ""
+        self._refresh_pending = None
+        self._sending_receipt = ""
 
     def remember_login(self, token: Any) -> None:
         self._token = token if isinstance(token, str) else ""
         self._token_scope = self.ui._cache_scope()
 
     def has_record(self) -> bool:
-        scopes = self.ui.store.settings.get("ban_appeal_records", {})
-        return isinstance(scopes, dict) and scopes.get(self.ui._cache_scope()) is True
+        return bool(self._record())
 
-    def _mark_record(self) -> None:
-        if self.has_record():
+    def _record(self):
+        scopes = self.ui.store.settings.get("ban_appeal_records", {})
+        return scopes.get(self.ui._cache_scope()) if isinstance(scopes, dict) else None
+
+    def _mark_record(self, value=True) -> None:
+        if self._record() == value:
             return
         scopes = self.ui.store.settings.get("ban_appeal_records", {})
         scopes = dict(scopes) if isinstance(scopes, dict) else {}
-        scopes[self.ui._cache_scope()] = True
+        scopes[self.ui._cache_scope()] = value
         self.ui.store.settings["ban_appeal_records"] = scopes
         try:
             self.ui.store.save_settings()
         except OSError:
             pass  # The server retains the authoritative appeal.
+
+    async def check_result(self) -> None:
+        ui = self.ui
+        if not ui._background_messages.visible:
+            return
+        scope = ui._cache_scope()
+        record = self._record()
+        if isinstance(record, dict) and self._sending_receipt == record.get("receipt"):
+            return
+        if not isinstance(record, dict) or not record.get("receipt"):
+            if self._refresh_pending is not None:
+                await self._refresh_pending()
+            return
+        try:
+            result = await ui.call_api(ui.api.ban_appeal_status, ui.phone, {"decision_receipt": record["receipt"]})
+        except (RuntimeError, ValueError, OSError) as exc:
+            if (scope == ui._cache_scope() and self._record() == record
+                    and getattr(exc, "code", "") == "APPEAL_RECEIPT_INVALID"):
+                self._mark_record()
+            return
+        if ui._stopped or scope != ui._cache_scope() or self._record() != record:
+            return
+        decision = result.get("decision") or {}
+        outcome = decision.get("status")
+        labels = {"approved": "申诉已通过，封禁已解除。", "rejected": "申诉未通过。",
+                  "expired": "原封禁已结束或发生变化，这次申诉已失效。"}
+        if outcome not in labels:
+            return
+        text = labels[outcome]
+        if decision.get("decision_reason"):
+            text += "\n\n处理理由：" + decision["decision_reason"]
+        if self._refresh_pending is not None:
+            await self._refresh_pending()
+        if (ui._stopped or not ui._background_messages.visible or scope != ui._cache_scope()
+                or self._record() != record):
+            return
+        ui.show_dialog("申诉处理结果", ft.Text(text, color=ui.palette.text),
+                       [ft.TextButton("我知道了", on_click=lambda _: ui.close_dialog())], scrollable=True)
+        self._mark_record()
 
     def button(self, *, from_dialog: bool = False) -> ft.FilledButton:
         def open_form(_):
@@ -49,6 +94,7 @@ class BanAppeals:
 
     def close(self, *, update: bool = True) -> None:
         view, self.view = self.view, None
+        self._refresh_pending = None
         if view is not None and any(item is view for item in self.ui.page.views):
             self.ui.page.views[:] = [item for item in self.ui.page.views if item is not view]
             if update:
@@ -86,13 +132,14 @@ class BanAppeals:
         submit = ft.FilledButton("提交申诉", disabled=True)
         refresh = ft.TextButton("刷新状态" if self._token else "验证账号")
         ban_id = ""
+        after_appeal_id = ""
         busy = False
 
         def current() -> bool:
             return self.view is view and scope == ui._cache_scope() and not ui._stopped
 
         def apply_state(result: dict) -> None:
-            nonlocal ban_id
+            nonlocal ban_id, after_appeal_id
             if "account_ban" not in result or "appeal" not in result:
                 raise ValueError("服务器未返回申诉状态")
             ban, appeal = result["account_ban"], result["appeal"]
@@ -105,8 +152,11 @@ class BanAppeals:
                 reason.value = ""
             ban_id = new_id
             summary.value = (f"封禁原因：{ban.get('reason') or '未提供'}" if ban else "当前账号没有生效中的封禁")
+            if ban and "attempts_used" in result:
+                summary.value += f"\n已申诉 {result['attempts_used']} / {result['attempt_limit']} 次"
             summary.visible = True
-            reason.visible = bool(ban) and appeal is None
+            reason.visible = bool(ban) and result.get("can_submit", appeal is None)
+            after_appeal_id = ""
             feedback.color = ui.palette.text
             if appeal:
                 states = {"pending": "已提交，等待管理员审核。", "approved": "申诉已通过，封禁已解除。",
@@ -116,13 +166,21 @@ class BanAppeals:
                     feedback.value += "\n\n申诉理由：" + str(appeal["reason"])
                 if appeal.get("decision_reason"):
                     feedback.value += "\n\n处理理由：" + str(appeal["decision_reason"])
-                self._mark_record()
+                if appeal.get("status") == "rejected":
+                    if reason.visible:
+                        after_appeal_id = appeal["id"]
+                        feedback.value += "\n可补充理由后再次申诉。"
+                    elif ban and "attempts_used" in result:
+                        feedback.value += "\n本次封禁的申诉次数已用完。"
+                if not self.has_record():
+                    self._mark_record()
             else:
                 feedback.value = "" if ban else "暂无申诉记录。"
             if result.get("appeal_token"):
                 self.remember_login(result["appeal_token"])
             password.visible = not self._token
             refresh.content = "验证账号" if password.visible else "刷新状态"
+            self._refresh_pending = reload if appeal and appeal.get("status") == "pending" and self._token else None
 
         async def request_state(send: bool):
             nonlocal busy, ban_id
@@ -147,15 +205,26 @@ class BanAppeals:
             previous_ban = ui._full_account_ban
             try:
                 if send:
-                    # Keep a path back to the result if the submission succeeds
-                    # on the server but its reply never reaches this phone.
-                    self._mark_record()
-                    result = await ui.call_api(ui.api.submit_ban_appeal, phone, secret, ban_id, explanation)
+                    # Persist the read-only receipt before sending. A lost reply
+                    # can be retried without losing the eventual review result.
+                    watch = self._record()
+                    if not isinstance(watch, dict) or watch.get("ban") != ban_id or watch.get("after") != after_appeal_id:
+                        watch = {"receipt": secrets.token_hex(32), "ban": ban_id, "after": after_appeal_id}
+                    self._mark_record(watch)
+                    self._sending_receipt = watch["receipt"]
+                    try:
+                        result = await ui.call_api(ui.api.submit_ban_appeal, phone, secret, ban_id, explanation,
+                                                   after_appeal_id, watch["receipt"])
+                    finally:
+                        if self._sending_receipt == watch["receipt"]:
+                            self._sending_receipt = ""
                 else:
                     result = await ui.call_api(ui.api.ban_appeal_status, phone, secret)
                 if not current():
                     return
                 apply_state(result)
+                if send and (result.get("appeal") or {}).get("status") == "pending":
+                    reason.value = ""
                 if previous_ban == ui._full_account_ban:
                     ui._apply_account_ban(result["account_ban"])
             except (RuntimeError, ValueError, OSError) as exc:
@@ -191,7 +260,7 @@ class BanAppeals:
             ft.Container(expand=True, padding=16, content=ft.Column(
                 scroll=ft.ScrollMode.HIDDEN, expand=True, spacing=12,
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-                controls=[summary, password, reason, feedback, submit, refresh])),
+                controls=[summary, feedback, password, reason, submit, refresh])),
         ]))]
         ui.page.views.append(view)
         ui.page.update()

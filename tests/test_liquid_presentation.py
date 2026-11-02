@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import flet as ft
 import jimi_liquid_ui as design
 import jimi_ui_picker as picker_module
+from jimitalk_phone import MobileUI
 import test_liquid_contacts as contact_fixtures
 
 
@@ -39,6 +40,11 @@ def walk(root):
 
 
 class PresentationUI:
+    _mine_footer_links = MobileUI._mine_footer_links
+
+    def open_feedback_page(self, _=None):
+        self.events.append("feedback")
+
     """Only local controls and callback recording; no application startup."""
 
     def __init__(self, dark=False):

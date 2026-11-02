@@ -1,6 +1,7 @@
 package com.jimi.liquidglass
 
 import org.json.JSONObject
+import org.json.JSONArray
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -15,6 +16,32 @@ class PrimaryModelGateTest {
             .put("friends", label).put("tab", 0).put("nav_ack", 0).put("dismiss_focus", 0)
             .put("safe_insets", JSONObject().put("top", 24)).put("dark", false)
             .put("accent", "#0088ff").put("advanced", false).put("wallpaper", "")
+
+    @Test fun shellDuringMotionMergesIntoPendingContentAndRejectsStaleGeneration() {
+        val gate = PrimaryModelGate(model(1, 1))
+        gate.motionChanged(true)
+        gate.accept(model(2, 2, "pending"))
+        val shell = JSONObject().put("generation", "one").put("revision", 3)
+            .put("content_revision", 2).put("nav_ack", 8).put("tab", 2)
+        val projected = requireNotNull(gate.acceptShell(shell))
+        assertEquals("old", projected.getString("friends"))
+        assertEquals(2, projected.getInt("tab"))
+        assertNull(gate.acceptShell(JSONObject(shell.toString()).put("generation", "old")))
+        assertNull(gate.acceptShell(JSONObject(shell.toString()).put("content_revision", 1)))
+        val settled = requireNotNull(gate.motionChanged(false))
+        assertEquals("pending", settled.getString("friends"))
+        assertEquals(8, settled.getInt("nav_ack"))
+    }
+
+    @Test fun shellKeepsRowsIdentityWhileNewContentReplacesIt() {
+        val a = JSONArray().put(JSONObject().put("id", "a"))
+        val b = JSONArray().put(JSONObject().put("id", "b"))
+        val gate = PrimaryModelGate(model(1, 1).put("friends", a))
+        val shell = JSONObject().put("generation", "one").put("revision", 2)
+            .put("content_revision", 1).put("tab", 2)
+        assertSame(a, requireNotNull(gate.acceptShell(shell)).getJSONArray("friends"))
+        assertSame(b, requireNotNull(gate.accept(model(3, 2).put("friends", b))).getJSONArray("friends"))
+    }
 
     @Test fun movingCoalescesContentButNavigationFocusAndInsetsApplyImmediately() {
         val gate = PrimaryModelGate(model(1, 1))

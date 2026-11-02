@@ -4,6 +4,11 @@ from typing import Any, Optional
 import flet as ft
 
 
+@ft.control("JimiCenterTip")
+class CenterTip(ft.Container):
+    """Display content at the center of the root Flutter overlay."""
+
+
 @ft.control("JimiLiquidGlass")
 class LiquidGlass(ft.Container):
     """Container using the current Flutter backdrop as a refractive GPU input.
@@ -174,6 +179,7 @@ class ComposePrimary(ft.LayoutControl):
     """Original Compose/Backdrop primary UI; business actions only cross the bridge."""
 
     model: str = "{}"
+    shell_model: str = ""
     legacy_content: Optional[ft.Control] = None
     on_action: Optional[ft.EventHandler[ComposeActionEvent]] = None
 

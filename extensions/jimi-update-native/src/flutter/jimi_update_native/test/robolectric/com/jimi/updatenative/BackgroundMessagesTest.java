@@ -60,6 +60,7 @@ public class BackgroundMessagesTest {
         BackgroundMessages.prefs(app).edit().clear().commit();
         BackgroundMessages.generation++;
         BackgroundMessages.visible = false;
+        BackgroundMessages.taskRemoved = false;
         BackgroundMessages.activeConversation = "";
         shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS);
         BackgroundMessages.channels(app);
@@ -135,6 +136,32 @@ public class BackgroundMessagesTest {
         assertTrue(shadowOf(manager).getAllNotifications().isEmpty());
     }
 
+    @Test public void taskRemovalReleasesForegroundSuppressionAndRereadingClearsOnlyThisConversation() throws Exception {
+        createService();
+        BackgroundMessages.visible = true;
+        BackgroundMessages.activeConversation = "friend:200";
+        service.onTaskRemoved(null);
+        notify(event("epoch:1", false));
+        notify(event("epoch:2", true));
+        NotificationManager manager = app.getSystemService(NotificationManager.class);
+        assertEquals(2, shadowOf(manager).getAllNotifications().size());
+        Map<String, Object> args = config(false, "100", "token", "http://fixture.invalid");
+        // Match the namespace the two notifications were posted in.
+        BackgroundMessages.cancelMessages(app);
+        BackgroundMessages.configure(app, args);
+        notify(event("epoch:3", false));
+        notify(event("epoch:4", true));
+        args.put("visible", true);
+        args.put("active_conversation", "friend:200");
+        // A tardy configure from the removed Activity must not erase a real message.
+        BackgroundMessages.configure(app, args);
+        assertEquals(2, shadowOf(manager).getAllNotifications().size());
+        BackgroundMessages.taskRemoved = false;  // A newly started Activity.
+        BackgroundMessages.configure(app, args);
+        assertEquals(1, shadowOf(manager).getAllNotifications().size());
+        assertEquals("项目群", shadowOf(manager).getAllNotifications().get(0).extras.getString(Notification.EXTRA_TITLE));
+    }
+
     @Test public void accountRenewalWhileLongPollWaitsKeepsOneServiceAndDiscardsOldResponse() throws Exception {
         CountDownLatch oldRequest = new CountDownLatch(1), newRequest = new CountDownLatch(1), releaseOld = new CountDownLatch(1);
         AtomicInteger oldCalls = new AtomicInteger(), newCalls = new AtomicInteger();
@@ -181,6 +208,41 @@ public class BackgroundMessagesTest {
         assertEquals(1, newCalls.get());
         assertEquals("200", BackgroundMessages.state(app).get("phone"));
         assertEquals("new-token", BackgroundMessages.token(app));
+    }
+
+    @Test public void detachedReceiverPollsAndNotifiesWithoutFlutter() throws Exception {
+        server = new ServerSocket(0, 2, java.net.InetAddress.getByName("127.0.0.1"));
+        String base = "http://127.0.0.1:" + server.getLocalPort();
+        BackgroundMessages.configure(app, config(false, "100", "read-only", base));
+        BackgroundMessages.prefs(app).edit().putBoolean("enabled", true).commit();
+        createService();
+        service.onTaskRemoved(null);
+        controller.startCommand(0, 1);
+        server.setSoTimeout(5000);
+        try (Socket connection = server.accept()) {
+            connection.setSoTimeout(5000);
+            java.io.BufferedReader input = new java.io.BufferedReader(new java.io.InputStreamReader(connection.getInputStream(),
+                    java.nio.charset.StandardCharsets.UTF_8));
+            String line; int length = 0; boolean authorised = false;
+            while ((line = input.readLine()) != null && !line.isEmpty()) {
+                if (line.toLowerCase().startsWith("content-length:")) length = Integer.parseInt(line.substring(line.indexOf(':') + 1).trim());
+                if (line.equalsIgnoreCase("Authorization: Bearer read-only")) authorised = true;
+            }
+            assertTrue(authorised);
+            for (int i = 0; i < length; i++) input.read();
+            byte[] body = new JSONObject().put("status", "success").put("cursor", "epoch:1")
+                    .put("events", new org.json.JSONArray().put(event("epoch:1", false))).toString()
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            connection.getOutputStream().write(("HTTP/1.1 200 OK\r\nContent-Length: " + body.length + "\r\nConnection: close\r\n\r\n")
+                    .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            connection.getOutputStream().write(body);
+        }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+        while (!"epoch:1".equals(BackgroundMessages.prefs(app).getString("cursor", "")) && System.nanoTime() < deadline)
+            Thread.sleep(20);
+        assertEquals("epoch:1", BackgroundMessages.prefs(app).getString("cursor", ""));
+        assertTrue(shadowOf(app.getSystemService(NotificationManager.class)).getAllNotifications().stream()
+                .anyMatch(n -> "hello".equals(n.extras.getString(Notification.EXTRA_TEXT))));
     }
 
     @Test public void collidingConversationHashesKeepSeparateNotificationsAndClicks() throws Exception {

@@ -8,6 +8,8 @@ import uuid
 from flask import jsonify, request
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 
+ATTEMPT_LIMIT = 3
+
 
 class AppealError(ValueError):
     def __init__(self, message, code="INVALID_APPEAL", status=400):
@@ -32,7 +34,9 @@ class AccountProof:
 
     def authenticate(self, data):
         def invalid():
-            return self.error_type("请验证当前账号密码。", self.error_code, 401)
+            supplied = data.get("password")
+            message = "密码错误。" if isinstance(supplied, str) and supplied else "请验证当前账号密码。"
+            return self.error_type(message, self.error_code, 401)
         phone = data.get("phone")
         if not isinstance(phone, str) or not 1 <= len(phone) <= 160:
             raise invalid()
@@ -95,7 +99,7 @@ class BanAppeals:
                     and float(record.get("until", 0)) > self.now())
 
     def _view(self, appeal, record, uid):
-        result = {key: value for key, value in appeal.items() if key != "owner_uid"}
+        result = {key: value for key, value in appeal.items() if key not in ("owner_uid", "receipt_hash")}
         if result["status"] == "pending" and (
             not uid or appeal["owner_uid"] != uid or not self._active(record)
             or self._episode(record, uid) != result["ban_id"]
@@ -107,15 +111,41 @@ class BanAppeals:
         ban = None
         if self._active(record):
             ban = {**self.details(record), "ban_id": self._episode(record, uid)}
-        latest = next((item for item in reversed(record.get("appeals", []))
-                       if item["owner_uid"] == uid and (not ban or item["ban_id"] == ban["ban_id"])), None)
+        items = [item for item in record.get("appeals", [])
+                 if item["owner_uid"] == uid and (not ban or item["ban_id"] == ban["ban_id"])]
+        latest = items[-1] if items else None
+        used = sum(item["ban_id"] == latest["ban_id"] for item in items) if latest else 0
         return {"status": "success", "account_ban": ban, "appeal_token": token,
+                "attempts_used": used, "attempt_limit": ATTEMPT_LIMIT,
+                "can_submit": bool(ban and used < ATTEMPT_LIMIT and (not latest or latest["status"] == "rejected")),
                 "appeal": self._view(latest, record, uid) if latest else None}
+
+    @staticmethod
+    def _receipt_hash(value):
+        if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+            raise AppealError("申诉回执无效，请重新验证账号。", "APPEAL_RECEIPT_INVALID", 403)
+        return hashlib.sha256(value.encode("ascii")).hexdigest()
+
+    def _receipt_status(self, data):
+        # A receipt may be kept across restarts. It can read only this one
+        # decision, never authenticate a submission or return an account grant.
+        digest = self._receipt_hash(data["decision_receipt"])
+        phone = data.get("phone")
+        if isinstance(phone, str) and phone in self.users():
+            uid = self.uids().get(phone)
+            record = self.bans().get(phone) or {}
+            for item in reversed(record.get("appeals", [])):
+                if uid and item["owner_uid"] == uid and hmac.compare_digest(item.get("receipt_hash", ""), digest):
+                    view = self._view(item, record, uid)
+                    return {"status": "success", "decision": {k: view[k] for k in ("id", "status", "decision_reason")}}
+        raise AppealError("申诉回执无效，请重新验证账号。", "APPEAL_RECEIPT_INVALID", 403)
 
     def handle(self, data, *, submit):
         if not isinstance(data, dict):
             raise AppealError("请求格式无效。")
         with self.lock:
+            if not submit and "decision_receipt" in data:
+                return self._receipt_status(data)
             phone, uid, token = self.proof.authenticate(data)
             bans = self.bans()
             record = bans.get(phone) or {}
@@ -126,9 +156,13 @@ class BanAppeals:
             requested = data.get("ban_id")
             if not isinstance(requested, str) or not requested:
                 raise AppealError("请先刷新封禁状态。", "APPEAL_STALE_BAN", 409)
-            if state["appeal"] and state["appeal"]["ban_id"] == requested:
-                # A response may have been lost, or the admin already reviewed it.
-                return state
+            latest = state["appeal"]
+            if latest and latest["ban_id"] == requested:
+                # Only an explicit follow-up to the latest rejection is another
+                # attempt. Replayed submissions (including legacy clients) and
+                # two simultaneous follow-ups must not spend two attempts.
+                if (not state["can_submit"] or data.get("after_appeal_id") != latest["id"]):
+                    return state
             ban = state["account_ban"]
             if not ban or ban["ban_id"] != requested:
                 raise AppealError("封禁已结束或发生变化，请刷新。", "APPEAL_STALE_BAN", 409)
@@ -138,9 +172,19 @@ class BanAppeals:
                 "reason": reason, "submitted_at": self.now(), "status": "pending",
                 "decision_reason": "", "reviewed_at": None,
             }
+            if "receipt" in data:
+                appeal["receipt_hash"] = self._receipt_hash(data["receipt"])
             record["appeals"] = [*record.get("appeals", [])[-99:], appeal]
             self.save_bans(bans)
             return self._state(phone, uid, record, token)
+
+    def pending_count(self):
+        with self.lock:
+            users, uids = self.users(), self.uids()
+            return sum(item.get("status") == "pending"
+                       and self._view(item, record, uids.get(phone))["status"] == "pending"
+                       for phone, record in self.bans().items() if phone in users
+                       for item in record.get("appeals", []))
 
     def list_appeals(self):
         with self.lock:

@@ -71,7 +71,7 @@ class UpdateNative(ft.Service):
         return await self._background_messages("background_messages_configure", arguments)
 
     async def background_messages_open_settings(self, kind: str) -> dict[str, Any]:
-        if kind not in {"notifications", "autostart", "battery"}:
+        if kind not in {"notifications", "incoming", "service", "autostart", "battery"}:
             raise ValueError("invalid background setting")
         return await self._background_messages("background_messages_open_settings", {"kind": kind})
 

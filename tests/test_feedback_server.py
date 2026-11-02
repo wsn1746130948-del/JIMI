@@ -8,6 +8,7 @@ import tempfile
 import threading
 import unittest
 import uuid
+from unittest.mock import patch
 
 from flask import Flask, jsonify, request
 from PIL import Image
@@ -128,6 +129,36 @@ class RemoteFeedbackTests(unittest.TestCase):
     body = remote_fixtures.RemoteActionTests.body
     read = remote_fixtures.RemoteActionTests.read
     write = remote_fixtures.RemoteActionTests.write
+
+    def test_review_badges_are_counts_only_and_audit_targets_have_names(self):
+        users = lambda: self.read("USER_DB")
+        uids = lambda: self.read("UID_DB")["accounts"]
+        bans = {"a": {"ban_id": "original", "mode": "chat", "reason": "test", "until": 9999999999}}
+        appeals = BanAppeals(lock=self.backend["DB_LOCK"], users=users, uids=uids,
+                             bans=lambda: bans, save_bans=lambda _: None, details=lambda b: dict(b))
+        store = FeedbackService(self.folder / "feedback.sqlite3", lock=self.backend["DB_LOCK"],
+                                users=users, uids=uids, account_ban=lambda _: None, policy=lambda _: {})
+        self.backend.update(ban_appeals=appeals, feedback_service=store, list_ban_appeals=appeals.list_appeals)
+        auth = {"phone": "a", "password": "original-password"}
+        feedback = store._handle("submit", dict(auth, request_id=uuid.uuid4().hex, category="bug",
+            content="private feedback", diagnostics="private log", images=[]))["feedback"]
+        sanction = appeals.handle(auth, submit=False)["account_ban"]["ban_id"]
+        appeal = appeals.handle(dict(auth, reason="private appeal", ban_id=sanction), submit=True)["appeal"]
+        counts = lambda: self.client.get(PREFIX + "/review-counts", headers=self.headers).json
+        self.assertEqual(counts(), {"status": "success", "feedback": {"new": 1, "pending": 0}, "appeals": {"pending": 1}})
+        self.assertEqual(self.client.get(PREFIX + "/review-counts").status_code, 401)
+        store.accept(feedback["id"])
+        self.assertEqual(counts()["feedback"], {"new": 0, "pending": 1})
+        store.resolve(feedback["id"], "handled")
+        appeals.review(appeal["id"], "rejected", "reviewed")
+        self.assertEqual(counts(), {"status": "success", "feedback": {"new": 0, "pending": 0}, "appeals": {"pending": 0}})
+
+        expected = f"{self.read('PROFILE_DB')['a']}（账号 a）的反馈"
+        with patch.object(self.service.accounts, "audit_page", return_value={
+                "items": [{"action": "feedback.resolve", "target": feedback["id"], "kind": "operation"}]}):
+            record = self.client.get(PREFIX + "/audit", headers=self.headers).json["items"][0]
+        self.assertEqual((record["action_label"], record["target_label"]), ("解决反馈", expected))
+        self.assertNotIn("private", str(record))
 
     def test_encrypted_detail_only_media_and_audited_state_changes(self):
         store = FeedbackService(self.folder/"feedback.sqlite3", lock=self.backend["DB_LOCK"],

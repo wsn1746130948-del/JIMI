@@ -117,10 +117,11 @@ private class ComposePrimaryView(
             if (disposed) result.error("disposed", "Compose view disposed", null)
             else if (call.method == "avatarMask" && call.arguments is String) {
                 avatarHandoff.mask(call.arguments as String, result)
-            } else if (call.method == "model") {
+            } else if (call.method == "model" || call.method == "shell") {
                 try {
                     val next = JSONObject(call.arguments as String)
-                    modelGate.accept(next)?.let { model = it }
+                    (if (call.method == "shell") modelGate.acceptShell(next)
+                        else modelGate.accept(next))?.let { model = it }
                     result.success(null)
                 } catch (error: Exception) {
                     result.error("invalid_model", "Invalid Compose presentation model", null)

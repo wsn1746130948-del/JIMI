@@ -75,8 +75,12 @@ import kotlinx.coroutines.isActive
 import org.json.JSONArray
 import org.json.JSONObject
 
-private fun JSONObject.rows(name: String): List<JSONObject> = optJSONArray(name).let { array ->
-    if (array == null) emptyList() else (0 until array.length()).mapNotNull { array.optJSONObject(it) }
+@Composable
+private fun JSONObject.rememberRows(name: String): List<JSONObject> {
+    val array = optJSONArray(name)
+    return remember(array) {
+        if (array == null) emptyList() else (0 until array.length()).mapNotNull { array.optJSONObject(it) }
+    }
 }
 private fun color(value: String, fallback: Color): Color =
     try { Color(android.graphics.Color.parseColor(value)) } catch (_: Exception) { fallback }
@@ -282,7 +286,7 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdr
       }
     }) { headerHeight ->
         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1) { page ->
-            val rows = model.rows(if (page == 0) "friends" else "groups")
+            val rows = model.rememberRows(if (page == 0) "friends" else "groups")
             OpticalScrollContent { elastic ->
             LazyColumn(contentPadding = PaddingValues(18.dp, headerHeight + 12.dp, 18.dp, scrollTail + 12.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -443,12 +447,12 @@ private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, s
         }
         if (model.optBoolean("search_loading")) LinearProgressIndicator(Modifier.fillMaxWidth().padding(18.dp))
     } }) { headerHeight ->
+      val results = model.rememberRows("results")
       OpticalScrollContent { elastic ->
         LazyColumn(Modifier.fillMaxSize().then(elastic), contentPadding = PaddingValues(18.dp, headerHeight + 16.dp, 18.dp, scrollTail + 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             val searched = model.optBoolean("searched")
             val error = model.optString("search_error")
-            val results = model.rows("results")
             if (!searched) item { Glass(backdrop, Modifier.fillMaxWidth()) { Text("公告", fontWeight = FontWeight.Bold); Spacer(Modifier.height(10.dp)); Text(model.optString("announcement")) } }
             else if (error.isNotBlank()) item { Text(error, color = MaterialTheme.colorScheme.error) }
             else if (results.isEmpty() && !model.optBoolean("search_loading")) item {

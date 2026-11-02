@@ -359,7 +359,12 @@ class RemoteActions:
                 if form["destructive"] and body.get("confirmed") is not True:
                     raise ActionError("请先确认此操作。", 400, "CONFIRMATION_REQUIRED")
                 values = self._validate(form["fields"], body.get("values", {}))
-                audit = (action, self._operation_target(action, target, values), identifier, self._audit_actor())
+                audit_target = self._operation_target(action, target, values)
+                # Keep a readable snapshot before deleting or renaming the object.
+                target_label = ""
+                if action in {"user.delete", "user.rename", "group.disband", "group.rename", "ai.delete", "video.delete"}:
+                    target_label = self.service.audit_target_resolver()(action, audit_target)
+                audit = (action, audit_target, identifier, self._audit_actor(), target_label)
                 asynchronous = action in {"update.publish", "update.publish_url", "update.withdraw"}
                 try:
                     if asynchronous:
@@ -417,9 +422,9 @@ class RemoteActions:
         return "".join(c for c in target if not unicodedata.category(c).startswith("C"))[:200]
 
     def _record_operation(self, audit, success):
-        action, target, identifier, actor = audit
+        action, target, identifier, actor, label = audit
         try:
-            self.service.audit_operation(action, target, success, identifier, actor=actor)
+            self.service.audit_operation(action, target, success, identifier, actor=actor, target_label=label)
             return True
         except Exception:
             # Do not turn a completed mutation into a retryable failure just

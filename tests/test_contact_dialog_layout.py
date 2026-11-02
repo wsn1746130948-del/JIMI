@@ -34,6 +34,13 @@ class ContactDialogLayoutTests(unittest.TestCase):
                 ui._refresh_friend_requests_dialog()
                 self.assertTrue(any("离线申请人" in str(node.value) for node in walk(dialog.content)
                                     if isinstance(node, ft.Text)))
+                viewport = next(node for node in walk(dialog.content) if isinstance(node, ft.ListView))
+                height = viewport.height
+                ui._friend_requests *= 70
+                ui._refresh_friend_requests_dialog()
+                self.assertIs(viewport, next(node for node in walk(dialog.content) if isinstance(node, ft.ListView)))
+                self.assertEqual(viewport.height, height)
+                self.assertEqual(len(viewport.controls), 70)
                 self.assertIs(self.dialog(ui), dialog)
 
     def test_create_group_retains_selection_and_draft_through_keyboard_metrics(self):
@@ -54,7 +61,9 @@ class ContactDialogLayoutTests(unittest.TestCase):
             self.assertIs(self.dialog(ui), dialog)
             self.assertEqual(field.value, "保留的群聊草稿")
             self.assertTrue(boxes[0].value)
-            self.assertFalse(any(isinstance(node, ft.ListView) for node in walk(dialog.content)))
+            chooser = next(node for node in walk(dialog.content) if isinstance(node, ft.ListView))
+            self.assertEqual(chooser.height, 192)
+            self.assertTrue(chooser.build_controls_on_demand)
             self.assertTrue(dialog.floating_actions)
             with patch.object(ui, "call_api", AsyncMock(return_value={})) as request, \
                     patch.object(ui, "refresh_contacts", AsyncMock()), \
@@ -95,7 +104,8 @@ class ContactDialogLayoutTests(unittest.TestCase):
         dialog = self.dialog(ui)
         self.assertIs(type(dialog), ft.AlertDialog)
         self.assertTrue(dialog.scrollable)
-        self.assertFalse(any(isinstance(node, ft.ListView) for node in walk(dialog.content)))
+        chooser = next(node for node in walk(dialog.content) if isinstance(node, ft.ListView))
+        self.assertEqual(chooser.height, 28)
 
     def test_motion_handshake_gates_new_layout_without_loading_glass_for_plain_ui(self):
         ui = self.make_ui("legacy")

@@ -126,19 +126,36 @@ class BackgroundMessagesUITests(unittest.IsolatedAsyncioTestCase):
         await ui._background_messages.sync()
         self.assertIs(native.background_messages_configure.await_args.args[0], True)
 
-    async def test_settings_enable_requires_consent_and_password_for_old_remembered_session(self):
+    async def test_enable_reuses_login_grant_without_password_or_registration(self):
         ui, native, _ = self.prepared(credential=False)
-        with patch.object(ui._background_messages, "password_dialog") as ask:
+        with patch.object(ui, "call_api", new=AsyncMock()) as request, patch.object(ui, "show_dialog") as dialog:
+            ui._background_messages.remember_login({"phone": ui.phone, "token": "read-only-token", "cursor": "72"})
             await ui._background_messages.set_enabled(True)
-            ask.assert_called_once_with()
-        native.background_messages_configure.assert_not_awaited()
-        with patch.object(ui, "call_api", new=AsyncMock(return_value={"status": "success",
-                "phone": ui.phone, "token": "read-only-token", "cursor": "72"})) as request:
-            await ui._background_messages.set_enabled(True, password="account-password")
-        self.assertEqual(request.await_args.args[1], "/api/background/register")
+            request.assert_not_awaited()
+            dialog.assert_not_called()
         self.assertEqual(native.background_messages_configure.await_args.kwargs["token"], "read-only-token")
         self.assertNotIn("read-only-token", str(ui.store.settings))
-        self.assertNotIn("account-password", str(ui.store.settings))
+
+    async def test_missing_old_login_proof_cannot_subscribe_using_phone_number_alone(self):
+        ui, native, _ = self.prepared(credential=False)
+        with patch.object(ui, "show_snack") as snack, patch.object(ui, "show_dialog") as dialog:
+            await ui._background_messages.set_enabled(True)
+            self.assertIn("重新登录", snack.call_args.args[0])
+            dialog.assert_not_called()
+        native.background_messages_configure.assert_not_awaited()
+
+    async def test_read_ack_updates_badge_cache_and_rejects_stale_list_response(self):
+        ui, _, _ = self.prepared()
+        friend = ui.friends[0]
+        friend["unread_count"] = 3
+        scope = ui._cache_scope()
+        with (patch.object(ui, "call_api", new=AsyncMock(return_value={"unread_count": 1})) as ack,
+              patch.object(ui, "_queue_cache") as persist, patch.object(ui, "render_contact_list")):
+            await ui.mark_chat_read_safely(ui.phone, friend["phone"], "friend", 4, 18)
+            self.assertEqual(ack.await_args.args[-1], 18)
+            self.assertEqual(friend["unread_count"], 1)  # A newer message still needs reading.
+            self.assertGreater(ui._contacts_local_revision[scope], 0)
+            persist.assert_called_once()
 
     async def test_logout_clear_cannot_erase_another_accounts_new_native_grant(self):
         ui, native, state = self.prepared(enabled=True)

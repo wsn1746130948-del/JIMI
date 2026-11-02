@@ -120,6 +120,8 @@ class AdminAccounts:
                     actor TEXT NOT NULL, account_id TEXT NOT NULL, kind TEXT NOT NULL,
                     action TEXT NOT NULL, target TEXT NOT NULL, success INTEGER NOT NULL,
                     message TEXT NOT NULL, event_key TEXT UNIQUE NOT NULL);
+                CREATE TABLE IF NOT EXISTS audit_target_labels (
+                    audit_id INTEGER PRIMARY KEY REFERENCES audit(id) ON DELETE CASCADE, label TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS device_bindings (
                     account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
                     public_key TEXT NOT NULL UNIQUE, device_name TEXT NOT NULL);
@@ -488,7 +490,7 @@ class AdminAccounts:
         db.execute("DELETE FROM audit WHERE id <= COALESCE((SELECT id FROM audit ORDER BY id DESC LIMIT 1 OFFSET ?),0)",
                    (MAX_AUDIT,))
 
-    def audit_operation(self, actor, action, target, success, request_id):
+    def audit_operation(self, actor, action, target, success, request_id, *, target_label=""):
         # Only known operation names, identifiers and outcome are persisted.
         # Passwords, key values, request bodies and exception text are never accepted.
         if not actor or action not in ACTION_NAMES:
@@ -502,13 +504,17 @@ class AdminAccounts:
             actor = {**actor, "nickname": row[0] if row else actor.get("nickname") or actor["username"]}
             message = actor["nickname"] + " " + ACTION_NAMES[action] + (" 成功" if success else " 失败")
             self._insert_audit(db, actor, "operation", action, target, success, message, event_key)
+            if target_label:
+                db.execute("INSERT OR IGNORE INTO audit_target_labels SELECT id,? FROM audit WHERE event_key=?",
+                           (target_label[:200], event_key))
 
     def audit_page(self, cursor=0):
         if type(cursor) is not int or not 0 <= cursor <= 10**12:
             raise AccountError("日志分页参数无效。")
         with self._lock, self._db() as db:
-            rows = db.execute("SELECT id,at,actor,kind,action,target,success,message FROM audit "
-                              "WHERE (?=0 OR id<?) ORDER BY id DESC LIMIT 11", (cursor, cursor)).fetchall()
+            rows = db.execute("SELECT a.id,at,actor,kind,action,target,success,message,label AS target_label "
+                              "FROM audit a LEFT JOIN audit_target_labels t ON t.audit_id=a.id "
+                              "WHERE (?=0 OR a.id<?) ORDER BY a.id DESC LIMIT 11", (cursor, cursor)).fetchall()
             more = len(rows) > 10
             items = [dict(row) for row in rows[:10]]
             return {"items": items, "has_more": more, "next_cursor": items[-1]["id"] if more else None}

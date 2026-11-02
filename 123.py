@@ -182,7 +182,7 @@ def save_db(file_name, data):
         inbox = globals().get("background_message_inbox")
         if inbox is not None:
             kind = {USER_DB: "users", BAN_DB: "bans", POLICY_DB: "policies", FRIEND_DB: "friends",
-                    GROUP_DB: "groups", CHAT_DB: "chats"}.get(file_name)
+                    GROUP_DB: "groups", CHAT_DB: "chats", READ_DB: "reads"}.get(file_name)
             if kind:
                 try:
                     inbox.database_saved(kind, data)
@@ -2639,14 +2639,24 @@ def mark_read():
         room_id = f"group:{target_id}"
     else:
         room_id = get_room_id(phone, target_id)
-    message_count = len(load_db(CHAT_DB).get(room_id, []))
     with DB_LOCK:
+        messages = load_db(CHAT_DB).get(room_id, [])
+        message_count = len(messages)
+        # A message can arrive after the visible batch was fetched. It must
+        # remain unread even if this acknowledgement arrives later.
+        through = data.get("through_index", message_count)
+        if type(through) is not int or through < 0:
+            return jsonify({"status": "error", "msg": "阅读位置无效"}), 400
         read_states = load_db(READ_DB)
         user_states = read_states.setdefault(phone, {})
-        if int(user_states.get(room_id, 0) or 0) != message_count:
-            user_states[room_id] = message_count
+        previous = int(user_states.get(room_id, 0) or 0)
+        read_count = min(message_count, max(through, previous))
+        if previous != read_count:
+            user_states[room_id] = read_count
             save_db(READ_DB, read_states)
-    return jsonify({"status": "success", "read_count": message_count})
+        remaining = [m for m in messages[read_count:] if m.get("sender") != phone]
+    return jsonify({"status": "success", "read_count": read_count, "unread_count": len(remaining),
+                    "mention_count": sum(phone in m.get("mentions", []) for m in remaining)})
 
 
 @app.route('/api/create_group', methods=['POST'])
@@ -3117,7 +3127,7 @@ def background_inbox_snapshot():
     with DB_LOCK:
         return {"users": load_db(USER_DB), "bans": load_account_bans(),
                 "policies": load_policy_store(), "friends": load_db(FRIEND_DB),
-                "groups": load_db(GROUP_DB), "chats": load_db(CHAT_DB)}
+                "groups": load_db(GROUP_DB), "chats": load_db(CHAT_DB), "reads": load_db(READ_DB)}
 
 
 try:

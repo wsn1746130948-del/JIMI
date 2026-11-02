@@ -87,6 +87,7 @@ public final class JimiLiquidGlassPlugin
             caps.put("compose_primary", android.os.Build.VERSION.SDK_INT >= 33 && activity != null);
             caps.put("compose_protocol", 1);
             caps.put("compose_edge_to_edge", true);
+            caps.put("compose_shell_model", true);
             result.success(caps);
             return;
         }

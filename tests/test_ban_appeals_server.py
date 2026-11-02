@@ -91,6 +91,47 @@ class BanAppealTests(unittest.TestCase):
         self.assertEqual(state["appeal"]["decision_reason"], "经复核处罚成立")
         self.assertEqual(state["appeal"]["status"], "rejected")
 
+    def test_three_attempts_per_ban_with_idempotent_rejections_and_concurrent_followups(self):
+        self.ban()
+        data, first = self.submit()
+        last = first
+        for expected in (1, 2, 3):
+            self.store.review(last["id"], "rejected", "证据不足")
+            reviewed = self.store.handle(data, submit=False)
+            self.assertEqual(reviewed["attempts_used"], expected)
+            self.assertEqual(reviewed["can_submit"], expected < 3)
+            self.assertEqual(self.store.handle(data, submit=True)["appeal"], reviewed["appeal"])
+            data = {**data, "after_appeal_id": last["id"]}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                replies = list(pool.map(lambda _: self.store.handle(data, submit=True), range(5)))
+            self.assertEqual(len({r["appeal"]["id"] for r in replies}), 1)
+            last = replies[0]["appeal"]
+        self.assertEqual(len(self.store.list_appeals()), 3)
+        self.ban()
+        fresh = self.store.handle(data, submit=False)
+        self.assertEqual(fresh["attempts_used"], 0)
+        self.assertTrue(fresh["can_submit"])
+
+    def test_receipt_reveals_only_one_decision_and_survives_process_restart(self):
+        self.ban()
+        proof = self.login()
+        active = self.post("status", proof).json["account_ban"]
+        secret = "ab" * 32
+        issued = self.post("submit", {**proof, "ban_id": active["ban_id"], "reason": "私密内容", "receipt": secret}).json
+        item_id = issued["appeal"]["id"]
+        receipt = {"phone": "fixture", "decision_receipt": secret}
+        self.assertEqual(self.post("status", receipt).json["decision"]["status"], "pending")
+        self.assertNotIn(secret, str(self.db["bans"]))
+        self.assertNotIn("receipt_hash", str(self.store.list_appeals()))
+        self.assertEqual(self.post("submit", receipt | {"ban_id": active["ban_id"], "reason": "x"}).status_code, 401)
+        self.assertEqual(self.post("status", {**receipt, "phone": "friend"}).status_code, 403)
+        self.store.review(item_id, "rejected", "维持处罚")
+        result = self.make_store().handle(receipt, submit=False)
+        self.assertEqual(result, {"status": "success", "decision": {"status": "rejected", "id": item_id,
+                                                                   "decision_reason": "维持处罚"}})
+        self.db["uids"]["accounts"]["fixture"] = "00003"
+        self.assertEqual(self.post("status", receipt).status_code, 403)
+
     def test_false_login_or_spoofed_account_header_cannot_create_or_read(self):
         self.ban()
         for payload in ({}, {"phone": "nonexistent"}, {"phone": []}, {"phone": "fixture", "password": ""}):
@@ -102,6 +143,8 @@ class BanAppealTests(unittest.TestCase):
             self.assertEqual(self.post("status", data).status_code, 401)
             self.assertEqual(self.post("submit", data | {"reason": "x"}).status_code, 401)
         auth = self.login()
+        self.assertEqual(self.post("status", {"phone": "fixture", "password": "错的"}).json["msg"], "密码错误。")
+        self.assertIn("验证", self.post("status", {"phone": "fixture", "appeal_token": "expired"}).json["msg"])
         self.db["users"]["fixture"] = "new-password"
         self.assertEqual(self.post("status", auth).status_code, 401)
         self.assertEqual(self.post("status", {"phone": "fixture", "password": "new-password"}).status_code, 200)

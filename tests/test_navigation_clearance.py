@@ -157,8 +157,9 @@ class NavigationClearanceTests(unittest.TestCase):
                     for control in walk(viewport):
                         if isinstance(control, ft.Text) and control.size:
                             control.size *= text_scale
-                    self.assertIn("用户协议与隐私政策", labels(viewport.controls[-1]))
-                    policy = next(control for control in walk(viewport.controls[-1])
+                    self.assertIn("用户协议与隐私政策", labels(viewport.controls[-2]))
+                    self.assertIn("意见与反馈", labels(viewport.controls[-1]))
+                    policy = next(control for control in walk(viewport.controls[-2])
                                   if isinstance(control, ft.TextButton))
                     self.assertEqual(policy.on_click, ui.open_policies_page)
                     self.assertIsNone(viewport.controls[-1].height)
@@ -219,6 +220,19 @@ class NavigationClearanceTests(unittest.TestCase):
             self.assertIn("联网搜索", labels(failed.controls[-1]))
             self.assert_offline(ui)
 
+    def test_measured_header_does_not_clip_nonliquid_contact_pager_at_card_margins(self):
+        for version in ("legacy", "new", "millennium"):
+            with self.subTest(version=version):
+                ui = self.make_ui(version=version)
+                ui._header_viewport_ready = True
+                self.seed_contacts(ui)
+                ui.build_chat_page()
+                chrome = ui.contacts_tabs.content
+                self.assertEqual(chrome.horizontal_padding, 0)
+                self.assertEqual(chrome.content.controls, [ui.friends_list_host, ui.groups_list_host])
+                for pane in chrome.content.controls:
+                    self.assertEqual((pane.padding.left, pane.padding.right), (16, 16))
+
     def test_nonliquid_native_contacts_float_above_auto_inset_lists(self):
         for version in ("legacy", "new", "millennium"):
             with self.subTest(version=version):
@@ -235,7 +249,10 @@ class NavigationClearanceTests(unittest.TestCase):
                 self.assertIn("聊天", labels(chrome.header))
                 self.assertIn("好友", labels(chrome.header))
                 self.assertIn("群聊", labels(chrome.header))
-                self.assertEqual(chrome.horizontal_padding, 16)
+                self.assertEqual(chrome.horizontal_padding, 0)
+                for pane in chrome.content.controls:
+                    self.assertEqual(pane.padding.left, 16)
+                    self.assertEqual(pane.padding.right, 16)
                 self.assertEqual(chrome.content_top_padding, 0)
                 self.assertEqual(chrome.content_bottom_padding, 16)
                 self.assertGreaterEqual(chrome.composer.height,
@@ -277,7 +294,8 @@ class NavigationClearanceTests(unittest.TestCase):
         self.assert_full_viewport(mine)
         viewport = mine.content.controls[-1].content
         self.assert_scroll_tail_clears_navigation(ui, viewport)
-        self.assertIn("用户协议与隐私政策", labels(viewport.controls[-1]))
+        self.assertIn("用户协议与隐私政策", labels(viewport.controls[-2]))
+        self.assertIn("意见与反馈", labels(viewport.controls[-1]))
         search = ui.build_search_page()
         ui.page.add(search)
         self.assert_full_viewport(search)

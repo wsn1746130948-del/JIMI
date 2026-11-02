@@ -263,14 +263,8 @@ class PlusSubscriptionUITests(unittest.TestCase):
                 self.assertEqual(saved.await_args.kwargs["src_bytes"], b"original-qr-bytes")
                 self.assertEqual(saved.await_args.kwargs["allowed_extensions"], ["png"])
                 if isinstance(outcome, str):
-                    bar = show.call_args.args[0]
-                    self.assertIsInstance(bar, ft.SnackBar)
-                    self.assertEqual(bar.content.value, "请打开支付宝扫码付款")
-                    self.assertEqual(bar.bgcolor, "#D9DADF")
-                    self.assertEqual(bar.behavior, ft.SnackBarBehavior.FLOATING)
-                    self.assertEqual(bar.shape.radius, 22)
-                else:
-                    show.assert_not_called()
+                    error.assert_called_once_with("请打开支付宝扫码付款", neutral=True)
+                show.assert_not_called()
                 if isinstance(outcome, Exception):
                     error.assert_called_once_with("收款码保存失败，请重试", True)
 

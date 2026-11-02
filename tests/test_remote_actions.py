@@ -229,6 +229,7 @@ class RemoteActionTests(unittest.TestCase):
         self.assertNotIn("a_b", self.read("READ_DB")["b"])
 
     def test_group_operations_preserve_owner_and_cancel_assistant(self):
+        self.service.audit_operation = self.original_audit
         self.act("groups", "group.rename", {"name": "新群名"}, "g")
         self.act("groups", "group.kick", {"member": "a"}, "g", 400)
         self.act("groups", "group.kick", {"member": "b"}, "g")
@@ -237,6 +238,8 @@ class RemoteActionTests(unittest.TestCase):
         self.assertFalse(self.read("GROUP_DB")["g"]["ai_enabled"])
         self.act("groups", "group.disband", target="g")
         self.assertNotIn("group:g", self.read("CHAT_DB"))
+        item = self.client.get(PREFIX + "/audit", headers=self.headers).json["items"][0]
+        self.assertEqual((item["action_label"], item["target_label"]), ("解散群聊", "新群名"))
 
     def test_announcement_and_policies_publish_separately(self):
         self.act("announcements", "announcement.save", {"content": "新公告"})
@@ -263,6 +266,7 @@ class RemoteActionTests(unittest.TestCase):
         self.act("videos", "video.save", {"entry_id": "狗", "value": ["https://example.test/dog"]})
         self.assertEqual(self.read("VIDEO_DB")["狗"], ["https://example.test/dog"])
         self.act("videos", "video.delete", {"entry_id": "狗"})
+        self.assertEqual(self.audit.call_args.kwargs["target_label"], "视频条目 · 狗")
         self.assertNotIn("狗", self.read("VIDEO_DB"))
 
     def test_remote_ai_rotation_requires_publication_and_keeps_both_keys_private(self):

@@ -23,9 +23,9 @@ class ComposePrimaryControl extends StatefulWidget {
 class _ComposePrimaryControlState extends State<ComposePrimaryControl>
     with WidgetsBindingObserver {
   MethodChannel? _channel;
-  String? _pending;
   String? _last;
-  bool _sending = false;
+  String? _lastShell;
+  MethodChannel? _sendingChannel;
   bool _visible = false;
   bool _refreshHeld = false;
   bool _foreground = true;
@@ -189,12 +189,14 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
     _refreshPreference();
   }
 
-  Future<void> _created(int id) async {
+  Future<void> attachPlatformView(int id) async {
     if (!mounted) return;
     final viewGeneration = (jsonDecode(_model) as Map)['generation'];
-    _channel = MethodChannel('jimi/compose_primary/$id');
-    _channel!.setMethodCallHandler((call) async {
-      if (!mounted) return;
+    _channel?.setMethodCallHandler(null);
+    final channel = _channel = MethodChannel('jimi/compose_primary/$id');
+    _last = _lastShell = null;
+    channel.setMethodCallHandler((call) async {
+      if (!mounted || !identical(channel, _channel)) return;
       if (call.method == 'avatarPosition') {
         final update = call.arguments;
         if (update is Map && update['id'] == _avatarId) {
@@ -230,7 +232,7 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
               _stagingTap = false;
             }
           }
-          if (!mounted) return;
+          if (!mounted || !identical(channel, _channel)) return;
         }
         final bounds = payload is Map ? payload['bounds'] : null;
         if (bounds is List &&
@@ -252,23 +254,31 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
         /* Reject malformed native messages. */
       }
     });
-    _pending = _model;
     await _flush();
   }
 
   Future<void> _flush() async {
-    if (_sending || _channel == null) return;
-    _sending = true;
+    final channel = _channel;
+    if (channel == null || identical(_sendingChannel, channel)) return;
+    _sendingChannel = channel;
     try {
-      while (mounted && _pending != null) {
-        final next = _pending!;
-        _pending = null;
-        if (next == _last) continue;
-        await _channel!.invokeMethod('model', next);
-        _last = next;
+      while (mounted && identical(channel, _channel)) {
+        final next = _model;
+        if (_last != next) {
+          await channel.invokeMethod('model', next);
+          if (!identical(channel, _channel)) return;
+          _last = next;
+          _lastShell = null;
+          continue;
+        }
+        final shell = widget.control.getString('shell_model', '')!;
+        if (shell.isEmpty || shell == _lastShell) break;
+        await channel.invokeMethod('shell', shell);
+        if (!identical(channel, _channel)) return;
+        _lastShell = shell;
       }
     } on PlatformException catch (error) {
-      if (mounted)
+      if (mounted && identical(channel, _channel))
         widget.control.triggerEvent('action', {
           'payload': jsonEncode({
             'generation': (jsonDecode(_model) as Map)['generation'],
@@ -277,14 +287,13 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
           }),
         });
     } finally {
-      _sending = false;
+      if (identical(_sendingChannel, channel)) _sendingChannel = null;
     }
   }
 
   @override
   void didUpdateWidget(ComposePrimaryControl oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _pending = _model;
     _flush();
   }
 
@@ -329,7 +338,7 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
                 controller.addOnPlatformViewCreatedListener(
                   params.onPlatformViewCreated,
                 );
-                controller.addOnPlatformViewCreatedListener(_created);
+                controller.addOnPlatformViewCreatedListener(attachPlatformView);
                 controller.create();
                 return controller;
               },
@@ -360,7 +369,6 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
     WidgetsBinding.instance.removeObserver(this);
     if (_refreshHeld) LiquidRefreshBudget.release();
     _channel?.setMethodCallHandler(null);
-    _pending = null;
     super.dispose();
   }
 }

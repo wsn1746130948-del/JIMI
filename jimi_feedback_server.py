@@ -209,6 +209,17 @@ class FeedbackService:
                               "ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?", (status, query, query, limit, offset))
             return [dict(row) for row in rows]
 
+    def admin_counts(self):
+        with self._connection() as db:
+            counts = dict(db.execute("SELECT status,COUNT(*) FROM feedback "
+                                     "WHERE status IN ('new','pending') GROUP BY status"))
+        return {key: counts.get(key, 0) for key in ("new", "pending")}
+
+    def admin_target(self, identifier):
+        with self._connection() as db:
+            row = db.execute("SELECT phone,category FROM feedback WHERE id=?", (identifier,)).fetchone()
+        return dict(row) if row else {}
+
     def admin_detail(self, identifier, *, photos=True):
         with self._connection() as db:
             return self._detail(db, identifier, private=True, photos=photos)

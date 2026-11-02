@@ -121,6 +121,9 @@ class GroupSettingsScrollTests(unittest.TestCase):
                 self.assertEqual(header.bgcolor, footer.bgcolor)
                 self.assertEqual(header.border_radius.top_left, 18)
                 self.assertEqual(footer.border_radius.bottom_left, 18)
+                self.assertEqual(header.border.bottom.style, ft.BorderStyle.NONE)
+                self.assertEqual(footer.border.top.style, ft.BorderStyle.NONE)
+                self.assertGreaterEqual(footer.padding.bottom, footer.border_radius.bottom_left)
                 self.assertEqual(ui._group_assistant_labels[0], group["id"])
                 title, subtitle, _ = ui._group_assistant_member_labels[1][0]
                 self.assertEqual((title.value, subtitle.value), ("群助手", "群助手"))

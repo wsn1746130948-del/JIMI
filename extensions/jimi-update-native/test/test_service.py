@@ -45,7 +45,7 @@ class UpdateNativeContractTests(unittest.TestCase):
                 self.assertFalse(asyncio.run(call())["available"])
             invoke.side_effect = None
             invoke.return_value = {"available": True, "opened": True}
-            for kind in ("notifications", "autostart", "battery"):
+            for kind in ("notifications", "incoming", "service", "autostart", "battery"):
                 self.assertTrue(asyncio.run(service.background_messages_open_settings(kind))["opened"])
                 self.assertEqual(invoke.call_args.args, ("background_messages_open_settings", {"kind": kind}))
             invoke.reset_mock()

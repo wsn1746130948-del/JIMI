@@ -29,6 +29,37 @@ class OfflineBackend extends FletBackend {
 }
 
 void main() {
+  testWidgets('modern dock drag stays in Flutter until the choice commits', (tester) async {
+    final backend = OfflineBackend();
+    final dock = Control.fromMap({
+      '_c': 'CupertinoSlidingSegmentedButton',
+      '_i': 900, 'width': 320.0, 'height': 62.0, 'selected_index': 0,
+      'controls': [
+        for (var i = 0; i < 3; i++)
+          {'_c': 'Container', '_i': 901 + i, 'height': 54.0,
+           'content': {'_c': 'Text', '_i': 910 + i, 'value': ['聊天', '搜索', '我的'][i]}},
+      ],
+      'on_change': true,
+    }, backend);
+    await tester.pumpWidget(ChangeNotifierProvider<FletBackend>.value(
+      value: backend,
+      child: MaterialApp(home: Scaffold(body: Center(child: ControlWidget(control: dock)))),
+    ));
+    final start = tester.getCenter(find.text('聊天'));
+    final gesture = await tester.startGesture(start);
+    await tester.pump(const Duration(milliseconds: 200));
+    final end = tester.getCenter(find.text('我的'));
+    for (int i = 1; i <= 8; i++) {
+      await gesture.moveTo(Offset.lerp(start, end, i / 8)!);
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+    expect(backend.events, isEmpty);
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(backend.data, [2]);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'floating chat keeps a full-height list with measured safe scroll padding',
     (tester) async {

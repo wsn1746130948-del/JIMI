@@ -88,6 +88,22 @@ class ComposePrimaryTests(unittest.TestCase):
             compose.sync_geometry(ui)
             self.assertEqual(json.loads(controller.control.model)["revision"], after["revision"])
 
+    def test_large_contact_lists_do_not_cross_the_bridge_for_tab_or_ime_updates(self):
+        ui = self.native_ui()
+        ui._compose_shell_model_ready = True
+        controller = ui._compose_primary
+        ui.friends = [dict(phone=str(i), nickname=f"离线联系人 {i}") for i in range(1000)]
+        controller.sync(update=False)
+        original = controller.control.model
+        ui.active_tab = "mine"
+        controller.sync_navigation()
+        self.assertIs(controller.control.model, original)
+        shell = json.loads(controller.control.shell_model)
+        self.assertEqual(shell["content_revision"], json.loads(original)["content_revision"])
+        self.assertEqual(shell["tab"], 2)
+        self.assertLess(len(controller.control.shell_model.encode()), 300)
+        self.assertNotIn("friends", shell)
+
     def test_native_motion_blocks_preparation_and_coalesces_models_until_settle(self):
         ui = self.native_ui()
         controller = ui._compose_primary

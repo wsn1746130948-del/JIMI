@@ -34,6 +34,7 @@ final class BackgroundMessages {
     static final String CLICK = "jimi_background_message";
     static final Object LOCK = new Object();
     static volatile boolean visible;
+    static volatile boolean taskRemoved;
     static volatile String activeConversation = "";
     static volatile long generation;
     static volatile boolean running;
@@ -48,8 +49,10 @@ final class BackgroundMessages {
         messages.setDescription("好友与群聊的新消息");
         messages.enableVibration(true);
         manager.createNotificationChannel(messages);
-        NotificationChannel service = new NotificationChannel(ONGOING, "后台收信状态", NotificationManager.IMPORTANCE_LOW);
+        NotificationChannel service = new NotificationChannel(ONGOING, "后台服务标记", NotificationManager.IMPORTANCE_LOW);
         service.setDescription("用户开启的持续消息接收服务");
+        service.setSound(null, null);
+        service.enableVibration(false);
         service.setShowBadge(false);
         manager.createNotificationChannel(service);
     }
@@ -134,6 +137,8 @@ final class BackgroundMessages {
             String incoming = rawToken instanceof String ? (String) rawToken : "";
             if (incoming.length() > 4096) throw new IllegalArgumentException("invalid_token");
             boolean same = server.equals(p.getString("base_url", "")) && phone.equals(p.getString("phone", ""));
+            if (enabled && incoming.isEmpty() && (!same || p.getString("token", "").isEmpty()))
+                throw new IllegalStateException("credential_missing");
             boolean tokenChanged = !incoming.isEmpty();
             if (same && tokenChanged) {
                 try { tokenChanged = !incoming.equals(token(app)); } catch (Exception missing) { /* Replace unavailable keys. */ }
@@ -142,13 +147,16 @@ final class BackgroundMessages {
             if (!same || clear) cancelMessages(app);
             SharedPreferences.Editor edit = p.edit();
             if (!same || clear) edit.clear();
-            edit.putString("base_url", server).putString("phone", phone).putBoolean("enabled", enabled && !clear).putString("reason", "");
+            edit.putString("base_url", server).putString("phone", phone).putBoolean("enabled", enabled && !clear);
+            if (changed || !enabled || !p.getBoolean("enabled", false)) edit.putString("reason", "");
             if (!incoming.isEmpty()) edit.putString("token", encrypt(incoming, server, phone));
             if (args.get("cursor") instanceof String && (changed || p.getString("cursor", "").isEmpty()))
                 edit.putString("cursor", (String) args.get("cursor"));
             if (!edit.commit()) throw new IllegalStateException("configuration_not_saved");
-            visible = Boolean.TRUE.equals(args.get("visible"));
+            visible = !taskRemoved && Boolean.TRUE.equals(args.get("visible"));
             activeConversation = args.get("active_conversation") instanceof String ? (String) args.get("active_conversation") : "";
+            if (visible && !activeConversation.isEmpty())
+                app.getSystemService(NotificationManager.class).cancel(notificationTag(server, phone, activeConversation), 700121);
             if (changed || !enabled || clear) {
                 ++generation;
                 BackgroundMessageService.reconfigure();
@@ -204,7 +212,12 @@ final class BackgroundMessages {
         result.put("available", activity != null);
         if (activity == null) return result;
         Intent intent;
-        if ("notifications".equals(kind)) {
+        if (("incoming".equals(kind) || "service".equals(kind)) && Build.VERSION.SDK_INT >= 26) {
+            channels(activity);
+            intent = new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, activity.getPackageName())
+                    .putExtra(Settings.EXTRA_CHANNEL_ID, "incoming".equals(kind) ? INCOMING : ONGOING);
+        } else if ("notifications".equals(kind) || "incoming".equals(kind) || "service".equals(kind)) {
             intent = Build.VERSION.SDK_INT >= 26 ? new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                     .putExtra(Settings.EXTRA_APP_PACKAGE, activity.getPackageName()) : details(activity);
         } else if ("battery".equals(kind)) {
@@ -228,6 +241,10 @@ final class BackgroundMessages {
     }
 
     private static Intent details(Context app) { return new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + app.getPackageName())); }
+
+    static String notificationTag(String server, String account, String conversation) {
+        return "jimi-chat:" + new org.json.JSONArray().put(server).put(account).put(conversation).toString();
+    }
 
     static void cancelMessages(Context app) {
         NotificationManager manager = app.getSystemService(NotificationManager.class);

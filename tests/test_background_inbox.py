@@ -1,5 +1,6 @@
 """Offline account-scoped background delivery and durable cursor regressions."""
 import copy
+import ast
 from pathlib import Path
 import tempfile
 import threading
@@ -79,6 +80,7 @@ class BackgroundInboxTests(unittest.TestCase):
         self.state["friends"]["b"] = []
         self.inbox.database_saved("friends", self.state["friends"])
         self.assertEqual(self.poll()["events"], [])
+
         self.add(message("group"), room="group:g")
         self.state["groups"]["g"]["members"].remove("b")
         self.inbox.database_saved("groups", self.state["groups"])
@@ -98,6 +100,38 @@ class BackgroundInboxTests(unittest.TestCase):
         self.add(message("after-join"), room="group:g")
         event = self.poll(new_member)["events"][0]
         self.assertEqual((event["conversation_id"], event["conversation_name"], event["group"]), ("g", "Group", True))
+
+    def test_late_poll_reports_only_messages_past_read_position(self):
+        self.add(message("old-unread"))
+        self.add(message("new-unread"))
+        self.add(message("group-read"), "group:g")
+        self.inbox.database_saved("reads", {"b": {"a_b": 2, "group:g": 1}})
+        events = self.poll()["events"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["conversation_id"], "a")
+
+    def test_mark_read_route_acks_only_displayed_batch_and_keeps_new_events(self):
+        app = Flask("isolated-read-receipt")
+        route = next(node for node in ast.parse((ROOT / "123.py").read_text(encoding="utf-8")).body
+                     if getattr(node, "name", "") == "mark_read")
+        self.state["reads"] = {}
+
+        def save(kind, data):
+            self.state[kind] = copy.deepcopy(data)
+            self.inbox.database_saved(kind, data)
+
+        env = dict(app=app, request=request, jsonify=jsonify, DB_LOCK=threading.RLock(),
+                   USER_DB="users", GROUP_DB="groups", READ_DB="reads", CHAT_DB="chats",
+                   load_db=lambda key: copy.deepcopy(self.state[key]), save_db=save,
+                   get_room_id=lambda a, b: "_".join(sorted([a, b])))
+        exec(compile(ast.Module(body=[route], type_ignores=[]), "isolated-read-receipt", "exec"), env)
+        self.add(message("displayed"))
+        self.add(message("just-arrived"))
+        client = app.test_client()
+        for index in (2, 1):  # A late acknowledgement must not restore the older badge.
+            data = client.post("/api/mark_read", json=dict(phone="b", target_id="a", through_index=index)).get_json()
+            self.assertEqual((data["read_count"], data["unread_count"]), (2, 1))
+        self.assertEqual(len(self.poll()["events"]), 1)
 
     def test_ai_typing_same_id_is_emitted_only_when_the_final_answer_commits(self):
         self.add(message("ai", "__jimi_ai__", "ai_typing", ""), room="group:g")

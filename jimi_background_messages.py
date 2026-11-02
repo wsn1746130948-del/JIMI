@@ -106,6 +106,13 @@ class BackgroundMessages:
                 if state.get("phone") and not matching:
                     state = await native.background_messages_configure(False, clear=True)
                 if not self.allowed():
+                    # Reopening the UI does not revoke a previously authorised
+                    # native receiver while its startup account probe is pending.
+                    # The server checks membership, bans and policies on each poll.
+                    if (enabled and phone and not ui._startup_access_ready and not ui._full_account_ban
+                            and not ui._policy_pending() and not ui._policy_gate_visible):
+                        self.state = state
+                        return
                     if enabled:
                         self._suspended_scope = scope
                     if state.get("enabled"):
@@ -212,7 +219,7 @@ class BackgroundMessages:
                 self._remember_guide()
 
         ui.show_dialog("开启后台收信", ft.Text(
-            "切到其他应用或锁屏后，JIMI 可继续接收消息并显示通知。请允许通知，并按手机提示设置自启动和后台运行；运行时会保留收信通知。"),
+            "想在锁屏或离开 JIMI 后看到新消息，可以开启后台收信，再到系统的「聊天消息」中允许悬浮通知。"),
             [ft.TextButton("暂时跳过", on_click=later), ft.FilledButton("去设置", on_click=choose)])
 
     async def open_page(self) -> None:
@@ -236,15 +243,15 @@ class BackgroundMessages:
         state = self.state
         available = state.get("available") is True
         enabled = bool(state.get("enabled") and self._matches(state, ui.phone, ui.api.base_url))
-        status = ("正在后台收信" if state.get("running") else "已开启，等待连接") if enabled else "后台收信已关闭"
+        status = "已开启" if enabled else "未开启"
         if enabled and state.get("reason") == "connection_retry":
             status = "连接暂时中断，正在自动重试"
         elif enabled and state.get("reason") in {"background_start_restricted", "foreground_service_unavailable"}:
             status = "系统限制了后台运行，请检查下方设置"
         if not available:
             status = "当前客户端暂不支持，请安装包含此功能的新版安装包"
-        elif state.get("requires_auth"):
-            status = "账号验证已过期，请重新开启后台收信"
+        elif state.get("reason") in {"credential_expired", "credential_unavailable"}:
+            status = "登录已失效，请重新登录"
         async def toggle(event: Any) -> None:
             await self.set_enabled(bool(event.control.value))
 
@@ -252,10 +259,12 @@ class BackgroundMessages:
         controls = [ui.card(ft.Column(tight=True, spacing=12, controls=[
             ft.Row(controls=[ft.Text("后台收信", size=16, weight=ft.FontWeight.W_700, expand=True), switch]),
             ft.Text(status, color=ui.palette.subtext),
-            ft.Text("保持消息接收通知，可提高锁屏和切换应用后的收信可靠性。系统清理或强制停止仍可能中断收信。",
+            ft.Text("有新消息时才发送聊天提醒。Android 可能在通知中心保留静默的后台服务标记。",
                     size=12, color=ui.palette.subtext)]))]
         if available:
-            for kind, title, description in (("notifications", "消息通知", "允许通知和悬浮提醒"),
+            for kind, title, description in (("incoming", "聊天消息 · 悬浮通知",
+                    "打开「聊天消息」，允许通知并打开「悬浮通知」「横幅」或「弹出」。不同手机的名称可能不同。"),
+                    ("service", "后台服务标记", "若不想在通知中心看到服务标记，可在此调整这个分类，保留「聊天消息」通知。"),
                     ("autostart", "应用自启动", "按手机设置允许 JIMI 自启动"),
                     ("battery", "后台运行", "按需允许后台活动或调整电池限制")):
                 controls.append(ui.card(ft.Column(tight=True, spacing=6, controls=[
@@ -273,24 +282,7 @@ class BackgroundMessages:
         except (AttributeError, RuntimeError, OSError, ValueError):
             self.ui.show_snack("暂时无法打开系统设置，请在手机设置中找到 JIMI", True)
 
-    def password_dialog(self) -> None:
-        ui = self.ui
-        scope = ui._cache_scope()
-        field = ui.input_field("当前账号密码", password=True)
-
-        async def confirm(event: Any = None) -> None:
-            password = field.value or ""
-            field.value = ""
-            ui.close_dialog()
-            if scope == ui._cache_scope() and password:
-                await self.set_enabled(True, password=password)
-
-        ui.show_dialog("确认后台收信", ft.Column(tight=True, spacing=12, controls=[
-            ft.Text("验证当前账号后，即可在后台接收消息。"), field]),
-            [ft.TextButton("取消", on_click=lambda event: ui.close_dialog()),
-             ft.FilledButton("确认开启", on_click=confirm)])
-
-    async def set_enabled(self, enabled: bool, *, password: str = "") -> None:
+    async def set_enabled(self, enabled: bool) -> None:
         if self._busy or not self.allowed():
             return
         self._busy = True
@@ -315,32 +307,28 @@ class BackgroundMessages:
                     if not state.get("notification_granted"):
                         raise RuntimeError("请先允许 JIMI 发送消息通知")
                 arguments = {}
-                if not (self._matches(state, phone, server) and state.get("credential_ready")
-                        and not state.get("requires_auth")):
-                    if not password:
-                        self.password_dialog()
-                        return
-                    result = await ui.call_api(ui.api.post, "/api/background/register", {"phone": phone, "password": password})
-                    password = ""
-                    if scope != ui._cache_scope() or not self.allowed():
-                        return
-                    if (not isinstance(result.get("token"), str) or not result["token"]
-                            or str(result.get("phone") or "") != phone):
-                        raise RuntimeError("服务端暂不支持后台收信，请更新服务端后重试")
-                    arguments = {"token": result["token"]}
-                    if isinstance(result.get("cursor"), str):
-                        arguments["cursor"] = result["cursor"]
+                grant = self._grant
+                if grant is not None and grant[0] == scope:
+                    arguments["token"] = grant[1]["token"]
+                    if isinstance(grant[1].get("cursor"), str):
+                        arguments["cursor"] = grant[1]["cursor"]
+                elif not (self._matches(state, phone, server) and state.get("credential_ready")
+                          and not state.get("requires_auth")):
+                    raise RuntimeError("当前登录没有收信凭据，请重新登录一次，再开启后台收信")
+                if scope != ui._cache_scope() or not self.allowed():
+                    return
                 self.state = await native.background_messages_configure(True,
                     base_url=server, phone=phone, visible=self.visible,
                     active_conversation=self.conversation(), **arguments)
                 if self.state.get("enabled") is not True:
                     raise RuntimeError("后台收信暂未启动，请检查通知和后台运行设置")
+                if arguments and self._grant is grant:
+                    self._grant = None
                 self._remember_guide()
         except (AttributeError, RuntimeError, OSError, ValueError) as exc:
             if scope == ui._cache_scope():
                 ui.show_snack(str(exc), True)
         finally:
-            password = ""
             self._busy = False
             if scope == ui._cache_scope():
                 self.render()

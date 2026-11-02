@@ -37,7 +37,7 @@ def menu_card(ui: Any) -> ft.Control:
                    ft.Text("JIMI", color=ui.palette.text,
                            style=ft.TextStyle(size=20, weight=ft.FontWeight.W_700)),
                    badge(ui),
-               ])), padding=16, radius=20, height=76,
+               ])), padding=16, radius=20, height=76, backdrop_grouped=True,
         on_click=lambda _: ui.open_plus_page(),
     )
 
@@ -239,11 +239,7 @@ class _SubscriptionPage:
                 file_type=ft.FilePickerFileType.CUSTOM,
                 allowed_extensions=[self.qr_extension], src_bytes=self.qr_bytes)
             if saved and self.current():
-                self.ui.page.show_dialog(ft.SnackBar(
-                    content=ft.Text("请打开支付宝扫码付款", color="#202124"),
-                    bgcolor="#D9DADF", behavior=ft.SnackBarBehavior.FLOATING,
-                    shape=ft.RoundedRectangleBorder(radius=22), margin=16, padding=20,
-                    duration=4000))
+                self.ui.show_snack("请打开支付宝扫码付款", neutral=True)
         except Exception:
             if self.current():
                 self.ui.show_snack("收款码保存失败，请重试", True)

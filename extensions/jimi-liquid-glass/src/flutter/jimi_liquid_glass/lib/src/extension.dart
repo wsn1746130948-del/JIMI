@@ -16,11 +16,14 @@ import 'floating_chat.dart';
 import 'keyboard_fixed_viewport.dart';
 import 'header_viewport.dart';
 import 'chat_avatar_flight.dart';
+import 'center_tip.dart';
 
 class Extension extends FletExtension {
   @override
   Widget? createWidget(Key? key, Control control) {
     switch (control.type) {
+      case 'JimiCenterTip':
+        return RootCenterTip(key: key, child: control.buildWidget('content')!);
       case 'JimiChatAvatarAnchor':
         return ChatAvatarAnchorControl(key: key, control: control);
       case 'JimiHeaderViewport':

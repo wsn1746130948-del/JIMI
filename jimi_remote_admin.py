@@ -6,7 +6,7 @@ module never imports the GUI entry point, opens its databases or starts HTTP.
 from __future__ import annotations
 
 from contextlib import nullcontext
-from functools import wraps
+from functools import cache, wraps
 import hmac
 import hashlib
 import ipaddress
@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 
 from flask import Blueprint, g, jsonify, request
 
-from jimi_remote_accounts import AdminAccounts, AccountError
+from jimi_remote_accounts import ACTION_NAMES, AdminAccounts, AccountError
 from jimi_feedback_server import FeedbackError
 
 
@@ -420,12 +420,12 @@ class RemoteAdminService:
         g.remote_admin_account_id = principal["id"]
         return None
 
-    def audit_operation(self, action, target, success, request_id, *, actor=None, account_id=None):
+    def audit_operation(self, action, target, success, request_id, *, actor=None, account_id=None, target_label=""):
         if actor is None:
             actor = getattr(g, "remote_admin_principal", None)
         elif isinstance(actor, str) and account_id:
             actor = {"username": actor, "id": account_id, "session_id": account_id}
-        self.accounts.audit_operation(actor, action, target, success, request_id)
+        self.accounts.audit_operation(actor, action, target, success, request_id, target_label=target_label)
 
     def _db_lock(self):
         return self.backend.get("DB_LOCK") or nullcontext()
@@ -489,6 +489,77 @@ class RemoteAdminService:
             now = time.time()
             return _page((self._user_index(p, profiles, uids, now) for p in sorted(users)
                           if _matches(query, p, profiles.get(p), uids.get(p))), cursor)
+
+    def review_counts(self):
+        return {"feedback": self.backend["feedback_service"].admin_counts(),
+                "appeals": {"pending": self.backend["ban_appeals"].pending_count()}}
+
+    def audit_target_resolver(self):
+        @cache
+        def names(kind):
+            if kind == "user":
+                return self._read("PROFILE_DB")
+            if kind == "group":
+                return {k: _mapping(v).get("name") for k, v in self._read("GROUP_DB").items()}
+            if kind == "appeal":
+                return {r["id"]: r["phone"] for r in self.backend["list_ban_appeals"]()}
+            return {r["id"]: r.get("name") or r.get("title") for r in self._section_records(kind)}
+
+        def account(number):
+            nick = names("user").get(number)
+            return f"{nick}（账号 {number}）" if nick and nick != number else f"账号 {number}"
+
+        def target_label(action, raw):
+            kind = action.split(".", 1)[0]
+            target, _, detail = raw.partition(" / ")
+            if kind == "user" or action.startswith("moderation.history_"):
+                return account(target) + (f" · 第 {detail} 条违规记录" if detail else "")
+            if kind == "group":
+                group = names("group").get(target) or "已移除或未命名群聊"
+                return group + (" · " + account(detail) if detail else "")
+            if kind in ("room", "message"):
+                title = ("群聊 · " + (names("group").get(target[6:]) or "已移除群聊")
+                         if target.startswith("group:") else
+                         " ↔ ".join(names("user").get(p) or p for p in target.split("_", 1)))
+                return title + (" · 聊天消息" if detail else "")
+            if kind == "feedback":
+                item = self.backend["feedback_service"].admin_target(target)
+                return (account(item["phone"]) + "的反馈") if item else "已移除的反馈"
+            if kind == "appeal":
+                number = names("appeal").get(target)
+                return (account(number) + "的封禁申诉") if number else "历史封禁申诉"
+            if kind == "video":
+                # The editor acts on the keyword bucket, not an individual result row.
+                return "视频条目 · " + target if target else "视频条目"
+            if kind == "ai":
+                return names("ai").get(target) or "AI 服务"
+            if kind == "update":
+                return {"mobile": "手机端", "desktop": "电脑端", "server": "服务端"}.get(target, "更新渠道")
+            if kind == "moderation":
+                return {"light": "轻度违禁", "repeated": "多次轻度违禁", "medium": "中度违禁",
+                        "severe": "严重违禁"}.get(target, target or "违禁规则")
+            return {"announcement": "公告", "policy": "用户协议与隐私政策", "plus": "JIMI Plus",
+                    "device": "管理手机"}.get(kind, "服务器")
+
+        def resolve(action, raw):
+            try:
+                return str(target_label(action, raw))[:200]
+            except (ValueError, TypeError, KeyError, OSError, sqlite3.Error):
+                # A damaged/removed display source must not hide the audit trail
+                # or prevent a repair operation on the original identifier.
+                return "历史管理对象" + (f"（{raw[:32]}）" if raw else "")
+        return resolve
+
+    def audit_page(self, cursor):
+        page = self.accounts.audit_page(cursor)
+        target_label = self.audit_target_resolver()
+        with self._db_lock():
+            for item in page["items"]:
+                action = item["action"]
+                item["action_label"] = ACTION_NAMES.get(action, "登录" if item["kind"] == "login" else "管理操作")
+                if not item.get("target_label"):
+                    item["target_label"] = "远程管理" if item["kind"] == "login" else target_label(action, item["target"])
+        return page
 
     def user(self, identifier):
         with self._db_lock():
@@ -818,7 +889,8 @@ def install_remote_admin(app, backend):
               ("/sections/policies/<kind>", service.policy),
               ("/sections/<section>/<identifier>", service.review_detail),
               ("/sections/feedback/<identifier>/images/<int:position>", service.feedback_image),
-              ("/sections/feedback/<identifier>/diagnostics", service.feedback_diagnostics)]
+              ("/sections/feedback/<identifier>/diagnostics", service.feedback_diagnostics),
+              ("/review-counts", service.review_counts)]
     for index, (path, callback) in enumerate(routes):
         blueprint.add_url_rule(path, f"read_{index}", endpoint(callback), methods=["GET"])
 
@@ -869,7 +941,7 @@ def install_remote_admin(app, backend):
     @blueprint.get("/audit", endpoint="audit")
     @endpoint
     def audit():
-        return service.accounts.audit_page(_query_index())
+        return service.audit_page(_query_index())
 
     from jimi_remote_actions import install_remote_actions
     install_remote_actions(blueprint, service)

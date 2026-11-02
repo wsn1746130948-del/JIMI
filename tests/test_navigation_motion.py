@@ -21,6 +21,17 @@ class NavigationMotionTests(unittest.TestCase):
         with patch.object(fixtures.tempfile, "tempdir", str(fixtures.REPOSITORY)):
             fixtures.UIVersionTests.setUp(self)
 
+    def test_packaged_modern_dock_keeps_pointer_samples_in_flutter(self):
+        ui = self.make_ui("new")
+        ui._native_scene_motion = True
+        nav = ui.build_bottom_navigation()
+        self.assertIsInstance(nav.content, ft.CupertinoSlidingSegmentedButton)
+        self.assertEqual([control.label for control in nav.content.controls], ["聊天", "搜索", "我的"])
+        ui._set_navigation_selection("mine")
+        self.assertEqual(nav.content.selected_index, 2)
+        self.assertEqual(nav.content.controls[2].content.controls[1].opacity, 1.0)
+        self.assertIsNone(ui._nav_selector)
+
     @staticmethod
     def event_at(ui, position):
         return SimpleNamespace(

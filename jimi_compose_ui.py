@@ -284,12 +284,20 @@ class Controller:
         # In particular keyboard/safe-area changes must not restart its lists.
         content = {k: v for k, v in model.items() if k not in {
             "tab", "nav_ack", "dismiss_focus", "generation", "safe_insets"}}
-        if content != self._content_previous:
+        content_changed = content != self._content_previous
+        if content_changed:
             self._content_previous = content
             self._content_revision += 1
-        self.control.model = json.dumps({**model, "content_revision": self._content_revision,
-                                        "revision": self.revision},
-                                       ensure_ascii=False, separators=(",", ":"))
+        meta = {"content_revision": self._content_revision, "revision": self.revision}
+        if not content_changed and getattr(self.ui, "_compose_shell_model_ready", False):
+            # Keep the complete snapshot on the control for Android-view recreation.
+            # An IME inset or a tab acknowledgement transports only a few scalars.
+            shell = {key: model[key] for key in ("generation", "tab", "nav_ack", "dismiss_focus", "safe_insets")}
+            self.control.shell_model = json.dumps({**shell, **meta}, separators=(",", ":"))
+        else:
+            self.control.model = json.dumps({**model, **meta}, ensure_ascii=False, separators=(",", ":"))
+            if getattr(self.ui, "_compose_shell_model_ready", False):
+                self.control.shell_model = ""
         if update:
             try:
                 self.control.update()

@@ -83,9 +83,11 @@ class UIComponentUpdateTests(unittest.TestCase):
         record = self.f.engine.stage_hot(checked)
         descriptors = {item["path"]: item for item in checked["payload"]["hot"]["files"]}
         changed_paths = [changed_path] if isinstance(changed_path, str) else changed_path
-        self.assertCountEqual([url for url, _ in self.f.calls], [
-            self.f.engine.server_url + descriptors[path]["url"] for path in changed_paths])
-        artifact_bytes = sum(size for _, size in self.transfers)
+        manifest_url = self.f.engine.server_url + "/api/mobile_update/manifest"
+        artifact_urls = [self.f.engine.server_url + descriptors[path]["url"] for path in changed_paths]
+        self.assertCountEqual([url for url, _ in self.f.calls], [*artifact_urls, manifest_url])
+        manifest_bytes += sum(size for url, size in self.transfers if url == manifest_url)
+        artifact_bytes = sum(size for url, size in self.transfers if url != manifest_url)
         self.assertEqual(artifact_bytes, sum(descriptors[path]["wire_size"] for path in changed_paths))
         self.transfer_history.append({"release": name, "manifest_bytes": manifest_bytes,
                                       "artifact_bytes": artifact_bytes, "paths": changed_paths})
@@ -181,7 +183,7 @@ class UIComponentUpdateTests(unittest.TestCase):
         self.assertEqual(restored.parent, valid_folder)
         self.assertEqual(self.f.engine.state()["active"], valid)
         self.assertEqual(self.f.engine.state()["notice"], "rollback")
-        self.assertIn(invalid["hot_id"], self.f.engine.state()["failed_hot_ids"])
+        self.assertIn(invalid["slot"], self.f.engine.state()["failed_release_ids"])
         active_assets[0] = restored.parent / "assets"
         self.assertEqual(skins.reload("legacy", False), [])
         self.assertEqual(skins.last_error, "")

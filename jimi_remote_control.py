@@ -7,6 +7,7 @@ Keystore holds the device's signing key. Session credentials stay in memory.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import base64
 import hashlib
 import json
@@ -176,10 +177,10 @@ LABELS = {
     "published_at": "发布时间", "updated_at": "更新时间", "created_at": "创建时间",
     "provider": "服务商", "model": "模型", "plus_only": "Plus 专享",
     "free_question_limit": "普通额度", "plus_question_limit": "Plus 额度",
-    "reset_seconds": "重置周期（秒）", "price": "价格", "used": "已使用",
+    "reset_seconds": "重置周期", "price": "价格", "used": "已使用",
     "remaining": "剩余", "type": "类型", "channel": "渠道", "kind": "类别",
     "published": "已发布", "configured": "已配置", "message_count": "消息数",
-    "http_state": "HTTP 服务", "uptime_seconds": "运行时长（秒）",
+    "http_state": "HTTP 服务", "uptime_seconds": "运行时长",
     "registered_users": "注册用户", "online_users": "在线用户", "groups": "群聊数",
     "rooms": "会话数", "messages": "消息总数", "rss_bytes": "进程内存",
     "private_bytes": "专用内存", "threads": "线程数", "phone": "账号",
@@ -187,7 +188,27 @@ LABELS = {
     "full": "完全封禁", "chat": "聊天", "agreement": "用户协议", "privacy": "隐私政策",
     "actor": "管理员", "action": "操作", "target": "对象", "success": "成功",
     "at": "时间", "request_id": "操作编号", "event": "记录", "username": "管理账号",
+    "submitted_at": "提交时间", "reviewed_at": "审核时间", "reset_anchor": "首次重置时间",
+    "server_time": "服务器时间", "reset_at": "额度重置时间", "chat_db_bytes": "聊天记录占用",
+    "started_at": "开始时间", "revoked_at": "解除时间", "last_bound_at": "最近绑定时间",
 }
+
+TIME_FIELDS = {"at", "last_active", "until", "expires_at", "starts_at", "ends_at", "published_at",
+               "updated_at", "created_at", "submitted_at", "reviewed_at", "reset_anchor", "reset_at", "server_time",
+               "started_at", "revoked_at", "last_bound_at"}
+
+
+def time_label(value):
+    if isinstance(value, (int, float)) or isinstance(value, str) and value.replace(".", "", 1).isdigit():
+        try:
+            seconds = float(value)
+            if seconds <= 0:
+                return "未设置"
+            instant = datetime.fromtimestamp(seconds / 1000 if seconds > 1e11 else seconds, timezone.utc)
+            return publication_time_label(instant.isoformat())
+        except (ValueError, OSError, OverflowError):
+            return "时间未知"
+    return publication_time_label(value) or "未设置"
 
 
 def readable(value: Any, indent: int = 0, *, field: str = "") -> str:
@@ -201,8 +222,16 @@ def readable(value: Any, indent: int = 0, *, field: str = "") -> str:
                          for k, v in value.items()) or "无记录"
     if isinstance(value, list):
         return "\n\n".join(readable(v, indent) for v in value) or "无记录"
-    if field == "published_at" and isinstance(value, str):
-        return publication_time_label(value)
+    if field in TIME_FIELDS:
+        return time_label(value)
+    if field in ("uptime_seconds", "reset_seconds") and isinstance(value, (int, float)):
+        if field == "reset_seconds" and value <= 0:
+            return "不自动重置"
+        minutes, seconds = divmod(max(0, int(value)), 60)
+        hours, minutes = divmod(minutes, 60)
+        days, hours = divmod(hours, 24)
+        return " ".join(f"{n}{unit}" for n, unit in ((days, "天"), (hours, "小时"), (minutes, "分"),
+                                                     (seconds, "秒")) if n) or "0秒"
     return str(value)
 
 
@@ -210,9 +239,7 @@ def format_messages(messages: list[dict]) -> str:
     blocks = []
     for message in messages:
         sender = message.get("sender_name") or message.get("sender") or "未知发送者"
-        stamp = message.get("time") or message.get("created_at") or ""
-        if isinstance(stamp, (int, float)) and stamp > 1_000_000_000:
-            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp / 1000 if stamp > 1e11 else stamp))
+        stamp = time_label(message.get("created_at") or message.get("time"))
         body = str(message.get("msg") or "")
         kind = message.get("type")
         if kind in {"image", "photo"}:
@@ -283,6 +310,9 @@ class RemoteControlApp:
         self.error = False
         self.query = ""
         self.review_filters = {"feedback": "new", "appeals": "pending"}
+        self.review_counts = {}
+        self._badge_targets = []
+        self._review_wake = self._review_task = None
         self._asset_ticket = None
         self.pairing_code = ft.TextField(label="六位配对码", max_length=6,
                                          keyboard_type=ft.KeyboardType.NUMBER,
@@ -316,10 +346,51 @@ class RemoteControlApp:
         return ft.Container(content=ft.Column(controls, spacing=10), padding=16,
                             bgcolor="#FFFFFF", border_radius=18)
 
+    def _badge(self, key):
+        count = self.review_counts.get(key, 0)
+        return self.ft.Badge(label=str(count) if count < 100 else "99+", bgcolor="#CC2638",
+                             text_color="#FFFFFF") if count else None
+
+    def _counted(self, control, key):
+        control.badge = self._badge(key)
+        self._badge_targets.append((control, key))
+        return control
+
+    async def _watch_review_counts(self, client, session, wake):
+        import asyncio
+        while self.client is client and self.context.session == session and not self.closed:
+            wake.clear()
+            try:
+                async with self._workers:
+                    counts = await asyncio.to_thread(client.get, "review-counts")
+                if self.client is not client or self.context.session != session or self.closed:
+                    return
+                totals = {f"{area}.{state}": value for area in REVIEW_FILTERS
+                          for state, value in counts[area].items() if type(value) is int and value >= 0}
+                for area in REVIEW_FILTERS:
+                    totals[area] = sum(totals.get(f"{area}.{state}", 0) for state in ("new", "pending"))
+                totals["all"] = totals["feedback"] + totals["appeals"]
+                if totals != self.review_counts:
+                    self.review_counts = totals
+                    for control, key in self._badge_targets:
+                        control.badge = self._badge(key)
+                    if self._badge_targets:
+                        self.page.update(*(control for control, _ in self._badge_targets))
+            except RemoteError as exc:
+                if exc.status_code == 404:
+                    return  # Server predates summary counts.
+            except (OSError, KeyError, TypeError, AttributeError):
+                pass
+            try:
+                await asyncio.wait_for(wake.wait(), 30)
+            except asyncio.TimeoutError:
+                pass
+
     def _render(self):
         if self.closed:
             return
         ft = self.ft
+        self._badge_targets = []
         title = self.TITLES[self.current_view] if self.connected else "JIMI Remote Control"
         back = self.connected and (self.level != "directory" or self.current_view in self.MORE)
         self.page.appbar = ft.AppBar(
@@ -337,7 +408,7 @@ class RemoteControlApp:
             destinations=[ft.NavigationBarDestination(ft.Icons.DASHBOARD_OUTLINED, label="状态"),
                           ft.NavigationBarDestination(ft.Icons.PERSON_OUTLINE, label="用户"),
                           ft.NavigationBarDestination(ft.Icons.CHAT_BUBBLE_OUTLINE, label="聊天"),
-                          ft.NavigationBarDestination(ft.Icons.MORE_HORIZ, label="更多")]
+                          ft.NavigationBarDestination(self._counted(ft.Icon(ft.Icons.MORE_HORIZ), "all"), label="更多")]
         ) if self.connected else None
         status = ft.Container(padding=ft.Padding(16, 4, 16, 8),
             content=ft.Row([ft.ProgressRing(width=16, height=16, stroke_width=2,
@@ -396,15 +467,16 @@ class RemoteControlApp:
                             size=13, color="#657285")]
         if self.current_view == "more":
             return [self._card([ft.ListTile(title=ft.Text(self.TITLES[key]),
-                            trailing=ft.Icon(ft.Icons.CHEVRON_RIGHT),
+                            trailing=(self._counted(ft.Icon(ft.Icons.CHEVRON_RIGHT), key) if key in REVIEW_FILTERS
+                                      else ft.Icon(ft.Icons.CHEVRON_RIGHT)),
                             on_click=self._category_handler(key))]) for key in self.MORE] + [
                 self._card([ft.ListTile(title=ft.Text("退出并解除绑定"), leading=ft.Icon(ft.Icons.PHONELINK_ERASE),
                                         on_click=self.confirm_unbind)])]
         controls = []
         if self.current_view in REVIEW_FILTERS:
             controls.append(ft.Row([
-                (ft.FilledButton if self.review_filters[self.current_view] == state else ft.OutlinedButton)(
-                    label, on_click=self._review_filter_handler(state))
+                self._counted((ft.FilledButton if self.review_filters[self.current_view] == state else ft.OutlinedButton)(
+                    label, on_click=self._review_filter_handler(state)), f"{self.current_view}.{state}")
                 for state, label in REVIEW_FILTERS[self.current_view].items()], wrap=True))
         if self.current_view in {"users", "rooms", "groups"}:
             controls.append(self.query_input)
@@ -417,7 +489,12 @@ class RemoteControlApp:
                 sub = f"{item.get('message_count', 0)} 条消息" if self.current_view == "rooms" else str(item.get("id") or "")
             elif self.current_view in REVIEW_FILTERS:
                 title = self._review_title(item)
-                sub = str(item.get("phone") or "")
+                sub = f"账号 {item.get('phone') or '未知'} · " + time_label(item.get("submitted_at") or item.get("created_at"))
+            elif self.current_view == "audit":
+                controls.append(self._card([self._text(item.get("message") or item.get("action_label") or "管理记录", bold=True),
+                                            self._text("对象 · " + (item.get("target_label") or item.get("target") or "服务器")),
+                                            self._text(time_label(item.get("at")), size=13)]))
+                continue
             else:
                 title, sub = item.get("title") or item.get("name") or "", ""
             if self.current_view in {"users", "rooms", "groups", "policies", *REVIEW_FILTERS}:
@@ -487,13 +564,16 @@ class RemoteControlApp:
         if not item:
             return [self._text("正在读取…" if self.detail_busy else "读取失败，请点击刷新。")]
         controls = [self._text(self._review_title(item), size=21, bold=True),
-                    self._text(f"账号 {item.get('phone', '')}")]
+                    self._text(f"账号 {item.get('phone', '')}"),
+                    self._text("提交时间 · " + time_label(item.get("submitted_at") or item.get("created_at")), size=13)]
         if key == "appeals":
             controls += [self._text(APPEAL_STATES.get(item.get("status"), "未知状态")),
                          self._card([self._text("封禁原因", bold=True), self._text(item.get("ban_reason") or "未填写"),
                                      self._text("申诉理由", bold=True), self._text(item.get("reason") or "未填写")])]
             if item.get("decision_reason"):
                 controls.append(self._card([self._text("审核理由", bold=True), self._text(item["decision_reason"])]))
+            if item.get("reviewed_at"):
+                controls.append(self._text("审核时间 · " + time_label(item["reviewed_at"]), size=13))
             if item.get("status") == "pending":
                 controls.extend(self._review_button(label, action)
                                 for label, action in (("同意", "appeal.approve"), ("不同意", "appeal.reject")))
@@ -587,8 +667,19 @@ class RemoteControlApp:
     def _target_description(self):
         target = self.manage_target
         item = (self.manage_origin or {}).get("selected") or {}
-        title = item.get("nickname") or item.get("title") or item.get("name") or target
-        return f"操作对象：{title}（{target}）" if target else self.TITLES[self.current_view]
+        if not target:
+            return self.TITLES[self.current_view]
+        if item.get("id") != target:
+            item = next((row for row in self.directory.items if target in (row.get("id"), row.get("editor_target"))), {})
+        if self.current_view in REVIEW_FILTERS:
+            title = self._review_title(item) + (" · 账号 " + str(item["phone"]) if item.get("phone") else "")
+        else:
+            title = item.get("nickname") or item.get("title") or item.get("name") or self.TITLES[self.current_view]
+            if self.current_view == "users":
+                title += f"（账号 {target}）"
+            elif self.current_view == "groups" and item.get("number"):
+                title += f"（群号 {item['number']}）"
+        return f"操作对象：{title}"
 
     def _manage_handler(self, target):
         async def handler(event):
@@ -837,6 +928,8 @@ class RemoteControlApp:
             message = str(outcome.get("msg") or "操作已完成。")
             if self.context.accepts(stamp):
                 self.form_inputs, self.form_files, self.form = {}, {}, None
+                if section in REVIEW_FILTERS and getattr(self, "_review_wake", None):
+                    self._review_wake.set()
                 self.write_busy, self.job, self.upload_progress = False, None, None
                 self.level = "directory"
                 self.manage_origin = None
@@ -1103,6 +1196,10 @@ class RemoteControlApp:
             self.manually_locked = False
             client = AdminClient(DEFAULT_SERVER_URL, token, transport=transport)
             self.client, self.connected, self.principal = client, True, principal
+            self.review_counts = {}
+            self._review_wake = asyncio.Event()
+            self._review_task = asyncio.create_task(
+                self._watch_review_counts(client, self.context.session, self._review_wake))
             self.current_view, self.level = "overview", "directory"
             self.overview = {}
             adopted = True
@@ -1229,6 +1326,10 @@ class RemoteControlApp:
         transport = getattr(self.client, "transport", None)
         claim = self.pairing
         self.context.change_session()
+        if getattr(self, "_review_task", None):
+            self._review_task.cancel()
+        self._review_task = self._review_wake = None
+        self.review_counts = {}
         self.login_busy, self.principal = False, None
         self.login_stage, self.pairing = "checking", None
         self._identity_task = None
@@ -1291,6 +1392,8 @@ class RemoteControlApp:
         self.query, self.query_input.value = "", ""
         self._render()
         if key == "more":
+            if getattr(self, "_review_wake", None):
+                self._review_wake.set()
             self._status("选择一个信息类别后读取。")
             self._render()
         elif key == "overview":

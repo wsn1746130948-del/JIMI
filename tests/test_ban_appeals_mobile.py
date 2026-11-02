@@ -83,9 +83,12 @@ class MobileBanAppealTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(ui.page.views[-1], view)
             self.assertIn("申诉已通过", " ".join(labels(view)))
             self.assertIn("管理员核实后的原因", " ".join(labels(view)))
-            self.assertEqual(post.call_args_list[1].args,
-                             ("/api/ban_appeals/submit", {"phone": ui.phone, "appeal_token": "fixture-token",
-                                                        "ban_id": "ban-1", "reason": "申诉的详细理由"}))
+            path, payload = post.call_args_list[1].args
+            self.assertEqual(path, "/api/ban_appeals/submit")
+            payload = dict(payload)
+            self.assertEqual(len(payload.pop("receipt")), 64)
+            self.assertEqual(payload, {"phone": ui.phone, "appeal_token": "fixture-token",
+                                       "ban_id": "ban-1", "reason": "申诉的详细理由"})
         saved = json.dumps(ui.store.settings, ensure_ascii=False)
         for secret in ("fixture-token", "login-grant", "申诉的详细理由", "管理员核实后的原因"):
             self.assertNotIn(secret, saved)
@@ -154,6 +157,38 @@ class MobileBanAppealTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(ui._ban_appeals.has_record())
         self.assertNotIn("管理员核实后的原因", " ".join(labels(current)))
         self.assertTrue(field(current, "当前账号密码").visible)
+
+    async def test_rejection_notice_read_without_account_grant_and_auth_required_for_followup(self):
+        ui = self.make_ui("legacy")
+        appeals = ui._ban_appeals
+        ui._apply_account_ban(full_ban())
+        appeals._mark_record({"receipt": "a" * 64, "ban": "ban-1", "after": ""})
+        # Simulate a later app process, with the receipt but without a login token.
+        appeals.reset()
+        with patch.object(app.ApiClient, "post", return_value={"status": "success",
+                          "decision": {"id": "a1", "status": "rejected", "decision_reason": "管理员复核意见"}}) as post:
+            await appeals.check_result()
+            post.assert_called_once_with("/api/ban_appeals/status", {"phone": ui.phone, "decision_receipt": "a"*64})
+            self.assertIn("管理员复核意见", " ".join(labels(ui.page._dialogs.controls[-1])))
+            await appeals.check_result()
+            self.assertEqual(post.call_count, 1)
+        ui.close_dialog()
+        appeals.open()
+        verified = state(full_ban(), decision("rejected")) | {"attempt_limit": 3, "attempts_used": 1, "can_submit": True}
+        pwd = field(appeals.view, "当前账号密码")
+        with patch.object(app.ApiClient, "post", side_effect=[app.ApiError("密码错误。", code="APPEAL_AUTH_REQUIRED"),
+                                                              verified, verified]) as post:
+            pwd.value = "wrong"
+            await button(appeals.view, "验证账号").on_click(None)
+            self.assertIn("密码错误。", labels(appeals.view))
+            pwd.value = "correct"
+            await button(appeals.view, "验证账号").on_click(None)
+            self.assertIn("已申诉 1 / 3 次", " ".join(labels(appeals.view)))
+            draft = field(appeals.view, "请说明申诉理由")
+            self.assertTrue(draft.visible)
+            draft.value = "请核实新证据"
+            await button(appeals.view, "提交申诉").on_click(None)
+            self.assertEqual(post.call_args.args[1]["after_appeal_id"], "a1")
 
 
 if __name__ == "__main__":
