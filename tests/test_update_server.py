@@ -151,9 +151,11 @@ class HybridServerTests(unittest.TestCase):
     def test_signed_publication_and_fixed_trust_file(self):
         (self.directory / "jimi_update_trust.json").write_bytes(canonical_json(self.public_key))
         publisher = server.HybridPublisher(self.update_dir, self.private)
-        envelope = publisher.publish(self.make_apk("one.apk"), "秋季版")
+        now_ms = 1793600000000
+        with patch.object(server.time, "time_ns", return_value=now_ms * 1_000_000):
+            envelope = publisher.publish(self.make_apk("one.apk"), "秋季版")
         payload = verify_envelope(envelope, self.public_key)
-        self.assertEqual(payload["sequence"], 1)
+        self.assertEqual(payload["sequence"], now_ms)
         self.assertEqual(payload["hot"]["entry"], "jimitalk_phone.py")
         self.assertEqual(payload["hot"]["id"], payload["apk"]["bundle_fingerprint"])
         self.assertEqual(self.client.get("/api/mobile_update/manifest").json, envelope)
@@ -231,7 +233,7 @@ class HybridServerTests(unittest.TestCase):
         self.assertEqual(restarted.latest_manifest(), original)
         changed = restarted.publish(self.make_apk("after-move.apk", code=b"print('moved')\n"), "after move")
         payload = verify_envelope(changed, self.public_key)
-        self.assertEqual(payload["sequence"], original["payload"]["sequence"] + 1)
+        self.assertGreater(payload["sequence"], original["payload"]["sequence"])
         self.assertEqual(publisher.latest_manifest(), original)
         artifact = payload["apk"]["url"].rsplit("/", 1)[-1]
         self.assertTrue(restarted.artifact_path(payload["release_id"], artifact).is_file())
@@ -351,6 +353,40 @@ class HybridServerTests(unittest.TestCase):
         self.assertEqual(calls, [entry["url"]])
         self.assertEqual(engine.state()["runtime"]["sha256"], sha256_file(installed))
         self.assertEqual(engine.state()["pending"], pending)
+
+    def test_phone_with_old_history_recovers_after_migrated_server_republishes(self):
+        from jimi_update_client import UpdateError
+
+        installed = self.make_apk("installed.apk")
+        engine, _ = self.phone_engine(installed)
+        # A phone that has already seen sequence 80 on the old server.
+        with patch.object(server.time, "time_ns", return_value=80_000_000):
+            self.publisher.publish(installed, "old")
+        self.assertEqual(engine.fetch_manifest()["payload"]["sequence"], 80)
+
+        # The VPS has the same key but no historical update database. Its
+        # old publisher assigned 1 to an otherwise valid new APK.
+        migrated = server.HybridPublisher(self.directory / "vps" / "updates", self.private, self.public_key)
+        vps_app = Flask("migrated-updates")
+        vps_app.test_client_class = ClosingFlaskClient
+        server.install_update_routes(vps_app, migrated)
+        self.client = vps_app.test_client()
+        target_apk = self.make_apk("vps-release.apk", code=b"print('migrated')\n")
+        with patch.object(server.time, "time_ns", return_value=1_000_000):
+            stale = migrated.publish(target_apk, "new")
+        with self.assertRaisesRegex(UpdateError, "过期"):
+            engine.fetch_manifest()
+        self.assertEqual(engine.state()["highest_sequence"], 80)
+
+        with patch.object(server.time, "time_ns", return_value=1793600000000000000):
+            fresh = migrated.publish(target_apk, "new")
+        self.assertEqual(fresh["payload"]["apk"]["sha256"], stale["payload"]["apk"]["sha256"])
+        self.assertEqual(engine.fetch_manifest(), fresh)
+        self.assertTrue(engine.verify_slot(engine.stage_hot(fresh)))
+        with patch.object(migrated, "latest_manifest", return_value=stale):
+            with self.assertRaisesRegex(UpdateError, "过期"):
+                engine.fetch_manifest()
+        self.assertEqual(engine.state()["highest_sequence"], fresh["payload"]["sequence"])
 
     def test_returning_native_lineage_can_hot_update_its_compatible_phones(self):
         original = self.publish("native-one.apk")
@@ -542,13 +578,13 @@ class HybridServerTests(unittest.TestCase):
         payload = verify_envelope(cancellation, self.public_key)
         self.assertEqual(validate_payload(payload), payload)
         self.assertFalse(payload["enabled"])
-        self.assertEqual(payload["sequence"], old["sequence"] + 1)
+        self.assertGreater(payload["sequence"], old["sequence"])
         self.assertIsNone(payload["apk"])
         self.assertEqual(self.client.get("/api/mobile_update/manifest").json, cancellation)
         self.assertEqual(self.client.get(old["apk"]["url"]).status_code, 404)
         self.assertEqual(self.publisher.withdraw(), cancellation)
         next_release = self.publish("two.apk", native=b"changed")
-        self.assertEqual(next_release["payload"]["sequence"], payload["sequence"] + 1)
+        self.assertGreater(next_release["payload"]["sequence"], payload["sequence"])
         self.assertEqual(validate_payload(next_release["payload"]), next_release["payload"])
 
     def test_external_fallback_and_real_withdrawal_use_distinct_signed_sequences(self):
@@ -561,8 +597,17 @@ class HybridServerTests(unittest.TestCase):
         self.assertEqual(self.publisher.withdraw(legacy_fallback=True), external)
         cancellation = self.publisher.withdraw()
         self.assertIs(cancellation["payload"]["legacy_fallback"], False)
-        self.assertEqual(cancellation["payload"]["sequence"], payload["sequence"] + 1)
+        self.assertGreater(cancellation["payload"]["sequence"], payload["sequence"])
         self.assertEqual(self.publisher.withdraw(), cancellation)
+
+    def test_clock_rollback_preserves_publish_and_withdraw_order(self):
+        with patch.object(server.time, "time_ns", return_value=1793600000000000000):
+            first = self.publish()["payload"]["sequence"]
+        with patch.object(server.time, "time_ns", return_value=1793500000000000000):
+            restarted = server.HybridPublisher(self.update_dir, self.private, self.public_key)
+            withdrawn = restarted.withdraw()["payload"]["sequence"]
+            next_release = restarted.publish(self.directory / "one.apk", "new")["payload"]["sequence"]
+        self.assertEqual((withdrawn, next_release), (first + 1, first + 2))
 
     def test_enabled_hot_descriptor_passes_phone_validation(self):
         from jimi_update_client import validate_payload
@@ -573,13 +618,15 @@ class HybridServerTests(unittest.TestCase):
     def test_concurrent_publishers_share_persisted_sequence_and_retained_bases(self):
         paths = [self.make_apk(f"{index}.apk", native=f"native-{index}".encode()) for index in range(4)]
         publishers = [server.HybridPublisher(self.update_dir, self.private, self.public_key) for _ in paths]
-        with ThreadPoolExecutor(max_workers=4) as executor:
-            envelopes = list(executor.map(lambda pair: pair[0].publish(pair[1], "concurrent"), zip(publishers, paths)))
-        self.assertEqual(sorted(value["payload"]["sequence"] for value in envelopes), [1, 2, 3, 4])
+        first = 1793600000000
+        with patch.object(server.time, "time_ns", return_value=first * 1_000_000):
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                envelopes = list(executor.map(lambda pair: pair[0].publish(pair[1], "concurrent"), zip(publishers, paths)))
+        self.assertEqual(sorted(value["payload"]["sequence"] for value in envelopes), list(range(first, first + 4)))
         state = json.loads(self.publisher.state_path.read_text())
         self.assertEqual(len(state["bases"]), 4)
         restored = server.HybridPublisher(self.update_dir, self.private, self.public_key)
-        self.assertEqual(restored.latest_manifest()["payload"]["sequence"], 4)
+        self.assertEqual(restored.latest_manifest()["payload"]["sequence"], first + 3)
 
     def test_republishing_identical_apk_has_new_legacy_release_but_one_delta_base(self):
         original = self.publish()

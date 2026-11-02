@@ -17,7 +17,7 @@ import uuid
 from typing import Any, Callable
 from urllib.parse import quote, urlsplit
 
-from jimi_server_connection import DEFAULT_SERVER_URL
+from jimi_server_connection import DEFAULT_SERVER_URL, publication_time_label
 
 
 PAGE_SIZE = 10
@@ -190,17 +190,19 @@ LABELS = {
 }
 
 
-def readable(value: Any, indent: int = 0) -> str:
+def readable(value: Any, indent: int = 0, *, field: str = "") -> str:
     if isinstance(value, bool):
         return "是" if value else "否"
     if value is None or value == "":
         return "未设置"
     if isinstance(value, dict):
         return "\n".join(" " * indent + LABELS.get(str(k), str(k)) + "："
-                         + ("\n" + readable(v, indent + 2) if isinstance(v, (dict, list)) else readable(v))
+                         + ("\n" + readable(v, indent + 2) if isinstance(v, (dict, list)) else readable(v, field=k))
                          for k, v in value.items()) or "无记录"
     if isinstance(value, list):
         return "\n\n".join(readable(v, indent) for v in value) or "无记录"
+    if field == "published_at" and isinstance(value, str):
+        return publication_time_label(value)
     return str(value)
 
 

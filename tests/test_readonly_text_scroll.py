@@ -66,7 +66,8 @@ class ReadOnlyTextScrollTests(unittest.IsolatedAsyncioTestCase):
         for style in STYLES:
             with self.subTest(style=style):
                 ui = self.make_ui(style)
-                ui.policy_document = {"agreement": LONG_TEXT, "privacy": LONG_TEXT + "隐私条款"}
+                ui.policy_document = {"agreement": LONG_TEXT, "privacy": LONG_TEXT + "隐私条款",
+                                      "published_at": "2026-11-01T20:30:00+00:00"}
                 before = copy.deepcopy(ui.policy_document)
                 with patch.object(ui, "_policy_pending", return_value=False):
                     ui.open_policies_page()
@@ -74,6 +75,8 @@ class ReadOnlyTextScrollTests(unittest.IsolatedAsyncioTestCase):
                 self.one_page_scroll(root)
                 self.copyable(root, LONG_TEXT)
                 self.copyable(root, LONG_TEXT + "隐私条款")
+                self.assertTrue(any(isinstance(node, ft.Text) and node.value == "发布时间：2026-11-02 04:30:00"
+                                    for node in walk(root)))
                 self.assertEqual(ui.policy_document, before)
 
     def test_favorite_message_ai_and_result_details_do_not_scroll_inside_text(self):

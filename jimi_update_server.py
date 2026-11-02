@@ -32,6 +32,16 @@ _FILENAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}\Z")
 _MAX_BASES = 8  # Also understood by the original schema-1 phone validator.
 
 
+def _next_sequence(previous):
+    # Phones remember the highest signed sequence even after moving to a new
+    # server. Epoch milliseconds also advance on a fresh/restored data folder.
+    # The persisted floor covers simultaneous publications and clock rollback.
+    sequence = max(previous + 1, time.time_ns() // 1_000_000)
+    if sequence > 2**63 - 1:
+        raise UpdatePublicationError("更新发布序号超出手机支持范围，请检查 hybrid/state.json 和服务器时钟。")
+    return sequence
+
+
 def _atomic_json(path, value):
     path = Path(path)
     fd, temporary = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=path.parent)
@@ -372,7 +382,7 @@ class HybridPublisher:
                 private_key = self._signing_key()
                 release_id = uuid.uuid4().hex
                 payload = {
-                    "schema": 1, "release_id": release_id, "sequence": state["sequence"] + 1,
+                    "schema": 1, "release_id": release_id, "sequence": _next_sequence(state["sequence"]),
                     "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "display_version": previous.get("display_version", ""), "notes": "当前手机更新已撤回",
                     "native_id": previous.get("native_id", ""), "apk": None,
@@ -492,7 +502,7 @@ class HybridPublisher:
                         else:
                             residual_path.unlink()
                 payload = {
-                    "schema": 1, "release_id": release_id, "sequence": state["sequence"] + 1,
+                    "schema": 1, "release_id": release_id, "sequence": _next_sequence(state["sequence"]),
                     "published_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "display_version": str(display_version).strip(), "notes": str(notes),
                     "native_id": inventory["native_id"], "apk": apk_item,

@@ -140,6 +140,19 @@ class RemoteTransportTests(unittest.TestCase):
 
 
 class RemotePagingTests(unittest.TestCase):
+    def test_publication_time_is_shown_in_beijing_time_without_touching_notes(self):
+        for raw in ("2026-11-01T20:30:00+00:00", "2026-11-01T20:30:00Z",
+                    "2026-11-02T04:30:00+08:00", "2026-11-01T15:30:00-05:00",
+                    "2026-11-02 04:30:00"):
+            with self.subTest(raw=raw):
+                entry = {"published_at": raw, "notes": raw}
+                summary = remote.readable({"mobile": entry})
+                self.assertIn("发布时间：2026-11-02 04:30:00", summary)
+                self.assertIn("notes：" + raw, summary)
+                self.assertEqual(entry["published_at"], raw)
+        self.assertEqual(remote.readable({"published_at": None}), "发布时间：未设置")
+        self.assertEqual(remote.readable({"published_at": "2026-10-30"}), "发布时间：2026-10-30")
+
     def test_page_buffer_only_applies_explicit_pages_in_history_order(self):
         page = remote.PageBuffer(cursor=None)
         page.apply({"items": [{"id": i} for i in range(15, 25)], "next_before": 15,

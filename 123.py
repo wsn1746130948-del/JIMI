@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from urllib.parse import unquote, urlparse
 from flask import Flask, request, jsonify, send_from_directory, send_file, redirect
 from jimi_update_server import HybridPublisher, install_update_routes
+from jimi_server_connection import publication_time_label
 from jimi_background_inbox import install_background_inbox
 from jimi_ban_appeals_server import BanAppeals
 from jimi_feedback_server import FeedbackService
@@ -4528,7 +4529,8 @@ def open_policy_editor():
     customtkinter.CTkLabel(top, text="草稿不会下发。只有点击“发布新版”才要求所有用户重新同意。",
                           wraplength=740).pack(padx=20, pady=14)
     current = data.get("published") or {}
-    state = customtkinter.CTkLabel(top, text="当前发布时间：" + current.get("published_at", "尚未发布"))
+    time_label = publication_time_label(current.get("published_at")) or "尚未发布"
+    state = customtkinter.CTkLabel(top, text="当前发布时间：" + time_label)
     state.pack(pady=(0, 8))
     actions = customtkinter.CTkFrame(top, fg_color="transparent")
     actions.pack(side="bottom", fill="x", padx=20, pady=14)
@@ -4551,7 +4553,7 @@ def open_policy_editor():
                 if not messagebox.askyesno("发布新版协议", "发布后，所有用户必须重新阅读并同意才能继续使用。确定发布？", parent=top):
                     return
                 result = publish_policies(agreement, privacy)
-                state.configure(text="当前发布时间：" + result["published_at"])
+                state.configure(text="当前发布时间：" + publication_time_label(result["published_at"]))
                 messagebox.showinfo("发布完成", "内容相同不会产生新版本。在线用户将在心跳检查时收到提示，离线用户下次联网后收到。", parent=top)
             else:
                 save_policy_draft(agreement, privacy)
@@ -4739,7 +4741,7 @@ def refresh_update_form(_selected_label=None):
     if release.get("enabled"):
         release_short = str(release.get("release_id", ""))[:12] or "无"
         lbl_release_status.configure(
-            text=f"当前已发布 · 批次 {release_short} · {release.get('published_at', '')}",
+            text=f"当前已发布 · 批次 {release_short} · {publication_time_label(release.get('published_at')) or '—'}",
             text_color="#34C759",
         )
     elif release.get("release_id"):

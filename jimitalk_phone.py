@@ -64,7 +64,7 @@ import jimi_browser as browser_design
 from jimi_ui_components import UIComponents
 from jimi_ui_tokens import ACCENT_CHOICES, ThemePalette, _mix_hex, _with_opacity
 from jimi_storage_cleanup import CACHE_GUARD, protect_cache_path
-from jimi_server_connection import DEFAULT_SERVER_URL
+from jimi_server_connection import DEFAULT_SERVER_URL, publication_time_label
 import jimi_performance
 import jimi_ai
 from jimi_background_messages import BackgroundMessages
@@ -2847,7 +2847,7 @@ class MobileUI:
 
     def _policy_contents(self, document: dict[str, Any]) -> list[ft.Control]:
         return [
-            ft.Text("发布时间：" + str(document.get("published_at") or "—"), size=11, color=self.palette.subtext),
+            ft.Text("发布时间：" + (publication_time_label(document.get("published_at")) or "—"), size=11, color=self.palette.subtext),
             *[self.card(ft.Column(tight=True, spacing=12, controls=[
                 ft.Text(title, size=18, weight=ft.FontWeight.W_700, color=self.palette.text),
                 ft.SelectionArea(content=ft.Text(
