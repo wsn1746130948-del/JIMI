@@ -17,11 +17,14 @@ import 'keyboard_fixed_viewport.dart';
 import 'header_viewport.dart';
 import 'chat_avatar_flight.dart';
 import 'center_tip.dart';
+import 'minimal_tabs.dart';
 
 class Extension extends FletExtension {
   @override
   Widget? createWidget(Key? key, Control control) {
     switch (control.type) {
+      case 'JimiMinimalTabs':
+        return MinimalTabsControl(key: key, control: control);
       case 'JimiCenterTip':
         return RootCenterTip(key: key, child: control.buildWidget('content')!);
       case 'JimiChatAvatarAnchor':

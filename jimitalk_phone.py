@@ -1282,6 +1282,7 @@ class MobileUI:
         self._browser_opening = False
         self._liquid_native_page_motion = False
         self._native_scene_motion = False
+        self._minimal_tabs_ready = False
         self._floating_chat_ready = False
         self._chat_avatar_flight_ready = False
         self._header_viewport_ready = False
@@ -1470,6 +1471,7 @@ class MobileUI:
         try:
             result = await self._motion_service().motion_capabilities(timeout=1.0)
             self._native_scene_motion = result.get("scene_snapshot_motion") is True
+            self._minimal_tabs_ready = result.get("minimal_tabs") is True
             self._floating_chat_ready = result.get("floating_chat") is True
             self._chat_avatar_flight_ready = (result.get("chat_avatar_flight") is True
                 and liquid_design.supports_chat_avatar_flight())
@@ -1537,6 +1539,7 @@ class MobileUI:
                 and result.get("direct_primary_motion") is True)
             self._native_scene_motion = bool(isinstance(result, dict)
                 and result.get("scene_snapshot_motion") is True)
+            self._minimal_tabs_ready = result.get("minimal_tabs") is True
             self._floating_chat_ready = result.get("floating_chat") is True
             self._chat_avatar_flight_ready = (result.get("chat_avatar_flight") is True
                 and liquid_design.supports_chat_avatar_flight())
@@ -4133,7 +4136,7 @@ class MobileUI:
             return ft.Container(visible=False)
         if self.liquid_ui:
             return self._build_liquid_navigation()
-        if self.modern_ui and self._native_scene_motion:
+        if self.modern_ui and self._native_scene_motion and self._minimal_tabs_ready:
             return self._build_modern_segment()
         if self.effective_navigation_style == "orb":
             return self._build_orb_navigation()
@@ -4167,7 +4170,7 @@ class MobileUI:
                 if 0 <= index < len(self._nav_tabs):
                     await self.navigate_primary(self._nav_tabs[index])
 
-        segment = self._modern_segment = ft.CupertinoSlidingSegmentedButton(
+        segment = self._modern_segment = modern_design.MinimalTabs(
             controls=glyphs, selected_index=self._nav_tabs.index(self.active_tab),
             bgcolor="#00000000", thumb_color=p.active, padding=ft.Padding.all(3),
             on_change=selected)

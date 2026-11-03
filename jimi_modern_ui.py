@@ -16,6 +16,11 @@ import flet as ft
 from jimi_liquid_ui import contact_avatar_action
 
 
+@ft.control("JimiMinimalTabs")
+class MinimalTabs(ft.CupertinoSlidingSegmentedButton):
+    """The minimal theme's native sliding control, with a continuous track."""
+
+
 def apply_palette(p: Any) -> Any:
     """Apply the new neutral palette while retaining the saved legacy accent."""
     if not getattr(p, "modern", False):

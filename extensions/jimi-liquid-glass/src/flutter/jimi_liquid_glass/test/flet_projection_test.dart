@@ -1,5 +1,8 @@
+import 'dart:ui' as ui;
+
 import 'package:flet/flet.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
@@ -29,35 +32,72 @@ class OfflineBackend extends FletBackend {
 }
 
 void main() {
-  testWidgets('modern dock drag stays in Flutter until the choice commits', (tester) async {
+  testWidgets('modern dock stays seamless between idle tabs at both drag endpoints', (tester) async {
+    final capture = GlobalKey();
     final backend = OfflineBackend();
     final dock = Control.fromMap({
-      '_c': 'CupertinoSlidingSegmentedButton',
+      '_c': 'JimiMinimalTabs',
       '_i': 900, 'width': 320.0, 'height': 62.0, 'selected_index': 0,
+      'bgcolor': '#00000000', 'thumb_color': '#FFBBBBBB', 'padding': 3,
       'controls': [
         for (var i = 0; i < 3; i++)
-          {'_c': 'Container', '_i': 901 + i, 'height': 54.0,
-           'content': {'_c': 'Text', '_i': 910 + i, 'value': ['聊天', '搜索', '我的'][i]}},
+          {'_c': 'Container', '_i': 901 + i, 'height': 54.0},
       ],
       'on_change': true,
     }, backend);
     await tester.pumpWidget(ChangeNotifierProvider<FletBackend>.value(
       value: backend,
-      child: MaterialApp(home: Scaffold(body: Center(child: ControlWidget(control: dock)))),
+      child: MaterialApp(home: Center(child: RepaintBoundary(key: capture,
+        child: ColoredBox(color: Colors.white,
+          child: SizedBox(width: 320, height: 62, child: ControlWidget(control: dock)))))),
     ));
-    final start = tester.getCenter(find.text('聊天'));
-    final gesture = await tester.startGesture(start);
-    await tester.pump(const Duration(milliseconds: 200));
-    final end = tester.getCenter(find.text('我的'));
-    for (int i = 1; i <= 8; i++) {
-      await gesture.moveTo(Offset.lerp(start, end, i / 8)!);
-      await tester.pump(const Duration(milliseconds: 16));
+    final bounds = tester.getRect(find.byKey(capture));
+    Offset slot(int index) => Offset(bounds.left + (index + .5) * bounds.width / 3, bounds.center.dy);
+    Future<void> checkPixels(int selected) async {
+      final render = capture.currentContext!.findRenderObject() as RenderRepaintBoundary;
+      final failure = await tester.runAsync(() async {
+        final image = await render.toImage(pixelRatio: 2);
+        try {
+          final rgba = (await image.toByteData(format: ui.ImageByteFormat.rawRgba))!;
+          final row = image.width * (image.height ~/ 2);
+          int pixel(int x) => rgba.getUint32((row + x) * 4);
+          final idle = pixel(image.width ~/ 2);
+          final active = pixel(((selected + .5) * image.width / 3).floor());
+          if (active == idle) return 'The thumb is missing from tab $selected';
+          final edge = (image.width * (selected == 0 ? 2 : 1) / 3).round();
+          for (int x = edge - 12; x <= edge + 12; x++) {
+            if (pixel(x) != idle) return 'Visible seam at x=$x with tab $selected selected';
+          }
+          return '';
+        } finally {
+          image.dispose();
+        }
+      });
+      expect(failure, isEmpty);
     }
-    expect(backend.events, isEmpty);
-    await gesture.up();
     await tester.pumpAndSettle();
-    expect(backend.data, [2]);
+    await checkPixels(0);
+    Future<void> slide(int from, int to) async {
+      final eventCount = backend.events.length;
+      final gesture = await tester.startGesture(slot(from));
+      await tester.pump(const Duration(milliseconds: 200));
+      for (int i = 1; i <= 8; i++) {
+        await gesture.moveTo(Offset.lerp(slot(from), slot(to), i / 8)!);
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(backend.events.length, eventCount);
+      await gesture.up();
+      await tester.pumpAndSettle();
+      await checkPixels(to);
+    }
+    await slide(0, 2);
+    await slide(2, 0);
+    await tester.tapAt(slot(1));
+    await tester.pumpAndSettle();
+    expect(backend.data, [2, 0, 1]);
     expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    backend.dispose();
   });
 
   testWidgets(

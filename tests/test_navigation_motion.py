@@ -24,8 +24,12 @@ class NavigationMotionTests(unittest.TestCase):
     def test_packaged_modern_dock_keeps_pointer_samples_in_flutter(self):
         ui = self.make_ui("new")
         ui._native_scene_motion = True
+        # Older clients without the separator-free native track use the dock.
+        self.assertIsNotNone(ui.build_bottom_navigation())
+        self.assertIsNone(ui._modern_segment)
+        ui._minimal_tabs_ready = True
         nav = ui.build_bottom_navigation()
-        self.assertIsInstance(nav.content, ft.CupertinoSlidingSegmentedButton)
+        self.assertEqual(nav.content._c, "JimiMinimalTabs")
         self.assertEqual([control.label for control in nav.content.controls], ["聊天", "搜索", "我的"])
         ui._set_navigation_selection("mine")
         self.assertEqual(nav.content.selected_index, 2)
