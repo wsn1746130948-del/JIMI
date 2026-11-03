@@ -62,9 +62,11 @@ class ConnectivitySearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_unchanged_contacts_poll_does_not_rebuild_the_page_during_navigation(self):
         ui = self.make_ui("legacy", seeded=True)
         ui.render_contact_list = Mock()
+        ui._update_friend_request_badge = Mock(wraps=ui._update_friend_request_badge)
         ui.call_api = AsyncMock(return_value={"friends": ui.friends, "groups": ui.groups})
         await ui.refresh_contacts()
         ui.render_contact_list.assert_not_called()
+        ui._update_friend_request_badge.assert_not_called()
         ui.call_api.return_value = {"friends": [{"phone": "13900000000", "nickname": "更新昵称"}],
                                     "groups": ui.groups}
         await ui.refresh_contacts()

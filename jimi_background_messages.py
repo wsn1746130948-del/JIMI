@@ -128,10 +128,17 @@ class BackgroundMessages:
                 if matching and self._suspended_scope == scope:
                     enabled = True
                     self._suspended_scope = ""
-                if arguments or enabled:
+                conversation = self._next_conversation or ""
+                # Use the live native snapshot. Android can stop the receiver or
+                # background its Activity between two identical Python heartbeats.
+                already_running = (matching and state.get("enabled") is True and state.get("running") is True
+                                   and state.get("visible") is self.visible
+                                   and state.get("active_conversation") == conversation
+                                   and not state.get("reason"))
+                if arguments or (enabled and not already_running):
                     state = await native.background_messages_configure(enabled,
                         base_url=server, phone=phone, visible=self.visible,
-                        active_conversation=self._next_conversation or "", **arguments)
+                        active_conversation=conversation, **arguments)
                     if (arguments and state.get("available") is True and state.get("credential_ready")
                             and self._matches(state, phone, server) and self._grant is grant):
                         self._grant = None

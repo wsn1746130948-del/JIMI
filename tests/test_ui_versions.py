@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import gc
 import hashlib
 import inspect
 import json
@@ -583,6 +584,33 @@ class UIVersionTests(unittest.TestCase):
                         self.assertEqual(badge.content.color, ui.palette.on_accent)
                         self.assertGreaterEqual(contrast(badge.bgcolor, badge.content.color), 4.5)
         self.assert_offline(ui.page)
+
+    def test_favorite_index_is_scoped_and_released_buttons_leave_no_registry_keys(self):
+        ui = self.make_ui("new")
+        scope = ui._cache_scope()
+        item = {"url": "local-test"}
+        key = ui._favorite_key("result", item)
+        class Records(list):
+            scans = 0
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        records = Records([{"id": key}, {"id": []}, None])
+        ui.store.favorites[scope] = records
+        buttons = [ui.favorite_button("result", item) for _ in range(5)]
+        self.assertEqual(records.scans, 1)
+        self.assertFalse(ui.store.has_favorite("different-account", key))
+        with patch.object(app, "_atomic_json_write", side_effect=OSError), self.assertRaises(OSError):
+            ui.store.set_favorite(scope, key, None)
+        self.assertTrue(ui.store.has_favorite(scope, key))
+        ui.store.set_favorite(scope, key, None)
+        self.assertFalse(ui.store.has_favorite(scope, key))
+        first = weakref.ref(buttons[0])
+        del buttons
+        gc.collect()
+        self.assertIsNone(first())
+        self.assertFalse(ui._favorite_stars)
 
     def test_favorite_toggle_keeps_storage_semantics_and_version_specific_star_color(self):
         for version in ("new", "legacy"):

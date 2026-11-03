@@ -67,18 +67,12 @@ class _MinimalTabsState extends State<MinimalTabsControl>
     super.dispose();
   }
 
-  Widget _thumb(BuildContext context, double width, int count) {
-    return AnimatedBuilder(
-      animation: _position,
-      builder: (context, child) {
-        final slot = _position.value.clamp(0, count - 1);
-        final x = count == 1 ? 0.0 : 2 * slot / (count - 1) - 1;
-        return Align(alignment: AlignmentDirectional(x, 0), child: child);
-      },
-      child: SizedBox(
-        width: width / count,
-        height: double.infinity,
-        child: AnimatedScale(
+  Widget _thumb(BuildContext context, int count) {
+    return Flow(
+      clipBehavior: Clip.none,
+      delegate: _ThumbPosition(_position, count, Directionality.of(context)),
+      children: [
+        AnimatedScale(
           scale: _pressed ? 0.95 : 1,
           duration: const Duration(milliseconds: 120),
           curve: Curves.easeOutCubic,
@@ -96,7 +90,7 @@ class _MinimalTabsState extends State<MinimalTabsControl>
             ),
           ),
         ),
-      ),
+      ],
     );
   }
 
@@ -141,9 +135,7 @@ class _MinimalTabsState extends State<MinimalTabsControl>
                 child: Stack(
                   children: [
                     Positioned.fill(
-                      child: IgnorePointer(
-                        child: _thumb(context, width, count),
-                      ),
+                      child: IgnorePointer(child: _thumb(context, count)),
                     ),
                     Row(
                       children: [
@@ -172,4 +164,39 @@ class _MinimalTabsState extends State<MinimalTabsControl>
       ),
     );
   }
+}
+
+/// Listen in paint so moving the thumb cannot relayout the dock or repaint its labels.
+class _ThumbPosition extends FlowDelegate {
+  const _ThumbPosition(this.position, this.count, this.direction)
+    : super(repaint: position);
+
+  final Animation<double> position;
+  final int count;
+  final TextDirection direction;
+
+  @override
+  BoxConstraints getConstraintsForChild(int i, BoxConstraints constraints) =>
+      BoxConstraints.tight(
+        Size(constraints.maxWidth / count, constraints.maxHeight),
+      );
+
+  @override
+  void paintChildren(FlowPaintingContext context) {
+    final slot = position.value.clamp(0, count - 1);
+    final physicalSlot = direction == TextDirection.rtl
+        ? count - 1 - slot
+        : slot;
+    final dx = physicalSlot * (context.size.width / count);
+    context.paintChild(0, transform: Matrix4.translationValues(dx, 0, 0));
+  }
+
+  @override
+  bool shouldRelayout(_ThumbPosition old) => old.count != count;
+
+  @override
+  bool shouldRepaint(_ThumbPosition old) =>
+      old.position != position ||
+      old.direction != direction ||
+      old.count != count;
 }

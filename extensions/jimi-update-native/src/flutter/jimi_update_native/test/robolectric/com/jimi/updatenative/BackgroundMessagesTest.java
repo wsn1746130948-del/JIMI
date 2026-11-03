@@ -123,6 +123,9 @@ public class BackgroundMessagesTest {
     @Test public void currentConversationIsSilentButAnotherConversationNotifiesWithCorrectGroup() throws Exception {
         createService();
         BackgroundMessages.activeConversation = "friend:200"; BackgroundMessages.visible = true;
+        Map<String, Object> snapshot = BackgroundMessages.state(app);
+        assertEquals(Boolean.TRUE, snapshot.get("visible"));
+        assertEquals("friend:200", snapshot.get("active_conversation"));
         notify(event("epoch:1", false));
         NotificationManager manager = app.getSystemService(NotificationManager.class);
         assertEquals(0, shadowOf(manager).getAllNotifications().size());

@@ -9,9 +9,31 @@ import sqlite3
 import tempfile
 import time
 import unittest
+import jimi_storage_cleanup as cleanup
 from unittest.mock import Mock, patch
 
 from jimi_storage_cleanup import StorageCleaner, maintain_storage, protect_cache_path
+
+
+class CacheLeaseTests(unittest.TestCase):
+    def test_large_gallery_sweeps_once_per_interval_and_preserves_renewal(self):
+        class Leases(dict):
+            scans = 0
+            def items(self):
+                self.scans += 1
+                return super().items()
+
+        leases = Leases({str(i): 101 for i in range(4100)})
+        with patch.object(cleanup, "_leases", leases), patch.object(cleanup, "_next_lease_sweep", 0), \
+             patch.object(cleanup.time, "monotonic", return_value=100) as clock:
+            for i in range(50):
+                protect_cache_path(f"avatar-{i}", seconds=300)
+            self.assertEqual(leases.scans, 1)
+            clock.return_value = 162
+            protect_cache_path("avatar-0", seconds=10)
+            self.assertEqual(leases.scans, 2)
+            self.assertEqual(len(leases), 50)
+            self.assertEqual(leases[os.path.abspath("avatar-0")], 172)
 
 
 class StorageCleanupTests(unittest.TestCase):

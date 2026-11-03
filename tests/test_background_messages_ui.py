@@ -98,6 +98,24 @@ class BackgroundMessagesUITests(unittest.IsolatedAsyncioTestCase):
         await ui._background_messages.sync()
         self.assertEqual(native.background_messages_configure.await_args.kwargs["active_conversation"], "")
 
+    async def test_unchanged_receiver_does_not_reconfigure_on_each_heartbeat(self):
+        ui, native, state = self.prepared(enabled=True)
+        helper = ui._background_messages
+        for _ in range(20):
+            await helper.sync()
+        self.assertEqual(native.background_messages_state.await_count, 20)
+        self.assertEqual(native.background_messages_configure.await_count, 1)
+        # Native lifecycle can change visibility without a Python callback.
+        state["visible"] = False
+        await helper.sync()
+        self.assertEqual(native.background_messages_configure.await_count, 2)
+        state["running"] = False
+        await helper.sync()
+        self.assertEqual(native.background_messages_configure.await_count, 3)
+        helper.remember_login({"token": "rotated", "phone": ui.phone})
+        await helper.sync()
+        self.assertEqual(native.background_messages_configure.await_args.kwargs["token"], "rotated")
+
     async def test_notification_click_resolves_private_and_group_and_checks_server(self):
         for group in (False, True):
             ui, native, _ = self.prepared()

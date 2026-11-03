@@ -86,6 +86,28 @@ void main() {
         await tester.pump(const Duration(milliseconds: 16));
       }
       expect(backend.events.length, eventCount);
+      // The pressed scale is settled; only the thumb's horizontal spring
+      // is still chasing the pointer. It should not repaint the static tabs.
+      final labels = tester.renderObject(find.descendant(
+        of: find.byKey(capture), matching: find.byType(Row),
+      ).first);
+      final thumb = find.descendant(of: find.byKey(capture), matching: find.byType(AnimatedScale));
+      final startX = tester.getCenter(thumb).dx;
+      final previous = debugOnProfilePaint;
+      var labelPaints = 0;
+      debugOnProfilePaint = (render) {
+        previous?.call(render);
+        if (identical(render, labels)) labelPaints++;
+      };
+      try {
+        for (var i = 0; i < 12; i++) {
+          await tester.pump(const Duration(microseconds: 8333));
+        }
+      } finally {
+        debugOnProfilePaint = previous;
+      }
+      expect((tester.getCenter(thumb).dx - startX).abs(), greaterThan(1));
+      expect(labelPaints, 0, reason: 'spring motion repainted the tab labels');
       await gesture.up();
       await tester.pumpAndSettle();
       await checkPixels(to);

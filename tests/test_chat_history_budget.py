@@ -134,6 +134,32 @@ class ChatHistoryBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ui.chat_list.controls), 1000)
         self.assertEqual(len(ui.store.read_cache(ui._cache_scope(), ui._chat_cache_key(ui.active_chat))["messages"]), 1000)
 
+    async def test_group_sender_lookup_runs_once_and_profile_changes_refresh_only_its_bubbles(self):
+        ui = self.chat_ui()
+        ui.active_chat = {"type": "group", "id": "fixture-group", "raw": {}}
+        members = [{"phone": f"member-{i}", "nickname": f"成员{i}"} for i in range(3000)]
+        ui.active_group_info = {"member_details": members}
+        ui.friends = [dict(members[-1], nickname="通讯录里的名字")]
+        ui.chat_messages = [
+            {"id": str(i), "sender": member["phone"], "type": "text", "msg": "你好"}
+            for i, member in enumerate(members[-80:])
+        ]
+        with patch.object(ui, "_group_member_details", wraps=ui._group_member_details) as lookup:
+            ui.render_chat_messages(normalize=False)
+        lookup.assert_called_once_with()
+        initial = list(ui.chat_list.controls)
+        self.assertIn("成员2999", support.labels(initial[0]))
+        self.assertNotIn("通讯录里的名字", support.labels(initial[0]))
+        members[-1]["nickname"] = "新昵称"
+        ui.render_chat_messages(normalize=False)
+        self.assertIn("新昵称", support.labels(ui.chat_list.controls[0]))
+        self.assertTrue(all(a is b for a, b in zip(initial[1:], ui.chat_list.controls[1:])))
+        # Unknown senders still use each individual message's fallback profile.
+        missing = {"sender": "departed", "sender_name": "离开前的昵称", "sender_avatar": "old.jpg"}
+        self.assertEqual(ui._message_sender_profile(missing, {}), {
+            "phone": "departed", "nickname": "离开前的昵称", "avatar": "old.jpg",
+        })
+
     async def test_batch_reopen_merge_visits_history_once_and_preserves_confirmed_and_recalled(self):
         ui = self.chat_ui()
         records = [dict(id=str(index), sender=ui.phone, client_message_id=str(index), msg="saved")

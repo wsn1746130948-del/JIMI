@@ -69,6 +69,8 @@ final class BackgroundMessages {
         result.put("available", true);
         result.put("enabled", p.getBoolean("enabled", false));
         result.put("running", running);
+        result.put("visible", visible);
+        result.put("active_conversation", activeConversation);
         result.put("credential_ready", !p.getString("token", "").isEmpty());
         result.put("phone", p.getString("phone", ""));
         result.put("base_url", p.getString("base_url", ""));

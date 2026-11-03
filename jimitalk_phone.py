@@ -407,6 +407,7 @@ class LocalStore:
         self.favorites = self._read(self.favorites_path, {})
         if not isinstance(self.favorites, dict):
             self.favorites = {}
+        self._favorite_ids: dict[str, tuple[list, set[str]]] = {}
         if not isinstance(self.settings, dict):
             self.settings = {}
         self._history_scope: str | None = None
@@ -600,6 +601,18 @@ class LocalStore:
         records = self.favorites.get(scope, [])
         return [item for item in records if isinstance(item, dict)] if isinstance(records, list) else []
 
+    def has_favorite(self, scope: str, key: str) -> bool:
+        records = self.favorites.get(scope)
+        if not isinstance(records, list):
+            return False
+        cached = self._favorite_ids.get(scope)
+        # A successful save replaces the list. Bind each index to the snapshot
+        # that produced it, even if a Flet button callback saves during a lookup.
+        if cached is None or cached[0] is not records:
+            ids = {item["id"] for item in records if isinstance(item, dict) and isinstance(item.get("id"), str)}
+            cached = self._favorite_ids[scope] = (records, ids)
+        return key in cached[1]
+
     def set_favorite(self, scope: str, key: str, record: dict[str, Any] | None) -> None:
         records = [item for item in self.favorite_records(scope) if item.get("id") != key]
         if record is not None:
@@ -610,6 +623,7 @@ class LocalStore:
         updated[scope] = records
         _atomic_json_write(self.favorites_path, updated)
         self.favorites = updated
+        self._favorite_ids.pop(scope, None)
 
     def _cache_db(self) -> sqlite3.Connection:
         db = sqlite3.connect(str(self.root / "chat_cache.sqlite3"), timeout=10)
@@ -1410,7 +1424,7 @@ class MobileUI:
         self._hybrid_runtime_ready = False
         self._installing_mobile_update = False
         self._update_start_confirmed = False
-        self._favorite_stars: dict[str, list[Any]] = {}
+        self._favorite_stars: weakref.WeakValueDictionary[tuple[str, str, int], ft.IconButton] = weakref.WeakValueDictionary()
         self._favorites_dirty = False
         self._recalling_messages: set[tuple[str, str, str, str]] = set()
         self._contact_removals: set[tuple[str, str, str]] = set()
@@ -6450,7 +6464,7 @@ class MobileUI:
             self._friend_requests = requests
             if requests_changed:
                 self._queue_cache("friend_requests", {"items": requests})
-            self._update_friend_request_badge()
+                self._update_friend_request_badge()
             refresh_requests = getattr(self, "_refresh_friend_requests_dialog", None)
             if requests_changed and refresh_requests:
                 refresh_requests()
@@ -7778,6 +7792,8 @@ class MobileUI:
             controls = []
             previous = getattr(self, "_chat_bubble_cache", {})
             cache = {}
+            profiles = None
+            theme = (self.ui_version, self.dark, self.palette.accent)
             start = min(max(0, getattr(self, "_chat_window_start", 0)), len(self.chat_messages) - 1)
             self._chat_window_start = start
             for index in range(start, len(self.chat_messages)):
@@ -7785,16 +7801,21 @@ class MobileUI:
                 raw_id = str(message.get("id") or f"index-{index}")
                 safe_id = re.sub(r"[^0-9A-Za-z_-]", "-", raw_id)
                 anchor_key = f"chat-message-{safe_id}-{index + getattr(self, '_chat_record_offset', 0)}"
-                signature = json.dumps(message, ensure_ascii=False, sort_keys=True)
-                signature += f"|ui:{self.ui_version}:{self.dark}:{self.palette.accent}"
-                if str(message.get("sender") or "") == AI_ID:
-                    signature += "|avatar:" + str(self._message_sender_profile(message).get("avatar") or "")
-                    signature += "|assistant:" + self._group_assistant_name()
+                sender = str(message.get("sender") or "")
+                profile = None
+                if message.get("type") != "system":
+                    if profiles is None and sender != self.phone:
+                        profiles = self._chat_sender_directory()
+                    profile = self._message_sender_profile(message, profiles)
+                signature = (json.dumps(message, ensure_ascii=False, sort_keys=True), theme,
+                             profile.get("nickname") if profile is not None else None,
+                             profile.get("avatar") if profile is not None else None,
+                             self._group_assistant_name() if sender == AI_ID else None)
                 cached = previous.get(anchor_key)
                 bubble = (
                     cached[1] if cached and cached[0] == signature else ft.Container(
                         key=anchor_key,
-                        content=self.build_message_bubble(message, normalize=normalize),
+                        content=self.build_message_bubble(message, normalize=normalize, sender_profile=profile),
                     )
                 )
                 controls.append(bubble)
@@ -8043,7 +8064,19 @@ class MobileUI:
         self._save_current_chat()
         self.render_chat_messages()
 
-    def _message_sender_profile(self, message: dict[str, Any]) -> dict[str, Any]:
+    def _chat_sender_directory(self) -> dict[str, dict[str, Any]]:
+        # First match wins: a group's member record overrides the address book.
+        profiles = {}
+        for directory in (self._group_member_details(), self.friends):
+            for candidate in directory:
+                profiles.setdefault(str(candidate.get("phone") or ""), candidate)
+        if self.active_chat and self.active_chat.get("type") == "friend":
+            raw = self.active_chat.get("raw")
+            if isinstance(raw, dict):
+                profiles.setdefault(str(raw.get("phone") or ""), raw)
+        return profiles
+
+    def _message_sender_profile(self, message: dict[str, Any], profiles=None) -> dict[str, Any]:
         sender = str(message.get("sender") or "")
         sender_name = str(message.get("sender_name") or sender)
         if sender == self.phone:
@@ -8052,25 +8085,22 @@ class MobileUI:
                 "nickname": self.session.get("nickname") or sender_name or self.phone,
                 "avatar": self.session.get("avatar") or "",
             }
-        candidates: list[dict[str, Any]] = []
-        candidates.extend(self._group_member_details())
-        candidates.extend(self.friends)
-        if self.active_chat and self.active_chat.get("type") == "friend":
-            raw = self.active_chat.get("raw")
-            if isinstance(raw, dict):
-                candidates.append(raw)
-        for candidate in candidates:
-            if str(candidate.get("phone") or "") == sender:
-                result = dict(candidate)
-                result.setdefault("nickname", sender_name)
-                return result
+        if profiles is None:
+            profiles = self._chat_sender_directory()
+        candidate = profiles.get(sender)
+        if candidate is not None:
+            result = dict(candidate)
+            result.setdefault("nickname", sender_name)
+            return result
         return {
             "phone": sender,
             "nickname": sender_name,
             "avatar": str(message.get("avatar") or message.get("sender_avatar") or ""),
         }
 
-    def build_message_bubble(self, message: dict[str, Any], *, normalize: bool = True) -> ft.Control:
+    def build_message_bubble(
+        self, message: dict[str, Any], *, normalize: bool = True, sender_profile: dict[str, Any] | None = None,
+    ) -> ft.Control:
         message_type = str(message.get("type") or "text")
         if message_type == "system":
             return ft.Container(
@@ -8081,7 +8111,8 @@ class MobileUI:
         sender = str(message.get("sender") or "")
         own = sender == self.phone
         ai = sender == AI_ID
-        sender_profile = self._message_sender_profile(message)
+        if sender_profile is None:
+            sender_profile = self._message_sender_profile(message)
         sender_name = self._group_assistant_name() if ai else self._chat_display_name(sender_profile)
         if message_type == "recalled":
             return ft.Container(
@@ -12246,13 +12277,12 @@ class MobileUI:
             json.dumps(identity, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
     def is_favorite(self, kind: str, payload: dict[str, Any]) -> bool:
-        key = self._favorite_key(kind, payload)
-        return any(item.get("id") == key for item in self.store.favorite_records(self._cache_scope()))
+        return self.store.has_favorite(self._cache_scope(), self._favorite_key(kind, payload))
 
     def favorite_button(self, kind: str, payload: dict[str, Any]) -> ft.IconButton:
         scope = self._cache_scope()
         key = self._favorite_key(kind, payload)
-        saved = self.is_favorite(kind, payload)
+        saved = self.store.has_favorite(scope, key)
         def toggle(_: Any) -> None:
             if scope == self._cache_scope():
                 self.toggle_favorite(kind, payload)
@@ -12261,9 +12291,7 @@ class MobileUI:
             icon_color=(self.palette.text if self.modern_ui else "#F2B544") if saved else self.palette.subtext,
             icon_size=22, tooltip="取消收藏" if saved else "收藏", on_click=toggle,
         )
-        registry_key = scope + key
-        refs = [ref for ref in self._favorite_stars.get(registry_key, []) if ref() is not None]
-        self._favorite_stars[registry_key] = [*refs, weakref.ref(button)]
+        self._favorite_stars[(scope, key, id(button))] = button
         return button
 
     def toggle_favorite(self, kind: str, payload: dict[str, Any]) -> None:
@@ -12271,7 +12299,7 @@ class MobileUI:
             self.show_snack("请先登录后收藏", True)
             return
         scope, key = self._cache_scope(), self._favorite_key(kind, payload)
-        saved = self.is_favorite(kind, payload)
+        saved = self.store.has_favorite(scope, key)
         record = None if saved else {
             "id": key, "kind": kind, "payload": payload,
             "created_at": _dt.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -12282,9 +12310,8 @@ class MobileUI:
             self.show_snack("收藏保存失败，请检查存储空间", True)
             return
         self._favorites_dirty = True
-        for ref in self._favorite_stars.get(scope + key, []):
-            button = ref()
-            if button is not None:
+        for (owner, favorite, _), button in self._favorite_stars.items():
+            if owner == scope and favorite == key:
                 button.icon = ft.Icons.STAR_BORDER_ROUNDED if saved else ft.Icons.STAR_ROUNDED
                 button.icon_color = self.palette.subtext if saved else self.palette.text if self.modern_ui else "#F2B544"
                 button.tooltip = "收藏" if saved else "取消收藏"

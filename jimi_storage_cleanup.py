@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 CACHE_GUARD = threading.RLock()
 _leases: dict[str, float] = {}
+_next_lease_sweep = 0.0
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _IMAGE = re.compile(r"[0-9a-f]{64}\.img\Z")
 _OUTGOING = re.compile(r"[0-9a-f]{32}\.img\Z")
@@ -59,11 +60,15 @@ class _Candidate:
 
 def protect_cache_path(path, seconds=300):
     """Lease an already displayed/selected file without disk writes per frame."""
+    global _next_lease_sweep
     if not path:
         return
     with CACHE_GUARD:
         now = time.monotonic()
-        if len(_leases) > 4096:
+        # Cleanup checks each candidate's exact expiry. Sweeping this dictionary
+        # only reclaims memory; doing it on each avatar lookup stalls large lists.
+        if len(_leases) > 4096 and now >= _next_lease_sweep:
+            _next_lease_sweep = now + 60
             for key, expiry in list(_leases.items()):
                 if expiry <= now:
                     _leases.pop(key, None)
