@@ -41,7 +41,7 @@ _MISSING = object()
 _SECTION_TITLES = {"announcements": "公告", "policies": "用户协议与隐私政策",
                    "updates": "更新发布", "ai": "AI 服务", "plus": "Plus 状态",
                    "moderation": "违禁词与封禁记录", "videos": "视频与信息库",
-                   "feedback": "意见与反馈", "appeals": "封禁申述"}
+                   "feedback": "意见与反馈", "appeals": "封禁申述", "functions": "功能管理"}
 
 
 class _InvalidQuery(ValueError):
@@ -535,6 +535,11 @@ class RemoteAdminService:
                 return names("ai").get(target) or "AI 服务"
             if kind == "update":
                 return {"mobile": "手机端", "desktop": "电脑端", "server": "服务端"}.get(target, "更新渠道")
+            if kind == "function":
+                publisher = self.backend.get("function_publisher")
+                rows = publisher.catalog()["payload"]["items"] if publisher is not None else []
+                name = next((row["name"] for row in rows if row["id"] == target), "功能库")
+                return name + ("（" + target + "）" if target and target != "功能库" else "")
             if kind == "moderation":
                 return {"light": "轻度违禁", "repeated": "多次轻度违禁", "medium": "中度违禁",
                         "severe": "严重违禁"}.get(target, target or "违禁规则")
@@ -728,7 +733,12 @@ class RemoteAdminService:
         return {"diagnostics": self.backend["feedback_service"].admin_log(identifier)}
 
     def _section_records(self, name):
-        if name == "videos":
+        if name == "functions":
+            publisher = self.backend.get("function_publisher")
+            if publisher is not None:
+                for item in publisher.catalog()["payload"]["items"]:
+                    yield {key: item[key] for key in ("id", "name", "version", "description", "size")}
+        elif name == "videos":
             source = self._read("VIDEO_DB", [])
             if isinstance(source, dict):
                 buckets = source.items()

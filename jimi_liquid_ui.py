@@ -379,6 +379,8 @@ def mine_page(ui: Any, version: str = "") -> ft.Control:
                   lambda _: ui.open_appearance_page(), backdrop_grouped=True),
         mine_menu(ui, "搜索偏好", "", ft.Icons.SEARCH_ROUNDED,
                   lambda _: ui.open_search_preferences_page(), backdrop_grouped=True),
+        mine_menu(ui, "功能管理", "", ft.Icons.APPS_ROUNDED,
+                  ui.open_functions_page, backdrop_grouped=True),
         mine_menu(ui, "搜索记录", "", ft.Icons.HISTORY_ROUNDED,
                   lambda _: ui.open_history_page(), backdrop_grouped=True),
         mine_menu(ui, "收藏", "", ft.Icons.STAR_BORDER_ROUNDED,
@@ -512,7 +514,7 @@ def search_page(ui: Any) -> ft.Control:
         ft.SelectionArea(content=ui.announcement_text)]), padding=16)
     ui.search_result_host = ft.Container(expand=True, alignment=ft.Alignment.TOP_CENTER,
         content=ft.ListView(expand=True, padding=ft.Padding(18, 6, 18, 18),
-                            controls=[announcement]))
+                            controls=[announcement, ui._functions.panel()]))
     controls = [header(ui, "搜索"), search_box(ui),
         ft.Container(padding=ft.Padding(18, 0, 18, 12), content=ft.Row(spacing=12, controls=[
             primary_button(ui, "搜索", lambda _: ui.page.run_task(ui.perform_normal_search),

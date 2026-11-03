@@ -1,0 +1,141 @@
+"""Bounded, data-only HTML feature packs shared by JIMI phone and publisher."""
+from __future__ import annotations
+
+import json
+from pathlib import Path, PurePosixPath
+import re
+import stat
+import zipfile
+
+MAX_PACKAGE_SIZE = 16 * 1024 * 1024
+MAX_EXPANDED_SIZE = 32 * 1024 * 1024
+MAX_FILE_SIZE = 8 * 1024 * 1024
+MAX_FILES = 500
+MAX_FUNCTIONS = 100
+CATALOG_TYPE = "jimi-functions-v1"
+_ID = re.compile(r"[a-z][a-z0-9-]{0,47}\Z")
+_VERSION = re.compile(r"\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[a-zA-Z0-9.-]{1,32})?\Z")
+_HASH = re.compile(r"[0-9a-f]{64}\Z")
+_EXTENSIONS = {".html", ".htm", ".css", ".js", ".json", ".txt", ".png", ".jpg", ".jpeg",
+               ".webp", ".gif", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".otf"}
+_ICONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+_RESERVED = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?\Z", re.I)
+
+
+def package_path(value: str) -> str:
+    """A portable URL-relative archive path; never a host filesystem path."""
+    if (not isinstance(value, str) or not 1 <= len(value) <= 160
+            or not re.fullmatch(r"[A-Za-z0-9_./-]+", value) or value.startswith("/")):
+        raise ValueError("功能包文件路径无效")
+    pieces = value.split("/")
+    if any(not p or p.startswith(".") or p.endswith(".") or _RESERVED.fullmatch(p) for p in pieces):
+        raise ValueError("功能包文件路径无效")
+    return value
+
+
+def _text(value, *, limit, required=False):
+    if (not isinstance(value, str) or len(value) > limit or (required and not value.strip())
+            or any(ord(c) < 32 and c not in "\n\t" for c in value)):
+        raise ValueError("功能名称或介绍格式无效")
+    return value.strip()
+
+
+def validate_manifest(value) -> dict:
+    if not isinstance(value, dict) or not isinstance(value.get("id"), str) or not _ID.fullmatch(value["id"]):
+        raise ValueError("功能 ID 需以小写字母开头，仅含小写字母、数字和连字符，最多 48 位")
+    version = value.get("version")
+    if not isinstance(version, str) or not _VERSION.fullmatch(version):
+        raise ValueError("功能版本格式应为 1.0.0")
+    entry = package_path(value.get("entry"))
+    if PurePosixPath(entry).suffix.lower() not in {".html", ".htm"}:
+        raise ValueError("功能入口必须是 HTML 文件")
+    icon = value.get("icon", "")
+    if icon and PurePosixPath(package_path(icon)).suffix.lower() not in _ICONS:
+        raise ValueError("功能图标仅支持 PNG、JPG、WebP 或 GIF")
+    if not isinstance(icon, str):
+        raise ValueError("功能图标路径无效")
+    return {"id": value["id"], "name": _text(value.get("name"), limit=40, required=True),
+            "version": version, "entry": entry, "icon": icon,
+            "description": _text(value.get("description", ""), limit=300)}
+
+
+def inspect_package(path) -> dict:
+    path = Path(path)
+    if path.is_symlink() or not 0 < path.stat().st_size <= MAX_PACKAGE_SIZE:
+        raise ValueError("功能包应为不超过 16 MB 的 ZIP 文件")
+    try:
+        with zipfile.ZipFile(path) as archive:
+            members = archive.infolist()
+            if not 1 <= len(members) <= MAX_FILES:
+                raise ValueError("功能包文件数量超过限制")
+            total, seen, files = 0, set(), {}
+            manifest_bytes = None
+            for member in members:
+                # ZipInfo normalizes Windows backslashes on input. Reject them
+                # before using its normalized filename across Android/Windows.
+                package_path(member.orig_filename.rstrip("/") if member.is_dir() else member.orig_filename)
+                name = package_path(member.filename.rstrip("/") if member.is_dir() else member.filename)
+                if name.casefold() in seen:
+                    raise ValueError("功能包包含重复路径或大小写冲突")
+                seen.add(name.casefold())
+                mode = member.external_attr >> 16
+                if (stat.S_ISLNK(mode) or stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR)
+                        or member.flag_bits & 1 or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
+                    raise ValueError("功能包包含链接、加密文件或不支持的压缩方式")
+                if member.is_dir():
+                    if member.file_size:
+                        raise ValueError("功能包目录数据无效")
+                    continue
+                if PurePosixPath(name).suffix.lower() not in _EXTENSIONS:
+                    raise ValueError("功能包只能包含网页、图片和字体资源")
+                total += member.file_size
+                if member.file_size > MAX_FILE_SIZE or total > MAX_EXPANDED_SIZE:
+                    raise ValueError("功能包展开大小超过限制")
+                files[name] = member
+                # Reading all files verifies their CRC and bounded decompression before publication.
+                with archive.open(member) as stream:
+                    if name == "function.json":
+                        manifest_bytes = stream.read(65537)
+                        if len(manifest_bytes) > 65536:
+                            raise ValueError("功能说明文件过大")
+                    else:
+                        remaining = member.file_size
+                        while chunk := stream.read(min(65536, remaining + 1)):
+                            remaining -= len(chunk)
+                            if remaining < 0:
+                                raise ValueError("功能资源大小无效")
+                if name != "function.json" and remaining != 0:
+                    raise ValueError("功能资源大小无效")
+            # A regular file cannot also be an ancestor directory of another entry.
+            file_names = {name.casefold() for name in files}
+            if any(str(parent).casefold() in file_names for name in files
+                   for parent in PurePosixPath(name).parents if str(parent) != "."):
+                raise ValueError("功能包包含文件与目录路径冲突")
+            if manifest_bytes is None:
+                raise ValueError("ZIP 根目录必须有 function.json")
+            value = validate_manifest(json.loads(manifest_bytes.decode("utf-8")))
+            if value["entry"] not in files or (value["icon"] and value["icon"] not in files):
+                raise ValueError("功能入口或图标文件不存在")
+            return value
+    except (zipfile.BadZipFile, UnicodeError, KeyError, json.JSONDecodeError, RuntimeError) as exc:
+        raise ValueError("功能 ZIP 文件损坏或说明文件无效") from exc
+
+
+def validate_catalog(value) -> dict:
+    if (not isinstance(value, dict) or type(value.get("schema")) is not int or value["schema"] != 1
+            or value.get("type") != CATALOG_TYPE or not isinstance(value.get("items"), list)):
+        raise ValueError("功能目录格式无效")
+    if len(value["items"]) > MAX_FUNCTIONS:
+        raise ValueError("功能目录数量超过限制")
+    result, ids = [], set()
+    for row in value["items"]:
+        item = validate_manifest(row)
+        digest, size = row.get("sha256"), row.get("size")
+        if (not isinstance(digest, str) or not _HASH.fullmatch(digest) or type(size) is not int
+                or not 0 < size <= MAX_PACKAGE_SIZE or row.get("url") != f"/api/functions/package/{digest}"):
+            raise ValueError("功能下载信息无效")
+        if item["id"] in ids:
+            raise ValueError("功能目录中有重复 ID")
+        ids.add(item["id"])
+        result.append(dict(item, sha256=digest, size=size, url=row["url"]))
+    return {"schema": 1, "type": CATALOG_TYPE, "items": result}

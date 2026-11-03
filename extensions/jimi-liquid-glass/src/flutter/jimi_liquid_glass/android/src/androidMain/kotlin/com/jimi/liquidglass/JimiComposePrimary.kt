@@ -145,6 +145,9 @@ internal fun JimiComposePrimary(model: JSONObject,
             // Navigation acknowledgements must not rebuild every list/card mid-spring.
             val contentModel = remember(model.optLong("content_revision")) { model }
             var selected by rememberSaveable { mutableIntStateOf(model.optInt("tab")) }
+            var functionsEditing by remember { mutableStateOf(false) }
+            val functionPageScale = animateFloatAsState(if (functionsEditing) .97f else 1f,
+                spring(dampingRatio = .9f, stiffness = 500f), label = "functions page depth")
             var serial by remember { mutableLongStateOf(0L) }
             val focus = LocalFocusManager.current
             val currentSend by rememberUpdatedState(send)
@@ -170,7 +173,10 @@ internal fun JimiComposePrimary(model: JSONObject,
                     dispatch("tab", JSONObject().put("index", index).put("serial", serial))
                 }
             }
-            Box(Modifier.fillMaxSize().background(colors.background)) {
+            Box(Modifier.fillMaxSize().graphicsLayer {
+                scaleX = functionPageScale.value; scaleY = functionPageScale.value
+                translationY = (1f - functionPageScale.value) * 140.dp.toPx()
+            }.background(colors.background)) {
                 Box(Modifier.fillMaxSize().layerBackdrop(source)) {
                     Box(Modifier.fillMaxSize().layerBackdrop(wallpaper)) { Wallpaper(contentModel, dark) }
                     LiveGlassBackdropPreparation(cardMaterial, Modifier.fillMaxSize())
@@ -187,7 +193,8 @@ internal fun JimiComposePrimary(model: JSONObject,
                         preparationActive = preparationActive, canPrepare = canPrepare) { tab ->
                         when (tab) {
                             0 -> Contacts(contentModel, wallpaper, cardMaterial.prepared, scrollTail, safeTop, avatarHandoff, dispatch)
-                            1 -> Search(contentModel, wallpaper, cardMaterial.prepared, scrollTail, safeTop, selected == 1, dispatch)
+                            1 -> Search(contentModel, wallpaper, cardMaterial.prepared, scrollTail, safeTop, selected == 1,
+                                { functionsEditing = it }, dispatch)
                             else -> Mine(contentModel, wallpaper, cardMaterial.prepared, scrollTail, safeTop, dispatch)
                         }
                     }
@@ -411,7 +418,9 @@ private fun imageRequest(path: String): ImageRequest {
 }
 
 @Composable
-private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, scrollTail: Dp, safeTop: Dp, active: Boolean, dispatch: (String, JSONObject?) -> Unit) {
+private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, scrollTail: Dp, safeTop: Dp, active: Boolean,
+                   editingChanged: (Boolean) -> Unit, dispatch: (String, JSONObject?) -> Unit) {
+    val searchList = androidx.compose.foundation.lazy.rememberLazyListState()
     var query by rememberSaveable { mutableStateOf(model.optString("query")) }
     var focused by remember { mutableStateOf(false) }
     val focusAmount = animateFloatAsState(if (focused && active) 1f else 0f, spring(dampingRatio = 1f, stiffness = 400f), label = "focus")
@@ -468,7 +477,7 @@ private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, s
     } }) { headerHeight ->
       val results = model.rememberRows("results")
       OpticalScrollContent { elastic ->
-        LazyColumn(Modifier.fillMaxSize().then(elastic), contentPadding = PaddingValues(18.dp, headerHeight + 16.dp, 18.dp, scrollTail + 16.dp),
+        LazyColumn(Modifier.fillMaxSize().then(elastic), state = searchList, contentPadding = PaddingValues(18.dp, headerHeight + 16.dp, 18.dp, scrollTail + 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             val searched = model.optBoolean("searched")
             val error = model.optString("search_error")
@@ -476,6 +485,14 @@ private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, s
             else if (error.isNotBlank()) item { Text(error, color = MaterialTheme.colorScheme.error) }
             else if (results.isEmpty() && !model.optBoolean("search_loading")) item {
                 Text("暂未找到相关内容，可以试试联网搜索。", modifier = Modifier.padding(20.dp))
+            }
+            if (!searched) item(key = "functions") {
+                val functions = model.rememberRows("functions")
+                Glass(backdrop, Modifier.fillMaxWidth()) {
+                    key(model.optLong("functions_revision")) {
+                        FunctionsGrid(functions, searchList, active, editingChanged, dispatch)
+                    }
+                }
             }
             itemsIndexed(results) { index, row ->
                 val data = JSONObject().put("index", index).put("result_generation", model.optLong("result_generation"))
@@ -573,7 +590,7 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                     }
                 }
             }
-            itemsIndexed(listOf("账号" to "account", "外观" to "appearance", "搜索偏好" to "search_preferences", "搜索记录" to "history", "收藏" to "favorites", "存储清理" to "cleanup", "软件更新" to "update")) { _, (label, action) ->
+            itemsIndexed(listOf("账号" to "account", "外观" to "appearance", "搜索偏好" to "search_preferences", "功能管理" to "functions", "搜索记录" to "history", "收藏" to "favorites", "存储清理" to "cleanup", "软件更新" to "update")) { _, (label, action) ->
                 val anchor = remember { ActionAnchor() }
                 val density = LocalDensity.current.density
                 Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned(anchor::placed), onClick = {
@@ -584,6 +601,7 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                             "account" -> 2
                             "appearance" -> 5
                             "search_preferences" -> 1
+                            "functions" -> 10
                             "history" -> 6
                             "favorites" -> 7
                             "cleanup" -> 8
@@ -714,6 +732,11 @@ private fun Glyph(kind: Int, modifier: Modifier = Modifier, tint: Color = Materi
             6 -> { drawCircle(tint,w*.36f,center,style=stroke); drawLine(tint,center,Offset(w*.5f,h*.26f),stroke.width,StrokeCap.Round); drawLine(tint,center,Offset(w*.68f,h*.58f),stroke.width,StrokeCap.Round) }
             7 -> { val star = Path(); repeat(10) { index -> val angle = -Math.PI/2 + index*Math.PI/5; val r = if (index%2==0) w*.4f else w*.19f; val x=w*.5f+r*kotlin.math.cos(angle).toFloat(); val y=h*.5f+r*kotlin.math.sin(angle).toFloat(); if (index==0) star.moveTo(x,y) else star.lineTo(x,y) }; star.close(); drawPath(star,tint,style=stroke) }
             8 -> { drawLine(tint,Offset(w*.2f,h*.28f),Offset(w*.8f,h*.28f),stroke.width); drawLine(tint,Offset(w*.38f,h*.13f),Offset(w*.62f,h*.13f),stroke.width); val body=Path().apply { moveTo(w*.28f,h*.38f); lineTo(w*.32f,h*.85f); lineTo(w*.68f,h*.85f); lineTo(w*.72f,h*.38f) }; drawPath(body,tint,style=stroke) }
+            10 -> repeat(4) { cell ->
+                drawRoundRect(tint, topLeft = Offset(w * (.14f + .42f * (cell % 2)), h * (.14f + .42f * (cell / 2))),
+                    size = androidx.compose.ui.geometry.Size(w * .30f, h * .30f),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(w * .055f), style = stroke)
+            }
             9 -> { drawLine(tint,Offset(w*.5f,h*.15f),Offset(w*.5f,h*.67f),stroke.width,StrokeCap.Round); val arrow=Path().apply { moveTo(w*.3f,h*.48f); lineTo(w*.5f,h*.68f); lineTo(w*.7f,h*.48f) }; drawPath(arrow,tint,style=stroke); drawLine(tint,Offset(w*.24f,h*.85f),Offset(w*.76f,h*.85f),stroke.width,StrokeCap.Round) }
             else -> { drawRoundRect(tint,Offset(w*.15f,h*.15f),androidx.compose.ui.geometry.Size(w*.7f,h*.7f),androidx.compose.ui.geometry.CornerRadius(w*.15f),style=stroke); drawLine(tint,Offset(w*.32f,h*.5f),Offset(w*.68f,h*.5f),stroke.width,StrokeCap.Round) }
         }

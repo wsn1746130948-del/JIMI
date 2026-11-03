@@ -224,6 +224,8 @@ class Controller:
             "contacts_error": str(status.controls[1].value or "") if status else "",
             "query": ui.search_draft, "dismiss_focus": self.dismiss_focus,
             "announcement": ui._announcement_display_text(),
+            "functions": ui._functions.rows(),
+            "functions_revision": ui._functions.grid_revision,
             "searched": self.searched, "search_error": self.error,
             "search_loading": "search" in self.busy or bool(ui._normal_search_pending),
             "result_generation": self.result_generation,
@@ -388,6 +390,19 @@ class Controller:
             ui.show_primary(ui.active_tab, animate=False)
             ui.show_snack("原生界面通信异常，已恢复兼容界面", True)
             return
+        if name == "function_open":
+            await ui._functions.open_function(payload.get("id"))
+            return
+        if name == "function_remove":
+            ui._functions.remove(payload.get("id"))
+            return
+        if name == "functions_reorder":
+            try:
+                ui._functions.reorder(payload.get("order"))
+            except (OSError, ValueError) as exc:
+                ui.show_snack(str(exc), True)
+                ui._functions.refresh()
+            return
         if name in self.busy:
             return
         self.origin(payload)
@@ -413,6 +428,7 @@ class Controller:
                         ui.open_chat(row, is_group=group)
             return
         actions = {"account": ui.open_account_page, "appearance": ui.open_appearance_page,
+            "functions": ui.open_functions_page,
             "search_preferences": ui.open_search_preferences_page,
             "history": ui.open_history_page, "favorites": ui.open_favorites_page,
             "cleanup": ui.open_storage_cleanup, "policies": ui.open_policies_page,

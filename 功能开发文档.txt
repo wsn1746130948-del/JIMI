@@ -1,0 +1,249 @@
+JIMI 功能开发文档
+适用于“设置中选择下载，搜索页公告下方展示”的功能库
+
+一、当前支持什么
+
+功能包由 HTML、CSS、JavaScript、图片和字体组成，打包成 ZIP 后发布到 JIMI 服务端。
+用户从“我的 → 功能管理”下载需要的功能，下载完成后会出现在搜索页公告下面的“功能”内容框中。
+已下载功能可以离线打开。长按图标进入整理状态，可以拖动排序、点击减号从首页移除，然后点击“完成”。
+
+当前功能在独立的安卓 WebView 中运行。HTML、CSS 和 JavaScript 可以处理计算、倒计时、交互展示、本地包内 JSON 数据等任务。
+当前版本没有提供 JIMI 原生调用 API，没有登录账号、聊天记录、AI 密钥、相册、相机、麦克风或定位的读取接口。
+运行器会拦截包外网络访问。请把脚本、样式、图片和字体一起放入 ZIP，不要引用 CDN、远程接口或外部网站。
+程序切到后台时会关闭当前功能页面。重新打开会重新创建页面，页面中的临时输入和 JavaScript 变量随之重新初始化。
+
+二、功能包目录
+
+正确示例
+
+quick-calc.zip
+  function.json
+  index.html
+  app.js
+  style.css            可选
+  images/icon.png      可选
+
+function.json 必须直接位于 ZIP 根目录。不要把 quick-calc 文件夹本身再套一层打包。
+entry 和 icon 相对于 ZIP 根目录填写。HTML 里的资源路径相对于该 HTML 文件填写。
+例如入口是 pages/index.html，引用根目录 assets/app.js 时，HTML 中应写 ../assets/app.js。
+
+包内文件名及目录名仅使用英文字母、数字、下划线、短横线、点和正斜杠 /。
+包内不支持中文文件名、空格、反斜杠、绝对路径、. 或 .. 路径段，以及 Windows 保留名 CON、NUL、COM1 等。
+文件及目录都不能以点开头，例如 .env、.hidden、.assets、.well-known。不要把开发工具生成的隐藏文件放入 ZIP。
+不同文件名不能仅有大小写区别。单个路径最多 160 个字符。
+可以使用中文功能名称、介绍和页面文字，所有文本文件使用 UTF-8。
+
+三、function.json
+
+{
+  "id": "quick-calc",
+  "name": "随手计算",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "icon": "images/icon.png",
+  "description": "两个数字的加减乘除。"
+}
+
+字段说明
+
+id
+  必填。小写英文字母开头，只能包含小写英文字母、数字、短横线，总长度 1 至 48。
+  同一个功能后续更新保持相同 id。换 id 会被视为另一个独立功能。
+
+name
+  必填。非空，最多 40 个字符。建议短一些，方便首页图标下方显示。
+
+version
+  必填。格式如 1.0.0、1.2.3，也支持 1.0.0-beta.1。
+  三段数字各最多 6 位。预发布后缀最多 32 位，支持英文字母、数字、点和短横线。
+  更新时建议递增版本号。同 id 重新发布后，最新发布的内容替换服务端目录里的旧内容。
+  客户端通过签名和包的 SHA-256 判断内容是否变化。相同版本号但包内容不同，也可能显示可更新。
+
+entry
+  必填。包内真实存在的 .html 或 .htm 文件。
+
+icon
+  可选。省略或填空字符串时使用默认功能图标。
+  自定义图标必须在包内真实存在，可使用 .png、.jpg、.jpeg、.webp、.gif。
+  建议使用 256×256 的正方形图片，控制体积。SVG 可以作为页面资源，不能作为首页图标。
+
+description
+  可选。最多 300 个字符，用于功能管理页介绍用途。
+
+目前没有其他配置字段。增加自定义字段不会获得新的权限或原生能力。
+
+四、大小与文件限制
+
+每个 ZIP 大于 0 字节，最大 16 MiB，即 16,777,216 字节。
+ZIP 展开后的资源总大小最大 32 MiB。
+单个文件最大 8 MiB。
+最多 500 个 ZIP 条目，目录条目也计入数量。
+function.json 最大 64 KiB。
+服务端目录最多发布 100 个功能。
+
+允许的资源扩展名
+  .html .htm .css .js .json .txt
+  .png .jpg .jpeg .webp .gif .svg .ico
+  .woff .woff2 .ttf .otf
+
+使用标准 ZIP 存储或 DEFLATE 压缩。密码加密 ZIP、符号链接、可执行程序、Python 源码、APK、DLL 等均不能作为功能资源。
+服务端发布前和手机下载后都会校验资源。客户端也会验证签名、文件大小及 SHA-256。
+签名私钥只留在服务端，开发者不需要把私钥或 API 密钥打进功能 ZIP。
+
+五、可直接运行的示例
+
+下面完整的 PowerShell 脚本会创建 D:\JIMI功能开发\quick-calc，并生成一个可以直接发布的 ZIP。
+脚本用无 BOM 的 UTF-8 写入文件。图标省略，首页会显示默认图标。
+
+在 Windows PowerShell 中执行以下代码
+
+$featureRoot = 'D:\JIMI功能开发\quick-calc'
+$featureZip = 'D:\JIMI功能开发\quick-calc-1.0.0.zip'
+$featureUtf8 = [System.Text.UTF8Encoding]::new($false)
+New-Item -ItemType Directory -Path $featureRoot -Force | Out-Null
+
+[System.IO.File]::WriteAllText((Join-Path $featureRoot 'function.json'), @'
+{
+  "id": "quick-calc",
+  "name": "随手计算",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "description": "离线完成两个数字的加减乘除。"
+}
+'@, $featureUtf8)
+
+[System.IO.File]::WriteAllText((Join-Path $featureRoot 'index.html'), @'
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>随手计算</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px 18px; font-family: system-ui,sans-serif; background: #f1f5fb; color: #1d2939; }
+    main { max-width: 460px; margin: 0 auto; padding: 24px; background: white; border-radius: 24px; }
+    h1 { margin: 0 0 24px; font-size: 26px; }
+    label { display: block; margin-top: 16px; }
+    input, select, button { width: 100%; margin-top: 8px; padding: 14px; border-radius: 14px; border: 1px solid #d5deeb; font: inherit; }
+    button { margin-top: 24px; background: #2563eb; color: white; border: 0; }
+    output { display: block; min-height: 70px; margin-top: 22px; font-size: 24px; overflow-wrap: anywhere; }
+  </style>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>随手计算</h1>
+    <label>第一个数字<input id="left" type="number" step="any" inputmode="decimal"></label>
+    <label>计算方式<select id="operation"><option value="+">加</option><option value="-">减</option><option value="*">乘</option><option value="/">除</option></select></label>
+    <label>第二个数字<input id="right" type="number" step="any" inputmode="decimal"></label>
+    <button id="calculate" type="button">计算</button>
+    <output id="result" aria-live="polite">输入两个数字开始计算</output>
+  </main>
+</body>
+</html>
+'@, $featureUtf8)
+
+[System.IO.File]::WriteAllText((Join-Path $featureRoot 'app.js'), @'
+"use strict";
+document.getElementById("calculate").addEventListener("click", () => {
+  const left = document.getElementById("left").value.trim();
+  const right = document.getElementById("right").value.trim();
+  const result = document.getElementById("result");
+  const a = Number(left);
+  const b = Number(right);
+  if (!left || !right || !Number.isFinite(a) || !Number.isFinite(b)) {
+    result.textContent = "请输入两个有效数字";
+    return;
+  }
+  const op = document.getElementById("operation").value;
+  if (op === "/" && b === 0) {
+    result.textContent = "除数不能为零";
+    return;
+  }
+  const value = op === "+" ? a + b : op === "-" ? a - b : op === "*" ? a * b : a / b;
+  result.textContent = Number.isFinite(value) ? String(Number(value.toPrecision(12))) : "结果超出范围";
+});
+'@, $featureUtf8)
+
+$featureFiles = @(
+  (Join-Path $featureRoot 'function.json'),
+  (Join-Path $featureRoot 'index.html'),
+  (Join-Path $featureRoot 'app.js')
+)
+Compress-Archive -LiteralPath $featureFiles -DestinationPath $featureZip -CompressionLevel Optimal -Force
+Write-Output $featureZip
+
+打开生成的 ZIP，第一层应直接看到 function.json、index.html 和 app.js。
+本示例的内联 CSS 与外部 app.js 都能在当前运行器中使用。
+
+六、开发与检查
+
+可以先用电脑浏览器打开 index.html，检查布局和计算结果。
+最后要在 JIMI 安卓端再测试一次。浏览器允许的功能不一定在 JIMI 运行器中开放。
+
+如果开发环境已放在 D:\ai code，可以使用与服务端相同的校验器检查 ZIP
+
+cd 'D:\ai code'
+py -3.12 -c "from jimi_functions_protocol import inspect_package; print(inspect_package(r'D:\JIMI功能开发\quick-calc-1.0.0.zip'))"
+
+检查应包含以下操作
+  输入为空、正常小数、负数、除零。
+  手机输入法显示和收起，内容是否仍可操作。
+  关闭网络后重新打开已安装功能。
+  离开功能页、重新打开，确认不依赖上一次保留的 JavaScript 变量。
+  图标文件缺失、名称很长、深色模式、窄屏与较大系统字体。
+
+七、发布、更新与下架
+
+电脑本地服务端
+  打开“内容与发布”分类中的“功能管理”。
+  选择准备好的 ZIP，发布后会加入服务端签名功能目录。
+  可以生成自带的离线示例包，先验证上传与手机下载的流程。
+  已发布项目可以选择后下架。
+
+安卓远程控制端
+  使用已绑定的管理员进入“更多 → 功能管理”查看目录。
+  在“管理操作”中选择“上传并发布功能”，选择不超过 16 MiB 的 ZIP，然后确认。
+  文件通过现有的加密远程管理通道分块上传，每块最大 4 MiB。签名在 VPS 服务端完成。
+  下架时选择对应功能，再执行“下架功能”。
+  远程操作沿用管理员权限和审计机制。
+
+首次发布需要服务端已有与手机安装包匹配的 jimi_update_trust.json 和 update-signing-private.pem。
+沿用现有更新系统的签名密钥。不要为了发布功能另生成一套密钥覆盖旧密钥。
+手机不会接收签名私钥。移动服务器时，把原服务端数据文件夹及密钥一并迁移。
+
+后续更新
+  保持 id 不变，修改资源和版本号，重新生成 ZIP，再发布。
+  用户刷新“功能管理”后会看到可更新内容，点击“更新”才下载新的 ZIP。
+  当前更新单位是整个功能 ZIP，不会重新下载 JIMI APK，也不是 ZIP 内单文件差量更新。
+  新包校验并安装成功后替换该功能的旧资源。下载失败时保留原来已安装的版本。
+  如果增加当前客户端没有的原生能力，需要升级 JIMI 客户端，再发布依赖该能力的功能。
+
+下架
+  下架后新用户不能再从目录下载该功能。
+  已经下载的功能仍可以在手机本地打开。下架不会远程删除用户手机里的已安装功能。
+
+八、缓存、移除和卸载
+
+首页图标顺序和已安装资源按当前服务端与用户账号分别保存。
+“从首页移除”只隐藏入口，资源仍保留，用户可在功能管理中重新添加。
+“卸载”删除该功能的本地资源和入口。
+当前功能运行器关闭 DOM Storage 和 Web SQL，不能使用 localStorage、sessionStorage 来保存数据。
+页面还使用不授予同源权限的沙盒，不能依靠 IndexedDB 保存功能数据；每次打开的独立来源也会变化。
+不要把功能页输入视为已保存的数据。当前版本只适合不需要跨次保留用户数据的功能。
+下载的包资源属于已安装功能内容，不是普通图片缓存；要释放这部分空间，使用功能管理里的“卸载”。
+
+九、运行限制
+
+所有网页资源使用包内相对路径。运行器使用每次打开时新建的独立内部来源，网址不需要也不应写进功能代码。
+允许包内 JavaScript 和内联 script，允许包内 CSS 和内联 style。
+禁止 eval、new Function 和远程脚本。不要使用依赖 eval 的开发版打包输出，选择适合生产环境的静态构建。
+fetch 只能访问当前功能包内的资源，例如 fetch("data.json")。不能调用远程 API。
+不能嵌入 iframe，不能创建 Web Worker 或 Service Worker，不能导航到外部网站或触发文件下载。
+图片可以使用包内资源或 data URL。字体需要放在包内。不会接受网页的定位、相机、麦克风等权限申请。
+不应使用 Cookie 或浏览器存储来维持登录。功能无法调用 JIMI 的账号、聊天或 AI 接口。
+页面颜色和内容由功能作者定义，当前没有读取 JIMI 外观配色的 JavaScript API。
+首页外层的功能卡片和排序界面由 JIMI 提供，功能作者无需实现首页拖拽。
+
+协议、签名和发布由 JIMI 统一处理。功能作者负责功能内容、界面和静态资源。

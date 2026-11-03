@@ -29,6 +29,7 @@ PROOF_PREFIX = b"JIMI-REMOTE-DEVICE-LOGIN-V1\n"
 _TOKEN = re.compile(r"[0-9a-f]{64}\Z")
 _REQUEST = re.compile(r"[0-9a-f]{32}\Z")
 ACTION_NAMES = {
+    "function.publish": "发布功能", "function.unpublish": "下架功能",
     "feedback.accept": "受理反馈", "feedback.resolve": "解决反馈",
     "appeal.approve": "同意申诉并解封", "appeal.reject": "拒绝申诉",
     "user.rename": "修改用户昵称", "user.password": "重置用户密码",

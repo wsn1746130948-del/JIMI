@@ -282,7 +282,7 @@ class MillenniumUITests(unittest.TestCase):
         listing = view.content.controls[1]
         cards = [card for card in listing.controls if isinstance(card, ft.Container)
                  and getattr(self.card_surface(card), "_millennium_role", None) == "card"]
-        self.assertEqual(len(cards), 9)  # Profile, seven existing functions, and the Plus entry.
+        self.assertEqual(len(cards), 10)  # Profile, eight functions, and the Plus entry.
         self.assertIn(["JIMI", "Plus"], [labels(self.card_surface(card)) for card in cards])
         contents = [self.card_surface(card).content for card in cards]
         callbacks = [card.on_click for card in cards]

@@ -18,11 +18,16 @@ import 'header_viewport.dart';
 import 'chat_avatar_flight.dart';
 import 'center_tip.dart';
 import 'minimal_tabs.dart';
+import 'functions_grid.dart';
 
 class Extension extends FletExtension {
   @override
   Widget? createWidget(Key? key, Control control) {
     switch (control.type) {
+      case 'JimiFunctionsScene':
+        return FunctionsSceneControl(key: key, control: control);
+      case 'JimiFunctionsGrid':
+        return FunctionsGridControl(key: key, control: control);
       case 'JimiMinimalTabs':
         return MinimalTabsControl(key: key, control: control);
       case 'JimiCenterTip':

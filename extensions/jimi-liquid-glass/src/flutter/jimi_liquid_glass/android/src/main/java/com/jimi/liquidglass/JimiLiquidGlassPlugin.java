@@ -42,6 +42,15 @@ public final class JimiLiquidGlassPlugin
     }
 
     @Override public void onMethodCall(MethodCall call, MethodChannel.Result result) {
+        if ("openFunction".equals(call.method)) {
+            try {
+                if (!(call.arguments instanceof java.util.Map)) throw new IllegalArgumentException();
+                result.success(NativeFunctionActivity.open(activity, (java.util.Map<?, ?>) call.arguments));
+            } catch (RuntimeException failure) {
+                result.error("function_unavailable", "Unable to open installed function", null);
+            }
+            return;
+        }
         if ("nativeBrowserSupported".equals(call.method)) {
             result.success(NativeBrowserSessions.supported(activity));
             return;

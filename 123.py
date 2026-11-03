@@ -26,6 +26,7 @@ from jimi_background_inbox import install_background_inbox
 from jimi_ban_appeals_server import BanAppeals
 from jimi_feedback_server import FeedbackService
 from jimi_private_relay import PrivateRelay, RelayDirectory
+from jimi_functions_server import FunctionPublisher, install_function_routes, build_functions_tab
 import jimi_server_runtime as server_runtime
 import jimi_ai as ai_runtime
 import jimi_group_assistant as group_ai_runtime
@@ -82,6 +83,8 @@ except (ValueError, OSError):
     # Chat remains usable before the administrator configures update signing.
     runtime_logger.warning("update_signing_not_ready", extra={"jimi_event": "update_signing_not_ready"})
 install_update_routes(app, mobile_update_publisher)
+function_publisher = FunctionPublisher(os.path.join(BASE_DIR, "functions"), mobile_update_publisher)
+install_function_routes(app, function_publisher)
 COMPLIANCE_DIR = os.path.join(BASE_DIR, "uploads", "compliance")
 MEDIA_DIR = os.path.join(BASE_DIR, "uploads", "media")
 
@@ -791,6 +794,7 @@ BAN_ACTOR_FIELDS = {
 PUBLIC_BOOTSTRAP_ENDPOINTS = frozenset({
     "ping", "mobile_capabilities", "check_update", "download_update",
     "mobile_update_manifest", "mobile_update_artifact",
+    "function_catalog", "function_package",
 })
 
 
@@ -3666,7 +3670,7 @@ def schedule_server_refresh(callback, interval):
 def build_console_navigation(parent):
     groups = {
         "总览": ("服务器总览",),
-        "内容与发布": ("强推全网公告", "视频库管理", "更新发布"),
+        "内容与发布": ("强推全网公告", "视频库管理", "功能管理", "更新发布"),
         "AI 与会员": ("AI 服务", "Plus开通状况"),
         "审查与运维": ("实时审查中心", "状态监测", "远程管理"),
     }
@@ -3728,6 +3732,7 @@ tab_plus_status = console_pages["Plus开通状况"]
 build_plus_status_tab(tab_plus_status)
 tab_remote_admin = console_pages["远程管理"]
 build_remote_admin_tab(tab_remote_admin, remote_admin)
+build_functions_tab(console_pages["功能管理"], function_publisher)
 
 # -----------------------------------------------------------
 # 🌐 面板一：服务器总览 (带地理位置树状展示)

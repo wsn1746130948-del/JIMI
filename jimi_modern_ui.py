@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import base64
 import html
-from dataclasses import fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any, Callable
 
 import flet as ft
@@ -19,6 +19,28 @@ from jimi_liquid_ui import contact_avatar_action
 @ft.control("JimiMinimalTabs")
 class MinimalTabs(ft.CupertinoSlidingSegmentedButton):
     """The minimal theme's native sliding control, with a continuous track."""
+
+
+@ft.control("JimiFunctionsGrid")
+class FunctionsGrid(ft.LayoutControl):
+    """Locally animated icons. Only completed user actions cross the bridge."""
+
+    items: list[dict[str, str]] = field(default_factory=list)
+    accent: str = "#2563EB"
+    dark: bool = False
+    on_action: ft.EventHandler["FunctionActionEvent"] | None = None
+
+
+@dataclass
+class FunctionActionEvent(ft.Event[FunctionsGrid]):
+    payload: str = ""
+
+
+@ft.control("JimiFunctionsScene")
+class FunctionsScene(ft.LayoutControl):
+    """Retain the page while native icon editing gives it a recessed scale."""
+
+    content: ft.Control
 
 
 def apply_palette(p: Any) -> Any:
@@ -366,6 +388,7 @@ def new_mine_page(ui: Any, version: str = "") -> ft.Control:
         new_mine_menu(ui, "账号", "", ft.Icons.ACCOUNT_CIRCLE_OUTLINED, lambda _: ui.open_account_page()),
         new_mine_menu(ui, "外观", "", ft.Icons.PALETTE_OUTLINED, lambda _: ui.open_appearance_page()),
         new_mine_menu(ui, "搜索偏好", "", ft.Icons.SEARCH_ROUNDED, lambda _: ui.open_search_preferences_page()),
+        new_mine_menu(ui, "功能管理", "", ft.Icons.APPS_ROUNDED, ui.open_functions_page),
         new_mine_menu(ui, "搜索记录", "", ft.Icons.HISTORY_ROUNDED, lambda _: ui.open_history_page()),
         new_mine_menu(ui, "收藏", "", ft.Icons.STAR_BORDER_ROUNDED, lambda _: ui.open_favorites_page()),
         new_mine_menu(ui, "存储清理", "", ft.Icons.CLEANING_SERVICES_OUTLINED, ui.open_storage_cleanup),
@@ -454,9 +477,9 @@ def new_search_page(ui: Any) -> ft.Control:
     ]), padding=18, radius=20)
     ui.search_result_host = ft.Container(
         expand=True, alignment=ft.Alignment.TOP_CENTER,
-        content=ft.ListView(expand=True, spacing=0,
+        content=ft.ListView(expand=True, spacing=10,
                             padding=ft.Padding(20, 4, 20, ui._primary_navigation_clearance() + 18),
-                            controls=[announcement]),
+                            controls=[announcement, ui._functions.panel(padding=18, radius=20)]),
     )
     view = ft.Container(
         expand=True, bgcolor=p.bg,

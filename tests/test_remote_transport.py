@@ -2,12 +2,14 @@
 import base64
 import copy
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
 import time
 import unittest
 import uuid
+import zipfile
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives import serialization, hashes
@@ -100,6 +102,70 @@ class RemoteTransportTests(unittest.TestCase):
             self.assertNotIn(private, raw)
         self.assertNotIn("ordinary-private-password", json.dumps(response))
         self.assertGreaterEqual(len(self.outer), 8)
+
+    def test_encrypted_function_publish_uses_bounded_chunks_and_audited_jobs(self):
+        from jimi_functions_server import FunctionPublisher, create_example_package
+        from jimi_remote_control import AdminClient, RemoteError
+        from jimi_update_protocol import verify_envelope
+        library = FunctionPublisher(Path(self.folder.name) / "functions", self.publisher)
+        self.backend["function_publisher"] = library
+        self.login()
+        admin = AdminClient("http://fixture", self.client.token, transport=self.client)
+        archive = Path(self.folder.name) / "function.zip"
+        create_example_package(archive)
+        with zipfile.ZipFile(archive, "a", zipfile.ZIP_STORED) as bundle:
+            bundle.writestr("payload.png", os.urandom(4 * 1024 * 1024 + 100))
+        progress = []
+        upload = admin.upload_file(str(archive), purpose="function", progress=lambda n, total: progress.append((n, total)))
+        self.assertEqual(len(progress), 2)
+        self.assertEqual(progress[-1][0], archive.stat().st_size)
+        forms = admin.get("manage/functions")
+        form = forms["forms"][0]
+        self.assertEqual(form["id"], "function.publish")
+        result = admin.post("actions/function.publish", {"request_id": uuid.uuid4().hex, "target_id": "",
+            "revision": forms["revision"], "confirmed": True, "values": {"upload_id": upload}})
+        for _ in range(200):
+            job = admin.get("manage/jobs/" + result["job"]["id"])["job"]
+            if job["state"] != "running":
+                break
+            time.sleep(.005)
+        self.assertEqual(job["state"], "done", job)
+        payload = verify_envelope(library.catalog(), self.public_key)
+        self.assertEqual(payload["items"][0]["id"], "counter")
+        self.assertFalse(list((Path(self.folder.name) / "updates/remote-upload").iterdir()))
+        self.assertEqual(admin.get("sections/functions")["items"][0]["name"], "计数器")
+        entries = admin.get("audit")["items"]
+        self.assertTrue(any(entry.get("action") == "function.publish" and entry.get("success") for entry in entries))
+        self.assertNotIn('"filename": "function.zip"', "".join(self.outer))
+        with self.assertRaises(RemoteError):
+            admin.post("uploads/begin", {"filename": "too-big.zip", "size": 16 * 1024 * 1024 + 1, "purpose": "function"})
+        forms = admin.get("manage/functions", target_id="counter")
+        result = admin.post("actions/function.unpublish", {"request_id": uuid.uuid4().hex, "target_id": "counter",
+            "revision": forms["revision"], "confirmed": True, "values": {}})
+        for _ in range(200):
+            job = admin.get("manage/jobs/" + result["job"]["id"])["job"]
+            if job["state"] != "running":
+                break
+            time.sleep(.005)
+        self.assertEqual(job["state"], "done", job)
+        self.assertEqual(library.catalog()["payload"]["items"], [])
+
+    def test_function_staging_belongs_to_one_admin_session_and_retransmits_exact_bytes(self):
+        self.login()
+        begun = self.client.request("POST", "uploads/begin", values={"filename": "fixture.zip", "size": 10,
+                                                                    "purpose": "function"})["upload"]["id"]
+        self.client.request("PUT", f"uploads/{begun}/chunks", params={"offset": 0}, binary=b"12345")
+        repeated = self.client.request("PUT", f"uploads/{begun}/chunks", params={"offset": 0}, binary=b"12345")
+        self.assertEqual(repeated["upload"]["offset"], 5)
+        with self.assertRaises(wire.TransportError):
+            self.client.request("PUT", f"uploads/{begun}/chunks", params={"offset": 0}, binary=b"xxxxx")
+        other = wire.SecureAdminTransport("http://fixture", self.identity["certificate"])
+        self.addCleanup(other.close)
+        self.login(other)
+        with self.assertRaises(wire.TransportError) as denied:
+            other.request("GET", f"uploads/{begun}")
+        self.assertEqual(denied.exception.status_code, 404)
+        self.client.request("POST", f"uploads/{begun}/cancel", values={})
 
     def test_one_login_event_and_no_read_events_on_browsing(self):
         result = self.login()

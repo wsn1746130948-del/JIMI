@@ -68,12 +68,19 @@ class AdminClient:
     def post(self, path: str, values: dict) -> dict:
         return self._request("POST", path, values=values)
 
-    def upload_file(self, filename: str, *, progress=None, cancelled=None) -> str:
+    def upload_file(self, filename: str, *, progress=None, cancelled=None, purpose="update") -> str:
         path = Path(filename)
         size = path.stat().st_size
         if not 0 < size <= 1024 * 1024 * 1024:
             raise RemoteError("更新文件不能为空，且不能超过 1 GB。")
-        upload = self.post("uploads/begin", {"filename": path.name, "size": size})["upload"]
+        if not isinstance(purpose, str) or purpose not in {"update", "function"}:
+            raise RemoteError("上传用途无效。")
+        if purpose == "function" and (path.suffix.lower() != ".zip" or size > 16 * 1024 * 1024):
+            raise RemoteError("功能请选择不超过 16 MB 的 ZIP 文件。")
+        begin = {"filename": path.name, "size": size}
+        if purpose == "function":
+            begin["purpose"] = purpose
+        upload = self.post("uploads/begin", begin)["upload"]
         identifier = str(upload["id"])
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identifier):
             raise RemoteError("上传编号无效。")
@@ -169,6 +176,7 @@ LABELS = {
     "last_active": "最后活跃", "ban": "封禁状态", "plus": "Plus 状态",
     "friend_count": "好友数", "group_count": "加入群数", "name": "名称",
     "title": "标题", "content": "内容", "enabled": "已启用", "active": "有效",
+    "size": "下载大小（字节）",
     "reason": "原因", "until": "截止时间", "expires_at": "到期时间",
     "starts_at": "开始时间", "ends_at": "结束时间", "banned": "已封禁",
     "mode": "模式", "owner": "群主", "member_count": "成员数",
@@ -262,9 +270,9 @@ class RemoteControlApp:
               "policies": "用户协议与隐私政策", "updates": "更新状态",
               "ai": "AI 服务", "plus": "Plus", "moderation": "封禁与违规",
               "feedback": "意见与反馈", "appeals": "封禁申述",
-              "videos": "视频与信息库", "audit": "管理记录"}
+              "videos": "视频与信息库", "audit": "管理记录", "functions": "功能管理"}
     MORE = ("groups", "announcements", "policies", "updates", "ai", "plus",
-            "moderation", "appeals", "feedback", "videos", "audit")
+            "moderation", "appeals", "feedback", "videos", "functions", "audit")
 
     def __init__(self, page, ft=None):
         if ft is None:
@@ -505,7 +513,7 @@ class RemoteControlApp:
                     on_click=self._item_handler(item))]))
             else:
                 body = [self._text(readable(item))]
-                if self.current_view in {"ai", "videos", "moderation"}:
+                if self.current_view in {"ai", "videos", "moderation", "functions"}:
                     body.append(ft.TextButton("管理此项", on_click=self._manage_handler(
                         item.get("editor_target") or item.get("id") or "")))
                 controls.append(self._card(body))
@@ -795,9 +803,11 @@ class RemoteControlApp:
             maximum = int(field.get("max_bytes") or 2 * 1024 * 1024)
             if selected.size <= 0 or selected.size > maximum:
                 raise RemoteError(f"文件不能为空，且不能超过 {maximum / 1048576:g} MB。")
+            if field.get("purpose") == "function" and Path(selected.name).suffix.lower() != ".zip":
+                raise RemoteError("请选择功能 ZIP 文件。")
             if field.get("upload"):
                 if not selected.path:
-                    raise RemoteError("无法读取所选更新文件，请重新选择手机本地的安装包。")
+                    raise RemoteError("无法读取所选文件，请重新选择手机本地文件。")
                 value = {"local_path": selected.path, "name": selected.name, "size": selected.size}
             else:
                 def read_small():
@@ -892,8 +902,9 @@ class RemoteControlApp:
                 if definition.get("upload") and isinstance(file, dict):
                     identifier = self._submission_uploads.get(name)
                     if not identifier:
+                        options = {"purpose": "function"} if definition.get("purpose") == "function" else {}
                         identifier = client.upload_file(file["local_path"], progress=progress,
-                            cancelled=lambda: self.closed or not self.context.accepts(stamp))
+                            cancelled=lambda: self.closed or not self.context.accepts(stamp), **options)
                         loop.call_soon_threadsafe(self._remember_upload, name, identifier, stamp)
                     wire_values[name] = identifier
             if self.closed or not self.context.accepts(stamp):

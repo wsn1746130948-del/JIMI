@@ -21,6 +21,7 @@ import unicodedata
 from urllib.parse import urlsplit
 
 from flask import g, jsonify, request
+from jimi_functions_protocol import MAX_PACKAGE_SIZE
 
 
 MAX_UPLOAD = 1024 * 1024 * 1024
@@ -40,6 +41,7 @@ _SECTIONS = {
     "update.withdraw": "updates",
     "feedback.accept": "feedback", "feedback.resolve": "feedback",
     "appeal.approve": "appeals", "appeal.reject": "appeals",
+    "function.publish": "functions", "function.unpublish": "functions",
 }
 _UNITS = [("小时", "小时"), ("天", "天"), ("星期", "星期"), ("月", "月")]
 _MODES = [("chat", "聊天封禁"), ("full", "完全封禁")]
@@ -104,6 +106,8 @@ class RemoteActions:
         return store[target]
 
     def _snapshot(self, section, target):
+        if section == "functions":
+            return self._function_publisher().catalog()["payload"]["items"]
         if section in ("feedback", "appeals"):
             if not target:
                 return {}
@@ -144,6 +148,14 @@ class RemoteActions:
 
     def _forms(self, section, target):
         f = _field
+        if section == "functions":
+            forms = [_form("function.publish", "上传并发布功能", [f("upload_id", "功能 ZIP", "file",
+                maximum=MAX_PACKAGE_SIZE, max_bytes=MAX_PACKAGE_SIZE, transport="chunks", upload=True,
+                purpose="function")], True)]
+            if target:
+                self._target(target, {row["id"]: row for row in self._snapshot(section, target)})
+                forms.append(_form("function.unpublish", "下架功能", [], True))
+            return forms
         if section in ("feedback", "appeals"):
             state = self._snapshot(section, target).get("status")
             if state == "new" and section == "feedback":
@@ -362,10 +374,11 @@ class RemoteActions:
                 audit_target = self._operation_target(action, target, values)
                 # Keep a readable snapshot before deleting or renaming the object.
                 target_label = ""
-                if action in {"user.delete", "user.rename", "group.disband", "group.rename", "ai.delete", "video.delete"}:
+                if action in {"user.delete", "user.rename", "group.disband", "group.rename", "ai.delete", "video.delete", "function.unpublish"}:
                     target_label = self.service.audit_target_resolver()(action, audit_target)
                 audit = (action, audit_target, identifier, self._audit_actor(), target_label)
-                asynchronous = action in {"update.publish", "update.publish_url", "update.withdraw"}
+                asynchronous = action in {"update.publish", "update.publish_url", "update.withdraw",
+                                          "function.publish", "function.unpublish"}
                 try:
                     if asynchronous:
                         result = self._start_publication(action, values, audit)
@@ -404,6 +417,8 @@ class RemoteActions:
         # URLs, entered passwords, API keys, message bodies or policy contents.
         if action.startswith("update."):
             target = values["channel"]
+        elif action == "function.publish":
+            target = "功能库"
         elif action == "moderation.words":
             verb = "添加" if values["operation"] == "add" else "移除"
             target = verb + _WORD_LEVELS[values["level"]] + "违禁词"
@@ -748,11 +763,16 @@ class RemoteActions:
         if not isinstance(body, dict):
             raise ActionError("上传信息无效。")
         name, size = body.get("filename"), body.get("size")
+        purpose = body.get("purpose", "update")
+        if not isinstance(purpose, str) or purpose not in {"update", "function"}:
+            raise ActionError("上传用途无效。")
         if (not isinstance(name, str) or len(name) > 160 or name != Path(name).name
                 or "/" in name or "\\" in name or any(ord(c) < 32 for c in name)
                 or type(size) is not int or not 0 < size <= MAX_UPLOAD):
             raise ActionError("请选择不超过 1 GB 的有效更新文件。")
         suffix = Path(name).suffix.lower()
+        if purpose == "function" and (suffix != ".zip" or size > MAX_PACKAGE_SIZE):
+            raise ActionError("功能请选择不超过 16 MB 的 ZIP 文件。")
         if suffix not in {".apk", ".exe", ".zip", ".msi", ".bin", ".aab"}:
             raise ActionError("此更新文件类型不受支持。")
         with self._lock:
@@ -765,13 +785,15 @@ class RemoteActions:
             with path.open("xb"):
                 pass
             self._uploads[identifier] = {"path": path, "size": size, "offset": 0,
-                "owner": self._principal(), "touched": time.monotonic(), "publishing": False}
+                "owner": self._principal(), "touched": time.monotonic(), "publishing": False,
+                "purpose": purpose, "session": self._upload_session()}
             return {"status": "success", "upload": self._upload_view(identifier)}
 
     def _upload(self, identifier):
         self._clean_uploads()
         value = self._uploads.get(identifier)
-        if not value or value["owner"] != self._principal():
+        if (not value or value["owner"] != self._principal()
+                or (value.get("purpose") == "function" and value.get("session") != self._upload_session())):
             raise ActionError("上传任务已过期或不存在，请重新选择文件。", 404, "UPLOAD_NOT_FOUND")
         return value
 
@@ -825,6 +847,22 @@ class RemoteActions:
     def _start_publication(self, action, values, audit):
         if self._publishing:
             raise ActionError("已有更新正在发布，请稍后重试。", 409, "PUBLICATION_RUNNING")
+        if action.startswith("function."):
+            publisher = self._function_publisher()
+            if action == "function.unpublish":
+                return self._queue_job(lambda: publisher.unpublish(audit[1]), audit=audit,
+                    success_message="功能已下架。", failure_message="功能下架失败，请刷新功能列表后重试。",
+                    start_message="正在下架功能…")
+            upload_id = values["upload_id"]
+            upload = self._upload(upload_id)
+            if (upload.get("purpose") != "function" or upload["size"] > MAX_PACKAGE_SIZE
+                    or upload["path"].suffix != ".zip" or upload["offset"] != upload["size"]
+                    or upload["path"].stat().st_size != upload["size"]):
+                raise ActionError("功能 ZIP 尚未上传完成，请重新选择文件。")
+            return self._queue_job(lambda: publisher.publish(upload["path"]), upload_id, audit=audit,
+                success_message="功能已签名发布，用户可在功能管理中下载。",
+                failure_message="功能发布失败，请检查 ZIP 结构、function.json 与服务端签名配置。",
+                start_message="正在校验并发布功能…")
         if action == "update.withdraw":
             return self._queue_job(lambda: self._do_update_withdraw("", values), audit=audit, success_message="更新已撤回。")
         callback = self.backend.get("perform_update_publication")
@@ -832,6 +870,8 @@ class RemoteActions:
             raise ActionError("服务端尚不支持远程发布，请更新服务端。", 503, "ACTION_UNAVAILABLE")
         upload_id = values.get("upload_id") if action == "update.publish" else None
         upload = self._upload(upload_id) if upload_id else None
+        if upload and upload.get("purpose", "update") != "update":
+            raise ActionError("功能上传不能用于软件更新，请重新选择文件。")
         if upload and (upload["offset"] != upload["size"] or upload["path"].stat().st_size != upload["size"]):
             raise ActionError("更新文件尚未上传完成。")
         url = values.get("download_url", "")
@@ -846,7 +886,20 @@ class RemoteActions:
                      str(upload["path"]) if upload else "", values["allow_hot"])
         return self._queue_job(publish, upload_id, audit=audit)
 
-    def _queue_job(self, callback, upload_id=None, *, audit, success_message="更新已发布。"):
+    def _function_publisher(self):
+        publisher = self.backend.get("function_publisher")
+        if publisher is None:
+            raise ActionError("服务端尚不支持功能发布，请更新服务端。", 503, "ACTION_UNAVAILABLE")
+        return publisher
+
+    @staticmethod
+    def _upload_session():
+        principal = getattr(g, "remote_admin_principal", {})
+        return str(principal.get("session_id") or "") if isinstance(principal, dict) else ""
+
+    def _queue_job(self, callback, upload_id=None, *, audit, success_message="更新已发布。",
+                   failure_message="更新发布失败，请检查 APK、签名配置或下载地址后重试。",
+                   start_message="正在后台发布更新…"):
         upload = self._uploads.get(upload_id) if upload_id else None
         identifier, owner = secrets.token_hex(16), self._principal()
         while len(self._jobs) >= 32:
@@ -854,7 +907,7 @@ class RemoteActions:
             if old is None:
                 raise ActionError("发布任务过多，请稍后重试。", 429, "PUBLICATION_LIMIT")
             self._jobs.pop(old)
-        self._jobs[identifier] = {"id": identifier, "state": "running", "msg": "正在分析并发布更新…", "owner": owner}
+        self._jobs[identifier] = {"id": identifier, "state": "running", "msg": start_message, "owner": owner}
         self._publishing = True
         if upload:
             upload["publishing"] = True
@@ -864,7 +917,7 @@ class RemoteActions:
                 callback()
                 state, message = "done", success_message
             except Exception:
-                state, message = "error", "更新发布失败，请检查 APK、签名配置或下载地址后重试。"
+                state, message = "error", failure_message
             finally:
                 if not self._record_operation(audit, state == "done"):
                     message += " 管理记录写入失败，请在服务端检查磁盘空间。"
@@ -889,7 +942,7 @@ class RemoteActions:
             if upload:
                 upload["publishing"] = False
             raise
-        return {"msg": "正在后台发布更新…", "job": {"id": identifier, "state": "running"}}
+        return {"msg": start_message, "job": {"id": identifier, "state": "running"}}
 
     def job(self, identifier):
         with self._lock:

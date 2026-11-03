@@ -45,6 +45,9 @@ class PresentationUI:
     def open_feedback_page(self, _=None):
         self.events.append("feedback")
 
+    def open_functions_page(self, _=None):
+        self.events.append("functions")
+
     """Only local controls and callback recording; no application startup."""
 
     def __init__(self, dark=False):
@@ -185,6 +188,7 @@ class LiquidPresentationTests(unittest.TestCase):
             control.on_click(SimpleNamespace(control=control))
         self.assertIn("account", ui.events)
         self.assertIn("appearance", ui.events)
+        self.assertIn("functions", ui.events)
         self.assertIn("history", ui.events)
         self.assertIn("favorites", ui.events)
         self.assertIn("cleanup", ui.events)

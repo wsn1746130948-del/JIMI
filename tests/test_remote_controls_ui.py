@@ -142,6 +142,22 @@ class RemoteControlsUITests(unittest.IsolatedAsyncioTestCase):
         app.client.post.assert_not_called()
         self.assertTrue(app.error)
 
+    async def test_function_publication_uploads_a_zip_once_with_its_own_purpose(self):
+        app = self.app("functions")
+        self.assertIn("functions", app.MORE)
+        app.manage_target, app.manage_revision = "", "function-revision"
+        app.choose_form({"id": "function.publish", "title": "发布功能", "destructive": True,
+            "fields": [{"name": "upload_id", "label": "功能 ZIP", "type": "file", "required": True,
+                        "upload": True, "purpose": "function", "max_bytes": 16 * 1024 * 1024}]})
+        app.client.upload_file.return_value = "f" * 32
+        app.client.post.side_effect = remote.RemoteError("结果尚未确认")
+        values = {"upload_id": {"local_path": "D:/fixture/counter.zip", "name": "counter.zip", "size": 1024}}
+        await app.execute_form(values, confirmed=True)
+        await app.execute_form(values, confirmed=True)
+        app.client.upload_file.assert_called_once()
+        self.assertEqual(app.client.upload_file.call_args.kwargs["purpose"], "function")
+        self.assertEqual(app.client.post.call_args.args[1]["values"], {"upload_id": "f" * 32})
+
     async def test_uncertain_retry_reuses_request_id_and_changed_values_get_a_new_id(self):
         app = self.app()
         app.manage_target, app.manage_revision = "fixture-user", "fixture-rev"

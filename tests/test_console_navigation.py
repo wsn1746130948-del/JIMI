@@ -51,7 +51,7 @@ class ConsoleNavigationTests(unittest.TestCase):
                 self.select(self.selector, name)
                 self.assertEqual(self.visible(), [name])
                 reached.add(name)
-        self.assertEqual(reached, {"服务器总览", "实时审查中心", "强推全网公告", "视频库管理", "更新发布",
+        self.assertEqual(reached, {"服务器总览", "实时审查中心", "强推全网公告", "视频库管理", "功能管理", "更新发布",
                                    "状态监测", "AI 服务", "Plus开通状况", "远程管理"})
         self.select(self.groups, "内容与发布")
         self.select(self.selector, "强推全网公告")

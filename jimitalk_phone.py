@@ -69,6 +69,7 @@ import jimi_performance
 import jimi_ai
 from jimi_background_messages import BackgroundMessages
 from jimi_private_chat_ui import PrivateChat
+from jimi_functions_ui import Functions
 from jimi_ban_appeals_ui import BanAppeals
 from jimi_feedback_log import FeedbackLog, capture_flet_errors
 from jimi_feedback_ui import Feedback
@@ -1297,6 +1298,7 @@ class MobileUI:
         self._liquid_native_page_motion = False
         self._native_scene_motion = False
         self._minimal_tabs_ready = False
+        self._functions_grid_ready = self._function_viewer_ready = False
         self._floating_chat_ready = False
         self._chat_avatar_flight_ready = False
         self._header_viewport_ready = False
@@ -1411,6 +1413,7 @@ class MobileUI:
         self._native_updater = None
         self._background_messages = BackgroundMessages(self)
         self._private_chat = PrivateChat(self)
+        self._functions = Functions(self)
         self._ban_appeals = BanAppeals(self)
         self._feedback = Feedback(self)
         self.app_icon = str(self.store.settings.get("app_icon") or "classic")
@@ -1486,6 +1489,8 @@ class MobileUI:
             result = await self._motion_service().motion_capabilities(timeout=1.0)
             self._native_scene_motion = result.get("scene_snapshot_motion") is True
             self._minimal_tabs_ready = result.get("minimal_tabs") is True
+            self._functions_grid_ready = result.get("function_grid") is True
+            self._function_viewer_ready = result.get("function_viewer") is True
             self._floating_chat_ready = result.get("floating_chat") is True
             self._chat_avatar_flight_ready = (result.get("chat_avatar_flight") is True
                 and liquid_design.supports_chat_avatar_flight())
@@ -1554,6 +1559,8 @@ class MobileUI:
             self._native_scene_motion = bool(isinstance(result, dict)
                 and result.get("scene_snapshot_motion") is True)
             self._minimal_tabs_ready = result.get("minimal_tabs") is True
+            self._functions_grid_ready = result.get("function_grid") is True
+            self._function_viewer_ready = result.get("function_viewer") is True
             self._floating_chat_ready = result.get("floating_chat") is True
             self._chat_avatar_flight_ready = (result.get("chat_avatar_flight") is True
                 and liquid_design.supports_chat_avatar_flight())
@@ -4848,6 +4855,8 @@ class MobileUI:
         elif self.millennium_ui:
             view = millennium_design.decorate_primary_view(self, view, tab)
             millennium_design.normalize_tree(self, view)
+        if tab == "search" and self._functions_grid_ready and not compose_design.enabled(self):
+            view = modern_design.FunctionsScene(expand=True, content=view)
         return view
 
     def _ensure_primary_scenes(self) -> bool:
@@ -5112,7 +5121,9 @@ class MobileUI:
         if not entry:
             return
         kind = str(entry.get("kind") or "")
-        if kind == "web_search":
+        if kind == "functions":
+            self._functions.closed()
+        elif kind == "web_search":
             browser_design.detach(self)
         elif kind == "chat":
             loading = self._chat_cache_loading
@@ -10272,7 +10283,7 @@ class MobileUI:
             content=ft.ListView(
                 expand=True,
                 padding=ft.Padding(16, 6, 16, 18 + (0 if self.liquid_ui else self._primary_navigation_clearance())),
-                controls=[announcement],
+                controls=[announcement, self._functions.panel()],
             ),
         )
         search_box = self.build_aurora_search_box()
@@ -11246,6 +11257,8 @@ class MobileUI:
                 "搜索偏好", "", ft.Icons.SEARCH_ROUNDED,
                 lambda _: self.open_search_preferences_page(),
             ),
+            self.mine_menu_card("功能管理", "", ft.Icons.APPS_ROUNDED,
+                                self.open_functions_page),
             self.mine_menu_card(
                 "搜索记录",
                 "查看网页搜索、AI 搜索与追问信息",
@@ -11299,6 +11312,9 @@ class MobileUI:
         )
 
         return self._float_mine_header(view)
+
+    def open_functions_page(self, _=None):
+        self._functions.open_management()
 
     def open_search_preferences_page(self) -> None:
         scope = self._cache_scope()

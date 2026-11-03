@@ -4,6 +4,8 @@ const nativeMotionCapabilities = <String, dynamic>{
   'native_page_motion': true,
   'scene_snapshot_motion': true,
   'minimal_tabs': true,
+  'function_grid': true,
+  'function_viewer': true,
   'chat_avatar_flight': true,
   'primary_motion_scope': true,
   'performance_mode': true,

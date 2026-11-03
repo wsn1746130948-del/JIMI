@@ -1,4 +1,5 @@
 import 'package:flet/flet.dart';
+import 'package:flutter/services.dart';
 
 import 'liquid_frame_metrics.dart';
 import 'liquid_surface.dart';
@@ -41,6 +42,9 @@ class LiquidCapabilityService extends FletService {
       throw ArgumentError('Capability arguments must be a map');
     }
     final args = arguments as Map? ?? const {};
+    if (method == 'open_function') {
+      return const MethodChannel('jimi/liquid_glass/performance').invokeMethod('openFunction', args);
+    }
     if (method == 'open_native_browser') return _browser.open(args);
     if (method == 'native_browser_state') return _browser.state(args);
     if (method == 'close_native_browser') return _browser.close(args);

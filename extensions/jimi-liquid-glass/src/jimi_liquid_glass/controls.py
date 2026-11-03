@@ -263,6 +263,12 @@ class LiquidCapability(ft.Service):
         result = await self._invoke_method("motion_capabilities", timeout=timeout)
         return result if isinstance(result, dict) else {}
 
+    async def open_function(self, *, root: str, entry: str, name: str, timeout: float = 3.0) -> dict[str, Any]:
+        if not all(isinstance(value, str) and value for value in (root, entry, name)):
+            raise ValueError("root, entry and name must be nonempty strings")
+        result = await self._invoke_method("open_function", {"root": root, "entry": entry, "name": name}, timeout=timeout)
+        return result if isinstance(result, dict) else {}
+
     async def open_native_browser(self, url: str, *, query: str = "",
                                   dark: bool = False, bgcolor: str = "#FFFFFF",
                                   accent: str = "#0088FF", text_color: str = "#15171B",
