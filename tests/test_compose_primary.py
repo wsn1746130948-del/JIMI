@@ -234,8 +234,9 @@ class ComposePrimaryTests(unittest.TestCase):
         ui = self.native_ui()
         ui._search_catalogs[ui._cache_scope()] = {"测试": ["https://example.invalid/result"]}
         asyncio.run(self.send(ui, "tab", index=1, serial=1))
-        asyncio.run(self.send(ui, "search", query="测试"))
-        asyncio.run(self.send(ui, "navigation_motion", serial=1, active=False))
+        with patch.object(ui, "favorite_button", side_effect=AssertionError("built invisible result card")):
+            asyncio.run(self.send(ui, "search", query="测试"))
+            asyncio.run(self.send(ui, "navigation_motion", serial=1, active=False))
         model = json.loads(ui.screen_host.content.model)
         self.assertEqual(model["results"][0]["title"], "测试")
         self.assertFalse(model["search_loading"])
@@ -289,9 +290,41 @@ class ComposePrimaryTests(unittest.TestCase):
 
     def test_native_transport_error_returns_to_existing_renderer(self):
         ui = self.native_ui()
-        asyncio.run(self.send(ui, "renderer_error", message="invalid_model"))
+        self.assertIsNone(ui.friends_list_host.content)
+        with patch.object(ui, "build_contact_card", wraps=ui.build_contact_card) as build:
+            ui.friends = [{"phone": str(i), "nickname": f"联系人{i}"} for i in range(100)]
+            ui.render_contact_list(update=True)
+            build.assert_not_called()
+            self.assertEqual(len(json.loads(ui.screen_host.content.model)["friends"]), 100)
+            asyncio.run(self.send(ui, "renderer_error", message="invalid_model"))
         self.assertFalse(ui._compose_primary_ready)
         self.assertNotEqual(ui.screen_host.content._c, "JimiComposePrimary")
+        self.assertEqual(len(ui.friends_list_host.content.controls), 100)
+
+    def test_only_missing_native_avatars_request_one_batched_refresh(self):
+        ui = self.native_ui()
+        controller = ui._compose_primary
+        urls = [f"https://example.invalid/avatar/{i}" for i in range(25)]
+        ui.friends = [{"phone": str(i), "avatar": url} for i, url in enumerate(urls)]
+        with patch.object(ui, "_media_source", side_effect=lambda url: url):
+            controller.sync()
+        loop = Mock()
+        with patch.object(compose.asyncio, "get_running_loop", return_value=loop):
+            controller.media_ready("https://example.invalid/chat-photo")
+            loop.call_later.assert_not_called()
+            for url in urls:
+                controller.media_ready(url)
+            loop.call_later.assert_called_once()
+        with patch.object(ui, "_media_source", return_value="/cache/downloaded"):
+            loop.call_later.call_args.args[1]()
+        self.assertTrue(all(row["avatar"] == "/cache/downloaded" for row in controller._model["friends"]))
+        controller.media_ready(urls[0])  # Already current, no event loop needed.
+
+    def test_building_native_profile_badge_does_not_open_the_ai_counter(self):
+        ui = self.native_ui()
+        with patch.object(ui, "_current_ai_release", side_effect=AssertionError("read AI model for badge")), \
+             patch.object(ui.store, "question_counter", side_effect=AssertionError("opened quota file")):
+            self.assertFalse(ui._compose_primary.model()["plus_active"])
 
     def test_theme_changes_retain_view_and_refresh_native_palette(self):
         ui = self.native_ui()

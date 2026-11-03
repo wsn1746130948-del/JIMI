@@ -1954,7 +1954,9 @@ class MobileUI:
             async with self._media_download_slots:
                 await asyncio.to_thread(self.store.save_media, scope, url)
             if scope == self._cache_scope():
-                compose_design.sync(self)
+                controller = compose_design.current(self)
+                if controller is not None:
+                    controller.media_ready(url)
         except (OSError, ValueError):
             pass  # 媒体下载失败不影响文字记录，也不刷屏提示。
 
@@ -6493,7 +6495,12 @@ class MobileUI:
                 self.page.run_task(self.refresh_contacts, True)
 
     def render_contact_list(self, update: bool = False) -> None:
-        compose_design.sync(self)
+        if compose_design.enabled(self):
+            # The platform view owns these rows, including avatar tap targets.
+            # Keep the compatibility hosts for actions, but do not populate
+            # them with a second, invisible copy during mount or refresh.
+            compose_design.sync(self)
+            return
         def content_for(mode: str, host: ft.Container) -> ft.Control:
             items = self.friends if mode == "friends" else self.groups
             is_group = mode == "groups"
@@ -10397,7 +10404,9 @@ class MobileUI:
             if history_id is not None and (self._is_connection_error(exc)
                     or exc.code in {"INVALID_RESPONSE", "HTTP_500", "HTTP_502", "HTTP_503", "HTTP_504"}):
                 return  # Keep usable local search results during a tunnel outage.
-            compose_design.search_error(self, str(exc))
+            if compose_design.search_error(self, str(exc)):
+                self._retained_search_result = None
+                return
             if self._defer_search_paint():
                 self._retained_search_result = (generation, scope, host, query, [], str(exc))
             else:
@@ -10474,7 +10483,9 @@ class MobileUI:
     def render_normal_search_results(
         self, query: str, results: list[dict[str, str]]
     ) -> None:
-        compose_design.search_results(self, query, results)
+        if compose_design.search_results(self, query, results):
+            self._retained_search_result = None
+            return
         if self.search_result_host is None:
             return
         if self._defer_search_paint():

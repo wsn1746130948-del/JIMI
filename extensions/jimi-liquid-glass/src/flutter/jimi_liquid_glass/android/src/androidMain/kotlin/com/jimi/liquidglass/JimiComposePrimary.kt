@@ -35,6 +35,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -90,6 +91,19 @@ private fun color(value: String, fallback: Color): Color =
 internal val PrimaryCardShadow = Shadow(radius = 8.dp,
     offset = androidx.compose.ui.unit.DpOffset(0.dp, 2.dp),
     color = Color.Black.copy(alpha = .08f))
+
+/** LayoutCoordinates tracks scroll and layer translations; resolve its root bounds only on demand. */
+private class ActionAnchor : () -> Rect? {
+    private var coordinates: LayoutCoordinates? = null
+    fun placed(value: LayoutCoordinates) { coordinates = value }
+    override fun invoke(): Rect? = coordinates?.takeIf { it.isAttached }?.boundsInRoot()
+}
+
+private fun JSONObject.withBounds(anchor: ActionAnchor, density: Float): JSONObject {
+    val rect = anchor() ?: return this
+    return put("bounds", JSONArray(listOf(rect.left / density, rect.top / density,
+        rect.width / density, rect.height / density)))
+}
 
 /** Navigation, real wallpaper and all three primary pages share THIS Compose backdrop. */
 @Composable
@@ -293,19 +307,24 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdr
                 modifier = Modifier.fillMaxSize().then(elastic)) {
                 if (rows.isEmpty()) item { Text(if (page == 0) "还没有好友" else "还没有群聊", modifier = Modifier.padding(24.dp)) }
                 itemsIndexed(rows, key = { index, row -> "${row.optString("id")}:$index" }) { _, row ->
-                    var bounds by remember { mutableStateOf(Rect.Zero) }
+                    val anchor = remember { ActionAnchor() }
+                    val portrait = remember { ActionAnchor() }
                     val flightId = row.optString("flight_id")
                     val density = LocalDensity.current.density
                     val payload = { JSONObject().put("id", row.optString("id")).put("group", page == 1)
                         .put("flight_id", flightId)
-                        .put("bounds", JSONArray(listOf(bounds.left / density, bounds.top / density, bounds.width / density, bounds.height / density))) }
+                        .withBounds(anchor, density) }
                     DisposableEffect(avatarHandoff, flightId) {
-                        onDispose { avatarHandoff?.position(flightId, null) }
+                        avatarHandoff?.attach(flightId, portrait)
+                        onDispose { avatarHandoff?.detach(flightId, portrait) }
                     }
-                    Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }
+                    Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned(anchor::placed)
                         .pointerInput(row.optString("id"), flightId) { detectTapGestures(onTap = { dispatch("chat", payload()) }) }) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Box(Modifier.onGloballyPositioned { avatarHandoff?.position(flightId, it.boundsInRoot()) }
+                            Box(Modifier.onGloballyPositioned {
+                                portrait.placed(it)
+                                avatarHandoff?.positionChanged(flightId)
+                            }
                                 .drawWithContent { if (flightId.isEmpty() || avatarHandoff?.hidden != flightId) drawContent() }) {
                                 Avatar(row.optString("name"), row.optString("avatar"))
                             }
@@ -473,17 +492,16 @@ private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, s
             // Use the completed search, never the text the user may be editing now.
             val resultQuery = model.optString("result_query")
             if (searched && !model.optBoolean("search_loading") && resultQuery.isNotBlank()) item {
-                var bounds by remember { mutableStateOf(Rect.Zero) }
+                val anchor = remember { ActionAnchor() }
                 val density = LocalDensity.current.density
                 Button(onClick = {
                     focus.clearFocus()
                     // Older native builds are explained by the shared action handler.
                     dispatch("web_search", JSONObject().put("query", resultQuery)
                         .put("result_generation", model.optLong("result_generation"))
-                        .put("bounds", JSONArray(listOf(bounds.left / density, bounds.top / density,
-                            bounds.width / density, bounds.height / density))))
+                        .withBounds(anchor, density))
                 }, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp)
-                        .onGloballyPositioned { bounds = it.boundsInRoot() }) {
+                        .onGloballyPositioned(anchor::placed)) {
                     Glyph(1, Modifier.size(20.dp), MaterialTheme.colorScheme.onPrimary)
                     Spacer(Modifier.width(10.dp))
                     Text("联网搜索", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
@@ -530,11 +548,10 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
             contentPadding = PaddingValues(18.dp, headerHeight + 4.dp, 18.dp, scrollTail + 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
-                var bounds by remember { mutableStateOf(Rect.Zero) }
+                val anchor = remember { ActionAnchor() }
                 val density = LocalDensity.current.density
-                Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }, onClick = {
-                    dispatch("account", JSONObject().put("bounds", JSONArray(listOf(bounds.left / density,
-                        bounds.top / density, bounds.width / density, bounds.height / density))))
+                Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned(anchor::placed), onClick = {
+                    dispatch("account", JSONObject().withBounds(anchor, density))
                 }) {
                     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -557,10 +574,10 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                 }
             }
             itemsIndexed(listOf("账号" to "account", "外观" to "appearance", "搜索偏好" to "search_preferences", "搜索记录" to "history", "收藏" to "favorites", "存储清理" to "cleanup", "软件更新" to "update")) { _, (label, action) ->
-                var bounds by remember { mutableStateOf(Rect.Zero) }
+                val anchor = remember { ActionAnchor() }
                 val density = LocalDensity.current.density
-                Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }, onClick = {
-                    dispatch(action, JSONObject().put("bounds", JSONArray(listOf(bounds.left / density, bounds.top / density, bounds.width / density, bounds.height / density))))
+                Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned(anchor::placed), onClick = {
+                    dispatch(action, JSONObject().withBounds(anchor, density))
                 }) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                         val glyph = when (action) {
@@ -579,11 +596,10 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                 }
             }
             item {
-                var bounds by remember { mutableStateOf(Rect.Zero) }
+                val anchor = remember { ActionAnchor() }
                 val density = LocalDensity.current.density
-                Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }, onClick = {
-                    dispatch("plus", JSONObject().put("bounds", JSONArray(listOf(bounds.left / density,
-                        bounds.top / density, bounds.width / density, bounds.height / density))))
+                Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned(anchor::placed), onClick = {
+                    dispatch("plus", JSONObject().withBounds(anchor, density))
                 }) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {

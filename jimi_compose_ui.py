@@ -60,11 +60,12 @@ def sync_geometry(ui: Any) -> None:
 
 
 def search_results(ui: Any, query: str, results: list[dict]) -> bool:
-    ui._compose_last_search = (ui._cache_scope(), query, [dict(item) for item in results], "")
+    snapshot = [dict(item) for item in results]
+    ui._compose_last_search = (ui._cache_scope(), query, snapshot, "")
     controller = current(ui)
     if controller is None:
         return False
-    controller.results = [dict(item) for item in results]
+    controller.results = snapshot
     controller.result_query = query
     controller.result_generation += 1
     controller.searched = True
@@ -132,6 +133,8 @@ class Controller:
         self._native_motion_serial = -1
         self._finished_navigation = -1
         self._sync_pending = False
+        self._media_timer: asyncio.TimerHandle | None = None
+        self._missing_avatars: set[str] = set()
         self.results: list[dict] = []
         self.result_query = ""
         self.searched = False
@@ -178,7 +181,10 @@ class Controller:
             source = str(self.ui._media_source(url) or "")
             # Let the existing Python downloader own HTTP, credentials, retries
             # and disk cleanup. Compose receives only the finished local image.
-            return "" if urlparse(source).scheme in {"http", "https"} else source
+            if urlparse(source).scheme in {"http", "https"}:
+                self._missing_avatars.add(url)
+                return ""
+            return source
         return ""
 
     def rows(self, group: bool) -> list[dict]:
@@ -199,6 +205,7 @@ class Controller:
 
     def model(self) -> dict:
         ui = self.ui
+        self._missing_avatars.clear()
         status = getattr(ui, "_contacts_status", None)
         return {"generation": self.generation, "nav_ack": self.nav_ack,
             "tab": TABS.index(ui.active_tab) if ui.active_tab in TABS else 0,
@@ -206,7 +213,9 @@ class Controller:
             "dark": ui.dark, "accent": ui.palette.accent, "advanced": ui.advanced_material_active,
             "wallpaper": ui._wallpaper_path() or "", "version": self.version,
             "nickname": ui.session.get("nickname") or "用户",
-            "plus_active": bool(ui._plus_quota_state()["is_plus"]),
+            # The profile badge only needs membership. Looking up the selected
+            # model here can open the on-disk quota counter on every UI refresh.
+            "plus_active": bool(ui._quota_state_for_profile(None, self.scope)["is_plus"]),
             "phone": ui.phone,
             "avatar": self.media(ui.session.get("avatar")),
             "friends": self.rows(False), "groups": self.rows(True),
@@ -224,7 +233,16 @@ class Controller:
                          "domain": urlparse(str(row.get("url") or "")).netloc,
                          "favorite": ui.is_favorite("result", row)} for row in self.results]}
 
+    def media_ready(self, url: str) -> None:
+        # Neighboring avatars often finish together. Publish their paths in
+        # one model rather than walking both directories for every download.
+        if url in self._missing_avatars and self._media_timer is None:
+            self._media_timer = asyncio.get_running_loop().call_later(0.075, self.sync)
+
     def sync(self, update: bool = True) -> None:
+        if self._media_timer is not None:
+            self._media_timer.cancel()
+            self._media_timer = None
         if not self.current():
             return
         if update and self.ui._navigation_transitioning:

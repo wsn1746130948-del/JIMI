@@ -54,7 +54,7 @@ class ChatAvatarHandoffTest {
 
     @Test
     fun unavailableWindowImmediatelyForwardsOnlyTheOrdinaryChatAction() {
-        owner.position(peer, bounds)
+        owner.attach(peer) { bounds }
         val event = JSONObject().put("name", "chat").put("payload", JSONObject().put("flight_id", peer))
         owner.action(event)
         assertEquals(1, calls.size)
@@ -69,8 +69,18 @@ class ChatAvatarHandoffTest {
     @Test
     fun onlyTheMaskedConversationSendsLogicalAvatarGeometry() {
         val reply = Reply()
-        owner.position(peer, bounds)
-        owner.position(group, Rect.Zero)
+        var current = Rect.Zero
+        var reads = 0
+        val lookup = { ++reads; current }
+        owner.attach(peer, lookup)
+        owner.attach(group) { error("unselected avatar geometry requested") }
+        repeat(120) {
+            current = bounds.translate(0f, it.toFloat())
+            owner.positionChanged(peer)
+            owner.positionChanged(group)
+        }
+        current = bounds
+        assertEquals(0, reads)
         assertTrue(calls.isEmpty())
         owner.mask(peer, reply)
         val density = view.resources.displayMetrics.density.toDouble()
@@ -78,20 +88,26 @@ class ChatAvatarHandoffTest {
         assertEquals(listOf(initial), reply.successes)
         assertEquals(peer, owner.hidden)
 
-        owner.position(group, bounds)
-        owner.position(peer, bounds)
+        assertEquals(1, reads)
+        owner.positionChanged(group)
+        owner.positionChanged(peer)
         assertTrue(calls.isEmpty())
-        owner.position(peer, bounds.copy(bottom = 120f))
+        current = bounds.copy(bottom = 120f)
+        owner.positionChanged(peer)
         assertEquals("avatarPosition", calls.single().method)
         assertEquals(mapOf("id" to peer, "bounds" to listOf(8 / density, 60 / density, 50 / density, 60 / density)),
             calls.single().arguments)
-        owner.position(peer, null)
+        // A recycled row's late disposal cannot detach its replacement.
+        owner.detach(peer) { bounds }
+        assertEquals(1, calls.size)
+        owner.detach(peer, lookup)
         assertEquals(mapOf("id" to peer, "bounds" to null), calls.last().arguments)
     }
 
     @Test
     fun unmaskingAnUnavailableViewAlwaysFinishesTheHandover() {
-        owner.position(peer, bounds)
+        val lookup = { bounds }
+        owner.attach(peer, lookup)
         owner.mask(peer, Reply())
         val release = Reply()
         owner.mask("", release)
@@ -99,7 +115,7 @@ class ChatAvatarHandoffTest {
         assertEquals("", owner.hidden)
         assertEquals(1, release.successes.size)
         assertNull(release.successes.single())
-        owner.position(peer, null)
+        owner.detach(peer, lookup)
         assertTrue(calls.isEmpty())
     }
 }

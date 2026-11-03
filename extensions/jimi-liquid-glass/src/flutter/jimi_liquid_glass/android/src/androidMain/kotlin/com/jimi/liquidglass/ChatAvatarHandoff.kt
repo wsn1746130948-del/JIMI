@@ -22,15 +22,29 @@ internal class ChatAvatarHandoff(
 ) {
     var hidden by mutableStateOf("")
         private set
-    private val positions = mutableMapOf<String, Rect>()
+    private val positions = mutableMapOf<String, () -> Rect?>()
+    private var maskedBounds: Rect? = null
     private val main = Handler(Looper.getMainLooper())
     private var serial = 0
     private var disposed = false
 
-    fun position(id: String, rect: Rect?) {
-        if (id.isEmpty() || positions[id] == rect) return
-        if (rect == null) positions.remove(id) else positions[id] = rect
-        if (hidden == id) channel.invokeMethod("avatarPosition", mapOf("id" to id, "bounds" to logical(rect)))
+    fun attach(id: String, bounds: () -> Rect?) {
+        if (id.isNotEmpty() && !disposed) positions[id] = bounds
+    }
+
+    fun detach(id: String, bounds: () -> Rect?) {
+        if (positions[id] !== bounds) return
+        positions.remove(id)
+        positionChanged(id)
+    }
+
+    fun positionChanged(id: String) {
+        if (id.isEmpty() || hidden != id || disposed) return
+        val rect = positions[id]?.invoke()
+        if (maskedBounds != rect) {
+            maskedBounds = rect
+            channel.invokeMethod("avatarPosition", mapOf("id" to id, "bounds" to logical(rect)))
+        }
     }
 
     private fun logical(rect: Rect?): List<Double>? {
@@ -40,8 +54,9 @@ internal class ChatAvatarHandoff(
 
     fun mask(id: String, result: MethodChannel.Result) {
         hidden = id
+        maskedBounds = positions[id]?.invoke()
         if (id.isNotEmpty()) {
-            result.success(logical(positions[id]))
+            result.success(logical(maskedBounds))
         } else if (!view.isAttachedToWindow || !view.isShown) {
             result.success(null)
         } else {
@@ -60,7 +75,7 @@ internal class ChatAvatarHandoff(
         }
         val request = ++serial
         val id = event.optJSONObject("payload")?.optString("flight_id").orEmpty()
-        val rect = positions[id]
+        val rect = positions[id]?.invoke()
         val window = activity?.window
         fun fallback() { if (!disposed && request == serial) channel.invokeMethod("action", event.toString()) }
         if (id.isEmpty() || rect == null || window == null ||
@@ -85,7 +100,7 @@ internal class ChatAvatarHandoff(
                 main.removeCallbacks(timeout)
                 try {
                     if (disposed || request != serial) return@request
-                    if (status != PixelCopy.SUCCESS || positions[id] != rect) { fallback(); return@request }
+                    if (status != PixelCopy.SUCCESS || positions[id]?.invoke() != rect) { fallback(); return@request }
                     val colors = IntArray(w * h)
                     bitmap.getPixels(colors, 0, w, 0, 0, w, h)
                     val rgba = ByteArray(colors.size * 4)
