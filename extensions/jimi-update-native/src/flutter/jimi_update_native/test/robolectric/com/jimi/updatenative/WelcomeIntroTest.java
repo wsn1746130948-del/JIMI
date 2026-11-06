@@ -5,6 +5,7 @@ import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Matrix;
+import android.graphics.SurfaceTexture;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.os.Looper;
@@ -25,6 +26,7 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.LooperMode;
+import org.robolectric.shadows.ShadowMediaPlayer;
 import org.robolectric.util.ReflectionHelpers;
 import static org.junit.Assert.*;
 import static org.robolectric.Shadows.shadowOf;
@@ -40,14 +42,19 @@ public class WelcomeIntroTest {
     private File movie;
 
     private static final class TrackedPlayer extends MediaPlayer {
-        int starts, pauses, releases;
+        int starts, pauses, releases, seeks;
         int moviePosition = 12500, videoWidth = 720, videoHeight = 1280;
+        int movieDuration = 20000, seekTarget = -1, seekMode = -1;
         boolean playing;
+        OnSeekCompleteListener seekComplete;
         @Override public void start() { starts++; playing = true; }
         @Override public void pause() { pauses++; playing = false; }
         @Override public boolean isPlaying() { return playing; }
         @Override public int getCurrentPosition() { return moviePosition; }
-        @Override public int getDuration() { return 20000; }
+        @Override public int getDuration() { return movieDuration; }
+        @Override public void setOnSeekCompleteListener(OnSeekCompleteListener listener) { seekComplete = listener; }
+        @Override public void seekTo(long position, int mode) { seeks++; seekTarget = (int) position; seekMode = mode; }
+        @Override public void seekTo(int position) { seeks++; seekTarget = position; }
         @Override public int getVideoWidth() { return videoWidth; }
         @Override public int getVideoHeight() { return videoHeight; }
         @Override public void setVolume(float left, float right) { }
@@ -59,6 +66,32 @@ public class WelcomeIntroTest {
         ReflectionHelpers.setField(intro, "player", player);
         ReflectionHelpers.setField(intro, "prepared", true);
         return player;
+    }
+
+    private TrackedPlayer welcomePlayerAt(int position) {
+        intro.show(activity, movie.getPath(), "jimi-welcome", false);
+        TrackedPlayer player = preparedPlayer();
+        player.movieDuration = 73800;
+        player.moviePosition = position;
+        ReflectionHelpers.callInstanceMethod(intro, "resume");
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        return player;
+    }
+
+    private MediaPlayer shadowPreparedPlayer() {
+        ShadowMediaPlayer.setMediaInfoProvider(source -> new ShadowMediaPlayer.MediaInfo(73800, 0));
+        intro.show(activity, movie.getPath(), "jimi-welcome", false);
+        ReflectionHelpers.callInstanceMethod(intro, "prepare",
+                ReflectionHelpers.ClassParameter.from(SurfaceTexture.class, new SurfaceTexture(0)));
+        shadowOf(Looper.getMainLooper()).idle();
+        MediaPlayer player = ReflectionHelpers.getField(intro, "player");
+        assertNotNull(player);
+        assertTrue((boolean) ReflectionHelpers.getField(intro, "prepared"));
+        return player;
+    }
+
+    private boolean welcomeCompleted() {
+        return activity.getSharedPreferences("jimi_welcome", Context.MODE_PRIVATE).getBoolean("jimi-welcome", false);
     }
 
     @Before public void setUp() throws Exception {
@@ -83,7 +116,7 @@ public class WelcomeIntroTest {
         }
     }
 
-    @Test public void firstUseCannotSkipAheadAndDuplicateCallsDoNotMakeNewWindows() {
+    @Test public void firstUseCannotEnterEarlyAndDuplicateCallsDoNotMakeNewWindows() {
         assertEquals(true, intro.show(activity, movie.getPath(), "jimi-welcome", false).get("shown"));
         Dialog first = ReflectionHelpers.getField(intro, "dialog");
         TextView start = ReflectionHelpers.getField(intro, "start");
@@ -92,6 +125,179 @@ public class WelcomeIntroTest {
         assertTrue(first.isShowing());
         assertEquals(true, intro.show(activity, movie.getPath(), "jimi-welcome", false).get("shown"));
         assertSame(first, ReflectionHelpers.getField(intro, "dialog"));
+    }
+
+    @Test public void skipAppearsOnlyAfterTenSecondsOfPresentedPlayback() {
+        TrackedPlayer player = welcomePlayerAt(0);
+        TextView skip = ReflectionHelpers.getField(intro, "skip");
+        assertEquals(View.INVISIBLE, skip.getVisibility());
+        skip.performClick();
+        assertEquals(0, player.seeks);
+        player.moviePosition = 9999;
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        assertEquals(View.INVISIBLE, skip.getVisibility());
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
+        assertEquals(View.INVISIBLE, skip.getVisibility());
+        assertEquals(0, player.seeks);
+        player.moviePosition = 10000;
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        assertEquals(View.VISIBLE, skip.getVisibility());
+        assertEquals("×", skip.getText().toString());
+        assertEquals("跳到你好", skip.getContentDescription().toString());
+        assertEquals(View.INVISIBLE, ((TextView) ReflectionHelpers.getField(intro, "start")).getVisibility());
+        assertFalse(welcomeCompleted());
+    }
+
+    @Test public void skipSeeksOnceToTheStartOfHandwritingAndContinuesWithoutCompleting() {
+        TrackedPlayer player = welcomePlayerAt(10000);
+        TextView skip = ReflectionHelpers.getField(intro, "skip");
+        TextView start = ReflectionHelpers.getField(intro, "start");
+        skip.performClick();
+        assertEquals(1, player.seeks);
+        assertEquals(69800, player.seekTarget);
+        assertEquals(MediaPlayer.SEEK_CLOSEST, player.seekMode);
+        assertEquals(1, player.pauses);
+        assertFalse(player.playing);
+        assertTrue((boolean) ReflectionHelpers.getField(intro, "seeking"));
+        assertTrue((boolean) ReflectionHelpers.getField(intro, "skipRequested"));
+        assertFalse((boolean) ReflectionHelpers.getField(intro, "ended"));
+        assertEquals(View.INVISIBLE, skip.getVisibility());
+        assertEquals(View.INVISIBLE, start.getVisibility());
+        skip.performClick();
+        start.performClick();
+        intro.onActivityResumed(activity);
+        assertEquals(1, player.seeks);
+        assertEquals(1, player.starts);
+        assertFalse(welcomeCompleted());
+        player.moviePosition = player.seekTarget;
+        player.seekComplete.onSeekComplete(player);
+        assertEquals(2, player.starts);
+        assertTrue(player.playing);
+        assertFalse((boolean) ReflectionHelpers.getField(intro, "seeking"));
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(250));
+        skip.performClick();
+        assertEquals(1, player.seeks);
+        assertEquals(View.INVISIBLE, skip.getVisibility());
+        assertEquals(View.INVISIBLE, start.getVisibility());
+        assertFalse(welcomeCompleted());
+    }
+
+    @Test public void transientPauseAndBackgroundWallTimeCannotUnlockSkip() {
+        TrackedPlayer player = welcomePlayerAt(9999);
+        TextView skip = ReflectionHelpers.getField(intro, "skip");
+        AudioManager.OnAudioFocusChangeListener focus = ReflectionHelpers.getField(intro, "focusListener");
+        focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT);
+        assertFalse(player.playing);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
+        assertEquals(View.INVISIBLE, skip.getVisibility());
+        focus.onAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN);
+        intro.onActivityPaused(activity);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
+        assertEquals(View.INVISIBLE, skip.getVisibility());
+        // A queued renderer callback while backgrounded must not unlock it either.
+        player.moviePosition = 10000;
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        assertEquals(View.INVISIBLE, skip.getVisibility());
+        intro.onActivityResumed(activity);
+        assertEquals(View.INVISIBLE, skip.getVisibility());
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        assertEquals(View.VISIBLE, skip.getVisibility());
+        assertFalse(welcomeCompleted());
+    }
+
+    @Test public void clickRechecksPlaybackPositionAndCannotRewindTheHandwriting() {
+        TrackedPlayer player = welcomePlayerAt(10000);
+        TextView skip = ReflectionHelpers.getField(intro, "skip");
+        player.moviePosition = 9999;
+        skip.performClick();
+        assertEquals(0, player.seeks);
+        player.moviePosition = 69800;
+        skip.performClick();
+        assertEquals(0, player.seeks);
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        assertEquals(View.INVISIBLE, skip.getVisibility());
+        assertFalse((boolean) ReflectionHelpers.getField(intro, "ended"));
+    }
+
+    @Test public void skippedFilmStillWaitsForRealCompletionAndStartButtonBeforeRemembering() {
+        MediaPlayer player = shadowPreparedPlayer();
+        shadowOf(player).setCurrentPosition(10000);
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        TextView skip = ReflectionHelpers.getField(intro, "skip");
+        TextView start = ReflectionHelpers.getField(intro, "start");
+        skip.performClick();
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100));
+        assertTrue(player.isPlaying());
+        assertTrue(player.getCurrentPosition() >= 69800);
+        assertTrue(player.getCurrentPosition() < 73800);
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        assertFalse((boolean) ReflectionHelpers.getField(intro, "ended"));
+        assertEquals(View.INVISIBLE, start.getVisibility());
+        assertFalse(welcomeCompleted());
+        shadowOf(player).invokeCompletionListener();
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100));
+        assertEquals(View.INVISIBLE, skip.getVisibility());
+        assertEquals(View.VISIBLE, start.getVisibility());
+        assertFalse(welcomeCompleted());
+        start.performClick();
+        assertFalse(welcomeCompleted());
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
+        assertTrue(welcomeCompleted());
+        assertNull(ReflectionHelpers.getField(intro, "dialog"));
+    }
+
+    @Test public void ordinaryCompletionHidesTheVisibleSkipAndDoesNotWriteCompletion() {
+        MediaPlayer player = shadowPreparedPlayer();
+        shadowOf(player).setCurrentPosition(10000);
+        ReflectionHelpers.callInstanceMethod(intro, "videoFrameRendered");
+        TextView skip = ReflectionHelpers.getField(intro, "skip");
+        assertEquals(View.VISIBLE, skip.getVisibility());
+        shadowOf(player).invokeCompletionListener();
+        assertEquals(View.INVISIBLE, skip.getVisibility());
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(100));
+        assertEquals(View.VISIBLE, ((TextView) ReflectionHelpers.getField(intro, "start")).getVisibility());
+        assertFalse(welcomeCompleted());
+    }
+
+    @Test public void backgroundDuringSkipSeekKeepsTargetAndWaitsToResume() {
+        TrackedPlayer player = welcomePlayerAt(10000);
+        ((TextView) ReflectionHelpers.getField(intro, "skip")).performClick();
+        intro.onActivityPaused(activity);
+        assertEquals(69800, (int) ReflectionHelpers.getField(intro, "position"));
+        player.moviePosition = 69800;
+        player.seekComplete.onSeekComplete(player);
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
+        assertEquals(1, player.starts);
+        assertFalse(player.playing);
+        assertTrue(intro.isActive());
+        intro.onActivityResumed(activity);
+        assertEquals(2, player.starts);
+        assertEquals(1, player.seeks);
+        assertFalse(welcomeCompleted());
+    }
+
+    @Test public void closeDuringSkipReleasesPlayerAndRejectsLateSeekAndTextureCallbacks() {
+        TrackedPlayer player = welcomePlayerAt(10000);
+        TextView skip = ReflectionHelpers.getField(intro, "skip");
+        TextureView.SurfaceTextureListener frames = ((TextureView) ReflectionHelpers.getField(intro, "texture"))
+                .getSurfaceTextureListener();
+        skip.performClick();
+        MediaPlayer.OnSeekCompleteListener seekComplete = player.seekComplete;
+        intro.close(false);
+        assertEquals(1, player.releases);
+        seekComplete.onSeekComplete(player);
+        frames.onSurfaceTextureUpdated(null);
+        frames.onSurfaceTextureDestroyed(null);
+        skip.performClick();
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(30));
+        assertEquals(1, player.starts);
+        assertEquals(1, player.seeks);
+        assertEquals(1, player.releases);
+        assertFalse(intro.isActive());
+        assertNull(ReflectionHelpers.getField(intro, "skip"));
+        assertNull(ReflectionHelpers.getField(intro, "dialog"));
+        assertFalse(welcomeCompleted());
     }
 
     @Test public void backClosesOnlyWelcomeAndDoesNotRecordCompletion() {
@@ -438,7 +644,7 @@ public class WelcomeIntroTest {
         assertNotNull("Run this integration test within the JIMI checkout", packaged);
         WelcomePalette track = WelcomePalette.load(packaged);
         assertNotNull("Published color track must fit its size limit and match the exact movie byte size", track);
-        assertTrue(track.matchesDuration(44800));
+        assertTrue(track.matchesDuration(73800));
         int[] edges = new int[4 * WelcomePalette.PROFILE_SAMPLES];
         for (int time = 0; time <= track.durationMs; time += 100) {
             track.edgeColorsAt(time, edges);

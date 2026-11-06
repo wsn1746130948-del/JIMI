@@ -44,6 +44,8 @@ import java.util.Arrays;
 /** Local first-use film. The untouched Flet login/policy UI stays below this window. */
 final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
     private static final int BACKGROUND = Color.rgb(250, 250, 255);
+    private static final int SKIP_AFTER_MS = 10_000;
+    private static final int HELLO_START_MS = 69_800;
     private final Context app;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AudioManager audio;
@@ -53,6 +55,7 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
     private FrameLayout root;
     private TextureView texture;
     private TextView start;
+    private TextView skip;
     private MediaPlayer player;
     private Surface surface;
     private AudioFocusRequest focusRequest;
@@ -63,6 +66,7 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
     private int lastPalettePosition = -1;
     private String edition;
     private int position;
+    private boolean skipRequested;
     private boolean active, prepared, ended, foreground = true, leaving, registered, hasFocus;
 
     boolean isActive() { return active; }
@@ -96,6 +100,7 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
             palette = WelcomePalette.load(source);
             edition = key;
             position = 0;
+            skipRequested = false;
             ended = false;
             leaving = false;
             active = true;
@@ -154,11 +159,39 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
         FrameLayout.LayoutParams buttonLayout = new FrameLayout.LayoutParams(-1, dp(56), Gravity.BOTTOM);
         buttonLayout.setMargins(dp(38), 0, dp(38), dp(48));
         root.addView(start, buttonLayout);
+        skip = new TextView(activity);
+        skip.setText("×");
+        skip.setTextSize(25);
+        skip.setTypeface(Typeface.create("sans-serif", Typeface.NORMAL));
+        skip.setTextColor(Color.WHITE);
+        skip.setGravity(Gravity.CENTER);
+        skip.setIncludeFontPadding(false);
+        skip.setContentDescription("跳到你好");
+        skip.setFocusable(true);
+        skip.setClickable(true);
+        skip.setVisibility(View.INVISIBLE);
+        GradientDrawable skipCircle = new GradientDrawable();
+        skipCircle.setShape(GradientDrawable.OVAL);
+        skipCircle.setColor(Color.argb(165, 44, 48, 58));
+        skip.setBackground(skipCircle);
+        FrameLayout.LayoutParams skipLayout = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.END);
+        skipLayout.setMargins(0, dp(20), dp(18), 0);
+        root.addView(skip, skipLayout);
+        skip.setOnClickListener(view -> skipToHello());
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (view != root || start == null) return insets;
             int safeBottom = insets.getStableInsetBottom();
             buttonLayout.bottomMargin = dp(48) + safeBottom;
             start.setLayoutParams(buttonLayout);
+            int safeTop = insets.getStableInsetTop();
+            int safeRight = insets.getStableInsetRight();
+            if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                safeTop = Math.max(safeTop, insets.getDisplayCutout().getSafeInsetTop());
+                safeRight = Math.max(safeRight, insets.getDisplayCutout().getSafeInsetRight());
+            }
+            skipLayout.topMargin = dp(20) + safeTop;
+            skipLayout.rightMargin = dp(18) + safeRight;
+            if (skip != null) skip.setLayoutParams(skipLayout);
             return insets;
         });
         start.setOnClickListener(view -> enterApp());
@@ -240,6 +273,7 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
             current.setOnCompletionListener(media -> {
                 if (player != media || !active) return;
                 ended = true;
+                hideSkip();
                 root.setKeepScreenOn(false);
                 abandonFocus();
                 endFrameReady = frameRendered;
@@ -260,6 +294,8 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
     private void videoFrameRendered() {
         if (!active || !prepared || seeking) return;
         updateSurroundFromPlayer();
+        try { updateSkipFromPosition(player.getCurrentPosition()); }
+        catch (RuntimeException ignored) { }
         frameRendered = true;
         main.removeCallbacks(prepareTimeout);
         if (ended) {
@@ -269,6 +305,57 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
             endFrameReady = true;
             scheduleStart();
         }
+    }
+
+    private int helloStartPosition() {
+        int duration = player == null ? 0 : player.getDuration();
+        // Keep older locally cached movies usable during a staged asset update.
+        return duration >= HELLO_START_MS + 1000 ? HELLO_START_MS : Math.max(0, duration - 4000);
+    }
+
+    private void hideSkip() {
+        if (skip == null) return;
+        skip.animate().cancel();
+        skip.setVisibility(View.INVISIBLE);
+    }
+
+    private void updateSkipFromPosition(int playedPosition) {
+        if (skip == null || !active || !prepared || player == null) return;
+        boolean show = foreground && !ended && !leaving && !seeking && !skipRequested
+                && playedPosition >= SKIP_AFTER_MS && playedPosition < helloStartPosition();
+        if (!show) { hideSkip(); return; }
+        if (skip.getVisibility() != View.VISIBLE) {
+            skip.setAlpha(0f);
+            skip.setVisibility(View.VISIBLE);
+            skip.animate().alpha(1f).setDuration(180).start();
+        }
+    }
+
+    private void skipToHello() {
+        if (!active || !foreground || !prepared || player == null || ended || leaving
+                || seeking || skipRequested || skip == null || skip.getVisibility() != View.VISIBLE) return;
+        try {
+            MediaPlayer current = player;
+            int playedPosition = current.getCurrentPosition();
+            int target = helloStartPosition();
+            if (playedPosition < SKIP_AFTER_MS || playedPosition >= target) return;
+            skipRequested = true;
+            hideSkip();
+            pause();
+            position = target;
+            frameRendered = false;
+            seeking = true;
+            current.setOnSeekCompleteListener(seeked -> {
+                if (player != seeked || !active) return;
+                seeking = false;
+                applySurround(position);
+                waitForFirstFrame();
+                resume();
+            });
+            waitForFirstFrame();
+            if (Build.VERSION.SDK_INT >= 26) current.seekTo((long) target, MediaPlayer.SEEK_CLOSEST);
+            else current.seekTo(target);
+        } catch (RuntimeException ignored) { close(false); }
     }
 
     private void renderEndingFrame() {
@@ -416,7 +503,7 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
 
     private void pause() {
         if (!prepared || player == null) return;
-        try { if (player.isPlaying()) player.pause(); position = player.getCurrentPosition(); }
+        try { if (player.isPlaying()) player.pause(); if (!seeking) position = player.getCurrentPosition(); }
         catch (RuntimeException ignored) { }
         if (root != null) root.setKeepScreenOn(false);
     }
@@ -503,6 +590,8 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
         surround = null;
         texture = null;
         start = null;
+        if (skip != null) skip.animate().cancel();
+        skip = null;
         leaving = false;
     }
 
