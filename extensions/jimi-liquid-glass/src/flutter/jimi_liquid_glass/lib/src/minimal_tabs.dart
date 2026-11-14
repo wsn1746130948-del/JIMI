@@ -79,7 +79,8 @@ class _MinimalTabsState extends State<MinimalTabsControl>
           child: DecoratedBox(
             decoration: BoxDecoration(
               color: widget.control.getColor('thumb_color', context),
-              borderRadius: BorderRadius.circular(7),
+              // Follow the dock's 28dp corners, inset by its 4dp shell + 3dp track.
+              borderRadius: BorderRadius.circular(21),
               boxShadow: const [
                 BoxShadow(
                   color: Color(0x18000000),
