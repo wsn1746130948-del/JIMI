@@ -107,6 +107,29 @@ class PackagingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "jimi_update_protocol.py"):
             build_apk.packaging_exclusions(self.root)
 
+    def test_duplicate_launcher_originals_stay_out_of_phone_assets(self):
+        originals = "assets/app_icons"
+        self.assertIn(originals, build_apk.packaging_exclusions(self.root))
+        project = Path(__file__).resolve().parents[1]
+        config = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["flet"]
+        self.assertIn(originals, config["app"]["exclude"])
+        self.assertIn(originals, config["cleanup"]["app_files"])
+        # Preserve the user's source art and the resources used by launcher/splash.
+        self.assertEqual((project / originals / "cat.png").read_bytes(),
+            (project / "extensions/jimi-update-native/src/flutter/jimi_update_native/android/src/main/res/drawable-nodpi/jimi_cat_launcher_art.png").read_bytes())
+        self.assertEqual((project / originals / "classic.png").read_bytes(),
+            (project / "build_templates/flet-0.86.5/template/{{cookiecutter.out_dir}}/images/icon.png").read_bytes())
+
+    def test_post_build_validation_rejects_duplicate_launcher_asset(self):
+        inner = io.BytesIO()
+        with zipfile.ZipFile(inner, "w") as app:
+            app.writestr("assets/app_icons/cat.png", b"duplicate-fixture")
+        archive = self.root / "duplicate-asset-fixture.zip"
+        with zipfile.ZipFile(archive, "w") as outer:
+            outer.writestr("assets/app.zip", inner.getvalue())
+        with self.assertRaisesRegex(ValueError, "Duplicate launcher source"):
+            build_apk.verify_apk(archive)
+
     def test_remote_administration_and_its_secret_stay_out_of_mobile_packages(self):
         # The wrapper and direct Flet builds use different exclusion stages.
         # Protect both, including commands that override app.exclude.

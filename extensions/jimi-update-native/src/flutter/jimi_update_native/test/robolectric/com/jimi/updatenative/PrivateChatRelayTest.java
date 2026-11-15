@@ -13,6 +13,10 @@ import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import okhttp3.mockwebserver.Dispatcher;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -119,6 +123,127 @@ public class PrivateChatRelayTest {
         assertNull(s.buffer(1, null));
         assertFalse(s.transfer(partialPhoto));
         Arrays.fill(delivered, (byte)0);
+    }
+
+    @Test public void slowDiscoveryCannotDelayInvitationOrOverwriteItsNewSession() throws Exception {
+        try (MockWebServer web = new MockWebServer()) {
+            MemoryBridge bridge = new MemoryBridge();
+            CountDownLatch polling = new CountDownLatch(1), invited = new CountDownLatch(1);
+            AtomicBoolean firstPoll = new AtomicBoolean(true);
+            web.setDispatcher(new Dispatcher() {
+                @Override public MockResponse dispatch(RecordedRequest request) {
+                    if (request.getPath().endsWith("/poll") && firstPoll.compareAndSet(true, false)) {
+                        polling.countDown();
+                        return new MockResponse().setBody("{\"status\":\"success\",\"state\":\"idle\"}")
+                                .setHeadersDelay(3, TimeUnit.SECONDS);
+                    }
+                    if (request.getPath().endsWith("/invite")) invited.countDown();
+                    return bridge.dispatch(request);
+                }
+            });
+            web.start();
+            Events events = new Events();
+            try (PrivateChatRelay relay = new PrivateChatRelay(web.url("/").toString(), "alice", "test-A",
+                    Collections.singleton("bob"), events, Runnable::run)) {
+                relay.start();
+                assertTrue(polling.await(2, TimeUnit.SECONDS));
+                long clicked = System.nanoTime();
+                relay.invite("bob");
+                assertTrue("invite was queued behind slow discovery", invited.await(1500, TimeUnit.MILLISECONDS));
+                assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - clicked) < 1500);
+                events.await("outgoing");
+                // The canceled pre-invite idle answer must never close this new invitation.
+                assertNull(events.phases.poll(3200, TimeUnit.MILLISECONDS));
+                assertFalse(bridge.room.isEmpty());
+            }
+        }
+    }
+
+    @Test public void slowIncomingDiscoveryDoesNotDelayExplicitAcceptance() throws Exception {
+        try (MockWebServer web = new MockWebServer()) {
+            MemoryBridge bridge = new MemoryBridge();
+            bridge.room = "1234567890abcdef1234567890abcdef";
+            bridge.caller = "alice"; bridge.receiver = "bob"; bridge.inviteDevice = "test-device";
+            CountDownLatch polling = new CountDownLatch(1), accepted = new CountDownLatch(1);
+            AtomicInteger polls = new AtomicInteger();
+            web.setDispatcher(new Dispatcher() {
+                @Override public MockResponse dispatch(RecordedRequest request) {
+                    MockResponse response = bridge.dispatch(request);
+                    if (request.getPath().endsWith("/poll") && polls.incrementAndGet() == 2) {
+                        polling.countDown();
+                        response.setHeadersDelay(3, TimeUnit.SECONDS);
+                    }
+                    if (request.getPath().endsWith("/accept")) accepted.countDown();
+                    return response;
+                }
+            });
+            web.start();
+            Events events = new Events();
+            try (PrivateChatRelay relay = new PrivateChatRelay(web.url("/").toString(), "bob", "test-B",
+                    Collections.singleton("alice"), events, Runnable::run)) {
+                relay.start(); events.await("incoming");
+                assertTrue(polling.await(2, TimeUnit.SECONDS));
+                relay.accept();
+                assertTrue("accept was queued behind slow discovery", accepted.await(1500, TimeUnit.MILLISECONDS));
+            }
+        }
+    }
+
+    @Test public void backgroundCloseCancelsDiscoveryAndStopsItsWorker() throws Exception {
+        try (MockWebServer web = new MockWebServer()) {
+            CountDownLatch polling = new CountDownLatch(1);
+            web.setDispatcher(new Dispatcher() {
+                @Override public MockResponse dispatch(RecordedRequest request) {
+                    polling.countDown();
+                    return new MockResponse().setBody("{\"status\":\"success\",\"state\":\"idle\"}")
+                            .setHeadersDelay(4, TimeUnit.SECONDS);
+                }
+            });
+            web.start();
+            PrivateChatRelay relay = new PrivateChatRelay(web.url("/").toString(), "alice", "test-A",
+                    Collections.singleton("bob"), new Events(), Runnable::run);
+            try {
+                relay.start(); assertTrue(polling.await(2, TimeUnit.SECONDS));
+                java.lang.reflect.Field field = PrivateChatRelay.class.getDeclaredField("discovery");
+                field.setAccessible(true);
+                ExecutorService worker = (ExecutorService) field.get(relay);
+                relay.close();
+                assertTrue("poll cancellation did not release discovery", worker.awaitTermination(1500, TimeUnit.MILLISECONDS));
+                java.lang.reflect.Field controlField = PrivateChatRelay.class.getDeclaredField("control");
+                controlField.setAccessible(true);
+                assertTrue("closed endpoint retained its scheduler",
+                        ((ExecutorService) controlField.get(relay)).awaitTermination(1500, TimeUnit.MILLISECONDS));
+            } finally { relay.close(); }
+        }
+    }
+
+    @Test public void lateIncomingSnapshotCannotReopenAnExitedConversation() throws Exception {
+        try (MockWebServer web = new MockWebServer()) {
+            MemoryBridge bridge = new MemoryBridge();
+            bridge.room = "1234567890abcdef1234567890abcdef";
+            bridge.caller = "alice"; bridge.receiver = "bob"; bridge.inviteDevice = "test-device";
+            CountDownLatch polling = new CountDownLatch(1);
+            AtomicInteger polls = new AtomicInteger();
+            web.setDispatcher(new Dispatcher() {
+                @Override public MockResponse dispatch(RecordedRequest request) {
+                    MockResponse response = bridge.dispatch(request);
+                    if (request.getPath().endsWith("/poll") && polls.incrementAndGet() == 2) {
+                        polling.countDown();
+                        response.setHeadersDelay(2, TimeUnit.SECONDS);
+                    }
+                    return response;
+                }
+            });
+            web.start();
+            Events events = new Events();
+            try (PrivateChatRelay relay = new PrivateChatRelay(web.url("/").toString(), "bob", "test-B",
+                    Collections.singleton("alice"), events, Runnable::run)) {
+                relay.start(); events.await("incoming");
+                assertTrue(polling.await(2, TimeUnit.SECONDS));
+                relay.leave(); events.await("idle");
+                assertNull("late invitation reopened an exited room", events.phases.poll(2500, TimeUnit.MILLISECONDS));
+            }
+        }
     }
 
     @Test public void closingAnIdleReceiverDoesNotRejectAnUnansweredInvitation() throws Exception {

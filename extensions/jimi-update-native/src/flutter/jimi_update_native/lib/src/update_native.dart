@@ -174,7 +174,7 @@ class UpdateNativeService extends FletService {
   Future<dynamic> _invoke(String method, dynamic arguments) async {
     switch (method) {
       case 'chat_composer_capabilities':
-        return {'available': true, 'revision': 1};
+        return {'available': true, 'revision': 1, 'search_ai': true};
       case 'chat_attachment_stop':
         return _bridge.chatAttachment(method);
       case 'chat_attachment_open':
@@ -207,6 +207,8 @@ class UpdateNativeService extends FletService {
         if (arguments is! Map ||
             !const {
               'notifications',
+              'incoming',
+              'service',
               'autostart',
               'battery',
             }.contains(arguments['kind'])) {

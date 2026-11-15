@@ -78,6 +78,8 @@ class Harness {
   bool active = true, images = true;
   bool voiceIntroSeen = true;
   bool mention = false;
+  String mode = 'chat';
+  bool hasAttachments = false;
   double textScale = 1;
   late StateSetter refresh;
 
@@ -105,6 +107,8 @@ class Harness {
                       active: active,
                       voiceIntroSeen: voiceIntroSeen,
                       allowImages: images,
+                      mode: mode,
+                      hasAttachments: hasAttachments,
                       onAction: actions.add,
                       voiceEngine: engine,
                       mention: mention
@@ -145,6 +149,68 @@ double rotation(WidgetTester tester) {
 }
 
 void main() {
+  testWidgets('AI attachment menu has only Plus photos and documents', (
+    tester,
+  ) async {
+    final h = Harness()..mode = 'ai';
+    await h.mount(tester);
+    await tester.tap(plus);
+    await tester.pumpAndSettle();
+    expect(find.text('照片'), findsOneWidget);
+    expect(find.text('文档'), findsOneWidget);
+    expect(find.text('Plus'), findsNWidgets(2));
+    expect(find.byKey(const ValueKey('attachment-audio')), findsNothing);
+    expect(find.byKey(const ValueKey('attachment-video')), findsNothing);
+  });
+
+  testWidgets('AI pending attachment exposes Send without text', (
+    tester,
+  ) async {
+    final h = Harness()
+      ..mode = 'ai'
+      ..hasAttachments = true;
+    await h.mount(tester);
+    await tester.tap(send);
+    await tester.pump();
+    expect(h.actions.single['action'], 'send');
+    expect(h.actions.single['text'], '');
+    expect(h.engine.starts, 0);
+  });
+
+  testWidgets('search always dictates, keeps existing draft and never sends', (
+    tester,
+  ) async {
+    final h = Harness()..mode = 'search';
+    h.field.text = '原有搜索';
+    await h.mount(tester);
+    expect(plus, findsNothing);
+    await tester.tap(send);
+    await tester.pump();
+    expect(h.engine.dictation, true);
+    await tester.tap(send);
+    await tester.pump();
+    expect(h.field.text, contains('原有搜索'));
+    expect(h.field.text, contains('你好世界'));
+    expect(h.actions.where((event) => event['action'] == 'send'), isEmpty);
+  });
+
+  testWidgets('search and AI long hold never records a voice attachment', (
+    tester,
+  ) async {
+    for (final mode in ['search', 'ai']) {
+      final h = Harness()..mode = mode;
+      await h.mount(tester);
+      final press = await tester.startGesture(tester.getCenter(send));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(h.engine.starts, 0);
+      await press.up();
+      await tester.pump();
+      expect(h.engine.dictation, true);
+      expect(h.actions.where((event) => event['action'] == 'voice'), isEmpty);
+      await tester.pumpWidget(const SizedBox());
+    }
+  });
+
   void expectNoVoiceWork(Harness h) {
     expect(h.engine.readyChecks, 0);
     expect(h.engine.preparations, 0);

@@ -31,6 +31,8 @@ class ChatComposerControl extends StatelessWidget {
       active: control.getBool('active', true)! && !control.disabled,
       voiceIntroSeen: control.getBool('voice_intro_seen', false)!,
       allowImages: control.getBool('allow_images', true)!,
+      mode: control.getString('mode', 'chat')!,
+      hasAttachments: control.getBool('has_attachments', false)!,
       accent: control.getColor('accent', context) ?? const Color(0xff2563eb),
       onAccent: control.getColor('on_accent', context) ?? Colors.white,
       textColor:
@@ -59,6 +61,8 @@ class ChatComposer extends StatefulWidget {
     this.active = true,
     this.voiceIntroSeen = false,
     this.allowImages = true,
+    this.mode = 'chat',
+    this.hasAttachments = false,
     this.accent = const Color(0xff2563eb),
     this.onAccent = Colors.white,
     this.textColor = const Color(0xff172033),
@@ -70,6 +74,8 @@ class ChatComposer extends StatefulWidget {
   final Widget input;
   final Widget? mention;
   final String textValue, sessionKey;
+  final String mode;
+  final bool hasAttachments;
   final bool active, allowImages, dark, voiceIntroSeen;
   final Color accent, onAccent, textColor, subtext, surfaceColor;
   final ValueChanged<Map<String, dynamic>> onAction;
@@ -110,6 +116,9 @@ class _ChatComposerState extends State<ChatComposer>
   bool get _busy =>
       _mode == _VoiceMode.preparing || _mode == _VoiceMode.finishing;
   bool get _hasText => _text.trim().isNotEmpty;
+  bool get _search => widget.mode == 'search';
+  bool get _ai => widget.mode == 'ai';
+  bool get _canSend => !_search && (_hasText || widget.hasAttachments);
 
   @override
   void initState() {
@@ -295,10 +304,11 @@ class _ChatComposerState extends State<ChatComposer>
   Widget _buildMenu(BuildContext context) {
     final value = Curves.easeOutCubic.transform(_menuAnimation.value);
     final items = <(String, String, IconData)>[
-      if (widget.allowImages) ('image', '图片', Icons.image_outlined),
-      ('file', '文件', Icons.insert_drive_file_outlined),
-      ('audio', '音频', Icons.audio_file_outlined),
-      ('video', '视频', Icons.videocam_outlined),
+      if (widget.allowImages)
+        ('image', _ai ? '照片' : '图片', Icons.image_outlined),
+      ('file', _ai ? '文档' : '文件', Icons.insert_drive_file_outlined),
+      if (!_ai) ('audio', '音频', Icons.audio_file_outlined),
+      if (!_ai) ('video', '视频', Icons.videocam_outlined),
     ];
     return Stack(
       children: [
@@ -357,6 +367,26 @@ class _ChatComposerState extends State<ChatComposer>
                                       fontSize: 13,
                                     ),
                                   ),
+                                  if (_ai)
+                                    Container(
+                                      margin: const EdgeInsets.only(top: 3),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 5,
+                                        vertical: 1,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xffd9dadf),
+                                        borderRadius: BorderRadius.circular(5),
+                                      ),
+                                      child: const Text(
+                                        'Plus',
+                                        style: TextStyle(
+                                          color: Color(0xff202124),
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                    ),
                                 ],
                               ),
                             ),
@@ -387,7 +417,11 @@ class _ChatComposerState extends State<ChatComposer>
       barrierDismissible: false,
       builder: (context) => AlertDialog(
         title: const Text('语音使用说明'),
-        content: const Text('点按：语音输入，自动转成文字。\n\n长按：录制并发送语音。'),
+        content: Text(
+          widget.mode == 'chat'
+              ? '点按：语音输入，自动转成文字。\n\n长按：录制并发送语音。'
+              : '点按麦克风开始语音输入，再点一次结束。识别结果会填入输入框，不会自动发送。',
+        ),
         actions: [
           SizedBox(
             width: double.infinity,
@@ -447,7 +481,11 @@ class _ChatComposerState extends State<ChatComposer>
       if (!_valid(generation) || accepted != true) return false;
       await _engine.prepare(allowDownload: true);
       if (_valid(generation)) {
-        _emit('info', {'message': '语音已就绪，轻触转文字，长按发语音'});
+        _emit('info', {
+          'message': widget.mode == 'chat'
+              ? '语音已就绪，轻触转文字，长按发语音'
+              : '语音已就绪，点按麦克风即可转成文字',
+        });
       }
       // A download may outlive the press. Require a fresh deliberate gesture.
       return false;
@@ -528,7 +566,7 @@ class _ChatComposerState extends State<ChatComposer>
     _pointerOrigin = event.position;
     _pointerPosition = event.position;
     _holdTriggered = false;
-    if (_mode == _VoiceMode.idle && !_hasText) {
+    if (widget.mode == 'chat' && _mode == _VoiceMode.idle && !_hasText) {
       _holdTimer = Timer(const Duration(milliseconds: 220), () {
         _holdTriggered = true;
         unawaited(_start(holding: true));
@@ -586,7 +624,7 @@ class _ChatComposerState extends State<ChatComposer>
     if (!widget.active || _busy || _voiceIntroDialog != null) return;
     if (_mode == _VoiceMode.dictation) {
       unawaited(_finish());
-    } else if (_hasText) {
+    } else if (_canSend) {
       _closeMenu();
       _emit('send', {'text': _fieldController?.text ?? _text});
     } else {
@@ -828,13 +866,15 @@ class _ChatComposerState extends State<ChatComposer>
     final dictation = _mode == _VoiceMode.dictation;
     final label = dictation
         ? '停止转文字'
-        : _hasText
+        : _canSend
         ? '发送'
-        : '轻触转文字，长按发语音';
+        : widget.mode == 'chat'
+        ? '轻触转文字，长按发语音'
+        : '语音输入';
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (_busy || dictation)
+        if (!_search && (_busy || dictation))
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 6, 12, 7),
             child: Row(
@@ -871,36 +911,39 @@ class _ChatComposerState extends State<ChatComposer>
         Row(
           crossAxisAlignment: CrossAxisAlignment.end,
           children: [
-            CompositedTransformTarget(
-              link: _plusLink,
-              child: SizedBox(
-                width: 46,
-                height: 48,
-                child: IconButton(
-                  key: const ValueKey('composer-plus'),
-                  tooltip: '添加附件',
-                  onPressed: widget.active && !_busy && !_listening
-                      ? _toggleMenu
-                      : null,
-                  icon: AnimatedBuilder(
-                    animation: _menuAnimation,
-                    builder: (context, child) => Transform.rotate(
-                      key: const ValueKey('composer-plus-rotation'),
-                      angle:
-                          -math.pi /
-                          4 *
-                          Curves.easeInOutCubic.transform(_menuAnimation.value),
-                      child: child,
-                    ),
-                    child: Icon(
-                      Icons.add_rounded,
-                      color: widget.subtext,
-                      size: 28,
+            if (!_search)
+              CompositedTransformTarget(
+                link: _plusLink,
+                child: SizedBox(
+                  width: 46,
+                  height: 48,
+                  child: IconButton(
+                    key: const ValueKey('composer-plus'),
+                    tooltip: '添加附件',
+                    onPressed: widget.active && !_busy && !_listening
+                        ? _toggleMenu
+                        : null,
+                    icon: AnimatedBuilder(
+                      animation: _menuAnimation,
+                      builder: (context, child) => Transform.rotate(
+                        key: const ValueKey('composer-plus-rotation'),
+                        angle:
+                            -math.pi /
+                            4 *
+                            Curves.easeInOutCubic.transform(
+                              _menuAnimation.value,
+                            ),
+                        child: child,
+                      ),
+                      child: Icon(
+                        Icons.add_rounded,
+                        color: widget.subtext,
+                        size: 28,
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
             if (widget.mention != null) widget.mention!,
             Expanded(
               child: KeyedSubtree(key: _fieldKey, child: widget.input),
@@ -924,7 +967,11 @@ class _ChatComposerState extends State<ChatComposer>
                       width: 46,
                       height: 44,
                       decoration: BoxDecoration(
-                        color: widget.active ? widget.accent : widget.subtext,
+                        color: _search
+                            ? Colors.transparent
+                            : widget.active
+                            ? widget.accent
+                            : widget.subtext,
                         borderRadius: BorderRadius.circular(16),
                       ),
                       child: Center(
@@ -933,17 +980,27 @@ class _ChatComposerState extends State<ChatComposer>
                                 width: 19,
                                 height: 19,
                                 child: CircularProgressIndicator(
-                                  color: widget.onAccent,
+                                  color: _search
+                                      ? widget.subtext
+                                      : widget.onAccent,
                                   strokeWidth: 2,
                                 ),
                               )
                             : dictation
-                            ? _wave(width: 28, height: 24)
+                            ? _wave(
+                                color: _search
+                                    ? widget.accent
+                                    : widget.onAccent,
+                                width: 28,
+                                height: 24,
+                              )
                             : Icon(
-                                _hasText
+                                _canSend
                                     ? Icons.send_rounded
                                     : Icons.mic_none_rounded,
-                                color: widget.onAccent,
+                                color: _search
+                                    ? widget.subtext.withValues(alpha: .65)
+                                    : widget.onAccent,
                                 size: 25,
                               ),
                       ),

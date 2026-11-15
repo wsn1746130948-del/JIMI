@@ -39,6 +39,7 @@ REQUIRED_APP_FILES = (
     "jimi_modern_ui.py", "jimi_ui_picker.py", "jimi_update_boot.py",
     "jimi_update_client.py", "jimi_update_protocol.py",
     "jimi_functions_ui.py", "jimi_functions_client.py", "jimi_functions_protocol.py",
+    "jimi_function_access.py", "jimi_function_effects.py", "jimi_ai_attachments.py",
     "jimi_feature_flags.py", "jimi_feature_flags_ui.py",
     "jimi_chat_composer.py", "jimi_chat_media.py",
     "jimi_storage_cleanup.py", "jimi_storage_ui.py", "jimi_server_connection.py",
@@ -54,7 +55,7 @@ def packaging_exclusions(root: Path) -> list[str]:
     excluded = set(config["tool"]["flet"]["app"].get("exclude", []))
     # CLI --exclude overrides the TOML list. Merge first and expand patterns
     # ourselves; serious_python compares each argument to a literal path.
-    excluded.update({"extensions", "previews", "build", "build_apk.py",
+    excluded.update({"extensions", "previews", "build", "build_apk.py", "assets/app_icons",
                      "jimi_feature_flags_server.py", "jimi_chat_media_server.py", "mobile_features.json",
                      "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin",
                      "jimi_group_assistant.py", "jimi_server_runtime.py", "jimi_remote_admin.py",
@@ -121,6 +122,8 @@ def verify_apk(path: Path, *, architectures: tuple[str, ...] | None = None) -> d
         with zipfile.ZipFile(io.BytesIO(data)) as app:
             names = set(app.namelist())
             for member in app.infolist():
+                if member.filename.startswith("assets/app_icons/"):
+                    raise ValueError(f"Duplicate launcher source leaked into APK: {member.filename}")
                 if (member.filename in {"jimi_feedback_server.py", "jimi_feedback_admin.py", "feedback.sqlite3"}
                         or member.filename.startswith(("feedback.sqlite3-", "feedback-diagnostics.sqlite3"))):
                     raise ValueError(f"Private feedback file leaked into APK: {member.filename}")

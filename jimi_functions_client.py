@@ -177,7 +177,8 @@ class FunctionLibrary:
             if size != row["size"] or digest.hexdigest() != row["sha256"]:
                 raise ValueError("功能包校验失败，请重试")
             manifest = inspect_package(archive)
-            if any(manifest.get(k) != row.get(k) for k in ("id", "name", "version", "entry", "icon", "description")):
+            if any(manifest.get(k) != row.get(k) for k in (
+                    "id", "name", "version", "entry", "icon", "description", "sdk_version", "permissions")):
                 raise ValueError("功能包与发布信息不一致")
             content = temporary / "content"
             content.mkdir()
@@ -222,7 +223,9 @@ class FunctionLibrary:
             if (not archive.is_file() or archive.stat().st_size != row["size"]
                     or hashlib.sha256(archive.read_bytes()).hexdigest() != row["sha256"]):
                 raise ValueError("功能文件不完整，请重新下载安装")
-            inspect_package(archive)
+            manifest = inspect_package(archive)
+            if any(manifest.get(key) != row.get(key) for key in manifest):
+                raise ValueError("功能包权限或说明与签名发布信息不一致，请重新下载")
             # The zip is the signed source. Check extracted resources before a
             # native WebView is allowed to run HTML and JavaScript offline.
             with zipfile.ZipFile(archive) as bundle:
@@ -239,4 +242,6 @@ class FunctionLibrary:
                 for path in directory.rglob("*"):
                     if path.is_symlink() or (path.is_file() and path.relative_to(directory).as_posix() not in allowed):
                         raise ValueError("功能目录内有未知文件，请重新下载安装")
-            return {"root": str(directory), "entry": row["entry"], "name": row["name"]}
+            return {"root": str(directory), "entry": row["entry"], "name": row["name"],
+                    "id": row["id"], "version": row["version"], "sha256": row["sha256"],
+                    "sdk_version": row["sdk_version"], "permissions": list(row["permissions"])}

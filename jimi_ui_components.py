@@ -53,6 +53,7 @@ class UIComponents:
     def __init__(self, host: Any, *, skins: SkinRuntime | None = None):
         self._host = weakref.ref(host)
         self.skins = skins if skins is not None else SkinRuntime()
+        self._function_surfaces = weakref.WeakValueDictionary()
 
     @property
     def host(self) -> Any:
@@ -86,7 +87,34 @@ class UIComponents:
         if role in {"card", "icon_button", "primary_button"}:
             self.skins.bind(self.surface(control), role, version=host.ui_version,
                             dark=host.dark, icon_key=args[0] if role == "icon_button" else None)
+            surface = self.surface(control)
+            surface._jimi_function_role = role
+            self._function_surfaces[id(surface)] = surface
+            self._apply_function_surface(surface)
         return control
+
+    def _apply_function_surface(self, surface):
+        """只覆写注册表面，不遍历或替换业务控件，也不保留已卸载页面。"""
+        override = getattr(self.host, "_function_appearance_override", {}) or {}
+        desired = override.get("components", {}).get(surface._jimi_function_role, {})
+        previous = getattr(surface, "_jimi_function_properties", {})
+        current = {}
+        for name in set(previous) | set(desired):
+            value = getattr(surface, name, None)
+            baseline, applied = previous.get(name, (value, value))
+            # 用户切换主题或组件状态后，不能拿旧基线覆盖新状态。
+            if value != applied:
+                baseline = value
+            if name in desired:
+                setattr(surface, name, desired[name])
+                current[name] = (baseline, desired[name])
+            elif value == applied:
+                setattr(surface, name, baseline)
+        surface._jimi_function_properties = current
+
+    def refresh_function_surfaces(self):
+        for surface in list(self._function_surfaces.values()):
+            self._apply_function_surface(surface)
 
     def card(self, content: ft.Control, *, padding: int | ft.Padding = 16,
              radius: int = 18, height: int | None = None,

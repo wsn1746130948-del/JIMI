@@ -273,12 +273,36 @@ class LiquidCapability(ft.Service):
         result = await self._invoke_method("motion_capabilities", timeout=timeout)
         return result if isinstance(result, dict) else {}
 
-    async def open_function(self, *, root: str, entry: str, name: str, timeout: float = 3.0) -> dict[str, Any]:
+    async def open_function(self, *, root: str, entry: str, name: str,
+                            session_id: Optional[str] = None, function_id: Optional[str] = None,
+                            version: Optional[str] = None, digest: Optional[str] = None,
+                            permissions: Optional[list[str]] = None, sdk_version: int = 1,
+                            timeout: float = 3.0) -> dict[str, Any]:
         # 只传已安装功能的位置；真正路径归属与入口安全检查仍由 Android 层执行，不在此运行脚本。
         if not all(isinstance(value, str) and value for value in (root, entry, name)):
             raise ValueError("root, entry and name must be nonempty strings")
-        result = await self._invoke_method("open_function", {"root": root, "entry": entry, "name": name}, timeout=timeout)
+        args = {"root": root, "entry": entry, "name": name, "sdk_version": sdk_version}
+        for key, value in {"session_id": session_id, "function_id": function_id,
+                           "version": version, "digest": digest, "permissions": permissions}.items():
+            if value is not None:
+                args[key] = value
+        result = await self._invoke_method("open_function", args, timeout=timeout)
         return result if isinstance(result, dict) else {}
+
+    async def function_events(self, session_id: str, timeout: float = 3.0) -> dict[str, Any]:
+        result = await self._invoke_method("function_events", {"session_id": session_id}, timeout=timeout)
+        return result if isinstance(result, dict) else {"active": False, "events": []}
+
+    async def function_result(self, session_id: str, id: str, *, result: Any = None,
+                              error: Optional[dict[str, Any]] = None, timeout: float = 3.0) -> dict[str, Any]:
+        args = {"session_id": session_id, "id": id}
+        args.update({"error": error} if error is not None else {"result": result})
+        reply = await self._invoke_method("function_result", args, timeout=timeout)
+        return reply if isinstance(reply, dict) else {}
+
+    async def close_function(self, session_id: str, timeout: float = 3.0) -> dict[str, Any]:
+        reply = await self._invoke_method("close_function", {"session_id": session_id}, timeout=timeout)
+        return reply if isinstance(reply, dict) else {}
 
     async def open_native_browser(self, url: str, *, query: str = "",
                                   dark: bool = False, bgcolor: str = "#FFFFFF",

@@ -70,6 +70,34 @@ class BackgroundMessagesUITests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(ui._background_messages._grant)
         self.assertTrue(state["credential_ready"])
 
+    async def test_hidden_service_notice_keeps_receiver_enabled_and_message_settings_separate(self):
+        ui, native, state = self.prepared(enabled=True)
+        state.update(notification_channel_controls=True, service_notification_visible=False,
+                     incoming_notification_enabled=True, incoming_heads_up_enabled=True)
+        helper = ui._background_messages
+        await helper.open_page()
+        text = [c.value for c in walk(helper._view) if isinstance(c, ft.Text)]
+        self.assertIn("隐藏后台服务通知", text)
+        self.assertTrue(any("后台服务通知已隐藏" in value for value in text))
+        switch, = [c for c in walk(helper._view) if isinstance(c, ft.Switch)]
+        self.assertTrue(switch.value)
+        await helper.open_system_setting("service")
+        native.background_messages_open_settings.assert_awaited_with("service")
+        await helper.open_system_setting("incoming")
+        native.background_messages_open_settings.assert_awaited_with("incoming")
+        self.assertFalse(any(call.args and call.args[0] is False
+                             for call in native.background_messages_configure.await_args_list))
+
+    async def test_channel_state_warns_about_missing_message_alerts_without_claiming_legacy_hiding(self):
+        ui, native, state = self.prepared(enabled=True)
+        state.update(notification_channel_controls=False, incoming_notification_enabled=False)
+        helper = ui._background_messages
+        await helper.open_page()
+        text = [c.value for c in walk(helper._view) if isinstance(c, ft.Text)]
+        self.assertTrue(any("不支持单独隐藏" in value for value in text))
+        self.assertTrue(any("聊天消息通知已关闭" in value for value in text))
+        native.background_messages_open_settings.assert_not_awaited()
+
     async def test_native_user_stop_is_not_undone_on_resume(self):
         ui, native, state = self.prepared(enabled=True)
         state.update(enabled=False, running=False)

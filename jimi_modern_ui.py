@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import html
+from functools import lru_cache
 from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any, Callable
 
@@ -183,6 +184,17 @@ for _kind, _names in _ICON_NAMES.items():
             _ICON_LOOKUP[_value] = _kind
 
 
+@lru_cache(maxsize=128)
+def _line_icon_source(kind: str, color: str) -> str:
+    # 只缓存不可变图形内容；控件/尺寸/事件仍属于各自页面，避免跨页共用控件。
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+        f'<g fill="none" stroke="{html.escape(color, quote=True)}" stroke-width="1.8" '
+        f'stroke-linecap="round" stroke-linejoin="round">{_ICON_PATHS[kind]}</g></svg>'
+    )
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
+
+
 def line_icon(data: Any, size: float = 22, color: str = "#242422") -> ft.Control:
     # 用本地图形替换静态图标，输出保留指定尺寸与前景色的控件。
     """Draw known icons with one SVG line style; retain native unknown icons."""
@@ -192,13 +204,8 @@ def line_icon(data: Any, size: float = 22, color: str = "#242422") -> ft.Control
         kind = name.lower() if name.lower() in _ICON_PATHS else _ICON_LOOKUP.get(name.upper())
     if kind is None:
         return ft.Icon(data, size=size, color=color)
-    svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
-        f'<g fill="none" stroke="{html.escape(str(color), quote=True)}" stroke-width="1.8" '
-        f'stroke-linecap="round" stroke-linejoin="round">{_ICON_PATHS[kind]}</g></svg>'
-    )
     return ft.Image(
-        src="data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii"),
+        src=_line_icon_source(kind, str(color)),
         width=size, height=size, fit=ft.BoxFit.CONTAIN, gapless_playback=True,
         exclude_from_semantics=True,
     )
@@ -428,6 +435,7 @@ def new_mine_page(ui: Any, version: str = "") -> ft.Control:
 
 
 def new_search_box(ui: Any) -> ft.Container:
+    from jimi_chat_composer import search_composer
     # 构建并登记宿主需要保留的输入引用，搜索执行仍由现有回调驱动。
     p = ui.palette
     ui.aurora_active = False
@@ -450,7 +458,8 @@ def new_search_box(ui: Any) -> ft.Container:
         animate=ft.Animation(180, ft.AnimationCurve.EASE_OUT_CUBIC),
         offset=ft.Offset(0, 0), animate_offset=ft.Animation(180, ft.AnimationCurve.EASE_OUT_CUBIC),
         padding=ft.Padding(16, 0, 2, 0),
-        content=ft.Row(spacing=10, controls=[line_icon(ft.Icons.SEARCH_ROUNDED, 21, p.subtext), ui.aurora_input]),
+        content=ft.Row(spacing=10, controls=[line_icon(ft.Icons.SEARCH_ROUNDED, 21, p.subtext),
+                                          search_composer(ui, ui.aurora_input)]),
     )
     return ft.Container(
         padding=ft.Padding(20, 0, 20, 14),

@@ -80,7 +80,7 @@ from jimi_feature_flags import effective_enabled, PARENTS
 from jimi_ban_appeals_ui import BanAppeals
 from jimi_feedback_log import FeedbackLog, capture_flet_errors
 from jimi_feedback_ui import Feedback
-from jimi_chat_composer import ChatComposer
+from jimi_chat_composer import ChatComposer, ai_composer, search_composer
 from jimi_chat_media import ChatMedia
 
 
@@ -256,11 +256,35 @@ def _direct_zhipu_request(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _ai_plain_text(value: Any) -> str:
+    """Extract textual model parts without stringifying media/file metadata."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "\n".join(part["text"] for part in value
+            if isinstance(part, dict) and isinstance(part.get("type"), str)
+            and part["type"] in {"text", "input_text", "output_text"}
+            and isinstance(part.get("text"), str))
+    return ""
+
+
+def _ai_plain_messages(values: Any) -> list[dict[str, str]]:
+    if not isinstance(values, list):
+        return []
+    return [{"role": item["role"], "content": _ai_plain_text(item.get("content"))}
+        for item in values if isinstance(item, dict) and isinstance(item.get("role"), str)
+        and item["role"] in {"user", "assistant"}
+        and _ai_plain_text(item.get("content")).strip()]
+
+
 def run_desktop_ai(
     query: str,
     messages: list[dict[str, str]] | None = None,
     system_prompt: str = JIMI_SYSTEM_PROMPT,
     profile: dict[str, Any] | None = None,
+    *, attachments: list[dict[str, Any]] | None = None,
+    plus_status: dict[str, Any] | None = None, now: float | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     # 把搜索或追问上下文转换为模型消息；已发布配置优先走统一多服务实现，返回业务层可用的回答记录。
     """Keep JIMI's persona and context while adapting the active provider."""
@@ -270,7 +294,7 @@ def run_desktop_ai(
         if not isinstance(item, dict):
             continue
         role = str(item.get("role") or "").strip()
-        content = str(item.get("content") or "").strip()
+        content = _ai_plain_text(item.get("content")).strip()
         if role in {"user", "assistant"} and content:
             history.append({"role": role, "content": content[:12000]})
     if query and (
@@ -289,12 +313,16 @@ def run_desktop_ai(
         "stream": False,
     }
     if profile is None:
+        if attachments:
+            raise ApiError("当前模型不支持照片与文档分析", code="AI_ATTACHMENT_UNSUPPORTED")
         result = _direct_zhipu_request(payload)
     else:
         try:
             profile = jimi_ai.validate_profile(profile)
+            extra = ({"attachments": attachments, "plus_status": plus_status,
+                      "now": now, "cancelled": cancelled} if attachments else {})
             result = jimi_ai.request_completion(
-                profile, payload, user_agent=f"JimiTalkMobile/{APP_VERSION}",
+                profile, payload, user_agent=f"JimiTalkMobile/{APP_VERSION}", **extra,
             )
         except jimi_ai.AIError as exc:
             raise ApiError(str(exc), code=exc.code) from exc
@@ -1339,6 +1367,7 @@ class MobileUI:
         self._native_scene_motion = False
         self._minimal_tabs_ready = False
         self._functions_grid_ready = self._function_viewer_ready = False
+        self._function_sdk = 0
         self._floating_chat_ready = False
         self._chat_avatar_flight_ready = False
         self._header_viewport_ready = False
@@ -1535,6 +1564,7 @@ class MobileUI:
             self._minimal_tabs_ready = result.get("minimal_tabs") is True
             self._functions_grid_ready = result.get("function_grid") is True
             self._function_viewer_ready = result.get("function_viewer") is True
+            self._function_sdk = 1 if result.get("function_sdk") == 1 else 0
             self._floating_chat_ready = result.get("floating_chat") is True
             self._chat_avatar_flight_ready = (result.get("chat_avatar_flight") is True
                 and liquid_design.supports_chat_avatar_flight())
@@ -1606,6 +1636,7 @@ class MobileUI:
             self._minimal_tabs_ready = result.get("minimal_tabs") is True
             self._functions_grid_ready = result.get("function_grid") is True
             self._function_viewer_ready = result.get("function_viewer") is True
+            self._function_sdk = 1 if result.get("function_sdk") == 1 else 0
             self._floating_chat_ready = result.get("floating_chat") is True
             self._chat_avatar_flight_ready = (result.get("chat_avatar_flight") is True
                 and liquid_design.supports_chat_avatar_flight())
@@ -1676,8 +1707,28 @@ class MobileUI:
         accent = str(self.store.settings.get("accent") or ACCENT_CHOICES["海蓝"])
         if accent not in ACCENT_CHOICES.values():
             accent = ACCENT_CHOICES["海蓝"]
-        return ThemePalette(self.dark, accent, modern=self.modern_ui,
-                            millennium=self.millennium_ui, liquid=self.liquid_ui)
+        override = getattr(self, "_function_appearance_override", {}) or {}
+        accent = override.get("accent", accent)
+        palette = ThemePalette(self.dark, accent, modern=self.modern_ui,
+                               millennium=self.millennium_ui, liquid=self.liquid_ui)
+        if "accent" in override:
+            # 简约/千禧年的固定主题色也允许被已授权功能临时覆盖；撤销后重新计算原主题。
+            palette.accent = accent
+            channels = [int(accent[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            luminance = sum(w * (c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4)
+                            for c, w in zip(channels, (.2126, .7152, .0722)))
+            palette.on_accent = "#111111" if luminance > .45 else "#FFFFFF"
+        return palette
+
+    def _refresh_function_effects(self) -> None:
+        """功能只能更新声明过的视觉槽；不保存主题，不重建账号或业务状态。"""
+        self._functions.refresh_effects()
+
+    def _function_animation(self, duration, curve):
+        override = getattr(self, "_function_motion_override", {}) or {}
+        curves = {"easeOutCubic": ft.AnimationCurve.EASE_OUT_CUBIC,
+                  "easeOutQuart": ft.AnimationCurve.EASE_OUT_QUART, "linear": ft.AnimationCurve.LINEAR}
+        return ft.Animation(override.get("duration_ms", duration), curves.get(override.get("curve"), curve))
 
     @property
     def phone(self) -> str:
@@ -2256,6 +2307,7 @@ class MobileUI:
             browser_design.detach(self)
         if not self.feature_enabled("functions"):
             self._functions.closed()
+            self._functions.shutdown()
         changed = {key for key in previous
                    if effective_enabled(previous, key) != self.feature_enabled(key)}
         if "local_search" in changed:
@@ -2296,6 +2348,19 @@ class MobileUI:
     def stop(self) -> None:
         # 解除交互、停止原生展示并推进各任务代次；工作线程中的已提交业务操作仍允许完成收尾。
         self._chat_composer.set_active(False)
+        self.ai_request_generation += 1
+        if self.followup_input is not None:
+            self.followup_input.disabled = False
+        if getattr(self, "followup_thinking", None) is not None:
+            self.followup_thinking.height = 0
+            self.followup_thinking.content = None
+        self.stop_thinking_strip_animation()
+        self._functions.shutdown()
+        for name in ("_search_composer", "_ai_composer"):
+            bridge = getattr(self, name, None)
+            if bridge is not None:
+                bridge.set_active(False)
+                bridge.clear_attachments()
         self.page.run_task(self._chat_media.stop)
         self._feature_flags.stop()
         self._clear_tip()
@@ -2352,6 +2417,8 @@ class MobileUI:
         self.page.run_task(self._background_messages.startup)
         was_stopped = self._stopped
         self._stopped = False
+        if self._functions._pending_theme_refresh:
+            self._functions.refresh_effects()
         self._feature_flags.start()
         self._sync_chat_input_focus()
         self._private_chat.resume(reattached=was_stopped)
@@ -2386,6 +2453,10 @@ class MobileUI:
             await self._resume_online_tasks()
         else:
             self._chat_composer.set_active(False)
+            for name in ("_search_composer", "_ai_composer"):
+                bridge = getattr(self, name, None)
+                if bridge is not None:
+                    bridge.set_active(False)
             if event.state in (ft.AppLifecycleState.HIDE, ft.AppLifecycleState.PAUSE,
                                ft.AppLifecycleState.DETACH):
                 self._feature_flags.stop()
@@ -2733,6 +2804,7 @@ class MobileUI:
     def _ai_request_context(self) -> dict[str, Any]:
         # 投递工作线程前冻结账号、模型与发布版本；一次推理不得混用两个配置快照。
         scope, phone, server = self._cache_scope(), self.phone, self.api.base_url
+        login_session = self.session
         release = self._current_ai_release()
         # Resolve the selected ID against this one release snapshot so a
         # concurrent configuration update never mixes a model with another Key.
@@ -2744,14 +2816,17 @@ class MobileUI:
         quota = self._quota_state_for_profile(profile, scope)
         device_id = self._plus_device_id(create=bool(quota["limited"] and not quota["needs_sync"]
             and not quota["error"] and quota["remaining"] > 0))
-        if scope != self._cache_scope() or phone != self.phone or server != self.api.base_url:
+        if (scope != self._cache_scope() or phone != self.phone or server != self.api.base_url
+                or login_session is not self.session):
             raise ApiError("账号或服务器已切换，请重新提问", code="AI_CONTEXT_CHANGED")
-        return {"scope": scope, "phone": phone, "server": server, "release": release,
+        return {"scope": scope, "phone": phone, "server": server, "release": release, "login_session": login_session,
                 "profile": profile, "quota": quota, "device_id": device_id,
                 "counter": self.store.question_counter() if quota["limited"] else None}
 
     def _run_ai(self, query: str, messages: list[dict[str, str]] | None = None,
-                system_prompt: str = JIMI_SYSTEM_PROMPT, *,
+                system_prompt: str = JIMI_SYSTEM_PROMPT,
+                attachments: list[dict[str, Any]] | None = None,
+                request_generation: int | None = None, *,
                 _context: dict[str, Any] | None = None) -> dict[str, Any]:
         # 工作线程开始时重新核对账号与权益；先预约额度，只有得到非空有效回答后提交，最终释放未提交预约。
         if not str(query or "").strip():
@@ -2759,7 +2834,8 @@ class MobileUI:
         context = _context if _context is not None else self._ai_request_context()
         scope, profile = context["scope"], context["profile"]
         if (scope != self._cache_scope() or context["phone"] != self.phone
-                or context["server"] != self.api.base_url or self._stopped):
+                or context["server"] != self.api.base_url or self._stopped
+                or context.get("login_session", self.session) is not self.session):
             raise ApiError("账号或服务器已切换，请重新提问", code="AI_CONTEXT_CHANGED")
         # Keep account/model identity frozen, but re-evaluate expiry and newer
         # admin rules after time spent waiting for an available worker.
@@ -2768,6 +2844,15 @@ class MobileUI:
                 or context["server"] != self.api.base_url):
             raise ApiError("账号或服务器已切换，请重新提问", code="AI_CONTEXT_CHANGED")
         self._assert_plus_quota(quota)
+        # Attachments are a separate Plus capability even when the selected
+        # model is not quota-limited. Check before reserving usage or uploading.
+        plus_document = self._current_plus_state(scope) if attachments else None
+        plus_status = plus_document.get("status") if plus_document else None
+        attachment_now = (time.time() + plus_document.get("clock_offset", 0)) if plus_document else time.time()
+        if attachments and (not plus_status or not jimi_ai.is_plus_active(plus_status, attachment_now)):
+            raise ApiError("照片与文档分析仅限 Plus 用户", code="ATTACHMENT_PLUS_REQUIRED")
+        if attachments and not jimi_ai.supports_attachments(profile):
+            raise ApiError("请先选择支持附件的 DeepSeek 官方 Flash 模型", code="AI_ATTACHMENT_UNSUPPORTED")
         reservation = None
         counter = context["counter"]
         try:
@@ -2778,7 +2863,16 @@ class MobileUI:
                 reservation = counter.reserve(
                     scope, quota["total"], quota["window_id"],
                     server_used=quota["server_used"], server_device_used=quota["server_device_used"])
-            result = run_desktop_ai(query, messages, system_prompt, profile)
+            if attachments:
+                def cancelled() -> bool:
+                    return (scope != self._cache_scope() or context["phone"] != self.phone
+                            or context["server"] != self.api.base_url or self._stopped
+                            or context.get("login_session", self.session) is not self.session
+                            or (request_generation is not None and request_generation != self.ai_request_generation))
+                result = run_desktop_ai(query, messages, system_prompt, profile,
+                    attachments=attachments, plus_status=plus_status, now=attachment_now, cancelled=cancelled)
+            else:
+                result = run_desktop_ai(query, messages, system_prompt, profile)
             if (not isinstance(result, dict) or not isinstance(result.get("answer"), str)
                     or not result["answer"].strip()):
                 raise ApiError("AI 没有返回有效的回答内容", code="AI_INVALID_RESPONSE")
@@ -3899,7 +3993,7 @@ class MobileUI:
         surface.on_click = None
         surface.ink = False
         surface.scale = 1.0
-        surface.animate_scale = None if native_press else ft.Animation(140, ft.AnimationCurve.EASE_OUT_CUBIC)
+        surface.animate_scale = None if native_press else self._function_animation(140, ft.AnimationCurve.EASE_OUT_CUBIC)
         # 常驻 AnimatedOpacity，返回时只改目标值，不临时更换卡片的控件层级。
         surface.animate_opacity = ft.Animation(420, ft.AnimationCurve.EASE_OUT_CUBIC)
         press: dict[str, Any] = {}
@@ -3929,7 +4023,7 @@ class MobileUI:
                 anchor = ft.Alignment.CENTER
             if self.liquid_ui:
                 return  # Native Listener owns the spring, Python records only bounds.
-            surface.animate_scale = ft.Animation(110, ft.AnimationCurve.EASE_OUT_CUBIC)
+            surface.animate_scale = self._function_animation(110, ft.AnimationCurve.EASE_OUT_CUBIC)
             surface.scale = ft.Scale(scale=0.965, alignment=anchor)
             surface.update()
 
@@ -3938,7 +4032,7 @@ class MobileUI:
                 return
             # 回弹只发生在按压对象上，整个页面不左右摇晃。
             anchor = getattr(surface.scale, "alignment", None) or ft.Alignment.CENTER
-            surface.animate_scale = ft.Animation(300 if self.modern_ui else 340,
+            surface.animate_scale = self._function_animation(300 if self.modern_ui else 340,
                 ft.AnimationCurve.EASE_OUT_CUBIC if self.modern_ui else ft.AnimationCurve.EASE_OUT_BACK)
             surface.scale = ft.Scale(scale=1.0, alignment=anchor)
             surface.update()
@@ -5116,6 +5210,7 @@ class MobileUI:
             return
         if tab not in {"chat", "search", "mine"}:
             tab = "chat"
+        self._sync_search_ai_focus(tab=tab)
         if compose_design.enabled(self):
             # The native path returns before the Flutter page sync below.
             # Refresh its full-size shell before showing the platform view.
@@ -5254,6 +5349,9 @@ class MobileUI:
     def _clear_secondary_views(self, *, update: bool = True) -> None:
         # 释放二级控件、弹层和转场引用，确保旧聊天或浏览器不继续持有页面所有权。
         self._chat_composer.detach()
+        bridge = getattr(self, "_ai_composer", None)
+        if bridge is not None:
+            bridge.detach()
         self.page.run_task(self._chat_media.stop)
         browser_design.detach(self)
         ui_picker.dispose_active_picker(self, update=False)
@@ -5308,6 +5406,9 @@ class MobileUI:
         elif kind == "ai":
             self.ai_request_generation += 1
             self.stop_thinking_strip_animation()
+            bridge = getattr(self, "_ai_composer", None)
+            if bridge is not None:
+                bridge.detach()
         self._sync_chat_input_focus()
         if self._favorites_dirty and self._secondary_stack and self._secondary_stack[-1].get("kind") == "favorites":
             self.open_favorites_page(replace=True)
@@ -5315,6 +5416,7 @@ class MobileUI:
     def _sync_chat_input_focus(self, next_kind: str | None = None) -> None:
         """Covered composers keep their draft, but cannot summon the keyboard."""
         self._background_messages.schedule(next_kind=next_kind)
+        self._sync_search_ai_focus(next_kind)
         field = self.chat_input
         if field is None:
             return
@@ -5323,6 +5425,19 @@ class MobileUI:
             top and top.get("kind") == "chat" and not top.get("closing"))
         field.can_request_focus = exposed
         self._chat_composer.set_active(exposed)
+
+    def _sync_search_ai_focus(self, next_kind=None, *, tab=None):
+        top = self._secondary_stack[-1] if self._secondary_stack else None
+        kind = next_kind if next_kind is not None else (top.get("kind") if top and not top.get("closing") else "")
+        search = getattr(self, "_search_composer", None)
+        ai = getattr(self, "_ai_composer", None)
+        visible = (not self._stopped and self._background_messages.visible
+                   and self._functions._active is None)
+        if search is not None:
+            search.set_active(not kind and not self._secondary_stack and visible
+                              and (tab or self.active_tab) == "search")
+        if ai is not None:
+            ai.set_active(kind == "ai" and visible and ai.field is not None and not ai.field.disabled)
 
     def _pop_secondary_now(self) -> bool:
         if not self._secondary_stack:
@@ -5387,6 +5502,9 @@ class MobileUI:
         if browser_design.intercept_back(self):
             return
         if self._secondary_stack and not self._secondary_closing:
+            bridge = getattr(self, "_ai_composer", None)
+            if bridge is not None:
+                bridge.set_active(False)
             self._last_press_source = None
             self._secondary_closing = True
             if self._secondary_stack:
@@ -8405,8 +8523,11 @@ class MobileUI:
         elif message_type == "share" and isinstance(message.get("share_data"), dict):
             bubble_width = max_bubble_width
             shared = message["share_data"]
+            function_id = str(shared.get("function_id") or "")
+            is_function = shared.get("kind") == "function" and bool(re.fullmatch(r"[a-z][a-z0-9-]{0,47}", function_id))
             body = ft.Container(
-                url=str(shared.get("url") or ""),
+                url=None if is_function else str(shared.get("url") or ""),
+                on_click=(lambda _, identifier=function_id: self._functions.open_shared(identifier)) if is_function else None,
                 padding=10,
                 border_radius=12,
                 bgcolor=_with_opacity(0.10, "#FFFFFF")
@@ -8419,12 +8540,12 @@ class MobileUI:
                         ft.Row(
                             controls=[
                                 ft.Icon(
-                                    ft.Icons.LINK_ROUNDED,
+                                    ft.Icons.EXTENSION_ROUNDED if is_function else ft.Icons.LINK_ROUNDED,
                                     size=18,
                                     color=text_color,
                                 ),
                                 ft.Text(
-                                    "分享记录",
+                                    "JIMI 小功能" if is_function else "分享记录",
                                     size=11,
                                     weight=ft.FontWeight.W_700,
                                     color=text_color,
@@ -8441,7 +8562,7 @@ class MobileUI:
                             overflow=ft.TextOverflow.ELLIPSIS,
                         ),
                         ft.Text(
-                            str(shared.get("url") or ""),
+                            "点击打开或下载" if is_function else str(shared.get("url") or ""),
                             size=10.5,
                             color=_with_opacity(0.78, text_color),
                             max_lines=1,
@@ -10179,7 +10300,7 @@ class MobileUI:
             border_radius=18,
             bgcolor=self.palette.input,
             clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-            content=self.aurora_input,
+            content=search_composer(self, self.aurora_input),
         )
         self.aurora_color_border = ft.Container(
             left=0,
@@ -10877,25 +10998,15 @@ class MobileUI:
                 return
             answer = str(result.get("answer") or "").strip()
             messages = result.get("messages", [])
-            self.ai_context = (
-                [item for item in messages if isinstance(item, dict)]
-                if isinstance(messages, list)
-                else [
+            self.ai_context = _ai_plain_messages(messages) or [
                     {"role": "user", "content": query},
                     {"role": "assistant", "content": answer},
                 ]
-            )
             self.current_ai_record = {
                 "id": secrets.token_hex(8),
                 "type": "ai",
                 "query": query,
-                "messages": [
-                    {
-                        "role": str(item.get("role") or ""),
-                        "content": str(item.get("content") or ""),
-                    }
-                    for item in self.ai_context
-                ],
+                "messages": _ai_plain_messages(self.ai_context),
             }
             self._ai_history_scope = scope
             self.store.add_history(self.current_ai_record)
@@ -11113,7 +11224,7 @@ class MobileUI:
         user = role == "user"
         label = FOLLOWUP_USER_LABEL if user else AI_NAME
         color = self.palette.on_accent if user else self.palette.text
-        message_text = str(item.get("content") or "")
+        message_text = _ai_plain_text(item.get("content"))
         max_bubble_width = max(
             210,
             min(292, int((self.page.width or 390) - 70)),
@@ -11162,6 +11273,7 @@ class MobileUI:
 
     def show_ai_conversation(self) -> None:
         self.stop_thinking_strip_animation()
+        self.ai_context = _ai_plain_messages(self.ai_context)
         messages_list = ft.ListView(
             expand=True,
             # Anchor the newest end to the composer. Keyboard/multiline-input
@@ -11181,12 +11293,12 @@ class MobileUI:
             max_lines=4,
             shift_enter=True,
             border=ft.InputBorder.NONE,
-            border_radius=16,
+            border_radius=24,
             bgcolor="#00000000",
             color=self.palette.text,
             cursor_color=self.palette.accent,
             hint_style=ft.TextStyle(color=self.palette.subtext),
-            content_padding=ft.Padding(13, 10, 13, 10),
+            content_padding=ft.Padding(2, 11, 2, 11),
             on_submit=self.perform_ai_followup,
             expand=True,
         )
@@ -11199,26 +11311,8 @@ class MobileUI:
                 spacing=4,
                 controls=[
                     self.followup_thinking,
-                    ft.Row(
-                        spacing=8,
-                        controls=[
-                            ft.Container(
-                                expand=True,
-                                border_radius=16,
-                                bgcolor=self.palette.input,
-                                border=ft.Border.all(1, self.palette.border),
-                                clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                                content=self.followup_input,
-                            ),
-                            self.round_icon_button(
-                                ft.Icons.ARROW_UPWARD_ROUNDED,
-                                self.perform_ai_followup,
-                                color=self.palette.on_accent,
-                                bgcolor=self.palette.accent,
-                                size=44,
-                            ),
-                        ],
-                    ),
+                    ft.Container(border_radius=28, padding=5, bgcolor=self.palette.input,
+                        data="ai-composer-capsule", content=ai_composer(self, self.followup_input)),
                 ],
             ),
         )
@@ -11248,6 +11342,7 @@ class MobileUI:
             replace=True,
         )
         self._ai_quota_entry = self._secondary_stack[-1] if self._secondary_stack else None
+        self._sync_search_ai_focus()
         self.page.run_task(self._scroll_ai_bottom, messages_list)
 
     async def _scroll_ai_bottom(self, expected_list: ft.ListView | None = None) -> None:
@@ -11271,8 +11366,15 @@ class MobileUI:
         if getattr(self, "_ai_history_scope", None) != scope:
             return  # A retained conversation cannot follow a different login.
         query = self.followup_input.value.strip()
-        if not query:
+        bridge = getattr(self, "_ai_composer", None)
+        attachments = list(bridge.attachments) if bridge is not None and bridge.field is self.followup_input else []
+        if not query and not attachments:
             return
+        if attachments and not bridge.attachment_allowed():
+            return
+        original_query = query
+        if attachments:
+            query = (query or "请分析这些附件。") + "\n附件：" + "、".join(item["name"] for item in attachments)
         try:
             self._assert_plus_quota(self._plus_quota_state())
         except ApiError:
@@ -11284,6 +11386,9 @@ class MobileUI:
         self.followup_input.value = ""
         self.followup_input.disabled = True
         self.followup_input.update()
+        if bridge is not None:
+            bridge.set_active(False)
+            bridge.changed()
         self.ai_context.append({"role": "user", "content": query})
         self.ai_messages_list.controls.insert(0,
             self.build_ai_message({"role": "user", "content": query})
@@ -11297,26 +11402,19 @@ class MobileUI:
         if generation != self.ai_request_generation or scope != self._cache_scope() or self._stopped:
             return
         try:
-            context_before_answer = [
-                {"role": str(item.get("role") or ""), "content": str(item.get("content") or "")}
-                for item in self.ai_context[:-1]
-            ]
-            result = await self.call_api(
-                self._run_ai, query, context_before_answer
-            )
+            context_before_answer = _ai_plain_messages(self.ai_context[:-1])
+            if attachments:
+                result = await self.call_api(self._run_ai, query, context_before_answer,
+                    JIMI_SYSTEM_PROMPT, attachments, generation)
+            else:
+                result = await self.call_api(self._run_ai, query, context_before_answer)
             if generation != self.ai_request_generation or scope != self._cache_scope() or self._stopped:
                 return
             answer = str(result.get("answer") or "").strip()
             messages = result.get("messages")
-            if isinstance(messages, list) and messages:
-                self.ai_context = [
-                    {
-                        "role": str(item.get("role") or ""),
-                        "content": str(item.get("content") or ""),
-                    }
-                    for item in messages
-                    if isinstance(item, dict)
-                ]
+            normalized_messages = _ai_plain_messages(messages)
+            if normalized_messages:
+                self.ai_context = normalized_messages
             else:
                 self.ai_context.append({"role": "assistant", "content": answer})
             self.ai_messages_list.controls = [
@@ -11329,6 +11427,8 @@ class MobileUI:
                         self.store.history[index] = dict(self.current_ai_record)
                         break
                 self.store.save_history()
+            if attachments and bridge is getattr(self, "_ai_composer", None):
+                bridge.clear_attachments()
         except ApiError as exc:
             if generation != self.ai_request_generation or scope != self._cache_scope() or self._stopped:
                 return
@@ -11341,12 +11441,17 @@ class MobileUI:
             self.ai_messages_list.controls.insert(0,
                 self.build_ai_message(self.ai_context[-1])
             )
+            if attachments:
+                self.followup_input.value = original_query
         finally:
             if generation == self.ai_request_generation and scope == self._cache_scope() and not self._stopped:
                 self.stop_thinking_strip_animation()
                 self.followup_thinking.height = 0
                 self.followup_thinking.content = None
                 self.followup_input.disabled = False
+                if bridge is not None:
+                    bridge.set_active(True)
+                    bridge.changed()
                 self.page.update()
                 await self._scroll_ai_bottom()
 

@@ -48,6 +48,20 @@ public final class JimiLiquidGlassPlugin
     }
 
     @Override public void onMethodCall(MethodCall call, MethodChannel.Result result) {
+        if ("functionEvents".equals(call.method)) {
+            result.success(NativeFunctionSessions.events(call.argument("session_id")));
+            return;
+        }
+        if ("functionResult".equals(call.method)) {
+            if (!(call.arguments instanceof java.util.Map)) {
+                result.error("function_arguments", "Invalid function response", null);
+            } else result.success(NativeFunctionSessions.result((java.util.Map<?, ?>) call.arguments));
+            return;
+        }
+        if ("closeFunction".equals(call.method)) {
+            result.success(NativeFunctionSessions.close(call.argument("session_id")));
+            return;
+        }
         // 每个登记方法独立返回；浏览器身份用 session/request 区分，不能用一次迟到关闭结束新会话。
         if ("openFunction".equals(call.method)) {
             try {
@@ -214,6 +228,7 @@ public final class JimiLiquidGlassPlugin
     }
 
     @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
+        NativeFunctionSessions.closeAll();
         // 引擎销毁是最终所有者：撤监听、结束其独立浏览会话并恢复窗口偏好，防止桥接失去清理入口。
         restoreSafely();
         active = false;

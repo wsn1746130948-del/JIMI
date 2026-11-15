@@ -6,13 +6,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
+import uuid
 import weakref
+from collections import deque
 
 import flet as ft
 from jimi_feature_flags_ui import allowed
 
 from jimi_functions_client import FunctionLibrary
+from jimi_function_access import FunctionAccess, FunctionAccessError, DATA_METHODS
+from jimi_function_effects import FunctionEffects
+from jimi_functions_protocol import FUNCTION_PERMISSIONS
 import jimi_compose_ui as compose
 
 
@@ -29,11 +35,23 @@ class Functions:
         self._row_state = None
         self._rows = []
         self.grid_revision = 0
+        self.access = FunctionAccess(ui)
+        self.effects = FunctionEffects(ui)
+        self._active = None
+        self._closing = False
+        self._overlay = None
+        self._overlay_key = None
+        self._pet_position = None
+        self._launching = False
+        self._launch_epoch = 0
+        self._pending_theme_refresh = False
 
     def library(self):
         # 按当前 scope 缓存库对象；账号与服务器变化后使用新的私有安装目录。
         scope = self.ui._cache_scope()
         if scope != self._scope:
+            if self._scope is not None:
+                self.shutdown()
             import jimi_update_boot
             try:
                 public_key = jimi_update_boot.public_key()
@@ -135,6 +153,8 @@ class Functions:
         if not isinstance(identifier, str):
             return
         try:
+            if uninstall:
+                self.revoke(identifier)
             self.library().remove(identifier, uninstall=uninstall)
             self.refresh()
             self.ui.show_snack("已卸载功能" if uninstall else "已从首页移除")
@@ -146,7 +166,7 @@ class Functions:
         if not allowed(self.ui, "functions"):
             return
         ui = self.ui
-        if (not isinstance(identifier, str) or identifier in self._busy or ui._policy_pending()
+        if (not isinstance(identifier, str) or self._launching or identifier in self._busy or ui._policy_pending()
                 or ui._full_account_ban or not ui.phone):
             return
         if not getattr(ui, "_function_viewer_ready", False):
@@ -155,20 +175,323 @@ class Functions:
         scope, library = ui._cache_scope(), self.library()
         original_page = ui._secondary_stack[-1] if ui._secondary_stack else None
         original_tab = ui.active_tab
+        self._launching = True
+        self._launch_epoch += 1
+        epoch = self._launch_epoch
         self._busy.add(identifier)
         try:
             arguments = await asyncio.to_thread(library.opening, identifier)
+            if arguments["permissions"] and getattr(ui, "_function_sdk", 0) < 1:
+                raise ValueError("此功能需要新版权限接口，请安装新版 JIMI")
             page = ui._secondary_stack[-1] if ui._secondary_stack else None
-            if (scope == ui._cache_scope() and not ui._stopped and not ui._full_account_ban
-                    and not ui._policy_pending() and page is original_page and ui.active_tab == original_tab):
-                result = await ui._motion_service().open_function(**arguments)
+            if (epoch == self._launch_epoch and scope == ui._cache_scope() and not ui._stopped and not ui._full_account_ban
+                    and allowed(ui, "functions") and not ui._policy_pending()
+                    and page is original_page and ui.active_tab == original_tab):
+                self._end_session()
+                service = ui._motion_service()
+                session = self.access.begin(arguments)
+                token = uuid.uuid4().hex
+                active = {"id": token, "session": session, "opening": arguments,
+                          "service": service, "task": None}
+                self._active = active
+                result = await service.open_function(root=arguments["root"], entry=arguments["entry"],
+                    name=arguments["name"], session_id=token, function_id=arguments["id"],
+                    version=arguments["version"],
+                    digest=arguments["sha256"], permissions=arguments["permissions"],
+                    sdk_version=arguments["sdk_version"])
                 if not isinstance(result, dict) or result.get("opened") is not True:
+                    self._end_session()
                     raise ValueError("功能暂时无法打开，请重试")
-        except (OSError, ValueError, RuntimeError) as exc:
+                if result.get("session_id") != token:
+                    # 旧原生客户端仍能运行零权限 HTML，但不得假装拥有授权桥。
+                    self._end_session()
+                    if arguments["permissions"]:
+                        raise ValueError("此功能需要新版权限接口，请安装新版 JIMI")
+                elif self._active is active:
+                    active["task"] = ui.page.run_task(self._pump, active)
+        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+            if self._active and self._active["session"].function_id == identifier:
+                self._end_session()
             if scope == ui._cache_scope():
                 ui.show_snack(str(exc), True)
         finally:
             self._busy.discard(identifier)
+            self._launching = False
+
+    def _end_session(self):
+        """撤销读取凭证并关闭原生端口；界面效果由独立的显式恢复流程管理。"""
+        active, self._active = self._active, None
+        self.access.close_all()
+        if active:
+            task = active.get("task")
+            if task:
+                task.cancel()
+            async def close():
+                try:
+                    await active["service"].close_function(active["id"])
+                except (OSError, ValueError, RuntimeError, TimeoutError):
+                    pass
+            self.ui.page.run_task(close)
+
+    def shutdown(self):
+        # 真实断开、账号切换或管理员关闭功能库时收回全部能力；普通 Activity 暂停不走这里。
+        self._closing = True
+        self._launch_epoch += 1
+        try:
+            self._end_session()
+            self.effects.close()
+        finally:
+            self._closing = False
+
+    def revoke(self, identifier=None):
+        active = self._active
+        if active and (identifier is None or active["session"].function_id == identifier):
+            self._end_session()
+        self.effects.restore(function_id=identifier)
+
+    def refresh_effects(self):
+        """把受控视觉数据映射到共享组件和两个悬浮槽，不遮挡整屏触摸。"""
+        ui = self.ui
+        previous_accent = ui.palette.accent
+        ui.palette = ui._make_palette()
+        if previous_accent != ui.palette.accent:
+            self._pending_theme_refresh = True
+            ui._primary_scene_key = None
+            ui._primary_mine_key = None
+        ui._ui_components.refresh_function_surfaces()
+        overlay = self._overlay
+        decoration = getattr(ui, "_function_decoration", None)
+        pet = getattr(ui, "_function_pet", None)
+        key = json.dumps([decoration, pet, getattr(ui, "_function_motion_override", {})], sort_keys=True)
+        if key != self._overlay_key:
+            self._overlay_key = key
+            if overlay is not None and overlay in ui.page.overlay:
+                ui.page.overlay.remove(overlay)
+            self._overlay = None
+            controls = []
+            if decoration:
+                slot = decoration["slot"]
+                position = {"left" if slot.endswith("left") else "right": 12,
+                            "top" if slot.startswith("top") else "bottom": 48 if slot.startswith("top") else 112}
+                controls.append(ft.TransparentPointer(content=ft.Container(
+                    width=decoration["width"], height=decoration["height"], opacity=decoration["opacity"],
+                    content=ft.Image(src=decoration["src"], fit=ft.BoxFit.CONTAIN,
+                        cache_width=384, cache_height=384, exclude_from_semantics=True)), **position))
+            if pet:
+                width, height = pet["width"], pet["height"]
+                viewport_w, viewport_h = float(ui.page.width or 390), float(ui.page.height or 844)
+                x, y = self._pet_position or (viewport_w - width - 20, viewport_h - height - 140)
+                tile = ft.Container(width=width, height=height + 26,
+                    left=max(4, min(x, viewport_w - width - 4)), top=max(36, min(y, viewport_h - height - 100)),
+                    scale=1.0, animate_scale=ui._function_animation(160, ft.AnimationCurve.EASE_OUT_CUBIC))
+                anchor = {}
+                def drag_start(e):
+                    anchor.update(x=tile.left, y=tile.top, gx=e.global_position.x, gy=e.global_position.y)
+                    tile.scale = .96
+                    try:
+                        tile.update()
+                    except (AssertionError, RuntimeError):
+                        pass
+                def drag(e):
+                    if not anchor or self._overlay is None:
+                        return
+                    tile.left = max(4, min(anchor["x"] + e.global_position.x - anchor["gx"],
+                                           float(ui.page.width or 390) - width - 4))
+                    tile.top = max(36, min(anchor["y"] + e.global_position.y - anchor["gy"],
+                                           float(ui.page.height or 844) - height - 40))
+                    self._pet_position = (tile.left, tile.top)
+                    try:
+                        tile.update()
+                    except (AssertionError, RuntimeError):
+                        pass
+                def release(_):
+                    tile.scale = 1.0
+                    try:
+                        tile.update()
+                    except (AssertionError, RuntimeError):
+                        pass
+                picture = ft.GestureDetector(on_pan_start=drag_start, on_pan_update=drag,
+                    on_pan_end=release, on_pan_cancel=release, drag_interval=16,
+                    content=ft.Image(src=pet["src"], width=width, height=height, fit=ft.BoxFit.CONTAIN,
+                                     cache_width=384, cache_height=384, semantics_label="功能桌宠，可拖动"))
+                tile.content = ft.Column(spacing=0, controls=[
+                    ft.Container(height=26, alignment=ft.Alignment.CENTER_RIGHT,
+                        content=ft.IconButton(icon=ft.Icons.CLOSE_ROUNDED, icon_size=16, width=26, height=26,
+                            tooltip="关闭桌宠", on_click=lambda _: self.effects.restore(permission="pet.show"))), picture])
+                controls.append(tile)
+            if controls:
+                self._overlay = ft.Stack(expand=True, controls=controls, clip_behavior=ft.ClipBehavior.NONE)
+                ui.page.overlay.append(self._overlay)
+        if self._closing or ui._stopped:
+            try:
+                ui.page._overlay.update()
+            except (AttributeError, AssertionError, RuntimeError):
+                pass
+            return
+        if self._pending_theme_refresh:
+            self._pending_theme_refresh = False
+            ui.configure_page()
+            # 颜色改变一次才重建根页面；不调用会跳进外观页的 refresh_appearance_in_place。
+            ui._primary_scene_key = None
+            ui._primary_mine_key = None
+            ui.show_primary(ui.active_tab, animate=False)
+        try:
+            ui.page.update()
+        except (AssertionError, RuntimeError):
+            pass
+
+    async def _pump(self, active):
+        """仅功能窗口存在时轮询有界队列；网页从来不能提交自己的授权快照。"""
+        session, service, token = active["session"], active["service"], active["id"]
+        pending = deque()
+        try:
+            while self._active is active and not session.closed:
+                state = await service.function_events(token)
+                if self._active is not active or not state.get("active"):
+                    break
+                if (not allowed(self.ui, "functions") or session.scope != self.ui._cache_scope()
+                        or self.ui._stopped or self.ui._full_account_ban or self.ui._policy_pending()):
+                    self.effects.restore()
+                    break
+                events = state.get("events", [])
+                if not isinstance(events, list) or len(events) + len(pending) > 24:
+                    break
+                pending.extend(events)
+                granted = state.get("granted", [])
+                # 撤销优先于待处理读取/写入。全部事件均来自原生端，不接受网页伪造内部方法。
+                ordinary = deque()
+                while pending:
+                    event = pending.popleft()
+                    if event.get("method") == "__share__":
+                        session.close()
+                        await service.close_function(token)
+                        if self._active is active:
+                            self._active = None
+                            self.share(active["opening"])
+                        return
+                    elif event.get("method") == "__permission_revoked__":
+                        self.effects.restore(permission=event.get("params", {}).get("permission"),
+                                             function_id=session.function_id)
+                    else:
+                        ordinary.append(event)
+                pending = ordinary
+                if not pending:
+                    await asyncio.sleep(.25)
+                    continue
+                event = pending.popleft()
+                method, params, request_id = event.get("method"), event.get("params", {}), event.get("id")
+                if not isinstance(request_id, str) or not request_id:
+                    break
+                try:
+                    session.check(method, granted)
+                    if method in DATA_METHODS:
+                        result = await asyncio.to_thread(session.dispatch, method, params, granted=granted)
+                        # 读取可能跨越一次撤销/退出；在回传前重新询问原生授权，禁止迟到信息泄露。
+                        fresh = await service.function_events(token)
+                        if not fresh.get("active") or self._active is not active:
+                            break
+                        incoming = fresh.get("events", [])
+                        if not isinstance(incoming, list) or len(incoming) + len(pending) > 24:
+                            break
+                        pending.extend(incoming)
+                        session.check(method, fresh.get("granted", []))
+                    else:
+                        # 主线程执行经过验证的短小 UI 操作，不允许网页运行任意宿主代码。
+                        result = self.effects.dispatch(session, active["opening"], method, params, granted=granted)
+                    await service.function_result(token, request_id, result=result)
+                except FunctionAccessError as exc:
+                    await service.function_result(token, request_id, error={"code": exc.code, "message": str(exc)})
+                except (OSError, ValueError, RuntimeError, TypeError):
+                    await service.function_result(token, request_id,
+                        error={"code": "OPERATION_FAILED", "message": "功能操作暂时无法完成"})
+        except (OSError, ValueError, RuntimeError, TimeoutError):
+            pass
+        finally:
+            session.close()
+            pending.clear()
+            if self._active is active:
+                self._active = None
+                self.ui._sync_search_ai_focus()
+            try:
+                await service.close_function(token)
+            except (OSError, ValueError, RuntimeError, TimeoutError):
+                pass
+
+    def permission_details(self, identifier):
+        ui = self.ui
+        row = next((r for r in self.library().installed(include_hidden=True) if r["id"] == identifier), None)
+        if not row:
+            return
+        def revoke(_):
+            self.revoke(identifier)
+            ui.show_snack("已撤销权限并恢复界面效果")
+        body = ft.Column(expand=True, spacing=0, controls=[
+            ui.page_header("功能权限", back=ui.go_back),
+            ft.ListView(expand=True, padding=20, spacing=16, controls=[
+                ft.Text(row["name"], size=22, weight=ft.FontWeight.BOLD, color=ui.palette.text),
+                ft.Text("以下是功能声明的权限，实际使用时会逐项询问。关闭功能窗口后读取授权失效。",
+                        color=ui.palette.subtext),
+                *[ft.Text(FUNCTION_PERMISSIONS[p], color=ui.palette.text) for p in row.get("permissions", [])],
+                ft.Text("已同意的外观、动效和桌宠可保留到本次 JIMI 关闭，也可以在这里立即恢复。",
+                        color=ui.palette.subtext),
+                ui.primary_button("撤销权限并恢复效果", revoke)])])
+        ui.show_secondary(ft.Container(expand=True, bgcolor=ui.palette.bg, content=body), kind="function_permissions")
+
+    def share(self, verified):
+        """只有宿主的分享按钮能进入选人流程；网页拿不到联系人列表，也不能自行发送。"""
+        ui, scope = self.ui, self.ui._cache_scope()
+        if not allowed(ui, "functions") or not allowed(ui, "send_messages") or ui._stopped or ui._full_account_ban:
+            return
+        identifier = verified.get("id", "")
+        if not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", identifier):
+            return
+        payload = {"kind": "function", "function_id": identifier,
+                   "title": str(verified.get("name") or "JIMI 小功能")[:40],
+                   "url": "", "content": "点击查看 JIMI 小功能", "query": "功能分享"}
+        choices, sending = [], False
+        async def send(target):
+            nonlocal sending
+            if (sending or scope != ui._cache_scope() or ui._stopped or ui._full_account_ban
+                    or not allowed(ui, "functions") or not allowed(ui, "send_messages")):
+                return
+            sending = True
+            ui.close_dialog()
+            outgoing = ui._new_outgoing("", "share", share_data=dict(payload))
+            if await ui._send_outgoing_share(outgoing, target, scope):
+                if scope == ui._cache_scope():
+                    ui.show_snack("已分享")
+        for kind, records, key, title in (("friend", ui.friends, "phone", "nickname"),
+                                          ("group", ui.groups, "id", "name")):
+            if not allowed(ui, "friends" if kind == "friend" else "groups"):
+                continue
+            for record in records:
+                target_id = str(record.get(key) or "")
+                if not target_id:
+                    continue
+                target = {"id": target_id, "type": kind, "name": str(record.get(title) or target_id)}
+                choices.append(ft.ListTile(
+                    leading=ui.avatar(target["name"], str(record.get("avatar") or ""), radius=18, is_group=kind == "group"),
+                    title=ft.Text(target["name"], max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                    subtitle=ft.Text("群聊" if kind == "group" else "好友", size=12),
+                    on_click=lambda _, item=target: ui.page.run_task(send, item)))
+        if not choices:
+            ui.show_snack("暂时没有可分享的好友或群聊")
+            return
+        ui.show_dialog("分享小功能", ft.Container(height=min(360, len(choices) * 68),
+            content=ft.ListView(controls=choices, spacing=2)),
+            [ft.TextButton("取消", on_click=lambda _: ui.close_dialog())])
+
+    def open_shared(self, identifier):
+        if not isinstance(identifier, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", identifier):
+            return
+        if not allowed(self.ui, "functions"):
+            return
+        if any(r["id"] == identifier for r in self.library().installed(include_hidden=True)):
+            self.ui.page.run_task(self.open_function, identifier)
+        else:
+            # 分享的卡片不是可信安装来源；仍须从当前服务端签名目录下载并确认权限。
+            self.open_management()
+            self.ui.show_snack("请在功能管理中下载此功能")
 
     def open_management(self):
         # 管理页冻结库与 scope；下载期间保持项目忙碌标记，进度节流后切回 UI 线程。
@@ -221,6 +544,8 @@ class Functions:
                     buttons.append(ft.TextButton("更新" if update else "下载", on_click=install,
                                                  disabled=self._downloading))
                 if saved:
+                    buttons.append(ft.TextButton("权限", on_click=lambda _, identifier=identifier:
+                                                  self.permission_details(identifier) if current() else None))
                     buttons.append(ft.TextButton("打开", on_click=lambda _, identifier=identifier:
                                                   ui.page.run_task(self.open_function, identifier)))
                     buttons.append(ft.TextButton("卸载", on_click=lambda _, identifier=identifier:
@@ -287,6 +612,7 @@ class Functions:
             progress.visible = True
             render()
             try:
+                self.revoke(identifier)
                 await asyncio.to_thread(library.install, identifier, update)
                 if current():
                     status.value = "已添加到搜索页"
@@ -306,7 +632,9 @@ class Functions:
             ui.page_header("功能管理", back=ui.go_back,
                 actions=[ui.round_icon_button(ft.Icons.REFRESH_ROUNDED,
                                              lambda _: ui.page.run_task(refresh), tooltip="刷新")]),
-            ft.ListView(expand=True, padding=16, spacing=12, controls=[status, progress, listing])])
+            ft.ListView(expand=True, padding=16, spacing=12, controls=[
+                ft.TextButton("恢复功能界面效果", on_click=lambda _: self.revoke() if current() else None),
+                status, progress, listing])])
         ui.show_secondary(ft.Container(expand=True, bgcolor=ui.palette.bg, content=body), kind="functions")
         entry = ui._secondary_stack[-1]
         render()

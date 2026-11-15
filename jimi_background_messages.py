@@ -286,14 +286,30 @@ class BackgroundMessages:
         controls = [ui.card(ft.Column(tight=True, spacing=12, controls=[
             ft.Row(controls=[ft.Text("后台收信", size=16, weight=ft.FontWeight.W_700, expand=True), switch]),
             ft.Text(status, color=ui.palette.subtext),
-            ft.Text("有新消息时才发送聊天提醒。Android 可能在通知中心保留静默的后台服务标记。",
+            ft.Text("只在收到新消息时提醒。想隐藏系统的后台服务通知，请使用下方的单独设置，保留聊天消息通知。",
                     size=12, color=ui.palette.subtext)]))]
         if available:
+            channel_controls = state.get("notification_channel_controls") is not False
+            service_hidden = state.get("service_notification_visible") is False
+            service_description = ("后台服务通知已隐藏，聊天消息提醒仍可独立开启。"
+                    if service_hidden else "打开后只关闭「后台服务标记」分类；保留「聊天消息」和 JIMI 的总通知开关，收信连接会继续运行。")
+            if not channel_controls:
+                service_description = "当前 Android 版本不支持单独隐藏服务通知。关闭总通知会连同聊天提醒一起关闭。"
+            incoming_description = "打开「聊天消息」，允许通知并打开「悬浮通知」「横幅」或「弹出」。不同手机的名称可能不同。"
+            if state.get("incoming_notification_enabled") is False:
+                incoming_description = "聊天消息通知已关闭，请在此开启并允许悬浮通知，否则新消息不会弹出提醒。"
+            elif state.get("incoming_heads_up_enabled") is False:
+                incoming_description = "聊天消息已允许，但尚未开启高优先级提醒；请在系统中允许悬浮通知或横幅。"
             for kind, title, description in (("incoming", "聊天消息 · 悬浮通知",
-                    "打开「聊天消息」，允许通知并打开「悬浮通知」「横幅」或「弹出」。不同手机的名称可能不同。"),
-                    ("service", "后台服务标记", "若不想在通知中心看到服务标记，可在此调整这个分类，保留「聊天消息」通知。"),
+                    incoming_description),
+                    ("service", "隐藏后台服务通知", service_description),
                     ("autostart", "应用自启动", "按手机设置允许 JIMI 自启动"),
                     ("battery", "后台运行", "按需允许后台活动或调整电池限制")):
+                if kind == "service" and not channel_controls:
+                    controls.append(ui.card(ft.Column(tight=True, spacing=6, controls=[
+                        ft.Text(title, size=15, weight=ft.FontWeight.W_700),
+                        ft.Text(description, size=12, color=ui.palette.subtext)])))
+                    continue
                 controls.append(ui.card(ft.Column(tight=True, spacing=6, controls=[
                     ft.Text(title, size=15, weight=ft.FontWeight.W_700),
                     ft.Text(description, size=12, color=ui.palette.subtext),

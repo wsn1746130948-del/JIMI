@@ -30,10 +30,12 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLSocket;
 import okhttp3.CacheControl;
+import okhttp3.Call;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -63,6 +65,13 @@ public final class PrivateChatRelay implements AutoCloseable {
     private final Listener listener;
     private final Executor main;
     private final ScheduledExecutorService control = Executors.newSingleThreadScheduledExecutor();
+    // Discovery must never hold the state/consent queue behind a slow HTTP poll.
+    // One worker and one in-flight call are shared for this foreground endpoint.
+    private final ExecutorService discovery = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(1));
+    private ScheduledFuture<?> nextPoll;
+    private volatile Call discoveryCall;
+    private long discoveryEpoch;
     private final OkHttpClient http = new OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .retryOnConnectionFailure(false).connectTimeout(4, TimeUnit.SECONDS).callTimeout(7, TimeUnit.SECONDS).build();
     private Set<String> friends;
@@ -104,21 +113,67 @@ public final class PrivateChatRelay implements AutoCloseable {
         });
     }
 
-    // 审阅说明：单条调度链管理邀请与确认时限；凭据被拒绝后停轮询，等待前台重新验证。
+    // The scheduler owns state only. Slow discovery runs separately; user intent
+    // cancels its exact Call and epoch before invite/accept, so stale idle replies
+    // cannot erase a newly created session and no unbounded workers are created.
     private void poll() {
+        nextPoll = null;
         if (closed || authRejected) return;
         Session s = live;
         if (s != null && !s.stopped && !s.ready && s.expired()) {
             end(s, s.connecting ? "安全验证已超时，请重新邀请" : "邀请已超时，请重新邀请", true);
         } else if (s == null || (!s.stopped && !s.connecting)) {
-            try { observe(post("poll", new JSONObject())); }
-            catch (Failure e) {
-                if (e.code == 401) deny();
-                else if (e.code == 403 && s != null) end(s, "当前账号或好友关系不允许临时聊天", false);
-            } catch (Exception ignored) { /* Retry silent foreground discovery next tick. */ }
+            if (discoveryCall != null) return;
+            final long epoch = ++discoveryEpoch;
+            try {
+                final Call call = newCall("poll", new JSONObject());
+                discoveryCall = call;
+                discovery.execute(() -> {
+                    JSONObject response = null;
+                    int failure = 0;
+                    try { response = execute(call); }
+                    catch (Failure error) { failure = error.code; }
+                    catch (Exception ignored) { /* Only retry this foreground discovery. */ }
+                    final JSONObject reply = response;
+                    final int code = failure;
+                    submit(() -> {
+                        if (discoveryEpoch != epoch || discoveryCall != call) return;
+                        discoveryCall = null;
+                        if (code == 401) deny();
+                        else if (code == 403 && live != null) end(live, "当前账号或好友关系不允许临时聊天", false);
+                        else if (reply != null) {
+                            try { observe(reply); } catch (JSONException ignored) { }
+                        }
+                        schedulePoll(pollDelay());
+                    });
+                });
+                return;
+            } catch (Exception unavailable) {
+                cancelDiscovery();
+            }
         }
-        if (!closed && !authRejected)
-            control.schedule(this::poll, live == null ? 4 : 1, TimeUnit.SECONDS);
+        schedulePoll(pollDelay());
+    }
+
+    private long pollDelay() {
+        Session s = live;
+        return s == null ? 1500 : s.connecting ? 1000 : 250;
+    }
+
+    private void schedulePoll(long delayMs) {
+        if (nextPoll != null) nextPoll.cancel(false);
+        nextPoll = null;
+        if (started && !closed && !authRejected)
+            nextPoll = control.schedule(this::poll, delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelDiscovery() {
+        discoveryEpoch++;
+        if (nextPoll != null) nextPoll.cancel(false);
+        nextPoll = null;
+        Call old = discoveryCall;
+        discoveryCall = null;
+        if (old != null) old.cancel();
     }
 
     private void observe(JSONObject data) throws JSONException {
@@ -157,6 +212,7 @@ public final class PrivateChatRelay implements AutoCloseable {
             if (authRejected) { error("请重新登录后开启临时加密聊天"); idle(generation); return; }
             if (live != null) { error("已有临时聊天邀请"); return; }
             if (!friends.contains(peer) || owner.equals(peer)) { error("仅能邀请当前好友"); idle(generation); return; }
+            cancelDiscovery();
             Session s = begin(id(), peer, true);
             state(s, "outgoing", "");
             try {
@@ -167,6 +223,7 @@ public final class PrivateChatRelay implements AutoCloseable {
                 else if (e.code == 403) end(s, "当前账号或好友关系不允许临时聊天", false);
                 else end(s, e.code == 409 ? "已有待处理的密聊邀请" : "暂时无法发送密聊邀请", false);
             } catch (Exception e) { end(s, "密聊邀请未能确认，请重试", true); }
+            finally { schedulePoll(pollDelay()); }
         });
     }
 
@@ -174,6 +231,7 @@ public final class PrivateChatRelay implements AutoCloseable {
         Session s = live;
         submit(() -> {
             if (s == null || live != s || s.initiator || s.connecting) return;
+            cancelDiscovery();
             try {
                 s.acceptedHere = true;
                 observe(post("accept", body(s)));
@@ -181,6 +239,7 @@ public final class PrivateChatRelay implements AutoCloseable {
                 if (e.code == 401) deny();
                 else end(s, "此邀请已失效或不允许建立连接", true);
             } catch (Exception e) { end(s, "此邀请已失效或无法连接", true); }
+            finally { schedulePoll(pollDelay()); }
         });
     }
 
@@ -381,7 +440,11 @@ public final class PrivateChatRelay implements AutoCloseable {
                 if (response.getInt("index") != seq) throw new IOException();
                 String data = response.getString("data");
                 if (data.isEmpty()) {
-                    Thread.sleep(Math.min(s.ready ? 800 : 200, 80L * ++empty));
+                    // Initial TLS/identity exchange needs several round trips. Avoid
+                    // an extra 80–200 ms idle delay on every handshake flight.
+                    boolean negotiating = !s.ready && s.out == null;
+                    Thread.sleep(negotiating ? Math.min(60, 20L * ++empty)
+                            : Math.min(s.ready ? 800 : 200, 80L * ++empty));
                     continue;
                 }
                 ByteString wire = ByteString.decodeBase64(data);
@@ -419,9 +482,13 @@ public final class PrivateChatRelay implements AutoCloseable {
         closed = true;
         Session s = live;
         if (s != null) s.stop();
+        Call poll = discoveryCall;
+        if (poll != null) poll.cancel();
+        discovery.shutdownNow();
         http.dispatcher().cancelAll();
         try {
             control.execute(() -> {
+                cancelDiscovery();
                 Session current = live;
                 if (current != null) {
                     current.stop();
@@ -449,6 +516,9 @@ public final class PrivateChatRelay implements AutoCloseable {
 
     private void end(Session s, String message, boolean tellServer) {
         if (live != s) return;
+        // An in-flight pre-exit invitation snapshot must not recreate the room
+        // after the user has left it, even if the HTTP reply arrives much later.
+        cancelDiscovery();
         live = null; long epoch = ++generation;
         s.stop();
         main.execute(() -> {
@@ -459,6 +529,7 @@ public final class PrivateChatRelay implements AutoCloseable {
         });
         if (tellServer) notifyLeave(s);
         else s.room = "";
+        schedulePoll(pollDelay());
     }
 
     private void notifyLeave(Session s) {
@@ -489,11 +560,19 @@ public final class PrivateChatRelay implements AutoCloseable {
     private static JSONObject body(Session s) throws JSONException { return new JSONObject().put("session",s.room); }
 
     private JSONObject post(String route, JSONObject data) throws IOException, JSONException {
+        return execute(newCall(route, data));
+    }
+
+    private Call newCall(String route, JSONObject data) throws JSONException {
         data.put("phone",owner).put("device",device);
         Request request = new Request.Builder().url(url + route).header("Authorization","Bearer " + credential)
                 .cacheControl(new CacheControl.Builder().noCache().noStore().build())
                 .post(RequestBody.create(data.toString(), MediaType.get("application/json; charset=utf-8"))).build();
-        try (Response response = http.newCall(request).execute()) {
+        return http.newCall(request);
+    }
+
+    private JSONObject execute(Call call) throws IOException, JSONException {
+        try (Response response = call.execute()) {
             if (!response.isSuccessful()) throw new Failure(response.code());
             if (response.body() == null) throw new IOException();
             BufferedSource source = response.body().source();

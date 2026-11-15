@@ -11,6 +11,7 @@ The wallpaper is a packaged asset; all interface icons are original SVG art.
 from __future__ import annotations
 
 import base64
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -257,6 +258,19 @@ def _svg_defs(color: str | None) -> str:
     ) + "</defs>"
 
 
+@lru_cache(maxsize=128)
+def _glossy_icon_source(kind: str, color: str | None) -> str:
+    # 大部分颜色共用同一原有色板；有限缓存不保留页面、动画或宿主引用。
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">'
+        + _svg_defs(color)
+        + '<ellipse cx="16" cy="29" rx="12" ry="1.8" fill="#5584A3" opacity=".16"/>'
+        + '<g stroke-linejoin="round" stroke-linecap="round">'
+        + _ICON_SHAPES[kind] + "</g></svg>"
+    )
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
+
+
 def glossy_icon(data: Any, size: float = 22, color: str | None = None) -> ft.Control:
     # 生成本地矢量高光图标；装饰图形与业务点击回调由外层控件分开持有。
     """Create polished vector artwork, retaining native unrecognised symbols."""
@@ -266,15 +280,10 @@ def glossy_icon(data: Any, size: float = 22, color: str | None = None) -> ft.Con
         kind = name.lower() if name.lower() in _ICON_SHAPES else _ICON_LOOKUP.get(name.upper())
     if kind is None:
         return ft.Icon(data, size=size, color=color or _COBALT)
-    svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">'
-        + _svg_defs(color)
-        + '<ellipse cx="16" cy="29" rx="12" ry="1.8" fill="#5584A3" opacity=".16"/>'
-        + '<g stroke-linejoin="round" stroke-linecap="round">'
-        + _ICON_SHAPES[kind] + "</g></svg>"
-    )
+    palette = ("#FFFFFF" if color == "#FFFFFF" else "#4B6D87" if color in ("#4B6D87", "#769DBC")
+               else "#CE443A" if color == "#CE443A" else None)
     return _mark(ft.Image(
-        src="data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii"),
+        src=_glossy_icon_source(kind, palette),
         width=size, height=size, fit=ft.BoxFit.CONTAIN,
         gapless_playback=True, exclude_from_semantics=True,
     ), "icon")

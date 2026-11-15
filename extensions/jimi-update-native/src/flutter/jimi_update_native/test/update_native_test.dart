@@ -48,7 +48,7 @@ void main() {
     final service = Extension().createService(control)!;
     service.init();
     final capability = await control.invokeMethod('chat_composer_capabilities', {}, const Duration(seconds: 2));
-    expect(capability, {'available': true, 'revision': 1});
+    expect(capability, {'available': true, 'revision': 1, 'search_ai': true});
     expect(calls, isEmpty);
     final opened = await control.invokeMethod('chat_attachment_open', {
       'path': '/private/chat_media/voice.wav', 'mime': 'audio/wav', 'title': 'Voice',
@@ -125,6 +125,23 @@ void main() {
         'kind': 'autostart',
       }, const Duration(seconds: 2));
       expect(calls.last.arguments, {'kind': 'autostart'});
+      // 分类入口必须贯穿 Python → Dart → Android，不能在中间白名单被误拦。
+      for (final kind in ['incoming', 'service']) {
+        final count = calls.length;
+        final result = await control.invokeMethod('background_messages_open_settings', {
+          'kind': kind,
+        }, const Duration(seconds: 2)) as Map;
+        expect(result['available'], true);
+        expect(calls.length, count + 1);
+        expect(calls.last.method, 'background_messages_open_settings');
+        expect(calls.last.arguments, {'kind': kind});
+      }
+      final count = calls.length;
+      final rejected = await control.invokeMethod('background_messages_open_settings', {
+        'kind': 'unknown',
+      }, const Duration(seconds: 2)) as Map;
+      expect(rejected['reason'], 'invalid_arguments');
+      expect(calls.length, count);
       await messenger.handlePlatformMessage(
         channel.name,
         const StandardMethodCodec().encodeMethodCall(

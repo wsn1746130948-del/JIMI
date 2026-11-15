@@ -28,6 +28,8 @@ module = "jimitalk_phone"
 exclude = [
     ".git", ".gitignore", ".idea", ".venv", "venv", ".flet", "__pycache__",
     "build", "build_templates", "dist", "extensions", "previews", "tests",
+    # Launcher/splash use Android resources; these unreferenced originals stay in source only.
+    "assets/app_icons",
     "updates", "jimi_updates", "123.py", "serve plus.py", "requirements-server.txt", "jimi_group_assistant.py",
     "jimi_ban_appeals_server.py", "bans_db.json",
     "jimi_feedback_server.py", "jimi_feedback_admin.py", "feedback.sqlite3",
@@ -57,6 +59,7 @@ app = false
 # paths, and therefore also protects builds made with the older saved command.
 [tool.flet.cleanup]
 app_files = [
+    "assets/app_icons",
     "jimi_functions_server.py", "functions", "功能开发文档.txt", "jimi_private_relay.py",
     "jimi_feature_flags_server.py", "jimi_chat_media_server.py", "mobile_features.json",
     "extensions", "previews", "tests", "build_templates", "dist", ".git", ".idea",

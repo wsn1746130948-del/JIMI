@@ -588,8 +588,86 @@ def profile_for_publication(profile: Any) -> dict[str, Any]:
     return result
 
 
+def supports_attachments(profile: Any) -> bool:
+    """Only a verified official Flash endpoint supports this attachment protocol."""
+    try:
+        value = validate_profile(profile)
+        return _official_deepseek(value) and _deepseek_model(value)[0] == "deepseek-flash"
+    except (ValueError, TypeError, KeyError):
+        return False
+
+
+def _message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        return "\n".join(item["text"] for item in content if isinstance(item, dict)
+                         and item.get("type") == "text" and isinstance(item.get("text"), str)).strip()
+    return ""
+
+
 def request_completion(profile: dict[str, Any], payload: dict[str, Any], *,
-                       user_agent: str, timeout: float = 90) -> dict[str, Any]:
+                       user_agent: str, timeout: float = 90, attachments=None,
+                       plus_status=None, now: float | None = None, cancelled=None) -> dict[str, Any]:
+    """Keep attachments transient and validate membership again before any upload.
+
+    This layer never commits a JIMI question count. The caller commits only a
+    successful nonempty answer; upload errors/cancellation propagate normally.
+    """
+    from jimi_ai_attachments import check_cancelled, temporary_uploads, validate_attachments
+    check_cancelled(cancelled)
+    messages = payload.get("messages") if isinstance(payload, dict) else None
+    # Raw provider IDs/inline image blocks cannot bypass the Plus/attachment path.
+    if isinstance(messages, list) and any(isinstance(item, dict) and isinstance(item.get("content"), list)
+            and any(isinstance(block, dict) and block.get("type") != "text" for block in item["content"])
+            for item in messages):
+        raise AIError("请通过附件按钮重新选择图片或文档", "AI_ATTACHMENT_UNAVAILABLE")
+    if not attachments:
+        result = _request_completion(profile, payload, user_agent=user_agent, timeout=timeout)
+        check_cancelled(cancelled)
+        return result
+    if not supports_attachments(profile):
+        raise AIError("当前模型暂不支持图片和文档，请选择 DeepSeek 官方 Flash 模型", "AI_ATTACHMENT_UNSUPPORTED")
+    status = plus_status.get("status") if isinstance(plus_status, dict) and "status" in plus_status else plus_status
+    started = time.monotonic()
+    checked_now = time.time() if now is None else now
+
+    def require_plus():
+        try:
+            allowed = is_plus_active(status, checked_now + (time.monotonic() - started))
+        except (ValueError, TypeError):
+            allowed = False
+        if not allowed:
+            raise AIError("发送图片和文档仅限有效的 Plus 会员", "AI_ATTACHMENT_PLUS_REQUIRED")
+
+    require_plus()
+    checked = validate_attachments(attachments)
+    body = copy.deepcopy(payload)
+    if (not isinstance(body, dict) or not isinstance(body.get("messages"), list)
+            or not body["messages"] or not isinstance(body["messages"][-1], dict)
+            or body["messages"][-1].get("role") != "user"):
+        raise AIError("附件需要附在当前提问中", "AI_CONFIG_ERROR")
+    content = body["messages"][-1].get("content")
+    text = _message_text(content)
+    body["messages"][-1]["content"] = [{"type": "text", "text": text or "请阅读并分析这些附件。"}]
+    selected = validate_profile(copy.deepcopy(profile))
+    # Parsing needs more time than text-only inference, while the whole upload
+    # sequence remains bounded and does not keep retrying expensive operations.
+    deadline = started + 480
+    with temporary_uploads(checked, token=_token(selected), user_agent=user_agent,
+                           deadline=deadline, cancelled=cancelled) as uploaded:
+        require_plus()
+        check_cancelled(cancelled)
+        body["messages"][-1]["content"].extend(uploaded.blocks)
+        result = _request_completion(selected, body, user_agent=user_agent, timeout=timeout)
+        check_cancelled(cancelled)
+    if uploaded.cleanup_pending:
+        result["jimi_attachment_cleanup_pending"] = uploaded.cleanup_pending
+    return result
+
+
+def _request_completion(profile: dict[str, Any], payload: dict[str, Any], *,
+                        user_agent: str, timeout: float = 90) -> dict[str, Any]:
     # 复制配置与请求体，统一关闭流式输出；联网检索与推理共享总截止时间，付费请求不自动重放。
     """One immutable profile per inference; no replay of paid POST requests."""
     profile = validate_profile(copy.deepcopy(profile))
@@ -605,7 +683,7 @@ def request_completion(profile: dict[str, Any], payload: dict[str, Any], *,
     # with stream=False, even when a caller retained it from an earlier request.
     body.pop("stream_options", None)
     messages = body["messages"]
-    query = next((str(item.get("content") or "").strip() for item in reversed(messages)
+    query = next((_message_text(item.get("content")) for item in reversed(messages)
                   if isinstance(item, dict) and item.get("role") == "user"), "")
     body.pop("tools", None)
     body.pop("tool_choice", None)
@@ -620,7 +698,7 @@ def request_completion(profile: dict[str, Any], payload: dict[str, Any], *,
         model, thinking = _deepseek_model(profile)
         body["model"] = model
         body["thinking"] = {"type": "enabled" if thinking else "disabled"}
-        # Keep the explicit thinking toggle authoritative for this text-only
+        # Keep the explicit thinking toggle authoritative for this inference
         # flow rather than forwarding a contradictory setting from old history.
         body.pop("reasoning_effort", None)
         maximum = body.get("max_tokens", 4096)

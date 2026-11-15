@@ -13,6 +13,43 @@ MAX_FILE_SIZE = 8 * 1024 * 1024
 MAX_FILES = 500
 MAX_FUNCTIONS = 100
 CATALOG_TYPE = "jimi-functions-v1"
+SDK_VERSION = 1
+# 权限是签名清单的一部分；不得由网页运行时自行扩大。旧包没有声明时保持零权限。
+FUNCTION_PERMISSIONS = {
+    "account.read": "读取当前账号基本资料",
+    "search.history.read": "读取当前账号搜索记录",
+    "chat.history.read": "读取当前账号普通聊天记录",
+    "ai.history.read": "读取当前账号 AI 对话记录",
+    "ai.usage.read": "读取当前账号 AI 使用额度",
+    "ui.appearance.read": "读取 JIMI 外观设置",
+    "ui.appearance.write": "修改 JIMI 外观设置",
+    "ui.motion.write": "修改 JIMI 动画参数",
+    "ui.decorate": "在 JIMI 内显示界面装饰",
+    "pet.show": "在 JIMI 内显示桌宠",
+    "storage.read": "读取此功能的独立存储",
+    "storage.write": "写入此功能的独立存储",
+}
+# 网页只能调用这里列出的语义操作；没有 SQL、任意路径、eval 或任意宿主对象入口。
+SDK_METHOD_PERMISSIONS = {
+    "account.get": "account.read",
+    "search.history.list": "search.history.read",
+    "chat.conversations.list": "chat.history.read",
+    "chat.messages.list": "chat.history.read",
+    "ai.history.list": "ai.history.read",
+    "ai.usage.get": "ai.usage.read",
+    "ui.appearance.get": "ui.appearance.read",
+    "ui.appearance.set": "ui.appearance.write",
+    "ui.appearance.reset": "ui.appearance.write",
+    "ui.motion.set": "ui.motion.write",
+    "ui.motion.reset": "ui.motion.write",
+    "ui.decorate.set": "ui.decorate",
+    "ui.decorate.clear": "ui.decorate",
+    "pet.show": "pet.show",
+    "pet.hide": "pet.show",
+    "storage.get": "storage.read",
+    "storage.set": "storage.write",
+    "storage.remove": "storage.write",
+}
 _ID = re.compile(r"[a-z][a-z0-9-]{0,47}\Z")
 _VERSION = re.compile(r"\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[a-zA-Z0-9.-]{1,32})?\Z")
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
@@ -56,9 +93,18 @@ def validate_manifest(value) -> dict:
         raise ValueError("功能图标仅支持 PNG、JPG、WebP 或 GIF")
     if not isinstance(icon, str):
         raise ValueError("功能图标路径无效")
+    sdk = value.get("sdk_version", SDK_VERSION)
+    permissions = value.get("permissions", [])
+    if type(sdk) is not int or sdk != SDK_VERSION:
+        raise ValueError("功能需要不支持的 SDK 版本，请更新 JIMI")
+    if (not isinstance(permissions, list) or len(permissions) > len(FUNCTION_PERMISSIONS)
+            or any(not isinstance(item, str) or item not in FUNCTION_PERMISSIONS for item in permissions)
+            or len(set(permissions)) != len(permissions)):
+        raise ValueError("功能权限声明无效，必须使用受支持且不重复的权限名称")
     return {"id": value["id"], "name": _text(value.get("name"), limit=40, required=True),
             "version": version, "entry": entry, "icon": icon,
-            "description": _text(value.get("description", ""), limit=300)}
+            "description": _text(value.get("description", ""), limit=300),
+            "sdk_version": sdk, "permissions": list(permissions)}
 
 
 # 逐项校验大小、数量、路径、类型和 CRC；拒绝链接、重复路径与目录文件冲突。

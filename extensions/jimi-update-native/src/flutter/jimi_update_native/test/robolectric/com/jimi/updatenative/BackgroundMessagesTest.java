@@ -85,6 +85,54 @@ public class BackgroundMessagesTest {
         return config;
     }
 
+    @Test public void serviceMarkerIsSilentAndDoesNotShareTheIncomingChannel() throws Exception {
+        NotificationManager manager = app.getSystemService(NotificationManager.class);
+        android.app.NotificationChannel incoming = manager.getNotificationChannel(BackgroundMessages.INCOMING);
+        android.app.NotificationChannel marker = manager.getNotificationChannel(BackgroundMessages.ONGOING);
+        assertEquals(NotificationManager.IMPORTANCE_HIGH, incoming.getImportance());
+        assertEquals(NotificationManager.IMPORTANCE_LOW, marker.getImportance());
+        assertNull(marker.getSound());
+        assertFalse(marker.shouldVibrate());
+        assertFalse(marker.canShowBadge());
+        controller = Robolectric.buildService(BackgroundMessageService.class).create();
+        service = controller.get();
+        Method status = BackgroundMessageService.class.getDeclaredMethod("status");
+        status.setAccessible(true);
+        Notification notice = (Notification) status.invoke(service);
+        assertEquals(BackgroundMessages.ONGOING, notice.getChannelId());
+        assertEquals(Notification.PRIORITY_LOW, notice.priority);
+        assertEquals(0, notice.defaults);
+        assertTrue((notice.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0);
+    }
+
+    @Test public void hiddenServiceCategoryDoesNotRevokeIncomingPermissionOrEnabledState() {
+        NotificationManager manager = app.getSystemService(NotificationManager.class);
+        manager.deleteNotificationChannel(BackgroundMessages.ONGOING);
+        manager.createNotificationChannel(new android.app.NotificationChannel(
+                BackgroundMessages.ONGOING, "后台服务标记", NotificationManager.IMPORTANCE_NONE));
+        BackgroundMessages.prefs(app).edit().putBoolean("enabled", true).commit();
+        Map<String, Object> state = BackgroundMessages.state(app);
+        assertEquals(true, state.get("enabled"));
+        assertEquals(true, state.get("notification_channel_controls"));
+        assertEquals(false, state.get("service_notification_visible"));
+        assertEquals(true, state.get("notification_granted"));
+        assertEquals(true, state.get("incoming_notification_enabled"));
+        assertEquals(true, state.get("incoming_heads_up_enabled"));
+    }
+
+    @Test public void serviceAndIncomingSettingsOpenTheirOwnSystemCategories() {
+        android.app.Activity activity = Robolectric.buildActivity(android.app.Activity.class).setup().get();
+        try {
+            for (String kind : new String[]{"service", "incoming"}) {
+                assertEquals(true, BackgroundMessages.settings(activity, kind).get("opened"));
+                android.content.Intent intent = shadowOf(activity).getNextStartedActivity();
+                assertEquals(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS, intent.getAction());
+                assertEquals("service".equals(kind) ? BackgroundMessages.ONGOING : BackgroundMessages.INCOMING,
+                        intent.getStringExtra(android.provider.Settings.EXTRA_CHANNEL_ID));
+            }
+        } finally { activity.finish(); }
+    }
+
     @Test public void encryptedCredentialIsAccountAndServerBoundAndNotReturnedInState() throws Exception {
         BackgroundMessages.configure(app, config(false, "100", "secret-one", "http://localhost:5000/"));
         String stored = BackgroundMessages.prefs(app).getString("token", "");

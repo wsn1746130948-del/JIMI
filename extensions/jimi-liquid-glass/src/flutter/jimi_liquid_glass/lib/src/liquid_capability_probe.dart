@@ -10,6 +10,7 @@ const nativeMotionCapabilities = <String, dynamic>{
   'minimal_tabs': true,
   'function_grid': true,
   'function_viewer': true,
+  'function_sdk': 1,
   'chat_avatar_flight': true,
   'primary_motion_scope': true,
   'performance_mode': true,

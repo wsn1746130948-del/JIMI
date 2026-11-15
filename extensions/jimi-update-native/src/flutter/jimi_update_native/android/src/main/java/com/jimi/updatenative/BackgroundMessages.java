@@ -63,6 +63,8 @@ final class BackgroundMessages {
     }
 
     static boolean permission(Context app) {
+        // 单独隐藏服务分类不等于关闭聊天通知；不要据此停掉后台连接。
+        // Android 仍要求 startForeground 提交通知，由用户在系统里决定该分类是否显示。
         NotificationManager manager = app.getSystemService(NotificationManager.class);
         return manager.areNotificationsEnabled() && (Build.VERSION.SDK_INT < 33 ||
                 app.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED);
@@ -80,6 +82,7 @@ final class BackgroundMessages {
         result.put("phone", p.getString("phone", ""));
         result.put("base_url", p.getString("base_url", ""));
         result.put("notification_granted", permission(app));
+        addNotificationState(app, result);
         PowerManager power = app.getSystemService(PowerManager.class);
         result.put("battery_unrestricted", power != null && power.isIgnoringBatteryOptimizations(app.getPackageName()));
         result.put("manufacturer", Build.MANUFACTURER);
@@ -87,6 +90,34 @@ final class BackgroundMessages {
         result.put("requires_auth", p.getString("token", "").isEmpty() || p.getString("reason", "").startsWith("credential_"));
         result.put("pending_click", !p.getString("click_conversation", "").isEmpty());
         return result;
+    }
+
+    private static void addNotificationState(Context app, Map<String, Object> state) {
+        boolean granted = permission(app);
+        boolean channelsAvailable = Build.VERSION.SDK_INT >= 26;
+        state.put("notification_channel_controls", channelsAvailable);
+        if (channelsAvailable) {
+            NotificationManager manager = app.getSystemService(NotificationManager.class);
+            NotificationChannel incoming = manager.getNotificationChannel(INCOMING);
+            NotificationChannel service = manager.getNotificationChannel(ONGOING);
+            if (incoming == null || service == null) {
+                // 首次读取才建缺失分类；沿用固定 ID，尊重用户关闭/静音的设置。
+                channels(app);
+                incoming = manager.getNotificationChannel(INCOMING);
+                service = manager.getNotificationChannel(ONGOING);
+            }
+            state.put("incoming_notification_enabled", granted && incoming != null
+                    && incoming.getImportance() != NotificationManager.IMPORTANCE_NONE);
+            state.put("incoming_heads_up_enabled", granted && incoming != null
+                    && incoming.getImportance() >= NotificationManager.IMPORTANCE_HIGH);
+            state.put("service_notification_visible", granted && service != null
+                    && service.getImportance() != NotificationManager.IMPORTANCE_NONE);
+        } else {
+            // 老系统没有按分类关闭的官方入口；不能误报已隐藏或关闭全局通知代替它。
+            state.put("incoming_notification_enabled", granted);
+            state.put("incoming_heads_up_enabled", granted);
+            state.put("service_notification_visible", granted);
+        }
     }
 
     static String base(String input) {

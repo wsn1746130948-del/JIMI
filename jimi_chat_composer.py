@@ -28,6 +28,8 @@ class NativeChatComposer(ft.LayoutControl):
     session_key: str = ""
     active: bool = True
     allow_images: bool = True
+    mode: str = "chat"
+    has_attachments: bool = False
     voice_intro_seen: bool = False
     dark: bool = False
     accent: str = "#0088FF"
@@ -43,6 +45,7 @@ class ChatComposer:
         self.ui = ui
         self.control: NativeChatComposer | None = None
         self.ready = False
+        self.supports_search = False
         self._checked = False
         self._sending: set[tuple[str, str]] = set()
         self._serial = 0
@@ -56,9 +59,15 @@ class ChatComposer:
             result = await asyncio.wait_for(
                 self.ui._app_icon_service().chat_composer_capabilities(), timeout=1.5)
             self.ready = isinstance(result, dict) and result.get("available") is True
+            self.supports_search = self.ready and result.get("search_ai") is True
         except Exception:
             # Old installed native renderers must never receive unknown widgets.
             self.ready = False
+        if self.supports_search:
+            for name in ("_search_composer", "_ai_composer"):
+                bridge = getattr(self.ui, name, None)
+                if bridge is not None:
+                    bridge.upgrade_if_ready()
 
     def build(self, field, mention=None):
         # 重建前停用旧控件，再增加挂载序号；同一个 chat_epoch 下的重建也必须拥有新 session_key。
@@ -170,3 +179,250 @@ class ChatComposer:
             message = value.get("message")
             if isinstance(message, str) and message:
                 ui.show_snack(message[:300], action == "error")
+
+
+class SearchAIComposer:
+    """Reuse native dictation/menu motion without giving search chat permissions.
+
+    The draft and pending attachment descriptors belong to this exact field and
+    account. No selected file is copied into history or uploaded by the picker.
+    """
+    def __init__(self, ui, mode):
+        if mode not in {"ai", "search"}:
+            raise ValueError("unsupported composer mode")
+        self.ui, self.mode = ui, mode
+        self.control = self.field = self.strip = self.body_host = None
+        self.attachments = []
+        self.scope = ""
+        self._login_session = None
+        self._serial = 0
+        self._picking = self._sending = False
+
+    def _current(self):
+        ui = self.ui
+        expected = ui.followup_input if self.mode == "ai" else ui.aurora_input
+        entry = ui._secondary_stack[-1] if ui._secondary_stack else None
+        route = bool(entry and entry.get("kind") == "ai" and not entry.get("closing")) if self.mode == "ai" else (
+            not entry and ui.active_tab == "search")
+        return (not ui._stopped and self.scope == ui._cache_scope() and self._login_session is ui.session and expected is self.field
+                and self.field is not None and not self.field.disabled and route)
+
+    def _visible(self):
+        return (not self.ui._stopped
+                and getattr(getattr(self.ui,"_background_messages",None),"visible",True)
+                and getattr(getattr(self.ui,"_functions",None),"_active",None) is None)
+
+    def _native(self, field):
+        ui = self.ui
+        return NativeChatComposer(input=field, mode=self.mode,
+            session_key=f"{self.mode}:{self._serial}", text_value=str(field.value or ""),
+            active=self._current() and self._visible(), has_attachments=bool(self.attachments),
+            voice_intro_seen=ui.store.settings.get("search_voice_intro_seen") is True,
+            accent=ui.palette.accent, on_accent=ui.palette.on_accent,
+            text_color=ui.palette.text, subtext=ui.palette.subtext,
+            surface_color=ui.palette.card, dark=bool(ui.dark), on_action=self.handle)
+
+    def upgrade_if_ready(self):
+        # A delayed renderer probe upgrades the existing field in place; it
+        # must not rebuild the AI transcript, clear a draft, or require restart.
+        if (self.control is not None or self.field is None or self.body_host is None
+                or not self.ui._chat_composer.supports_search
+                or self.scope != self.ui._cache_scope() or self._login_session is not self.ui.session):
+            return
+        self._serial += 1
+        self.control = self._native(self.field)
+        self.body_host.content = self.control
+        ChatComposer._update(self.body_host)
+
+    def build(self, field):
+        self.detach()
+        self.field, self.scope = field, self.ui._cache_scope()
+        self._login_session = self.ui.session
+        self._serial += 1
+        ui = self.ui
+        native = ui._chat_composer.ready and ui._chat_composer.supports_search
+        if native:
+            self.control = self._native(field)
+            body = self.control
+        else:
+            def unavailable(_):
+                ui.show_snack("本地语音输入需使用包含新语音组件的 Android 安装包", neutral=True)
+            actions = ([] if self.mode == "search" else [ft.IconButton(icon=ft.Icons.ADD_ROUNDED,
+                icon_color=ui.palette.subtext, on_click=self.open_menu, tooltip="添加照片或文档")])
+            actions.extend([field, ft.IconButton(
+                icon=ft.Icons.MIC_NONE_ROUNDED if self.mode == "search" else ft.Icons.SEND_ROUNDED,
+                icon_color=ui.palette.subtext if self.mode == "search" else ui.palette.on_accent,
+                bgcolor="#00000000" if self.mode == "search" else ui.palette.accent,
+                on_click=unavailable if self.mode == "search" else ui.perform_ai_followup,
+                tooltip="语音输入" if self.mode == "search" else "发送")])
+            body = ft.Row(controls=actions, spacing=2,
+                          vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        field.on_change = self.changed
+        self.body_host = ft.Container(content=body,expand=self.mode == "search")
+        if self.mode == "search":
+            return self.body_host
+        self.strip = ft.Row(controls=[], wrap=True, spacing=6, run_spacing=4, visible=False)
+        return ft.Column(tight=True, spacing=4, controls=[self.strip, self.body_host])
+
+    def changed(self, _=None):
+        if self.field is None:
+            return
+        if self.mode == "search":
+            self.ui.search_draft = str(self.field.value or "")
+        if self.control is not None:
+            self.control.text_value = str(self.field.value or "")
+            self.control.has_attachments = bool(self.attachments)
+            ChatComposer._update(self.control)
+
+    def set_active(self, active):
+        if self.control is not None:
+            active = (bool(active) and self._visible() and self.field is not None and not self.field.disabled
+                      and self.scope == self.ui._cache_scope() and self._login_session is self.ui.session)
+            if self.control.active and not active:
+                # Reject a final recognition event that was already queued
+                # before pause/cover, even if foreground resumes immediately.
+                self._serial += 1
+                self.control.session_key = f"{self.mode}:{self._serial}"
+            self.control.active = active
+            ChatComposer._update(self.control)
+
+    def detach(self):
+        self.set_active(False)
+        self.control = self.field = self.strip = self.body_host = None
+        self.attachments = []
+
+    def _paint_attachments(self):
+        if self.strip is not None:
+            def chip(item):
+                def remove(_):
+                    if item in self.attachments:
+                        self.attachments.remove(item)
+                        self._paint_attachments()
+                return ft.Container(border_radius=12, bgcolor=self.ui.palette.input, padding=4,
+                    content=ft.Row(tight=True, spacing=4, controls=[
+                        ft.Icon(ft.Icons.IMAGE_OUTLINED if item["kind"] == "image" else ft.Icons.DESCRIPTION_OUTLINED, size=16),
+                        ft.Text(item["name"], size=12, max_lines=1, width=115, overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.IconButton(icon=ft.Icons.CLOSE_ROUNDED, icon_size=15, width=28, height=28,
+                                      padding=3, on_click=remove, tooltip="移除附件")]))
+            self.strip.controls = [chip(item) for item in self.attachments]
+            self.strip.visible = bool(self.attachments)
+            ChatComposer._update(self.strip)
+        self.changed()
+
+    def clear_attachments(self):
+        self.attachments = []
+        self._paint_attachments()
+
+    def open_menu(self, _=None):
+        from jimi_plus_ui import badge
+        ui = self.ui
+        def choose(kind):
+            def clicked(_):
+                ui.close_dialog()
+                ui.page.run_task(self.pick, kind)
+            return clicked
+        ui.show_dialog("添加附件", ft.Row(controls=[
+            ft.Container(expand=True, padding=14, border_radius=18, bgcolor=ui.palette.input,
+                on_click=choose(kind), content=ft.Column(tight=True, horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[ft.Icon(icon, color=ui.palette.accent), ft.Text(label), badge(ui,font_size=10)]))
+            for kind,label,icon in (("image","照片",ft.Icons.IMAGE_OUTLINED),
+                                    ("file","文档",ft.Icons.DESCRIPTION_OUTLINED))]),
+            [ft.TextButton("取消",on_click=lambda _:ui.close_dialog())])
+
+    def attachment_allowed(self):
+        import jimi_ai
+        ui = self.ui
+        if not ui._plus_quota_state().get("is_plus"):
+            ui.show_snack("照片与文档分析仅限 Plus 用户", neutral=True)
+            return False
+        profile = jimi_ai.select_profile(ui._current_ai_release(),ui._selected_ai_model_id())
+        if not jimi_ai.supports_attachments(profile):
+            ui.show_snack("请先选择支持照片与文档的 DeepSeek 官方 Flash 模型", neutral=True)
+            return False
+        return True
+
+    async def pick(self, kind):
+        if kind not in {"image","file"} or self._picking or not self._current() or not self.attachment_allowed():
+            return
+        if len(self.attachments) >= 4:
+            self.ui.show_snack("每次最多添加 4 个附件", neutral=True)
+            return
+        from jimi_ai_attachments import IMAGE_EXTENSIONS, DOCUMENT_EXTENSIONS, describe_attachment
+        from jimi_storage_cleanup import protect_cache_path
+        self._picking = True
+        field, scope = self.field, self.scope
+        try:
+            options = {"dialog_title":"选择照片" if kind == "image" else "选择文档",
+                "allow_multiple":True,"with_data":False,"file_type":ft.FilePickerFileType.CUSTOM,
+                "allowed_extensions":[ext.lstrip(".") for ext in sorted(IMAGE_EXTENSIONS if kind == "image" else DOCUMENT_EXTENSIONS)]}
+            files = await ft.FilePicker().pick_files(**options)
+            if not files or not self._current() or field is not self.field or scope != self.scope:
+                return
+            available = 4 - len(self.attachments)
+            for item in files[:available]:
+                if not item.path:
+                    raise ValueError("无法读取所选文件，请换一个文件重试")
+                descriptor = await asyncio.to_thread(describe_attachment,item.path,item.name)
+                if not self._current() or field is not self.field or scope != self.scope:
+                    return
+                protect_cache_path(item.path, seconds=600)
+                if not any(old["path"] == descriptor["path"] for old in self.attachments):
+                    self.attachments.append(descriptor)
+            self._paint_attachments()
+            if len(files) > available:
+                self.ui.show_snack("每次最多添加 4 个附件", neutral=True)
+        except Exception as exc:
+            if self._current():
+                self.ui.show_snack(str(exc), True)
+        finally:
+            self._picking = False
+
+    async def handle(self,event):
+        try:
+            value = json.loads(event.payload)
+        except (AttributeError, TypeError, ValueError):
+            return
+        control = self.control
+        if (not isinstance(value,dict) or control is None or not control.active
+                or value.get("session_key") != control.session_key or not self._current() or not self._visible()):
+            return
+        action = value.get("action")
+        if action == "voice_intro_ack":
+            self.ui.store.settings["search_voice_intro_seen"] = True
+            self.ui.store.save_settings()
+            control.voice_intro_seen = True
+            ChatComposer._update(control)
+        elif action in {"image","file"} and self.mode == "ai":
+            await self.pick(action)
+        elif action in {"text","send"}:
+            text = value.get("text")
+            if not isinstance(text,str) or len(text) > 100000:
+                return
+            self.field.value = text
+            end = len(text.encode("utf-16-le")) // 2
+            self.field.selection = ft.TextSelection(base_offset=end,extent_offset=end)
+            ChatComposer._update(self.field)
+            self.changed()
+            if action == "send" and self.mode == "ai" and not self._sending:
+                self._sending = True
+                try:
+                    await self.ui.perform_ai_followup()
+                finally:
+                    self._sending = False
+        elif action in {"error","info"} and isinstance(value.get("message"),str):
+            self.ui.show_snack(value["message"][:300], action == "error")
+
+
+def search_composer(ui, field):
+    bridge = getattr(ui,"_search_composer",None)
+    if bridge is None:
+        bridge = ui._search_composer = SearchAIComposer(ui,"search")
+    field.expand = True
+    return bridge.build(field)
+
+
+def ai_composer(ui, field):
+    bridge = getattr(ui,"_ai_composer",None)
+    if bridge is None:
+        bridge = ui._ai_composer = SearchAIComposer(ui,"ai")
+    return bridge.build(field)
