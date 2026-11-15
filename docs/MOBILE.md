@@ -74,6 +74,8 @@ Compose 当前接管的是 `chat/search/mine` 三个主页面及其导航表现�
 
 应用外壳维护源在 `build_templates/flet-0.86.5/template/{{cookiecutter.out_dir}}/`。其中 `lib/native_runtime.dart` 用 `PythonBridge` 连接嵌入式 Python 与 Dart；进程复用时重连现有解释器。模板、扩展、shader 或 Android 权限改动需要新的原生客户端；Python 热更新不能补齐这些原生二进制能力。构建/发布必须另有用户授权。
 
+全屏功能窗口的可信按钮与权限弹窗在 Android `FunctionChrome.kt`，颜色和弹窗参数由 `jimi_ui_tokens.dialog_tokens` 经 `Functions.open_function` 传入，和 `MobileUI.show_dialog` 使用同一组视觉参数。它不是 HTML 页面控件；不要为功能包增加模拟授权窗口，也不要让网页接管返回/分享/权限入口。修改 SDK 方法和功能运行规范后，同时更新根 `功能开发文档.txt`。这类原生修改需新版 APK，既有 SDK v1 功能包可继续使用。
+
 ## 生命周期、导航和异步结果归属
 
 同一手机号重新登录、返回后重开同一房间、同一页面重建，都是不同生命周期；单看 ID 或 tab 会接受迟到结果。

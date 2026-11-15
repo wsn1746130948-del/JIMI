@@ -7,6 +7,7 @@ import java.lang.ref.WeakReference
 internal object NativeFunctionSessions {
     data class Lease(val id: String, val functionId: String, val version: String, val digest: String,
                      val permissions: Set<String>, val name: String, val root: String, val entry: String,
+                     val appearance: FunctionChromeStyle = FunctionChromeStyle(),
                      val created: Long = SystemClock.elapsedRealtime(),
                      var owner: WeakReference<NativeFunctionActivity>? = null)
     private val leases = linkedMapOf<String, Lease>()

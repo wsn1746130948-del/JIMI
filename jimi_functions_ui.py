@@ -19,6 +19,7 @@ from jimi_functions_client import FunctionLibrary
 from jimi_function_access import FunctionAccess, FunctionAccessError, DATA_METHODS
 from jimi_function_effects import FunctionEffects
 from jimi_functions_protocol import FUNCTION_PERMISSIONS
+from jimi_ui_tokens import dialog_tokens
 import jimi_compose_ui as compose
 
 
@@ -198,7 +199,7 @@ class Functions:
                     name=arguments["name"], session_id=token, function_id=arguments["id"],
                     version=arguments["version"],
                     digest=arguments["sha256"], permissions=arguments["permissions"],
-                    sdk_version=arguments["sdk_version"])
+                    sdk_version=arguments["sdk_version"], appearance=dialog_tokens(ui.palette))
                 if not isinstance(result, dict) or result.get("opened") is not True:
                     self._end_session()
                     raise ValueError("功能暂时无法打开，请重试")

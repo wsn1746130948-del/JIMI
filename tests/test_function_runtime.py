@@ -121,6 +121,28 @@ class FunctionRuntimeTests(unittest.TestCase):
             asyncio.run(host.open_function("demo"))
         service.open_function.assert_not_called()
 
+    def test_function_window_receives_main_dialog_appearance_for_each_theme(self):
+        from jimi_ui_tokens import dialog_tokens
+        for style in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                ui._function_viewer_ready = True
+                ui._function_sdk = 1
+                host = ui._functions
+                async def opened(**kwargs):
+                    return {"opened": True, "session_id": kwargs["session_id"]}
+                service = SimpleNamespace(open_function=AsyncMock(side_effect=opened), close_function=AsyncMock())
+                with patch.object(host.library(), "opening", return_value=self.opening()), \
+                        patch.object(ui, "_motion_service", return_value=service):
+                    asyncio.run(host.open_function("demo"))
+                visual = service.open_function.call_args.kwargs["appearance"]
+                self.assertEqual(dialog_tokens(ui.palette), visual)
+                self.assertEqual(ui.palette.text, visual["text"])
+                self.assertEqual(ui.palette.card, visual["bgcolor"])
+                self.assertNotIn("permissions", visual)
+                self.assertFalse(host._active["session"].closed)
+                host.revoke()
+
     def test_share_stale_dialog_cannot_send_after_account_changes(self):
         ui = self.make_ui("new")
         ui.friends = [{"phone": "222", "nickname": "朋友"}]

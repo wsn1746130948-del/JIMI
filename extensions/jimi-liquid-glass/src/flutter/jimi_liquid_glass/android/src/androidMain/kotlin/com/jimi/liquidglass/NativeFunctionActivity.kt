@@ -30,8 +30,6 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
-import android.widget.ImageButton
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.UUID
@@ -109,6 +107,7 @@ internal class FunctionFiles(context: Context, rootPath: String, val origin: Str
 class NativeFunctionActivity : Activity() {
     private var web: WebView? = null
     private var lease: NativeFunctionSessions.Lease? = null
+    private lateinit var chrome: FunctionChrome
     private val handler = Handler(Looper.getMainLooper())
     private var port: WebMessagePort? = null
     private var epoch = 0
@@ -142,6 +141,7 @@ class NativeFunctionActivity : Activity() {
         val id = intent.getStringExtra("session_id") ?: return finish()
         val current = NativeFunctionSessions.attach(id, this) ?: return finish()
         lease = current
+        chrome = FunctionChrome(this, current.appearance)
         val nonce = UUID.randomUUID().toString()
         val sdk = NativeFunctionSdk.script(nonce)
         val files = try {
@@ -213,18 +213,9 @@ class NativeFunctionActivity : Activity() {
             }
         }
         layout.addView(viewer, FrameLayout.LayoutParams(-1, -1))
-        fun orb(text: String, description: String, gravity: Int, action: () -> Unit): Button {
+        fun orb(symbol: FunctionSymbol, description: String, gravity: Int, action: () -> Unit): android.widget.ImageButton {
             val size = (48 * resources.displayMetrics.density).toInt()
-            return Button(this).apply {
-                this.text = text
-                textSize = 21f
-                contentDescription = description
-                setTextColor(Color.rgb(25, 32, 40))
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    shape = android.graphics.drawable.GradientDrawable.OVAL
-                    setColor(0xEAF4F6F8.toInt())
-                }
-                setOnClickListener { action() }
+            return chrome.orb(symbol, description, action).apply {
                 layout.addView(this, FrameLayout.LayoutParams(size, size, gravity).apply {
                     val gap = (12 * resources.displayMetrics.density).toInt()
                     setMargins(gap, gap, gap, gap)
@@ -232,27 +223,16 @@ class NativeFunctionActivity : Activity() {
             }
         }
         // Host controls remain above the HTML; packs cannot cover or remove the escape/permission buttons.
-        val back = orb("‹", "退出功能", Gravity.TOP or Gravity.START) { closeSession() }
-        val menu = orb("⋯", "功能权限", Gravity.TOP or Gravity.END) { showPermissions() }
+        val back = orb(FunctionSymbol.BACK, "退出功能", Gravity.TOP or Gravity.START) { closeSession() }
+        val menu = orb(FunctionSymbol.MORE, "功能权限", Gravity.TOP or Gravity.END) { showPermissions() }
         (menu.layoutParams as FrameLayout.LayoutParams).rightMargin = (72 * resources.displayMetrics.density).toInt()
-        val share = ImageButton(this).apply {
-            contentDescription = "分享功能"
-            setImageResource(android.R.drawable.ic_menu_share)
-            imageTintList = android.content.res.ColorStateList.valueOf(Color.rgb(25, 32, 40))
-            val inset = (13 * resources.displayMetrics.density).toInt()
-            setPadding(inset, inset, inset, inset)
-            background = android.graphics.drawable.GradientDrawable().apply {
-                shape = android.graphics.drawable.GradientDrawable.OVAL
-                setColor(0xEAF4F6F8.toInt())
-            }
-            setOnClickListener {
-                if (!closed && !sharing) {
-                    sharing = true
-                    // Trusted chrome event only. Python drains it before closing this Activity and
-                    // opening JIMI's friend/group picker; no destination/account comes from HTML.
-                    events.addFirst(mapOf("id" to "", "method" to "__share__", "params" to emptyMap<String, Any>(),
-                        "granted" to emptyList<String>()))
-                }
+        val share = chrome.orb(FunctionSymbol.SHARE, "分享功能") {
+            if (!closed && !sharing) {
+                sharing = true
+                // Trusted chrome event only. Python drains it before closing this Activity and
+                // opening JIMI's friend/group picker; no destination/account comes from HTML.
+                events.addFirst(mapOf("id" to "", "method" to "__share__", "params" to emptyMap<String, Any>(),
+                    "granted" to emptyList<String>()))
             }
         }
         val buttonSize = (48 * resources.displayMetrics.density).toInt()
@@ -330,9 +310,8 @@ class NativeFunctionActivity : Activity() {
         val permission = next.permission
         promptPermission = permission
         val current = lease ?: return
-        prompt = AlertDialog.Builder(this)
-            .setTitle("允许“" + current.name + "”" + NativeFunctionSessions.labels[permission] + "？")
-            .setMessage("功能：" + current.functionId + "  " + current.version +
+        prompt = chrome.dialog("允许“" + current.name + "”" + NativeFunctionSessions.labels[permission] + "？",
+                "功能：" + current.functionId + "  " + current.version +
                 "\n调用权限仅在本次功能打开期间有效。你可以随时在右上角撤销。\n" +
                 if (permission.endsWith(".read")) "仅提供与你当前账号有关的资料，不提供密码、密钥或密聊记录。"
                 else if (permission.startsWith("ui.") || permission == "pet.show")
@@ -341,7 +320,7 @@ class NativeFunctionActivity : Activity() {
             .setNegativeButton("不允许") { _, _ -> decide(permission, false) }
             .setPositiveButton("允许本次") { _, _ -> decide(permission, true) }
             .setOnCancelListener { decide(permission, false) }
-            .create().also { it.setCanceledOnTouchOutside(false); it.show() }
+            .create().also { it.setCanceledOnTouchOutside(false); chrome.show(it) }
     }
     private fun decide(permission: String, allow: Boolean) {
         prompt = null; promptPermission = null
@@ -360,7 +339,7 @@ class NativeFunctionActivity : Activity() {
         permissionMenu?.dismiss()
         val declared = lease?.permissions?.toList().orEmpty()
         val rows = declared.map { (if (it in granted) "已允许 · " else if (it in denied) "已拒绝 · " else "使用时询问 · ") + NativeFunctionSessions.labels[it] }
-        permissionMenu = AlertDialog.Builder(this).setTitle("本次功能权限").setItems(rows.toTypedArray()) { _, index ->
+        permissionMenu = chrome.dialog("本次功能权限").setAdapter(chrome.items(rows)) { _, index ->
             val permission = declared[index]
             if (permission in granted) {
                 granted.remove(permission)
@@ -375,7 +354,7 @@ class NativeFunctionActivity : Activity() {
             revoked.forEach { revokedEvent(it) }
         }.create().also { dialog ->
             dialog.setOnDismissListener { if (permissionMenu === dialog) permissionMenu = null }
-            dialog.show()
+            chrome.show(dialog)
         }
     }
 
@@ -477,7 +456,8 @@ class NativeFunctionActivity : Activity() {
                 it is String && NativeFunctionSessions.labels.containsKey(it) } && list.distinct().size == list.size)
             val permissions = list.map { it as String }.toSet()
             val name = (args["name"] as? String).orEmpty().take(40)
-            NativeFunctionSessions.create(NativeFunctionSessions.Lease(id, functionId, version, digest, permissions, name, files.root.path, entry))
+            NativeFunctionSessions.create(NativeFunctionSessions.Lease(id, functionId, version, digest, permissions, name,
+                files.root.path, entry, appearance = FunctionChromeStyle.from(args["appearance"])))
             try { activity.startActivity(Intent(activity, NativeFunctionActivity::class.java).putExtra("session_id", id)) }
             catch (failure: RuntimeException) { NativeFunctionSessions.close(id); throw failure }
             return mapOf("opened" to true, "session_id" to id, "sdk_version" to 1)

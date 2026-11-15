@@ -69,7 +69,7 @@ import jimi_browser as browser_design
 # 手机端跨语言调用图、主题分支和离线验证入口见 docs/MOBILE.md。
 # 这些表现模块共享下面的 MobileUI；不要在新主题中另建登录态或网络客户端。
 from jimi_ui_components import UIComponents
-from jimi_ui_tokens import ACCENT_CHOICES, ThemePalette, _mix_hex, _with_opacity
+from jimi_ui_tokens import ACCENT_CHOICES, ThemePalette, dialog_tokens, _mix_hex, _with_opacity
 from jimi_storage_cleanup import CACHE_GUARD, protect_cache_path
 from jimi_server_connection import DEFAULT_SERVER_URL, publication_time_label
 import jimi_performance
@@ -3027,17 +3027,18 @@ class MobileUI:
     ) -> ft.AlertDialog:
         # 统一弹窗主题、原生材质与关闭回调；调用方持有的输入引用仍需保持有效。
         self._hide_detail_scrollbars(content)
+        visual = dialog_tokens(self.palette)
         native_footer = floating_actions and self._floating_dialog_ready
         dialog_class = liquid_design.dialog_type() if self.liquid_ui or native_footer else ft.AlertDialog
         dialog = dialog_class(
             modal=True,
-            title=ft.Text(title, size=20, weight=ft.FontWeight.W_700),
+            title=ft.Text(title, size=visual["title_size"], weight=ft.FontWeight.W_700),
             content=content,
             actions=actions or [],
             scrollable=scrollable,
-            bgcolor=self.palette.card,
-            barrier_color=_with_opacity(0.45, "#000000"),
-            inset_padding=18,
+            bgcolor=visual["bgcolor"],
+            barrier_color=visual["barrier_color"],
+            inset_padding=visual["inset"],
         )
         if self.liquid_ui or native_footer:
             dialog.floating_actions = native_footer

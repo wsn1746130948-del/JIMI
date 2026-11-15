@@ -97,4 +97,11 @@ ACCENT_CHOICES = {
 }
 
 
-__all__ = ["ThemePalette", "ACCENT_CHOICES", "_mix_hex", "_with_opacity"]
+def dialog_tokens(palette: ThemePalette) -> dict:
+    """主程序与独立原生窗口共用的弹窗外观；不含账号或权限状态。"""
+    return {"bgcolor": palette.card, "text": palette.text, "subtext": palette.subtext,
+            "accent": palette.accent, "barrier_color": _with_opacity(0.45, "#000000"),
+            "title_size": 20, "radius": 28, "inset": 18}
+
+
+__all__ = ["ThemePalette", "ACCENT_CHOICES", "dialog_tokens", "_mix_hex", "_with_opacity"]

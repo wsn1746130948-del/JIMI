@@ -277,13 +277,15 @@ class LiquidCapability(ft.Service):
                             session_id: Optional[str] = None, function_id: Optional[str] = None,
                             version: Optional[str] = None, digest: Optional[str] = None,
                             permissions: Optional[list[str]] = None, sdk_version: int = 1,
+                            appearance: Optional[dict[str, Any]] = None,
                             timeout: float = 3.0) -> dict[str, Any]:
         # 只传已安装功能的位置；真正路径归属与入口安全检查仍由 Android 层执行，不在此运行脚本。
         if not all(isinstance(value, str) and value for value in (root, entry, name)):
             raise ValueError("root, entry and name must be nonempty strings")
         args = {"root": root, "entry": entry, "name": name, "sdk_version": sdk_version}
         for key, value in {"session_id": session_id, "function_id": function_id,
-                           "version": version, "digest": digest, "permissions": permissions}.items():
+                             "version": version, "digest": digest, "permissions": permissions,
+                             "appearance": appearance}.items():
             if value is not None:
                 args[key] = value
         result = await self._invoke_method("open_function", args, timeout=timeout)

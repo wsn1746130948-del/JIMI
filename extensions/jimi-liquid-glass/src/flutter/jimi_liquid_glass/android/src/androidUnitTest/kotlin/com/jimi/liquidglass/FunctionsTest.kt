@@ -7,10 +7,16 @@ package com.jimi.liquidglass
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.RectF
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Looper
 import android.webkit.WebView
 import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.TextView
 import java.io.File
 import java.time.Duration
 import java.util.UUID
@@ -39,10 +45,11 @@ class FunctionsTest {
         receive.invoke(activity, JSONObject().put("id", id).put("method", method).put("params", JSONObject()).toString())
     }
 
-    private fun withFeature(permissions: List<String>, test: (NativeFunctionActivity, String) -> Unit) {
+    private fun withFeature(permissions: List<String>, appearance: Map<String, Any> = emptyMap(),
+                            test: (NativeFunctionActivity, String) -> Unit) {
         val owner = Robolectric.buildActivity(Activity::class.java).setup()
         val root = pack(owner.get())
-        val call = args(root, permissions)
+        val call = args(root, permissions) + mapOf("appearance" to appearance)
         NativeFunctionActivity.open(owner.get(), call)
         val viewer = Robolectric.buildActivity(NativeFunctionActivity::class.java, shadowOf(owner.get()).nextStartedActivity)
         try { viewer.setup(); test(viewer.get(), call["session_id"] as String) }
@@ -180,6 +187,56 @@ class FunctionsTest {
         val share = (state["events"] as List<*>).single() as Map<*, *>
         assertEquals("__share__", share["method"])
         assertEquals("", share["id"])
+    }
+
+    @Test fun allHostIconsAreCentredInsideTheirTouchTargets() = withFeature(emptyList()) { activity, _ ->
+        val content = activity.findViewById<android.view.ViewGroup>(android.R.id.content).getChildAt(0) as FrameLayout
+        val buttons = (0 until content.childCount).map { content.getChildAt(it) }.filterIsInstance<ImageButton>()
+        assertEquals(setOf("退出功能", "功能权限", "分享功能"), buttons.map { it.contentDescription }.toSet())
+        for (button in buttons) {
+            val size = button.layoutParams.width
+            val spec = android.view.View.MeasureSpec.makeMeasureSpec(size, android.view.View.MeasureSpec.EXACTLY)
+            button.measure(spec, spec); button.layout(0, 0, size, size)
+            assertEquals(ImageView.ScaleType.CENTER, button.scaleType)
+            assertEquals(0, button.paddingLeft + button.paddingRight + button.paddingTop + button.paddingBottom)
+            val image = RectF(button.drawable.bounds)
+            button.imageMatrix.mapRect(image)
+            assertEquals(button.contentDescription.toString(), size / 2f, image.centerX(), .01f)
+            assertEquals(button.contentDescription.toString(), size / 2f, image.centerY(), .01f)
+            assertEquals(image.width(), image.height(), .01f)
+        }
+    }
+
+    @Test fun permissionDialogsUseHostAppearanceAndStillRequireConsent() = withFeature(listOf("account.read"),
+        mapOf("bgcolor" to "#18222E", "text" to "#F1F5FB", "subtext" to "#A3B4C8", "accent" to "#009988")) { activity, id ->
+        request(activity, "account.get")
+        val dialog = ShadowAlertDialog.getLatestAlertDialog()
+        val density = activity.resources.displayMetrics.density
+        assertEquals(.45f, dialog.window!!.attributes.dimAmount, .001f)
+        val background = dialog.window!!.decorView.background as GradientDrawable
+        assertEquals(Color.parseColor("#18222E"), background.color!!.defaultColor)
+        assertEquals(28 * density, background.cornerRadius, 1f)
+        val all = mutableListOf<TextView>()
+        fun collect(view: android.view.View) {
+            if (view is TextView) all.add(view)
+            if (view is android.view.ViewGroup) for (index in 0 until view.childCount) collect(view.getChildAt(index))
+        }
+        collect(dialog.window!!.decorView)
+        val heading = all.single { it.text.toString().startsWith("允许“") }
+        assertEquals(Color.parseColor("#F1F5FB"), heading.currentTextColor)
+        assertEquals(20 * activity.resources.displayMetrics.scaledDensity, heading.textSize, .1f)
+        assertFalse(dialog.getButton(AlertDialog.BUTTON_POSITIVE).isAllCaps)
+        assertEquals(Color.parseColor("#009988"), dialog.getButton(AlertDialog.BUTTON_POSITIVE).currentTextColor)
+        assertEquals(emptyList<Any>(), NativeFunctionSessions.events(id)["events"])
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(listOf("account.read"), activity.grantedPermissions())
+    }
+
+    @Test fun invalidPresentationValuesCannotBreakPermissionPrompt() {
+        val defaults = FunctionChromeStyle()
+        assertEquals(defaults, FunctionChromeStyle.from(mapOf("text" to "not-a-color", "bgcolor" to 3,
+            "radius" to -10, "inset" to Double.NaN, "title_size" to 300)))
     }
 
     @Test fun callerCannotReviveClosedLeaseOrSupplyUnknownPermissions() {
