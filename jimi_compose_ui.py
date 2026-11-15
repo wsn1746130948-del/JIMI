@@ -132,6 +132,7 @@ def show_primary(ui: Any, tab: str, version: str, *, native_event: bool = False)
 
 class Controller:
     def __init__(self, ui: Any, version: str) -> None:
+        # generation 标识本次原生宿主挂载，nav_ack 排序同一宿主内的导航；两者都不是账号认证凭据。
         self.ui, self.version = ui, version
         self.scope = ui._cache_scope()
         self.host = ui.screen_host
@@ -307,6 +308,7 @@ class Controller:
             await self.ui.refresh_contacts(False)
 
     def _publish(self, model: dict, *, update: bool = True) -> None:
+        # 完整 model 用于原生 View 重建，shell_model 只走协商过的增量协议；不要拿增量替换完整快照。
         # 序列化模型并抑制重复下发；布局/导航等增量更新保留其他字段。
         if model == self._model:
             return

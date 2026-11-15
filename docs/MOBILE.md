@@ -1,0 +1,168 @@
+# 手机端维护地图
+
+本文按当前源码梳理 JIMI 手机端，供接手的 AI 或开发者定位修改点。入口是 `jimitalk_phone.py`；四种外观共用 `MobileUI`、账号、聊天、搜索和持久化。名称含 `desktop` 的 `run_desktop_ai` 也是手机端的实际调用路径，不能凭名称删除。
+
+## 从入口读起
+
+| 阅读位置 | 负责什么 | 修改时必须保留 |
+| --- | --- | --- |
+| `jimitalk_phone.py` 顶部 `dispatch_if_active`、底部 `main` | 主入口先交给更新引导，再创建 UI、准备原生能力并挂载 | 更新引导必须在可替换 UI 模块导入前运行；不要在测试中直接启动生产入口 |
+| `LocalStore` | 设置、按账号隔离的搜索历史、收藏、聊天 SQLite 缓存、媒体文件 | `FLET_APP_STORAGE_DATA` 为首选根目录；桌面回退目录是用户数据目录，不是仓库 |
+| `ApiClient`、`MobileUI.call_api` | 同步 REST 接口与 UI 异步线程调度 | 协议/封禁门禁、请求身份快照、专用心跳通道 |
+| `MobileUI.mount`、`mount_shell` | 登录页、启动账号检查、主界面及协议/公告/更新检查 | 挂载不是纯绘制，真实宿主会调度网络任务 |
+| `show_primary`、`show_secondary`、`go_back`、`_after_secondary_pop` | 主页面保留、二级页面栈、返回和资源清理 | 保留草稿/列表位置，并在离开页面时停止属于该页面的原生操作 |
+| `open_chat`、`load_chat_messages`、`send_chat_message` | 普通好友/群聊的缓存、增量同步和待发送状态 | `chat_epoch`、账号 scope、稳定 `client_message_id` 与失败重试 |
+| `perform_normal_search`、`perform_ai_search`、`perform_ai_followup` | 目录搜索、AI 首问、AI 追问 | 各自请求代次、当前宿主、账号历史归属和额度约束 |
+
+`MobileUI` 是业务协调器。主题模块提供布局与视觉适配，桥接模块将有限状态交给客户端；这些层不能创建第二份账号状态或绕过既有业务入口。
+
+## 四种外观与兼容路径
+
+ID 的定义在 `jimi_ui_picker.UI_VERSION_CHOICES`，不要将展示名称写回设置：
+
+| 显示名 | 持久化 ID | 主要实现 |
+| --- | --- | --- |
+| 经典 | `legacy` | `jimitalk_phone.py` 的基础构造路径、`jimi_ui_components.py` |
+| 简约 | `new` | `jimi_modern_ui.py`，当前无偏好/无效偏好的默认值 |
+| 千禧年 | `millennium` | `jimi_millennium_ui.py`、`assets/backgrounds/` |
+| 液态玻璃 | `liquid` | `jimi_liquid_ui.py`、原生玻璃扩展；有能力时主页面走 `jimi_compose_ui.py` |
+
+共享调色板和皮肤加载从 `jimi_ui_tokens.py`、`jimi_ui_skins.py` 继续读。`modern_ui` 仅指 `new`，不是“所有非经典界面”。内部 `performance_mode` 与 `advanced_material_active` 也不同：后者同时要求液态主题及对应原生能力，不能仅凭保存的开关向旧客户端发送新控件。
+
+`change_ui_version -> _switch_ui_version` 是一次带序号的切换：预留事务、预热能力、保存偏好、重建表现，失败恢复原设置，并保留 AI 上下文。不要通过 `logout` 或新建 `MobileUI` 来实现主题切换。
+
+启动时，`_requested_ui_version` 保留磁盘上的选择；液态能力确认之前，当前 `ui_version` 临时使用兼容主题。探测失败会保留已保存的液态偏好。`prepare_page_motion` 可单独检查页面动画，原三种主题无需因此加载玻璃着色器。
+
+`LIQUID_GLASS.md` 包含早期 Flutter 实现说明与历史验证；当前代码还包含 Android Compose 主页面。分析当前行为时，优先看 `_ensure_liquid_renderer` 返回的能力字段和 `compose_design.enabled`，不能把历史文档中的实现边界当作完整现状。
+
+## Python → Flet → Dart → Android 的真实边界
+
+两个自定义扩展由根 `pyproject.toml` 的 `[tool.flet.dev_packages]` 接入。下面所有 `extensions/` 路径都是维护源文件；`build/`、`.flet/` 等生成副本不能作为修复入口。
+
+```text
+jimitalk_phone.MobileUI
+  ├─ 普通 Flet 控件/主题适配 → Flet 客户端控件树
+  ├─ jimi_compose_ui.Controller → ComposePrimary (JimiComposePrimary)
+  │    → jimi_liquid_glass/lib/src/extension.dart
+  │    → compose_primary.dart / ComposePrimaryControl
+  │    → PlatformViewLink + jimi/compose_primary/<viewId>
+  │    → ComposePrimaryView.kt → JimiComposePrimary.kt
+  └─ ChatComposer / BackgroundMessages / PrivateChat
+       → JimiChatComposer 或 UpdateNative (JimiUpdateNative)
+       → jimi_update_native/lib/src/extension.dart
+       → chat_composer.dart 或 update_native.dart
+       → 语音引擎 / Android 系统服务、原生 Activity
+```
+
+路径前缀：
+
+- 液态扩展 Python：`extensions/jimi-liquid-glass/src/jimi_liquid_glass/controls.py`。
+- 液态扩展 Dart：`extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass/lib/src/`。
+- 液态 Android Compose：`extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass/android/src/androidMain/kotlin/com/jimi/liquidglass/`。
+- 液态 Android 插件：同扩展的 `android/src/main/java/com/jimi/liquidglass/JimiLiquidGlassPlugin.java`。
+- 系统服务 Python：`extensions/jimi-update-native/src/jimi_update_native/service.py`。
+- 系统/输入扩展 Dart：`extensions/jimi-update-native/src/flutter/jimi_update_native/lib/src/`。
+- 系统扩展 Android：同扩展的 `android/src/main/java/com/jimi/updatenative/`。
+
+`JimiLiquidGlassPlugin` 注册 `jimi/compose_primary` 平台视图；当前 Compose 能力要求 Android API 33+ 且 Activity 存在。Python 还检查 `compose_primary == True` 与 `compose_protocol == 1`。最终是否启用取决于完整能力探测，不能只判断 Android 版本。没有 Compose 能力而玻璃可用时，仍有 Flutter 液态路径；玻璃不可用时保持兼容外观。普通预编译 `flet run` 客户端不自动获得这些项目自定义 Dart/Android 扩展。
+
+Compose 当前接管的是 `chat/search/mine` 三个主页面及其导航表现，不是整个应用改写成 Kotlin。Python 保留业务回调目标，`Controller.mount` 将原 Flet 主页面作为 `legacy_content` 留在树中；Dart 的 `RetainedPrimaryProjection` 管理这个隐藏投影。不要把这棵树当作废代码删除。聊天详情、AI 二级页等仍由现有 Python/Flet 路由进入；浏览器/功能查看器另有原生入口。
+
+`Controller.model` 生成展示快照，`action` 校验动作并解析当前 Python 数据中的联系人/结果后调用业务入口。模型不携带完整业务对象；Compose 头像使用 Python 下载完成的本地缓存路径，不能在 Kotlin 中另建一套带账号凭据的下载逻辑。
+
+`_publish` 的 `revision` 记录传输变化，`content_revision` 只记录内容变化。支持 `compose_shell_model` 的客户端可单独传输 tab、安全区、焦点及确认序号，避免键盘和导航重建列表；完整快照仍用于 Android View 重建。改字段、控件名、事件名时，应一起核对 Python 控件声明、Dart 注册/序列化、Kotlin `PrimaryModelGate` 和测试，并维持旧 APK 的能力门禁。
+
+应用外壳维护源在 `build_templates/flet-0.86.5/template/{{cookiecutter.out_dir}}/`。其中 `lib/native_runtime.dart` 用 `PythonBridge` 连接嵌入式 Python 与 Dart；进程复用时重连现有解释器。模板、扩展、shader 或 Android 权限改动需要新的原生客户端；Python 热更新不能补齐这些原生二进制能力。构建/发布必须另有用户授权。
+
+## 生命周期、导航和异步结果归属
+
+同一手机号重新登录、返回后重开同一房间、同一页面重建，都是不同生命周期；单看 ID 或 tab 会接受迟到结果。
+
+| 标识/检查 | 保护范围 | 主要位置 |
+| --- | --- | --- |
+| `_cache_scope()` | 服务器地址与手机号派生的缓存命名空间 | 联系人、聊天缓存、媒体、历史、收藏 |
+| `self.session is captured_session` | 同账号退出再登录后的会话对象 | `_ai_request_context`、`SearchAIComposer._current` |
+| `chat_epoch` | 当前聊天页面/轮询生命周期 | `open_chat`、`chat_poll_loop`、返回收尾、`stop` |
+| `_poll_generation` / `_heartbeat_generation` | 联系人轮询 / 心跳任务 | `contacts_poll_loop`、`heartbeat_loop` |
+| `_normal_search_generation` / `ai_request_generation` | 普通搜索 / AI 请求 | 搜索结果回填、AI 取消与历史写入 |
+| `_navigation_generation`、`_primary_request`、二级栈 entry 身份 | 导航目标与转场回调 | 主页面切换、二级页进入/返回 |
+| `_ui_switch_serial` | 外观切换事务 | `_switch_ui_version` |
+| Compose `generation` / `nav_ack` | 原生宿主实例 / 该宿主内的导航次序 | `Controller.current/action` |
+| composer `session_key` | 原生输入器本次挂载或激活阶段 | `ChatComposer`、`SearchAIComposer` |
+| 控件对象身份，如 `host is current_host` | 被替换控件不能继续接收结果 | 搜索、媒体、附件选择器和缓存加载 |
+
+新增异步工作时，调用前快照业务身份，`await` 后核对该工作的 scope、代次及宿主；不能用其中任意一个检查替代全部。`call_api` 会给服务端调用建立独立请求客户端，冻结账号头，并把心跳与普通请求分到不同线程池；它不替调用方决定回填哪个控件。
+
+`_handle_online_lifecycle` 的 HIDE/PAUSE 与连接断开的 `stop` 不同。前者停用输入器、调整可见性和后台收信、暂停相关展示能力；`stop` 额外推进任务代次、关闭线程池入口等。退出账号通过 `logout` 撤销密聊/后台授权并清空会话。不要用销毁所有状态代替暂停，也不要为了忽略过期 UI 回调而丢弃已排队的消息提交。
+
+`show_primary` 保留各主页面的控件；`show_secondary` 维护 `_secondary_stack`，返回后由 `_after_secondary_pop` 清理该 kind 的输入器、浏览器、AI 状态等。新增二级页必须同时考虑进入、关闭、系统返回、重开、被覆盖、账号退出。Compose 导航的 `navigation_motion` 事件负责真正的动画结束交接，旧客户端还有超时兼容；不要添加 Python 逐帧循环。
+
+## 聊天、后台收信、密聊、媒体与 AI
+
+### 普通聊天
+
+`open_chat` 固定房间/账号，先显示可用缓存，再由 `chat_poll_loop -> load_chat_messages` 拉取增量。`_load_chat_cache`、`_chat_cache_pending`、`_outgoing_records` 共同处理缓存读取与发送交叠；历史尾部刷新用于替换同 ID 的消息或 AI 占位，不应清空较早历史。`mark_chat_read_safely` 独立核对可见房间与消息游标。
+
+`send_chat_message` 先生成稳定 `client_message_id`、显示待发消息，再调用服务端；确认和失败状态归原账号/原房间。`chat_epoch` 变更只意味着页面已换，不意味着网络请求撤销。重试要复用原消息 ID；媒体发送和分享也应沿用既有 outgoing 路径，避免重复消息或跨账号确认。
+
+群 AI 有服务端托管与旧客户端兼容路径。普通消息先发送，响应中的托管状态决定后续处理，详见 `send_chat_message`、`_group_assistant_managed`；不能在改输入框时直接额外调用一次 AI。
+
+### 输入框与附件
+
+`jimi_chat_composer.NativeChatComposer` 的类型名是 `JimiChatComposer`，由 **jimi-update-native** 扩展注册，和 Compose 主界面扩展不同。原 Flet 文本框仍是草稿宿主。原生 `chat_composer.dart` 管手势、菜单、波形和输入生命周期，`voice_engine.dart` 管录音、本地识别及模型准备；Python 只接收完整动作，不接收音频流或动画帧。
+
+`ChatComposer.prepare` 先探测能力，旧客户端继续兼容输入路径。每次 `build` 生成新的 `chat_epoch:serial`；`handle` 检查活动控件、session key、房间和功能开关。迟到语音事件只清理临时录音，不能投递给新房间。发送动作使用原生事件携带的最终文字，光标按 UTF-16 单元计算，不要换成 Python 字符个数。
+
+聊天附件业务在 `jimi_chat_media.py`：选择、大小限制、本地待发副本、上传、下载、重试和打开；Android 的 `ChatAttachments.java` 负责本地播放/只读打开。成功发送与失败待发文件的清理规则不同，改清理逻辑同时核对 `jimi_storage_cleanup.py` 的保护机制。
+
+搜索与 AI 追问使用 `SearchAIComposer`，不自动获得普通聊天发送权限。照片/文档选择只登记本地描述，真正上传发生在 AI 请求链路；保留 Plus 与模型能力双重校验、当前输入框/登录对象检查。更多交互背景见 [CHAT_VOICE.md](../CHAT_VOICE.md)，以当前 `mode` 分支为准。
+
+### 后台收信与临时密聊
+
+`jimi_background_messages.BackgroundMessages` 将当前账号、授权、前后台可见性和当前会话交给 `UpdateNative`，原生实现从 `BackgroundMessages.java`、`BackgroundMessageService.java` 继续读。`schedule` 合并变更，revision/锁追到最新目标；通知点击由 `consume_click` 校验再进入房间。服务端 inbox 在 `jimi_background_inbox.py`，属于独立服务端边界，不能在 UI 修改中顺手改协议或通知权限策略。
+
+`jimi_private_chat_ui.PrivateChat` 只同步已检查的账号、好友和授权，打开 Android 临时密聊。原生入口是 `PrivateChatHost.java` / `PrivateChatActivity.java`，中继端在 `jimi_private_relay.py`。密聊内容、会话密钥和验证信息不经普通 Python 聊天桥，也不写普通聊天历史；不要为了复用消息列表而合并两条通路。离线 UI 测试不能代替密聊协议或真机验证。
+
+### AI 请求
+
+`perform_ai_search/perform_ai_followup -> call_api(_run_ai) -> _ai_request_context/_run_ai -> run_desktop_ai` 是当前入口链。配置验证/服务商适配在 `jimi_ai.py`，附件处理在 `jimi_ai_attachments.py`。服务端发布配置与手机直连服务商推理是不同链路；不要把画面上的模型选择当成另一份可绕过额度的请求入口。
+
+请求提交前固定账号、模型和配置快照，线程开始执行时再检查登录及额度；限额调用先预约，取得非空有效回答后提交，最终释放预约。UI 结果和历史写入另受 `ai_request_generation` 与账号 scope 保护。附件在上传前还需再次校验 Plus 和模型能力；UI 隐藏附件按钮不能代替请求侧校验。
+
+## 安全修改与验证入口
+
+开始前读根 `AGENTS.md`，检查 `git status`，使用任务分支并保留用户改动。此文不授权构建 APK、安装客户端、访问生产账号/聊天服务器/付费 AI。备份只能放 `D:\JIMI备份` 或用户批准的非 C 盘位置；不要提交运行数据库、凭据、构建输出、模型或虚拟环境。
+
+| 要修改什么 | 先看哪里 | 现有回归测试 |
+| --- | --- | --- |
+| 文案、卡片、颜色、主题选择 | `jimi_ui_components.py`、对应主题模块、`jimi_ui_picker.py` | `test_ui_versions.py`、`test_millennium_ui.py`、`test_ui_components.py`、`test_ui_skin_runtime.py`、`test_theme_edge_cleanup.py` |
+| 主页面/二级页切换、键盘与焦点 | `show_primary/show_secondary/_after_secondary_pop`、Dart `scene_stack.dart` | `test_navigation_motion.py`、`test_native_scene_motion.py`、`test_detail_focus_refresh.py`、`test_primary_navigation_latency.py` |
+| Compose 字段/动作/保留页面 | `jimi_compose_ui.py`、`controls.py`、Dart/Kotlin 上述链路 | `test_compose_primary.py`、`test_compose_build_config.py`、原生 `compose_primary_test.dart`、`PrimaryModelGateTest.kt`、`RetainedPrimaryPagesTest.kt` |
+| 语音、草稿、附件 | `jimi_chat_composer.py`、`jimi_chat_media.py` | `test_chat_composer_bridge.py`、`test_chat_media.py`、`test_ai_search_composer.py`、原生 `chat_composer_test.dart`、`voice_engine_test.dart` |
+| 消息缓存、头像、待发状态 | `LocalStore`、聊天缓存/发送函数、`jimi_performance.py` | `test_chat_preview.py`、`test_chat_history_budget.py`、`test_performance_mode.py`、`test_liquid_chat_mount.py` |
+| 后台、密聊入口 | `jimi_background_messages.py`、`jimi_private_chat_ui.py` | `test_background_messages_ui.py`、`test_private_chat_ui.py`；服务端另有 `test_background_inbox.py`、`test_private_relay.py` |
+| AI 展示或输入器 | AI 业务入口与 `SearchAIComposer` | `test_ai_provider_mobile.py`、`test_ai_model_preferences.py`、`test_ai_search_composer.py`、`test_ai_attachments.py` |
+| 能力回退/高刷请求 | `_ensure_liquid_renderer`、`jimi_performance.py`、原生能力服务 | `test_liquid_capability_recovery.py`、`test_native_performance_mode.py`、`test_liquid_frame_metrics.py` |
+
+测试路径均相对 `tests/`；Dart 测试在各扩展 `test/`，Compose Kotlin 测试在液态扩展 `android/src/androidUnitTest/kotlin/com/jimi/liquidglass/`。这是定位索引，不表示每次文档改动都要运行所有原生工具链。
+
+常见改法：
+
+1. **只改外观**：沿既有主题构造器修改颜色、尺寸或布局，复用原回调；同时检查四种 ID、主题持久化、切换前后账号及草稿。不要从显示层改变账号、AI、网络、审核、更新或服务端行为。
+2. **增加原生展示字段**：从 `Controller.model` 起逐端核对 Python/Dart/Kotlin 协议；区分内容与 shell 字段，补充旧客户端能力未就绪、View 重建和迟到动作的回归场景。
+3. **增加二级页面或输入动作**：先复用现有业务入口和功能门禁，再明确 kind、焦点与 `_after_secondary_pop` 的收尾；用返回、切房间、切账号以及后台后恢复的事件验证归属。
+4. **处理异步故障**：先确认请求快照与回填条件，再检查缓存/待发状态；不要通过移除 scope、epoch、generation 检查来让旧回调“恢复工作”。
+
+离线 UI 测试优先复用 `tests/test_ui_versions.py` 的 `FakePage` 和 `tests/test_liquid_contacts.py` 的夹具：使用真实 Flet 控件、惰性的 `run_task`、临时存储和被阻断的 HTTP/socket。不要直接运行 `main` 作为视觉测试，它会读真实设置并启动账号/更新等检查。可按改动运行：
+
+```powershell
+Set-Location 'D:\ai code'
+python -X utf8 -m py_compile jimitalk_phone.py jimi_chat_composer.py jimi_compose_ui.py
+python -X utf8 -W error::RuntimeWarning -m unittest discover -s tests -p 'test_ui_versions.py' -q
+python -X utf8 -W error::RuntimeWarning -m unittest discover -s tests -p 'test_compose_primary.py' -q
+python -X utf8 -W error::RuntimeWarning -m unittest discover -s tests -p 'test_chat_composer_bridge.py' -q
+```
+
+仅补注释时，可将修改前后 `ast.parse` 的 `ast.dump(..., include_attributes=False)` 比较，证明未改变可执行语法；仍需运行相关离线 UI 检查。注释之外不要顺手格式化业务代码、替换字符串或迁移设置。
+
+原生扩展测试需项目匹配的 Flutter/Android 环境，普通 Python 测试无法证明着色器像素、实际麦克风、输入法、后台系统调度或 GPU 性能。`LiquidRefreshBudget` / `RefreshPreference.java` 只请求当前窗口支持的刷新偏好，系统仍可拒绝；离线以 120Hz 步长验证动画不等于真机稳定 120fps。当前交接文档不作真机 120Hz 已验收的声明。

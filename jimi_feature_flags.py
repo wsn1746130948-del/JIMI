@@ -1,5 +1,7 @@
 # 手机功能开关的共享数据字典，服务器与客户端使用同一组稳定标识。
 # 默认值兼容旧服务端；父开关关闭只影响生效结果，不改写子开关保存的选择。
+# 接手导航：本表是协议键；server 管发布，feature_flags_ui 管手机快照/动作守卫，控制端管编辑。
+# 新开关要同时检查入口布局和旧回调，固定导航项不能简单删除，隐藏输入器也须满足宿主可见性约束。
 
 """Small shared catalog for the server-controlled mobile feature switches."""
 from __future__ import annotations

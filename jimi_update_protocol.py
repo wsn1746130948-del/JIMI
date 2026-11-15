@@ -28,6 +28,9 @@ import zlib
 
 # 发布器与手机共用纯本地协议：不联网、不执行 APK 内代码，所有归档读取都受数量/大小/路径约束。
 # native_id 表示不可热替换部分的内容兼容性，bundle_fingerprint 表示完整 UI 快照；均不是版本号。
+# 接手导航：server 负责发布，client 负责下载/计划，boot 在导入热更新代码前验证并选择槽。
+# 这三份更新核心固定在 APK 中；“普通 Python 可以热更新”不能推广到本模块本身。
+# 修改归档边界/兼容指纹前看 docs/ARCHITECTURE.md 与 HYBRID_UPDATES.md，并用旧包兼容测试确认。
 MAX_FILE_SIZE = 32 * 1024 * 1024
 MAX_BUNDLE_SIZE = 256 * 1024 * 1024
 MAX_FILES = 2000

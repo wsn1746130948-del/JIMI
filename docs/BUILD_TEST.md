@@ -1,0 +1,221 @@
+# 构建、测试与安全恢复交接
+
+本页面向下一位维护者。入口和参数以仓库当前源码为依据；命令中的待确认发布值不是可直接沿用的发行配置。只做注释、文档或本地 UI 验证时，不生成、安装、发布 APK，不启动生产服务，也不调用真实账号、聊天服务器或付费 AI。
+
+## 1. 开始工作与解释器
+
+先读根目录 `AGENTS.md`，运行 `git status --short`，保留已有修改。工作使用 `codex/` 任务分支；重大重构前先完成语法/隔离测试并提交恢复点。不要把其他人的未提交改动混入自己的提交。不要添加 remote 或推送本仓库，除非用户要求。
+
+在 PowerShell 中从仓库根目录执行：
+
+```powershell
+Set-Location -LiteralPath 'D:\ai code'
+git status --short
+$Py = (Get-Command python).Source
+& $Py -c "import sys; from importlib.metadata import version; print(sys.executable); print(sys.version); print('flet=', version('flet')); print('flet-cli=', version('flet-cli'))"
+```
+
+根 `pyproject.toml` 要求 Python >= 3.12，固定 Flet **0.86.5**。交接时现场检查：系统 Python 3.12.10 中 `flet` 和 `flet-cli` 都是 0.86.5；仓库 `.venv` 没有 `flet`，不要因为目录存在就自动选它。该机器状态以后可能变化，应以以上查询为准。两份构建脚本通过 `sys.executable -m flet.cli` 启动打包，选择哪个 Python 就使用哪个环境中的 CLI。
+
+Python 测试优先使用仓库内最新扩展源码，避免已安装 wheel 的旧副本掩盖改动：
+
+```powershell
+$Repo = (Get-Location).Path
+$PreviousPythonPath = $env:PYTHONPATH
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
+$env:PYTHONPATH = (@(
+    $Repo
+    (Join-Path $Repo 'tests')
+    (Join-Path $Repo 'extensions\jimi-liquid-glass\src')
+    (Join-Path $Repo 'extensions\jimi-update-native\src')
+    (Join-Path $Repo 'extensions\jimi-device-key\src')
+    $PreviousPythonPath
+) | Where-Object { $_ }) -join [IO.Path]::PathSeparator
+New-Item -ItemType Directory -Force -Path 'D:\JIMI测试输出' | Out-Null
+New-Item -ItemType Directory -Force -Path 'D:\JIMI备份' | Out-Null
+```
+
+`tests` 本身也必须在导入路径中：多个模块直接 `import test_ui_versions` / `test_liquid_contacts` 共用假页面和控件夹具。部分测试明确使用 `D:/JIMI测试输出`，少数使用 `D:/JIMI备份` 下的临时目录；不要改为 C: 保存项目备份。测试结束可用 `$env:PYTHONPATH = $PreviousPythonPath` 恢复本终端原值。
+
+## 2. 不构建的检查
+
+```powershell
+& $Py build_apk.py --help
+& $Py build_apk.py --check-only
+& $Py build_remote_control.py --help
+```
+
+`build_apk.py --check-only` 检查 TOML、必需文件、资源目录和 ABI，输出合并后的精确排除路径，在创建 Flet 子进程之前返回。它不校验已有 APK、不验证 Android SDK，也不生成产物。
+
+管理端没有 `--check-only`。`--prepare-only` 会将白名单文件写入 `build/remote-control-source`，因此不是纯只读检查：它校验公钥、准备独立 `pyproject.toml`，不调用 Flet、不产生 APK。已有目录包含未知文件时会拒绝继续；白名单内的暂存副本会被覆盖。不要为绕过检查直接清空目录，先查明文件来源。
+
+```powershell
+# 仅在需要验证暂存步骤时运行；会写 build/remote-control-source。
+& $Py build_remote_control.py --prepare-only
+```
+
+隔离测试 `tests/test_remote_control_client.py::RemoteAndroidPackagingTests` 使用临时夹具和假的 `subprocess.run`，可以检查管理端打包参数而不准备真实构建目录。
+
+## 3. 聊天手机端 APK：仅在用户明确要求构建时
+
+| 配置来源 | 当前职责 |
+| --- | --- |
+| `jimitalk_phone.py::APP_VERSION` | 程序内展示/请求携带的版本，交接时为 `2.0.0` |
+| `pyproject.toml::project.version` | 项目元数据，交接时为 `2.0.0` |
+| `build_apk.py::main` 的 `--version` / `--build-number` | 本次 APK 的版本参数，必须显式提供，不自动读取或修改上述两个值 |
+| `pyproject.toml::tool.flet.android.target_arch` | 默认 `arm64-v8a`；`--arch` 可明确选择，`--universal` 包含三种 ABI |
+| `pyproject.toml::tool.flet.dev_packages` | 从 `extensions/jimi-liquid-glass`、`extensions/jimi-update-native` 安装本地扩展 |
+| `pyproject.toml::tool.flet.template` | 使用仓库内 `build_templates/flet-0.86.5/template` 外壳，不修改全局 SDK |
+
+源码版本、Android 安装版本、服务端更新弹窗展示版本是不同字段。发布前按本次需求核对，不能通过只改命令行版本来假定 `APP_VERSION` 同步改变。顶部帮助仍有旧 `0.5.7` / `23` 示例，历史保存命令也有 `0.4.4` / `12`；它们都不是下一次发行值。`build/` 内已有 `local.properties` 或旧 APK 的版本号也只是缓存证据。
+
+```powershell
+# 必须先用本次已确认的值替换占位符；本段会实际构建 APK。
+$ReleaseVersion = '<本次确认的版本，例如 x.y.z>'
+$BuildNumber = '<本次确认的正整数>'
+& $Py build_apk.py --version $ReleaseVersion --build-number $BuildNumber --proxy-port 7897
+```
+
+`build_apk.py::build_command` 保留 `-v --no-rich-output --skip-flutter-doctor`，以 `jimitalk_phone.py` 为入口、`jimi` 为项目、`com.flet` 为组织、`JIMI` 为产品及产物名。`main` 为子进程设置 UTF-8、`HTTP_PROXY`/`HTTPS_PROXY` 和 Gradle 的 HTTP/HTTPS 代理，默认都指向 `127.0.0.1:7897`。这是构建下载代理，不是业务服务器地址。
+
+默认输出为 `build/apk/JIMI.apk`。只有 Flet 返回成功，脚本才调用 `verify_apk`：检查 `assets/app.zip` 的必需文件/禁止文件/大小、编译后的 `NativeBrowserActivity` 声明、各 ABI 的 `libflutter.so`，最后调用 `jimi_update_protocol.apk_inventory` 做更新清单验证。通过检查不会自动安装或发布。
+
+排除规则有两层，维护新文件时都要考虑：
+
+1. `packaging_exclusions` 合并 `tool.flet.app.exclude` 和脚本规则，把根目录通配符展开成精确路径。Flet 的 CLI `--exclude` 会覆盖 TOML 列表，不能手写一份短列表而漏掉其他边界。
+2. `tool.flet.cleanup.app_files` 在临时应用副本再次过滤。原始 `extensions/` 不进 `app.zip`，本地依赖会从原目录另行安装；不能因此删除扩展源目录。
+
+`*.md` 的根目录扫描不能替代对 `docs/` 整个目录的显式排除。交接文档目录需同时放入 `app.exclude` 和 `cleanup.app_files`，防止文档进入手机包。`assets/`、公开的 `jimi_update_trust.json` 及 `REQUIRED_APP_FILES` 不能被排除。
+
+## 4. 独立 Android 管理端
+
+入口 `jimi_remote_control.py` 与聊天手机端不同。`build_remote_control.py::prepare_project` 只复制 `CONTROLLER_FILES` 中五个文件并生成配置：控制器、传输层、服务器连接工具、更新协议和公开信任文件；依赖为 Flet 0.86.5 与 `jimi-device-key==0.1.0`。本地设备密钥扩展的绝对路径写入暂存 TOML，故单独搬走暂存目录不能保证可构建。
+
+```powershell
+# 仅在用户明确要求构建独立管理端时；必须填本次管理端自己的发行值。
+$RemoteVersion = '<本次确认的 x.y.z>'
+$RemoteBuildNumber = '<本次确认的正整数>'
+& $Py build_remote_control.py --version $RemoteVersion --build-number $RemoteBuildNumber --proxy-port 7897
+```
+
+管理端版本正则只接受 `x.y.z`，与聊天脚本允许预发布后缀的规则不同。`CONFIG` 中 `0.1.0` 只是生成项目的默认元数据，不能由此猜本次版本号或构建号。管理端固定 `com.jimi.remotecontrol` 包名、ARM64，产物目录为 `build/remote-control-apk`，artifact 为 `JIMI-Remote-Control`。
+
+管理端的 JNI 覆盖为 `1.1.0`；聊天项目保持 `jni = 1.0.0`。这是两个独立项目的兼容性选择，不要为了统一写法互相复制。两个脚本都保留端口 7897 和三个既有 Flet 输出/doctor 参数，但管理端直接返回 Flet 退出码，没有调用聊天端的 `verify_apk`；聊天端必需文件清单不适用它。
+
+## 5. Python 隔离测试与语法检查
+
+语法检查不应启动应用。下面使用 `ast.parse`，不导入业务模块，也不生成 `.pyc`；按本次修改扩大文件列表：
+
+```powershell
+& $Py -c "import ast; from pathlib import Path; names=('build_apk.py','build_remote_control.py','jimitalk_phone.py'); [ast.parse(Path(p).read_text(encoding='utf-8-sig'), filename=p) for p in names]; print('syntax OK')"
+```
+
+先运行与变更相关的测试，再在需要覆盖跨模块影响时跑全量。以下命令假定已完成第 1 节的解释器和 `PYTHONPATH` 设置：
+
+```powershell
+& $Py -W error::RuntimeWarning -m unittest discover -s tests -p 'test_apk_packaging.py' -q
+& $Py -W error::RuntimeWarning -m unittest discover -s tests -p 'test_remote_control_client.py' -q
+& $Py -W error::RuntimeWarning -m unittest discover -s tests -p 'test_ui_versions.py' -q
+```
+
+| 变更范围 | 优先检查的已有用例 |
+| --- | --- |
+| 主题、页面、持久化 | `test_ui_versions.py`、`test_millennium_ui.py`、`test_ui_components.py`、`test_theme_edge_cleanup.py` |
+| Compose 配置与能力降级 | `test_compose_build_config.py`、`test_compose_primary.py`、`test_liquid_capability_recovery.py` |
+| 输入栏、语音、媒体 | `test_chat_composer_bridge.py`、`test_chat_media.py`、`extensions/jimi-update-native/test/test_service.py` |
+| 手机包筛选与公钥 | `test_apk_packaging.py`、`test_ai_config_packaging.py`、`test_launcher_template.py` |
+| 独立管理端和配对 | `test_remote_control_client.py`、`test_remote_controls_ui.py`、`test_remote_accounts.py`、`test_remote_pairing.py`、`test_remote_transport.py` |
+| 更新兼容与完整性 | `test_update_protocol.py`、`test_update_current_proof.py`、`test_update_client_security.py`、`test_update_boot.py` |
+| 服务端生命周期/子系统 | `test_server_runtime.py`，以及本次涉及的 `test_*_server.py` / `test_*_server` 对应模块 |
+
+```powershell
+# 根 tests 的完整 Python 回归；不包含下方扩展目录或 JS/Flutter/Android 测试。
+& $Py -W error::RuntimeWarning -m unittest discover -s tests -p 'test_*.py' -q
+# 原生服务 Python 包装层，以模拟 _invoke_method 检查协议。
+& $Py -W error::RuntimeWarning -m unittest discover -s extensions/jimi-update-native/test -p 'test_*.py' -q
+# 功能 SDK 的 JavaScript 测试，若本次涉及功能桥接。
+node tests/function_sdk_js_test.cjs
+```
+
+这些 Python 回归使用假页面、模拟请求或临时数据库；部分网络协议测试使用 `127.0.0.1` 的本机 HTTP/TLS 服务，并非完全没有 socket。新增测试应沿用这些夹具；不要将它们替换成真实账号和线上地址。测试导入服务端模块不等于允许运行 `123.py` 主入口。
+
+只改 `#` 注释时，可比较修改前后的 `ast.dump(ast.parse(...), include_attributes=False)`，确认语义树不变；字符串/docstring 修改会改变 AST，不能冒充严格注释改动。测试失败先核对 Python/Flet、源码导入路径和已有脏改动，再区分真实回归与过时预期，不通过删断言解决问题。
+
+## 6. Flutter 与 Android 原生验证：不生成 APK
+
+Python 测试不能证明 Dart/Kotlin/Java 已编译，也不能证明真机帧率、权限流程或系统后台行为。原生任务需要已有的实际 Flutter 宿主 `build/flutter`、其依赖缓存、Android SDK 和 JDK 17。宿主不存在时不要为“测一下”擅自运行 `flet build apk`；先记录缺少环境，仍可完成 Python/静态验证。
+
+**Gradle 必须指向仓库源码。** 常规 Flet 构建把 wheel 内插件复制到 `build/flutter-packages`，直接在旧宿主跑测试可能测试旧副本。`tests/gradle/verify_compose.init.gradle` 在 settings 阶段将 `:jimi_liquid_glass` 和存在时的 `:jimi_update_native` 重定向到仓库 `extensions/.../android`，不修改生成工程，也不修改 Flutter SDK。
+
+```powershell
+$env:SERIOUS_PYTHON_SITE_PACKAGES = Join-Path $Repo 'build\site-packages'
+$env:SERIOUS_PYTHON_APP = Join-Path $Repo 'build\python-app'
+$env:HTTP_PROXY = 'http://127.0.0.1:7897'
+$env:HTTPS_PROXY = 'http://127.0.0.1:7897'
+$env:GRADLE_OPTS = '-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7897 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=7897'
+$GradleInit = Join-Path $Repo 'tests\gradle\verify_compose.init.gradle'
+Push-Location -LiteralPath (Join-Path $Repo 'build\flutter\android')
+try {
+    & '.\gradlew.bat' -I $GradleInit `
+        ':jimi_liquid_glass:verifyJimiComposeConfiguration' `
+        ':jimi_liquid_glass:compileReleaseKotlinAndroid' `
+        ':jimi_liquid_glass:compileReleaseJavaWithJavac' `
+        ':jimi_liquid_glass:testReleaseUnitTest' `
+        ':jimi_update_native:testReleaseUnitTest' `
+        --console=plain
+    if ($LASTEXITCODE -ne 0) { throw '原生编译/单元测试未通过，请保留错误输出定位。' }
+} finally {
+    Pop-Location
+}
+```
+
+这里没有 `assemble`、`bundle`、`install` 或 `adb`；任务编译插件并运行本机 JUnit/Robolectric，不生成或安装手机 APK。首次执行可能下载工具链/测试依赖；本机回环网络夹具仍是允许的隔离测试。环境变量指向现有缓存目录，不是新建一套空目录就能替代依赖。
+
+Compose 的 Gradle 入口 `android/build.gradle` 转交 `compose-android.gradle`，避免 Flutter 自动注入 Kotlin Android 插件与 KMP 冲突。遇到重复 `generatePgpKeys`、缺少 `compileSdk` 等错误，先查这条边界。清单/资源通过 `sourceSets` 显式接入，只有 Kotlin 编译成功不足以证明原生 Activity 已进入成品清单。
+
+Flutter 控件/着色器测试需要依赖该插件的宿主，因为素材按 `packages/jimi_liquid_glass/` 名称加载。已有依赖完整时可从宿主运行：
+
+```powershell
+$GlassTest = Join-Path $Repo 'extensions\jimi-liquid-glass\src\flutter\jimi_liquid_glass\test\liquid_capability_test.dart'
+Push-Location -LiteralPath (Join-Path $Repo 'build\flutter')
+try {
+    flutter test --enable-impeller --no-pub $GlassTest
+} finally {
+    Pop-Location
+}
+```
+
+`--no-pub` 不会更新已解析依赖。运行前检查宿主 `.dart_tool/package_config.json` 中插件的 `rootUri`：当前生成宿主可能仍指 `build/flutter-packages`，那只验证打包副本。对最新 Dart 改动，应使用已解析到当前源码的专用依赖宿主，再跑相同命令；不要把旧副本的通过结果当成新源码验证。Gradle init 的源码重定向只影响 Android 项目，不会改 Flutter 的 package_config。更完整渲染用例及测试前提见 `extensions/jimi-liquid-glass/README.md`。
+
+## 7. Windows 服务端产物与更新边界
+
+`requirements-server.txt` 是服务端依赖清单。PyInstaller 的以下三个历史 spec 都使用 **`Analysis(['123.py'], ...)`**，不要按文件名推断入口是 `serve plus.py`：
+
+| spec | `EXE.name` | 显式 `collect_all` |
+| --- | --- | --- |
+| `serve plus.spec` | `serve plus` | `customtkinter`、`cryptography` |
+| `serve  plus.spec`（两个空格） | `serve  plus` | `customtkinter`、`zhipuai` |
+| `server plus.spec` | `server plus` | `customtkinter` |
+
+这些配置不是可互换的别名。服务端部署/打包另行核对目标、依赖和外置配置；文档检查不应运行 EXE 或服务主入口。`collect_all` 不能用来把项目数据库、管理员凭据或签名私钥一起收集进产物。
+
+普通 Python UI/业务模块与普通 `assets/` 可在底层兼容时进入已签名热快照，下次启动才生效。Dart、Kotlin/Java、Shader、依赖、权限、清单、更新核心、公钥等变更可能改变底层兼容指纹，需要 APK 路径（可以下载差分后还原 APK）；**“UI 改动”不等于“无需重新安装”**。判定实现从 `jimi_update_protocol.apk_inventory`、`jimi_update_client.py`、`jimi_update_boot.py` 读起，流程见根 `HYBRID_UPDATES.md`。
+
+公开信任文件 `jimi_update_trust.json` 与服务端私钥的职责不同。保留既有签名身份，不重新生成密钥“修复”验证失败；私钥和管理 TLS 材料不进入 APK、EXE、Git、截图或测试日志。不要以源码/测试通过代替实际发布验证。
+
+## 8. 备份、提交与恢复
+
+项目备份只放 `D:\JIMI备份` 或用户批准的其他非 C: 目录。Git bundle 只包含已提交的 Git 对象，不保存未提交修改、未跟踪文件和忽略的数据；已有改动须另行识别并保全。以下只示范新建有时间戳的 bundle，不覆盖旧备份：
+
+```powershell
+$BackupRoot = 'D:\JIMI备份'
+New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
+$Bundle = Join-Path $BackupRoot ('JIMI_恢复点_' + (Get-Date -Format 'yyyyMMdd_HHmmss_fff') + '.bundle')
+git bundle create $Bundle --all
+git bundle verify $Bundle
+```
+
+改版前源码标签为 `ui-before-redesign-20261001`。可用 `git show` 阅读，或在 `D:\JIMI备份` 下新建独立 worktree 查看；不要把当前有改动的工作树直接切回旧版。恢复应按文件/提交审阅，在任务分支上应用需要的修复。未经用户明确授权禁止 `git reset --hard`、`git clean` 或覆盖用户修改。
+
+提交前执行 `git diff --check`、语法检查、相关隔离 UI 测试，并再次查看 `git status --short` 与暂存差异。数据库、账号数据、凭据、日志、构建输出、虚拟环境不得提交；`.gitignore` 只是辅助，仍要审阅实际暂存列表。报告测试名称、通过/失败和未验证的层级，不把“没运行”记为“通过”。

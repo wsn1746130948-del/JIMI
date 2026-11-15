@@ -23,6 +23,9 @@ import zipfile
 
 from jimi_update_protocol import MAX_FILE_SIZE, android_manifest_fingerprint, apk_inventory
 
+# 维护入口见 docs/BUILD_TEST.md：先用 --check-only 检查，再在用户明确要求打包时传发布参数。
+# 顶部帮助中的版本只是旧用法示例；真正版本来自命令行，不能把示例或 build/ 缓存当新发布值。
+# 本脚本只准备 Flet 参数和检查产物，不安装 APK、不发布更新，也不修改源码里的 APP_VERSION。
 # 此模块导入不会开始构建；main 只有显式传版本/构建号且未选 check-only 才调用 Flet。
 ROOT = Path(__file__).resolve().parent
 ANDROID_ARCHITECTURES = ("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -51,6 +54,8 @@ REQUIRED_APP_FILES = (
 
 def packaging_exclusions(root: Path) -> list[str]:
     # 先合并项目排除项再展开根目录通配符，保留必需手机模块，并阻断私钥/账号库/构建产物打包。
+    # root.iterdir 只处理顶层名称：新 docs/ 等目录须在 TOML 中显式排除，不能指望 *.md 递归匹配。
+    # extensions 不进入 app.zip；其 Python/Flutter/Android 部分由 dev_packages 单独作为依赖安装。
     config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     excluded = set(config["tool"]["flet"]["app"].get("exclude", []))
     # CLI --exclude overrides the TOML list. Merge first and expand patterns
@@ -99,6 +104,7 @@ def target_architectures(root: Path, requested: list[str] | None = None) -> tupl
 
 
 def verify_apk_architectures(apk: zipfile.ZipFile, expected: tuple[str, ...]) -> None:
+    # ARM64 默认包与 universal 包必须分别验证；libflutter.so 是每个目标 ABI 的最低完整性条件。
     # Catch a stale universal build rather than silently publishing a large APK.
     found = {parts[1] for name in apk.namelist()
              if len(parts := name.split("/")) == 3
@@ -116,6 +122,8 @@ def verify_apk_architectures(apk: zipfile.ZipFile, expected: tuple[str, ...]) ->
 
 def verify_apk(path: Path, *, architectures: tuple[str, ...] | None = None) -> dict:
     # 打包成功不等于可发布：继续检查内嵌源码、原生活动声明与更新清单，避免分发不可启动 APK。
+    # 检查顺序先给出泄漏/缺文件的具体原因，最后共用更新协议的 apk_inventory 计算发布清单。
+    # 普通 Python/UI 资源与原生运行时指纹分开判断兼容性；校验通过不表示任意 UI 改动都能热更新。
     # Explain leaked build files before the publisher's size-limit exception.
     with zipfile.ZipFile(path) as apk:
         data = apk.read("assets/app.zip")
@@ -159,6 +167,8 @@ def verify_native_browser_manifest(data: bytes) -> None:
     Android manifest. Source-file checks and Python inventory cannot detect it.
     The existing bounded AXML parser preserves activity/attribute semantics.
     """
+    # 必须读取成品 APK 的二进制清单：KMP 源码能编译，不代表 src/main/AndroidManifest.xml 已合并。
+    # 指纹规范化保留命名空间、资源 ID 与值类型；不能用字符串包含检查替代 activity 的层级/属性校验。
     prefix = b"JIMI-AXML-SEMANTICS-1\0"
     canonical = android_manifest_fingerprint(data)
     if canonical == data or not canonical.startswith(prefix):
@@ -212,6 +222,8 @@ def verify_native_browser_manifest(data: bytes) -> None:
 
 def build_command(version: str, build_number: int, excluded: list[str],
                   architectures: tuple[str, ...] = DEFAULT_ARCHITECTURES) -> list[str]:
+    # 保留既有 -v / --no-rich-output / --skip-flutter-doctor；sys.executable 绑定解释器及 Flet 版本。
+    # CLI 的 --exclude 会覆盖 TOML，因此调用方必须传入 packaging_exclusions 合并后的精确路径。
     # Use the CLI belonging to this Python environment, not a different PATH flet.
     return [
         sys.executable, "-m", "flet.cli", "build", "apk", "-v",
@@ -254,6 +266,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.check_only:
             print("Packaging configuration checked. No build was started.")
             return 0
+        # 只对子进程设置 UTF-8 和代理，端口默认 7897；不会把构建代理写进手机运行时网络配置。
         env = os.environ.copy()
         env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
         proxy = f"http://127.0.0.1:{args.proxy_port}"
@@ -265,6 +278,7 @@ def main(argv: list[str] | None = None) -> int:
         command = build_command(args.version, args.build_number, excluded, architectures)
         print(subprocess.list2cmdline(command), flush=True)
         completed = subprocess.run(command, cwd=ROOT, env=env, check=False)
+        # 必须先确认本次 Flet 成功，避免把 build/apk 中上一次残留文件误认成本次有效产物。
         if completed.returncode:
             return completed.returncode
         apk = ROOT / "build" / "apk" / "JIMI.apk"

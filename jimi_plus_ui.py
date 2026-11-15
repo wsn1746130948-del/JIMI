@@ -1,5 +1,7 @@
 # Plus 权益展示、订阅报价与收款码页面。
 # 权益来源于宿主同步后的状态；收款码只在当前页面内存中保存，用户显式操作才保存到所选位置。
+# 接手导航：会员授予/期限在服务端，次数与同步在 jimi_ai.py/宿主；此模块只消费权益快照。
+# 判定会员看 is_plus 而非剩余次数，异步报价/收款码回填还需通过页面和 membership_epoch 检查。
 
 """Plus entry and subscription UI; payment images live only in the open view."""
 

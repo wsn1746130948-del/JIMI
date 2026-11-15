@@ -1,3 +1,6 @@
+# 接手导航：Functions 协调运行器，FunctionSession 管每次打开的账号/授权/分页句柄。
+# 此处只投影允许的数据；改变方法契约时同步 jimi_functions_protocol 与原生 SDK 桥。
+# 密聊、凭据和任意数据库路径永远不属于“聊天记录读取”权限；不能用原始存储对象替代投影。
 """Account-scoped projections for the permissioned, signed function SDK.
 
 Only the trusted native host supplies ``granted``. A web request never gets to

@@ -199,6 +199,8 @@ class _SafeRequestHandler(WSGIRequestHandler):
 class BoundedThreadedWSGIServer(ThreadedWSGIServer):
     """Keep HTTP workers bounded; overload fails quickly rather than queueing RAM."""
 
+    # 槽位限制约束本 HTTP 服务的同时处理数，不覆盖 AI、发布任务或 Tk 回调线程。
+    # socket_timeout 是 socket I/O 超时，不是业务函数、数据库锁或外部 AI 调用的总执行期限。
     def __init__(self, host: str, port: int, app: Any, *, max_workers: int = 16,
                  socket_timeout: float = 30, logger: logging.Logger | None = None):
         if type(max_workers) is not int or not 1 <= max_workers <= 256:
@@ -272,6 +274,8 @@ def serve(app: Any, *, host: str = "0.0.0.0", port: int = 5000,
     """Run from the existing server thread; no reloader or child processes."""
     runtime_logger = logger or logging.getLogger(_LOGGER_NAME)
     try:
+        # 上下文退出会关闭监听资源；serve_forever 正常停止仍需别处调用 shutdown。
+        # 123.py 当前未持有此 server 实例，不能把 Tk 窗口退出等同于已排空 HTTP 请求。
         with BoundedThreadedWSGIServer(host, port, app, max_workers=max_workers,
                                       socket_timeout=socket_timeout, logger=runtime_logger) as server:
             server.serve_forever(poll_interval=0.5)

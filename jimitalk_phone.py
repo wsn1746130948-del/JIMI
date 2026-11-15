@@ -66,6 +66,8 @@ import jimi_ui_picker as ui_picker
 import jimi_liquid_ui as liquid_design
 import jimi_compose_ui as compose_design
 import jimi_browser as browser_design
+# 手机端跨语言调用图、主题分支和离线验证入口见 docs/MOBILE.md。
+# 这些表现模块共享下面的 MobileUI；不要在新主题中另建登录态或网络客户端。
 from jimi_ui_components import UIComponents
 from jimi_ui_tokens import ACCENT_CHOICES, ThemePalette, _mix_hex, _with_opacity
 from jimi_storage_cleanup import CACHE_GUARD, protect_cache_path
@@ -1672,6 +1674,7 @@ class MobileUI:
 
     async def prepare_saved_ui(self) -> None:
         # 恢复已保存风格前先准备依赖能力；读取偏好不改变登录会话。
+        # _requested_ui_version 保留磁盘选择；探测失败只让本次使用兼容 UI，不能覆盖该偏好。
         await self._chat_composer.prepare()
         if self._requested_ui_version == "liquid" and await self._ensure_liquid_renderer():
             self.ui_version = "liquid"
@@ -2346,6 +2349,7 @@ class MobileUI:
             self.show_primary(self.active_tab, animate=False)
 
     def stop(self) -> None:
+        # 这是客户端连接停止入口；普通 HIDE/PAUSE 另走 _handle_online_lifecycle，不能等同于 logout。
         # 解除交互、停止原生展示并推进各任务代次；工作线程中的已提交业务操作仍允许完成收尾。
         self._chat_composer.set_active(False)
         self.ai_request_generation += 1
@@ -3328,6 +3332,7 @@ class MobileUI:
         return executor
 
     async def call_api(self, function: Callable[..., Any], *args: Any) -> Any:
+        # 本层固定“请求属于谁”，不判断“结果应画在哪”；调用方仍需在 await 后检查 scope/epoch/宿主。
         # 统一策略门禁、线程调度、请求身份快照与错误分类；服务端方法绑定到独立客户端，避免排队期间账号头改变。
         if self._stopped:
             raise ApiError("程序已暂停请求", code="CLIENT_STOPPED")
@@ -5370,6 +5375,7 @@ class MobileUI:
             self.page.update()
 
     def _after_secondary_pop(self, entry: dict[str, Any] | None) -> None:
+        # 新增二级页时同时补齐这里的释放逻辑；只从栈中删除控件不会停止录音、浏览器或迟到回调。
         # 按页面 kind 收尾对应业务 UI；返回路径与主动清空路径都应执行相同生命周期清理。
         compose_design.sync(self)
         if not entry:
@@ -9219,6 +9225,7 @@ class MobileUI:
             self.pending_mentions.clear()
         epoch = self.chat_epoch
         scope, phone, chat = self._cache_scope(), self.phone, dict(chat)
+        # epoch 只约束当前页面；发送结果还须落回原 scope/房间，返回或切号不等于撤销已提交的消息。
         outgoing = dict(retry_message) if retry_message else self._new_outgoing(text, mentions=mentions)
         token = (*self._outgoing_room(chat, scope), outgoing["client_message_id"])
         if token in self._sending_ids or (retry_message and not self._outgoing_retry_allowed(outgoing, chat, scope)):

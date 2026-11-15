@@ -1,3 +1,6 @@
+# 服务端真实入口：模块顶层会初始化磁盘服务、创建 Tk 窗口并启动 HTTP 线程。
+# 测试不可直接 import 此文件；隔离方式见 tests/test_server_monitor.py 的 AST 函数提取。
+# 业务依赖、数据迁移与远程管理调用链见 docs/SERVER_REMOTE.md。
 import os
 import sys
 import json
@@ -45,6 +48,7 @@ app = Flask(__name__)
 log = logging.getLogger('werkzeug')
 log.setLevel(logging.ERROR)
 
+# 数据根与程序一起迁移：冻结版取 EXE 目录，源码版取本文件目录，不取 cwd 或 _MEIPASS。
 if getattr(sys, 'frozen', False):
     BASE_DIR = os.path.dirname(sys.executable)
 else:
@@ -83,6 +87,8 @@ READ_DB = os.path.join(BASE_DIR, "read_state_db.json")
 
 UPDATE_DIR = os.path.join(BASE_DIR, "updates")
 VERSION_FILE = os.path.join(BASE_DIR, "version.json")
+# 同一发布器给手机更新、功能包及远程 TLS 身份签名；信任根变更会影响三个消费端。
+# portable 只保留与既有公钥匹配的原私钥，不能以生成新密钥作为启动故障的修复手段。
 mobile_update_publisher = HybridPublisher(
     UPDATE_DIR,
     os.environ.get("JIMI_UPDATE_SIGNING_KEY") or os.path.join(BASE_DIR, "update-signing-private.pem"),
@@ -3861,6 +3867,8 @@ def build_plus_status_tab(parent):
 # =====================================================================
 # 【3. 管理员图形化终端】
 # =====================================================================
+# 注入可调用的业务后端而非导入启动模块；远程动作复用数据函数，不调用 Tk 按钮回调。
+# globals() 是活动命名空间，随后定义的 perform_update_publication 也会被后台发布动作取得。
 remote_admin = install_remote_admin(app, globals())
 
 customtkinter.set_appearance_mode("dark")
@@ -3870,6 +3878,7 @@ server_runtime.install_exception_hooks(runtime_logger, root=root)
 root.title("⚙️ 基米talk - 中央控制台")
 root.geometry("850x680")
 
+# Tk 留在主线程，HTTP 为守护线程；当前没有窗口关闭时排空请求/发布任务的统一停机协议。
 threading.Thread(target=run_flask, daemon=True).start()
 
 

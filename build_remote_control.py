@@ -11,6 +11,8 @@ import subprocess
 import sys
 
 
+# 维护入口见 docs/BUILD_TEST.md。--help 无副作用；--prepare-only 会写源码暂存目录，但不会调用 Flet。
+# 管理端与聊天手机端的包标识、依赖和版本参数独立；CONFIG 的 0.1.0 是暂存元数据，不是下次发布号。
 # 独立管理端使用最小白名单，和聊天手机端分开打包，避免把服务端数据或签名私钥复制进去。
 ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT / "build" / "remote-control-source"
@@ -49,6 +51,8 @@ jni = "1.1.0"
 
 def prepare_project(source: Path = ROOT, destination: Path = PROJECT) -> Path:
     # 拒绝覆盖源码根目录/其祖先；已有构建目录出现非白名单文件时先报错，绝不顺手删除用户文件。
+    # 本方法会覆盖 destination 中白名单内的副本；不要在生成目录修源码或放手工维护的文件。
+    # 实际限制是「不得为源码或其祖先」，允许独立测试目录；默认位置才是 build/remote-control-source。
     from jimi_update_protocol import key_id
     destination = destination.resolve()
     source = source.resolve()
@@ -65,6 +69,7 @@ def prepare_project(source: Path = ROOT, destination: Path = PROJECT) -> Path:
         raise ValueError("Missing the Android administrator device-key extension")
     for name in CONTROLLER_FILES:
         shutil.copy2(source / name, destination / name)
+    # dev_packages 指向原始扩展的绝对路径，不能只复制暂存目录到别处后假定设备密钥扩展仍可用。
     (destination / "pyproject.toml").write_text(
         CONFIG.replace("DEVICE_KEY_SOURCE", json.dumps(native.as_posix(), ensure_ascii=False)), encoding="utf-8")
     return destination
@@ -72,6 +77,7 @@ def prepare_project(source: Path = ROOT, destination: Path = PROJECT) -> Path:
 
 def main(argv=None) -> int:
     # prepare-only 只准备源码，只有明确版本/构建号才能继续构建；Python 与 Gradle 共用代理端口。
+    # 与聊天端允许预发布后缀不同，这里的版本正则只接受 x.y.z；不要合并两套 CLI 语义。
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version")
     parser.add_argument("--build-number", type=int)
@@ -107,6 +113,8 @@ def main(argv=None) -> int:
                "--artifact", "JIMI-Remote-Control", "--build-version", args.version,
                "--build-number", str(args.build_number), "--arch", "arm64-v8a",
                "--output", str(OUTPUT)]
+    # 本脚本返回 Flet 退出码，未调用聊天 APK 的 verify_apk；那套 REQUIRED_APP_FILES 不适用管理端。
+    # 即使构建成功也没有安装或发布。后续验收应使用此独立 bundle-id 和设备配对流程。
     return subprocess.run(command, cwd=project, env=env, check=False).returncode
 
 

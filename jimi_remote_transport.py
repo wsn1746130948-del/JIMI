@@ -149,6 +149,8 @@ def _http(server_url, endpoint, value=None, timeout=15):
 
 
 class SecureAdminTransport:
+    # 此对象只负责已验证证书上的消息通道；账号、手机私钥及配对 UI 由调用端分别管理。
+    # 必须先 fetch_identity 验证固定公钥授权，再把返回证书交给本构造函数。
     def __init__(self, server_url, certificate_pem, timeout=15):
         self.server_url, self.timeout = server_url, timeout
         self.token = ""
@@ -248,6 +250,8 @@ class SecureAdminTransport:
 
 def _server_certificate(base_dir):
     """One atomic portable PEM; never rotate an existing damaged identity silently."""
+    # 这是管理 TLS 私钥+证书，不是更新签名私钥；后者只为证书摘要签发短期授权。
+    # 两者都需随服务端迁移，但只能把公开证书及授权返回手机。
     from datetime import datetime, timedelta, timezone
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
@@ -433,6 +437,7 @@ class ServerTransport:
 
 
 def install_secure_transport(blueprint, app, service):
+    # 这两个外层入口仍由远程管理蓝图的 enabled 检查保护；其余管理路由只接收内层分派。
     from flask import jsonify, request
     transport = ServerTransport(app, service)
 

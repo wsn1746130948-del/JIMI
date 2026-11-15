@@ -1,3 +1,6 @@
+# 接手导航：包作者规范见“功能开发文档.txt”，宿主链路见 docs/ARCHITECTURE.md。
+# 新增 SDK 方法不能只改这个字典：还需原生逐项授权、Python 数据/效果处理及退出清理。
+# 服务端与客户端共同调用校验器；签名证明包的来源，不代替用户授权，也不能扩大文件白名单。
 """Bounded, data-only HTML feature packs shared by JIMI phone and publisher."""
 from __future__ import annotations
 

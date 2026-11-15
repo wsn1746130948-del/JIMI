@@ -33,7 +33,7 @@ module = "jimitalk_phone"
 # and checks the output with the same inventory reader as the update publisher.
 exclude = [
     ".git", ".gitignore", ".idea", ".venv", "venv", ".flet", "__pycache__",
-    "build", "build_templates", "dist", "extensions", "previews", "tests",
+    "build", "build_templates", "dist", "extensions", "previews", "tests", "docs",
     # Launcher/splash use Android resources; these unreferenced originals stay in source only.
     "assets/app_icons",
     "updates", "jimi_updates", "123.py", "serve plus.py", "requirements-server.txt", "jimi_group_assistant.py",
@@ -68,7 +68,7 @@ app_files = [
     "assets/app_icons",
     "jimi_functions_server.py", "functions", "功能开发文档.txt", "jimi_private_relay.py",
     "jimi_feature_flags_server.py", "jimi_chat_media_server.py", "mobile_features.json",
-    "extensions", "previews", "tests", "build_templates", "dist", ".git", ".idea",
+    "extensions", "previews", "tests", "docs", "build_templates", "dist", ".git", ".idea",
     ".venv", "venv", ".flet", "updates", "jimi_updates", "build_apk.py",
     "123.py", "serve plus.py", "jimi_update_server.py", "jimi_update_setup.py", "jimi_server_runtime.py", "jimi_remote_admin.py", "jimi_remote_actions.py", "jimi_remote_accounts.py", "jimi_remote_transport.py", "jimi_remote_control.py", "build_remote_control.py", "remote_admin_settings.json", "remote_admin_accounts.sqlite3", "remote_admin_accounts.sqlite3-*", "logs", "jimi_group_assistant.py",
     "jimi_ban_appeals_server.py", "bans_db.json.history-backup-*.json",

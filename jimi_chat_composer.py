@@ -23,6 +23,8 @@ class ComposerAction(ft.Event["NativeChatComposer"]):
 
 @ft.control("JimiChatComposer")
 class NativeChatComposer(ft.LayoutControl):
+    # 类型名、字段和 action 载荷对应 jimi-update-native 的 extension.dart/chat_composer.dart；
+    # 同时改两端时仍要保留 prepare() 的能力门禁，Python 热更新无法新增旧 APK 缺少的 Dart 控件。
     input: ft.Control
     mention: ft.Control | None = None
     text_value: str = ""
@@ -201,6 +203,7 @@ class SearchAIComposer:
 
     def _current(self):
         ui = self.ui
+        # 同账号重新登录会得到相同 scope，但 session 对象已换；这两道检查分别隔离账号数据和登录生命周期。
         expected = ui.followup_input if self.mode == "ai" else ui.aurora_input
         entry = ui._secondary_stack[-1] if ui._secondary_stack else None
         route = bool(entry and entry.get("kind") == "ai" and not entry.get("closing")) if self.mode == "ai" else (
@@ -343,6 +346,8 @@ class SearchAIComposer:
         return True
 
     async def pick(self, kind):
+        # 这里只登记本地附件描述；真正上传和额度预约由 perform_ai_followup -> _run_ai 统一处理。
+        # 文件选择器跨 await 返回时，原输入框可能已卸载，因此每次读完文件仍需核对宿主和账号。
         if kind not in {"image","file"} or self._picking or not self._current() or not self.attachment_allowed():
             return
         if len(self.attachments) >= 4:
