@@ -6,7 +6,8 @@
 No audio frames or animation ticks cross Python. A room-scoped result is the
 only event allowed to update a draft or create an outgoing message.
 """
-from __future__ import annotations
+# Flet 0.86.5 reads handler annotations at runtime; postponed strings cannot
+# resolve on_action. Keep the control's event types evaluated at definition time.
 
 import asyncio
 import json

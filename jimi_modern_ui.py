@@ -7,7 +7,7 @@ This module has no application imports and performs no network or storage reads.
 Every callback is delegated to the existing controller passed by the caller.
 """
 
-from __future__ import annotations
+# Flet 0.86.5 resolves event annotations directly; do not postpone them to strings.
 
 import base64
 import html

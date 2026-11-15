@@ -3,14 +3,63 @@
 # 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
 
 """Offline chat input event, route isolation and theme integration contracts."""
+import asyncio
 import json
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import flet as ft
+from flet.messaging.connection import Connection
+from flet.messaging.session import Session
+from flet.pubsub.pubsub_hub import PubSubHub
+
 import test_liquid_contacts as fixtures
 from test_ui_versions import walk
-from jimi_chat_composer import NativeChatComposer
+from jimi_chat_composer import ComposerAction, NativeChatComposer
+from jimi_modern_ui import FunctionActionEvent, FunctionsGrid
+
+
+class NativeEventDispatchTests(unittest.IsolatedAsyncioTestCase):
+    """Use Flet's real event resolver, which direct handler calls bypass."""
+
+    async def asyncSetUp(self):
+        connection = Connection()
+        connection.loop = asyncio.get_running_loop()
+        connection.pubsubhub = PubSubHub(connection.loop)
+        connection.send_message = Mock()
+        self.session = Session(connection)
+        self.session.error = Mock()
+
+    async def asyncTearDown(self):
+        self.session.close()
+        await asyncio.sleep(0)
+
+    async def dispatch(self, control, payload):
+        self.session.page.add(control)
+        await self.session.dispatch_event(control._i, "action", {"payload": json.dumps(payload)})
+        self.session.error.assert_not_called()
+
+    async def test_chat_search_and_ai_voice_actions_resolve_through_real_flet_session(self):
+        for mode in ("chat", "search", "ai"):
+            with self.subTest(mode=mode):
+                received = []
+                control = NativeChatComposer(input=ft.TextField(), mode=mode, on_action=received.append)
+                payload = {"action": "voice_intro_ack", "session_key": "offline-test"}
+                await self.dispatch(control, payload)
+                self.assertEqual(len(received), 1)
+                self.assertIsInstance(received[0], ComposerAction)
+                self.assertIs(received[0].control, control)
+                self.assertEqual(json.loads(received[0].payload), payload)
+
+    async def test_function_grid_action_resolves_forward_event_type(self):
+        received = []
+        control = FunctionsGrid(on_action=received.append)
+        payload = {"action": "open", "id": "offline.example"}
+        await self.dispatch(control, payload)
+        self.assertEqual(len(received), 1)
+        self.assertIsInstance(received[0], FunctionActionEvent)
+        self.assertEqual(json.loads(received[0].payload), payload)
 
 
 class ChatComposerBridgeTests(unittest.IsolatedAsyncioTestCase):
@@ -50,6 +99,35 @@ class ChatComposerBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.event(bridge, "send", text="编辑后的内容")
         self.assertEqual(ui.chat_input.value, "编辑后的内容")
         ui.send_chat_message.assert_awaited_once()
+
+    async def test_real_session_dispatch_reaches_voice_confirmation_dictation_and_send(self):
+        ui, bridge = self.open()
+        ui.send_chat_message = AsyncMock()
+        ui._chat_media.send_recording = AsyncMock()
+        connection = Connection()
+        connection.loop = asyncio.get_running_loop()
+        connection.pubsubhub = PubSubHub(connection.loop)
+        connection.send_message = Mock()
+        session = Session(connection)
+        session.error = Mock()
+        control = bridge.control
+        session.page.add(control)
+        try:
+            for action, extra in (("voice_intro_ack", {}), ("text", {"text": "语音输入🙂"})):
+                await session.dispatch_event(control._i, "action", {"payload": json.dumps({
+                    "action": action, "session_key": control.session_key, **extra})})
+            self.assertIs(ui.store.settings.get("voice_input_intro_seen"), True)
+            self.assertEqual(ui.chat_input.value, "语音输入🙂")
+            ui.send_chat_message.assert_not_awaited()
+            ui._chat_media.send_recording.assert_not_awaited()
+            await session.dispatch_event(control._i, "action", {"payload": json.dumps({
+                "action": "send", "session_key": control.session_key, "text": "确认发送"})})
+            self.assertEqual(ui.chat_input.value, "确认发送")
+            ui.send_chat_message.assert_awaited_once()
+            session.error.assert_not_called()
+        finally:
+            session.close()
+            await asyncio.sleep(0)
 
     async def test_results_cannot_cross_room_or_covered_chat(self):
         ui, bridge = self.open()
