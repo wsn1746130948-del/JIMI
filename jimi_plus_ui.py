@@ -57,6 +57,9 @@ def refresh_membership(ui: Any, *, state: dict[str, Any] | None = None) -> bool:
     if marker is not None and marker.visible != visible:
         marker.visible = visible
         _paint(marker)
+    subscription = getattr(ui, "_plus_subscription_page", None)
+    if subscription is not None and subscription.current():
+        subscription.set_membership(visible)
     return changed
 
 
@@ -89,6 +92,9 @@ class _SubscriptionPage:
         self.payment_busy = False
         self.saving = False
         self.payment_available = False
+        self.is_plus = bool(ui._plus_quota_state().get("is_plus"))
+        self.membership_epoch = 0
+        self.offer_pending = False
         self.qr_bytes: bytes | None = None
         self.qr_extension = ""
         self.qr_image: ft.Image | None = None
@@ -101,13 +107,20 @@ class _SubscriptionPage:
         self.retry = ft.TextButton("重试", on_click=self.load_offer, visible=False)
         self.subscribe_button = ui.primary_button("订阅", self.subscribe, height=48, expand=True)
         self.subscribe_button.disabled = True
+        self.subscribe_button.visible = not self.is_plus
+        self.subscribe_row = ft.Row(controls=[self.subscribe_button], visible=not self.is_plus)
+        self.member_message = ft.Text("你已经是 PLUS 会员", color=ui.palette.text,
+            text_align=ft.TextAlign.CENTER,
+            style=ft.TextStyle(size=18, weight=ft.FontWeight.W_600), visible=self.is_plus)
+        self.price.visible = not self.is_plus
+        self.spinner.visible = not self.is_plus
         self.payment = ft.Container(visible=False)
         card = ui.card(ft.Column(tight=True, spacing=20,
             horizontal_alignment=ft.CrossAxisAlignment.CENTER, controls=[
                 ft.Text("Plus", color=ui.palette.text,
                         style=ft.TextStyle(size=48, weight=ft.FontWeight.W_800)),
-                self.price, self.spinner, self.status, self.retry,
-                ft.Row(controls=[self.subscribe_button]), self.payment,
+                self.member_message, self.price, self.spinner, self.status, self.retry,
+                self.subscribe_row, self.payment,
             ]), padding=24, radius=28)
         self.view = _MemoryPage(self, ft.Column(expand=True, spacing=0, controls=[
             ui.page_header("JIMI Plus", back=self.leave),
@@ -147,10 +160,53 @@ class _SubscriptionPage:
         if self.current():
             _paint(self.view)
 
+    def set_membership(self, is_plus: bool) -> None:
+        # Use entitlement, not remaining quota. Invalidate pending purchase replies
+        # when membership changes, including a grant followed by expiry/revocation.
+        if self.is_plus == is_plus:
+            return
+        self.is_plus = is_plus
+        self.membership_epoch += 1
+        self.offer_pending = not is_plus
+        self.member_message.visible = is_plus
+        self.price.visible = not is_plus
+        self.subscribe_row.visible = not is_plus
+        self.subscribe_button.visible = not is_plus
+        self.subscribe_button.disabled = True
+        self.spinner.visible = False
+        self.status.visible = False
+        self.retry.visible = False
+        self.payment_available = False
+        self.qr_bytes = None
+        self.qr_extension = ""
+        if self.qr_image is not None:
+            self.qr_image.src = b""
+        self.qr_image = None
+        self.payment.content = None
+        self.payment.visible = False
+        if not is_plus:
+            self.price.value = "加载中…"
+        self.refresh()
+        self.schedule_pending_offer()
+
+    def schedule_pending_offer(self) -> None:
+        if (self.offer_pending and self.current() and not self.is_plus
+                and not self.offer_busy and not self.payment_busy):
+            self.offer_pending = False
+            self.ui.page.run_task(self.load_offer)
+
+    def purchasing(self, epoch: int | None = None) -> bool:
+        if not self.current():
+            return False
+        self.set_membership(bool(self.ui._plus_quota_state().get("is_plus")))
+        return not self.is_plus and (epoch is None or epoch == self.membership_epoch)
+
     async def load_offer(self, _: Any = None) -> None:
         # 解析服务器报价并验证金额格式；失败时显示不可用状态，不猜测价格。
-        if not self.current() or self.offer_busy or self.payment_busy:
+        if not self.purchasing() or self.offer_busy or self.payment_busy:
             return
+        epoch = self.membership_epoch
+        self.offer_pending = False
         self.offer_busy = True
         self.payment_available = False
         self.subscribe_button.disabled = True
@@ -161,7 +217,7 @@ class _SubscriptionPage:
         self.refresh()
         try:
             result = await self.ui.call_api(self.ui.api.plus_offer)
-            if not self.current():
+            if not self.purchasing(epoch):
                 return
             offer = result.get("offer") if isinstance(result, dict) else None
             raw_price = offer.get("price") if isinstance(offer, dict) else None
@@ -181,7 +237,7 @@ class _SubscriptionPage:
                     self.status.visible = True
                     self.retry.visible = True
         except Exception:
-            if self.current():
+            if self.purchasing(epoch):
                 self.price.value = "价格暂不可用"
                 self.status.value = "暂时无法获取订阅信息，请重试"
                 self.status.visible = True
@@ -191,11 +247,13 @@ class _SubscriptionPage:
             if self.current():
                 self.spinner.visible = False
                 self.refresh()
+                self.schedule_pending_offer()
 
     async def subscribe(self, _: Any = None) -> None:
         # 只有显式订阅动作才下载收款码；回填前核对页面仍有效，不落入应用缓存。
-        if not self.current() or not self.payment_available or self.offer_busy or self.payment_busy or self.saving:
+        if not self.purchasing() or not self.payment_available or self.offer_busy or self.payment_busy or self.saving:
             return
+        epoch = self.membership_epoch
         self.payment_busy = True
         self.subscribe_button.disabled = True
         self.spinner.visible = True
@@ -210,7 +268,7 @@ class _SubscriptionPage:
         self.refresh()
         try:
             result = await self.ui.call_api(self.ui.api.plus_payment_code)
-            if not self.current():
+            if not self.purchasing(epoch):
                 return
             content = result.get("content") if isinstance(result, dict) else None
             extension = result.get("extension") if isinstance(result, dict) else None
@@ -227,30 +285,32 @@ class _SubscriptionPage:
                 ])
             self.payment.visible = True
         except Exception:
-            if self.current():
+            if self.purchasing(epoch):
                 self.status.value = "收款码加载失败，请再次点击订阅重试"
                 self.status.visible = True
         finally:
             self.payment_busy = False
             if self.current():
-                self.subscribe_button.disabled = not self.payment_available
+                self.subscribe_button.disabled = self.is_plus or not self.payment_available
                 self.spinner.visible = False
                 self.refresh()
+                self.schedule_pending_offer()
 
     async def download(self, _: Any = None) -> None:
         # 用户主动保存才启动系统文件选择器；使用内存中的图片，保留取消操作的正常路径。
-        if not self.current() or self.saving or self.payment_busy or self.qr_bytes is None:
+        if not self.purchasing() or self.saving or self.payment_busy or self.qr_bytes is None:
             return
+        epoch = self.membership_epoch
         self.saving = True
         try:
             saved = await ft.FilePicker().save_file(
                 dialog_title="保存Plus收款码", file_name=f"JIMI_Plus.{self.qr_extension}",
                 file_type=ft.FilePickerFileType.CUSTOM,
                 allowed_extensions=[self.qr_extension], src_bytes=self.qr_bytes)
-            if saved and self.current():
+            if saved and self.purchasing(epoch):
                 self.ui.show_snack("请打开支付宝扫码付款", neutral=True)
         except Exception:
-            if self.current():
+            if self.purchasing(epoch):
                 self.ui.show_snack("收款码保存失败，请重试", True)
         finally:
             self.saving = False
@@ -268,7 +328,8 @@ def open_page(ui: Any) -> None:
     ui.show_secondary(state.view, kind="plus")
     if ui._secondary_stack and ui._secondary_stack[-1].get("kind") == "plus":
         state.entry = ui._secondary_stack[-1]
-        ui.page.run_task(state.load_offer)
+        if not state.is_plus:
+            ui.page.run_task(state.load_offer)
     else:
         state.release()
 

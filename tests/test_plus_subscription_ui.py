@@ -125,6 +125,94 @@ class PlusSubscriptionUITests(unittest.TestCase):
                 self.assertEqual(big_title.style.size, 48)
                 self.assertEqual(big_title.style.weight, ft.FontWeight.W_800)
 
+    def test_active_members_see_confirmation_immediately_even_with_no_quota_or_network(self):
+        for theme in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(theme=theme):
+                ui = self.configured(theme)
+                ui._plus_quota_state.return_value = {"is_plus": True, "remaining": 0, "total": 300}
+                state = self.opened(ui)
+                self.assertEqual(state.member_message.value, "你已经是 PLUS 会员")
+                self.assertTrue(state.member_message.visible)
+                self.assertFalse(state.price.visible)
+                self.assertFalse(state.subscribe_row.visible)
+                self.assertFalse(state.subscribe_button.visible)
+                self.assertFalse(state.spinner.visible)
+                self.assertFalse(state.payment.visible)
+                self.assertFalse(any(task[0] == state.load_offer for task in ui.page.scheduled))
+                with patch("jimi_plus_ui.ft.FilePicker.save_file", new=AsyncMock()) as save:
+                    asyncio.run(state.load_offer())
+                    asyncio.run(state.subscribe())
+                    asyncio.run(state.download())
+                    save.assert_not_awaited()
+                ui.call_api.assert_not_awaited()
+
+    def test_granted_membership_clears_open_payment_and_expiry_restores_subscription(self):
+        ui = self.configured()
+        state = self.ready(ui)
+        ui.call_api.return_value = {"content": b"memory-qr", "extension": "png"}
+        asyncio.run(state.subscribe())
+        previous_image = state.qr_image
+        original_view = state.view
+        ui._plus_quota_state.return_value = {"is_plus": True}
+        plus.refresh_membership(ui)
+        self.assertIs(state.view, original_view)
+        self.assertTrue(state.member_message.visible)
+        self.assertFalse(state.payment.visible)
+        self.assertEqual(previous_image.src, b"")
+        self.assertIsNone(state.qr_bytes)
+        self.assertIsNone(state.qr_image)
+        self.assertIsNone(state.payment.content)
+        with patch("jimi_plus_ui.ft.FilePicker.save_file", new=AsyncMock()) as save:
+            asyncio.run(state.download())
+            save.assert_not_awaited()
+        scheduled_before = sum(task[0] == state.load_offer for task in ui.page.scheduled)
+        ui._plus_quota_state.return_value = {"is_plus": False, "expires_at": 1}
+        plus.refresh_membership(ui)
+        self.assertFalse(state.member_message.visible)
+        self.assertTrue(state.price.visible)
+        self.assertTrue(state.subscribe_row.visible)
+        self.assertTrue(state.subscribe_button.visible)
+        self.assertTrue(state.subscribe_button.disabled)
+        self.assertEqual(sum(task[0] == state.load_offer for task in ui.page.scheduled), scheduled_before + 1)
+        ui.call_api.return_value = {"offer": {"price": "6", "payment_available": True}}
+        asyncio.run(state.load_offer())
+        self.assertEqual(state.price.value, "¥6.00")
+        self.assertFalse(state.subscribe_button.disabled)
+
+    def test_late_purchase_results_cannot_restore_price_or_qr_after_member_grant(self):
+        for operation in ("offer", "payment"):
+            for expire_again in (False, True):
+                with self.subTest(operation=operation, expire_again=expire_again):
+                    ui = self.configured()
+                    state = self.ready(ui) if operation == "payment" else self.opened(ui)
+
+                    async def scenario():
+                        entered, release = asyncio.Event(), asyncio.Event()
+
+                        async def response(*_):
+                            entered.set()
+                            await release.wait()
+                            return ({"content": b"late-qr", "extension": "png"} if operation == "payment"
+                                    else {"offer": {"price": "99.99", "payment_available": True}})
+
+                        ui.call_api.side_effect = response
+                        worker = asyncio.create_task(state.subscribe() if operation == "payment" else state.load_offer())
+                        await entered.wait()
+                        ui._plus_quota_state.return_value = {"is_plus": True}
+                        plus.refresh_membership(ui)
+                        if expire_again:
+                            ui._plus_quota_state.return_value = {"is_plus": False}
+                            plus.refresh_membership(ui)
+                        release.set()
+                        await worker
+
+                    asyncio.run(scenario())
+                    self.assertEqual(state.member_message.visible, not expire_again)
+                    self.assertIsNone(state.qr_bytes)
+                    self.assertFalse(state.payment.visible)
+                    self.assertTrue(state.subscribe_button.disabled)
+                    self.assertNotEqual(state.price.value, "¥99.99")
+
     def test_missing_price_and_failed_offer_are_explicit_and_retryable_without_invented_price(self):
         for first in ({"offer": {"price": None, "payment_available": False}},
                       RuntimeError("private-request-detail")):
