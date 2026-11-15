@@ -7787,29 +7787,36 @@ class MobileUI:
             button._millennium_role = "chat-inline-action"
             return button
 
-        composer_buttons: list[ft.Control] = [
-            self.feature_control("chat_images", inline_action(ft.Icons.IMAGE_OUTLINED, self.open_chat_image_options, "发送图片"))]
-        if is_group:
-            composer_buttons.append(
-                inline_action(ft.Icons.ALTERNATE_EMAIL_ROUNDED, self.open_mention_dialog, "@ 群成员")
+        if self.feature_enabled("send_messages"):
+            composer_buttons: list[ft.Control] = [
+                self.feature_control("chat_images", inline_action(ft.Icons.IMAGE_OUTLINED, self.open_chat_image_options, "发送图片"))]
+            if is_group:
+                composer_buttons.append(
+                    inline_action(ft.Icons.ALTERNATE_EMAIL_ROUNDED, self.open_mention_dialog, "@ 群成员")
+                )
+            composer_buttons.extend([
+                self.chat_input,
+                inline_action(ft.Icons.SEND_ROUNDED, self.send_chat_message, "发送", send=True),
+            ])
+            composer_content = (
+                self._chat_composer.build(self.chat_input,
+                    inline_action(ft.Icons.ALTERNATE_EMAIL_ROUNDED, self.open_mention_dialog, "@ 群成员")
+                    if is_group else None)
+                if self._chat_composer.ready else ft.Row(controls=composer_buttons, spacing=2,
+                    vertical_alignment=ft.CrossAxisAlignment.END)
             )
-        composer_buttons.extend([
-            self.chat_input,
-            inline_action(ft.Icons.SEND_ROUNDED, self.send_chat_message, "发送", send=True),
-        ])
-        composer_content = (
-            self._chat_composer.build(self.chat_input,
-                inline_action(ft.Icons.ALTERNATE_EMAIL_ROUNDED, self.open_mention_dialog, "@ 群成员")
-                if is_group else None)
-            if self._chat_composer.ready else ft.Row(controls=composer_buttons, spacing=2,
-                vertical_alignment=ft.CrossAxisAlignment.END)
-        )
-        composer = ft.Container(
-            visible=self.feature_enabled("send_messages"),
-            data="chat-floating-composer", padding=ft.Padding(10, 6, 10, 10),
-            content=capsule(composer_content,
-                padding=5, border_radius=28, data="chat-composer-capsule"),
-        )
+            composer = ft.Container(
+                data="chat-floating-composer", padding=ft.Padding(10, 6, 10, 10),
+                content=capsule(composer_content,
+                    padding=5, border_radius=28, data="chat-composer-capsule"),
+            )
+        else:
+            # SafeArea requires a visible child, even for a read-only chat.
+            # Keep only its system inset; unmount input/voice and prevent avatar
+            # mentions from focusing a field that is no longer on the page.
+            self._chat_composer.detach()
+            self.chat_input = None
+            composer = ft.Container(height=0, data="chat-floating-composer")
         if self._floating_chat_ready:
             # Native automatic SliverPadding reserves only the settled ends of
             # the conversation. Its viewport can still scroll BEHIND both bars.

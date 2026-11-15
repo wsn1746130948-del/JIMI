@@ -4,9 +4,15 @@
 
 """Offline contracts for the floating chat chrome and retained conversation."""
 
+import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+
+from flet.messaging.connection import Connection
+from flet.messaging.session import Session
+from flet.pubsub.pubsub_hub import PubSubHub
+from flet.utils.validation import validate
 
 import test_liquid_contacts as fixtures
 from test_ui_versions import ft, walk
@@ -97,6 +103,62 @@ class ChatCapsuleTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ui.store, "read_cache", return_value={"messages": []}):
             ui.open_chat(target, group)
         return ui._secondary_stack[-1]["body"].content
+
+    async def test_disabled_sending_keeps_read_only_chat_valid_and_can_be_reenabled(self):
+        # FakePage bypasses Flet validation. Validate the real SafeArea contract
+        # explicitly, then exercise mounting/updating in an isolated Session.
+        for style in STYLES:
+            for group in (False, True):
+                for native in (False, True):
+                    with self.subTest(style=style, group=group, native=native):
+                        ui = self.make_ui(style)
+                        ui._floating_chat_ready = native
+                        ui._chat_composer.ready = native
+                        self.open_local_chat(ui, group=group)
+                        old_composer = ui._chat_composer.control
+                        ui._feature_flags.flags["send_messages"] = False
+                        root = self.open_local_chat(ui, group=group)
+                        connection = Connection()
+                        connection.loop = asyncio.get_running_loop()
+                        connection.pubsubhub = PubSubHub(connection.loop)
+                        connection.send_message = Mock()
+                        session = Session(connection)
+                        try:
+                            for control in walk(root):
+                                if isinstance(control, ft.SafeArea):
+                                    validate(control)
+                            session.page.add(root)
+                            composer = tagged(root, "chat-floating-composer")
+                            self.assertTrue(composer.visible)
+                            self.assertEqual(composer.height, 0)
+                            self.assertIsNone(composer.content)
+                            self.assertIsNone(ui.chat_input)
+                            self.assertIsNone(ui._chat_composer.control)
+                            if old_composer is not None:
+                                self.assertFalse(old_composer.active)
+                            self.assertIn(ui.chat_list, list(walk(root)))
+                            self.assertIsNotNone(tagged(root, "chat-floating-header"))
+                            self.assertFalse(any(isinstance(c, ft.TextField) for c in walk(root)))
+                            with patch.object(ui, "call_api", new=AsyncMock()) as request:
+                                await ui.send_chat_message()
+                                await ui._insert_group_mention(ui.friends[0])
+                                request.assert_not_awaited()
+                            ui._feature_flags.flags["send_messages"] = True
+                            restored = self.open_local_chat(ui, group=group)
+                            for control in walk(restored):
+                                if isinstance(control, ft.SafeArea):
+                                    validate(control)
+                            session.page.controls = [restored]
+                            session.page.update()
+                            self.assertIn(ui.chat_input, list(walk(restored)))
+                            self.assertIsNotNone(tagged(restored, "chat-composer-capsule"))
+                            if native:
+                                self.assertTrue(ui._chat_composer.control.active)
+                        finally:
+                            session.close()
+                            await asyncio.sleep(0)
+        self.urlopen.assert_not_called()
+        self.connect.assert_not_called()
 
     def test_all_themes_have_three_separate_header_capsules_and_one_composer(self):
         for style in STYLES:
