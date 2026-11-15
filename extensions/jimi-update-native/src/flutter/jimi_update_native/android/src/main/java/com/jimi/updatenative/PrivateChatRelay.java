@@ -33,6 +33,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.net.ssl.SSLSocket;
 import okhttp3.CacheControl;
 import okhttp3.Call;
@@ -71,13 +72,20 @@ public final class PrivateChatRelay implements AutoCloseable {
             new ArrayBlockingQueue<>(1));
     private ScheduledFuture<?> nextPoll;
     private volatile Call discoveryCall;
+    private volatile Call commandCall;
     private long discoveryEpoch;
     private final OkHttpClient http = new OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .retryOnConnectionFailure(false).connectTimeout(4, TimeUnit.SECONDS).callTimeout(7, TimeUnit.SECONDS).build();
+    // Closing the Activity cancels ordinary traffic. The final idempotent leave
+    // must survive that cancellation, without keeping TLS keys or message data.
+    private final OkHttpClient cleanupHttp = http.newBuilder()
+            .dispatcher(new okhttp3.Dispatcher()).connectionPool(new okhttp3.ConnectionPool())
+            .connectTimeout(2, TimeUnit.SECONDS).callTimeout(3, TimeUnit.SECONDS).build();
     private Set<String> friends;
     private volatile Session live;
     private volatile boolean closed;
     private volatile long generation;
+    private final AtomicLong userIntent = new AtomicLong();
     private boolean started;
     private volatile boolean authRejected;
 
@@ -191,7 +199,7 @@ public final class PrivateChatRelay implements AutoCloseable {
             return;
         }
         if ("incoming".equals(state) && !data.getBoolean("initiator")) {
-            if (s == null) s = begin(room, peer, false);
+            if (s == null) s = begin(room, peer, false, userIntent.get());
             state(s, "incoming", "");
         } else if ("accepted".equals(state) && s != null && !s.connecting &&
                 data.getBoolean("initiator") == s.initiator && (s.initiator || s.acceptedHere)) {
@@ -202,21 +210,25 @@ public final class PrivateChatRelay implements AutoCloseable {
         }
     }
 
-    private Session begin(String room, String peer, boolean initiator) {
+    private Session begin(String room, String peer, boolean initiator, long intent) {
         generation++;
-        return live = new Session(room, peer, initiator);
+        Session s = new Session(room, peer, initiator);
+        s.eventIntent = intent;
+        return live = s;
     }
 
     public void invite(String peer) {
+        long intent = userIntent.incrementAndGet();
         submit(() -> {
+            if (userIntent.get() != intent) return;
             if (authRejected) { error("请重新登录后开启临时加密聊天"); idle(generation); return; }
             if (live != null) { error("已有临时聊天邀请"); return; }
             if (!friends.contains(peer) || owner.equals(peer)) { error("仅能邀请当前好友"); idle(generation); return; }
             cancelDiscovery();
-            Session s = begin(id(), peer, true);
+            Session s = begin(id(), peer, true, intent);
             state(s, "outgoing", "");
             try {
-                JSONObject reply = post("invite", body(s).put("peer", peer));
+                JSONObject reply = command(s, "invite", body(s).put("peer", peer), intent);
                 observe(reply);
             } catch (Failure e) {
                 if (e.code == 401) deny();
@@ -229,12 +241,13 @@ public final class PrivateChatRelay implements AutoCloseable {
 
     public void accept() {
         Session s = live;
+        long intent = userIntent.get();
         submit(() -> {
             if (s == null || live != s || s.initiator || s.connecting) return;
             cancelDiscovery();
             try {
                 s.acceptedHere = true;
-                observe(post("accept", body(s)));
+                observe(command(s, "accept", body(s), intent));
             } catch (Failure e) {
                 if (e.code == 401) deny();
                 else end(s, "此邀请已失效或不允许建立连接", true);
@@ -469,17 +482,23 @@ public final class PrivateChatRelay implements AutoCloseable {
     }
 
     public void leave() {
+        long intent = userIntent.incrementAndGet();
         Session s = live;
         if (s != null) {
+            s.eventIntent = intent;
             s.explicitExit = true;
             s.stop();
         }
+        Call pending = commandCall;
+        if (pending != null) pending.cancel();
         submit(() -> { if (live != null && (s == null || live == s)) end(live, null, true); });
     }
 
     // 审阅说明：先同步停止会话资源并取消 HTTP，再在控制队列尽力通知离开；服务器 TTL 负责最终兜底。
-    public void close() {
+    public synchronized void close() {
+        if (closed) return;
         closed = true;
+        userIntent.incrementAndGet();
         Session s = live;
         if (s != null) s.stop();
         Call poll = discoveryCall;
@@ -497,7 +516,9 @@ public final class PrivateChatRelay implements AutoCloseable {
                     else current.room = "";
                 }
                 live = null;
-                http.connectionPool().evictAll(); control.shutdownNow();
+                http.connectionPool().evictAll();
+                cleanupHttp.connectionPool().evictAll();
+                control.shutdownNow();
             });
         } catch (RejectedExecutionException ignored) {}
     }
@@ -520,9 +541,10 @@ public final class PrivateChatRelay implements AutoCloseable {
         // after the user has left it, even if the HTTP reply arrives much later.
         cancelDiscovery();
         live = null; long epoch = ++generation;
+        long intent = s.eventIntent;
         s.stop();
         main.execute(() -> {
-            if (!closed && generation == epoch && live == null) {
+            if (!closed && generation == epoch && userIntent.get() == intent && live == null) {
                 if (message != null) listener.onError(message);
                 listener.onState("idle","","");
             }
@@ -534,9 +556,27 @@ public final class PrivateChatRelay implements AutoCloseable {
 
     private void notifyLeave(Session s) {
         String room = s.room;
-        s.room = ""; // Keep just the routing ID used by this best-effort final request.
-        try { post("leave", new JSONObject().put("session",room)); }
-        catch (Exception ignored) { /* server TTL also expires it */ }
+        s.room = ""; // Only the routing ID survives; stop() has already wiped keys and content.
+        if (room.isEmpty()) return;
+        try {
+            for (int attempt = 0; attempt < 3; attempt++) {
+                try {
+                    execute(newCall(cleanupHttp, "leave", new JSONObject().put("session", room)));
+                    return;
+                } catch (Failure failure) {
+                    if (failure.code < 500 && failure.code != 429) return;
+                } catch (IOException transientFailure) {
+                    // A lost request/response is safe to repeat for this exact room ID.
+                }
+                if (attempt < 2) Thread.sleep(200L * (attempt + 1));
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (JSONException invalid) {
+            // Local routing data only; no message or credentials are logged.
+        } finally {
+            cleanupHttp.connectionPool().evictAll();
+        }
     }
 
     private void state(Session s, String state, String sas) {
@@ -544,11 +584,14 @@ public final class PrivateChatRelay implements AutoCloseable {
     }
 
     private void idle(long epoch) {
-        main.execute(() -> { if (!closed && generation == epoch && live == null) listener.onState("idle","",""); });
+        long intent = userIntent.get();
+        main.execute(() -> { if (!closed && generation == epoch && userIntent.get() == intent && live == null)
+            listener.onState("idle","",""); });
     }
 
     private void error(String message) {
-        main.execute(() -> { if (!closed) listener.onError(message); });
+        long intent = userIntent.get();
+        main.execute(() -> { if (!closed && userIntent.get() == intent) listener.onError(message); });
     }
 
     private void submit(Runnable work) {
@@ -563,12 +606,28 @@ public final class PrivateChatRelay implements AutoCloseable {
         return execute(newCall(route, data));
     }
 
+    private JSONObject command(Session s, String route, JSONObject data, long intent) throws IOException, JSONException {
+        Call call = newCall(route, data);
+        commandCall = call;
+        try {
+            // Cover an exit between constructing the request and publishing it.
+            if (closed || s.stopped || userIntent.get() != intent) throw new IOException("session closed");
+            return execute(call);
+        } finally {
+            if (commandCall == call) commandCall = null;
+        }
+    }
+
     private Call newCall(String route, JSONObject data) throws JSONException {
+        return newCall(http, route, data);
+    }
+
+    private Call newCall(OkHttpClient client, String route, JSONObject data) throws JSONException {
         data.put("phone",owner).put("device",device);
         Request request = new Request.Builder().url(url + route).header("Authorization","Bearer " + credential)
                 .cacheControl(new CacheControl.Builder().noCache().noStore().build())
                 .post(RequestBody.create(data.toString(), MediaType.get("application/json; charset=utf-8"))).build();
-        return http.newCall(request);
+        return client.newCall(request);
     }
 
     private JSONObject execute(Call call) throws IOException, JSONException {
@@ -604,6 +663,7 @@ public final class PrivateChatRelay implements AutoCloseable {
         final Set<byte[]> buffers = new HashSet<>();
         int allocated;
         volatile boolean stopped, localConfirmed, remoteConfirmed, ready, explicitExit;
+        volatile long eventIntent;
         boolean connecting, acceptedHere;
         long window;
         int count;

@@ -153,6 +153,7 @@ class PrivateRelayTests(unittest.TestCase):
         self.invite()
         self.assertEqual(self.req("b","leave",session=self.sid).status_code,200)
         self.assertFalse(self.relay.rooms)
+        self.sid = "e" * 32
         self.accept()
         for i in range(8):
             self.assertEqual(self.req("a","write",session=self.sid,index=i,data="Ag==").status_code,200)
@@ -185,10 +186,85 @@ class PrivateRelayTests(unittest.TestCase):
         self.assertEqual(self.req("a","read",session=self.sid,index=0).status_code,403)
         self.assertFalse(self.relay.rooms)
         self.friends["b"] = ["a"]
+        self.sid = "e" * 32
         self.accept()
         self.blocked.add("b")
         self.assertEqual(self.req("a","poll").status_code,403)
         self.assertFalse(self.relay.rooms)
+
+    def test_leave_before_invite_blocks_delayed_creation_but_allows_a_new_session(self):
+        self.assertEqual(self.req("a", "leave", session=self.sid).status_code, 200)
+        delayed = self.invite()
+        self.assertEqual(delayed.status_code, 410)
+        self.assertEqual(delayed.json["code"], "PRIVATE_CHAT_ENDED")
+        self.assertEqual(self.req("b", "poll").json["state"], "idle")
+        self.assertFalse(self.relay.rooms)
+        self.sid = "e" * 32
+        self.accept()
+
+    def test_refusal_or_leave_prevents_delayed_invite_from_reopening_the_room(self):
+        for accepted in (False, True):
+            with self.subTest(accepted=accepted):
+                self.sid = ("e" if accepted else "f") * 32
+                if accepted:
+                    self.accept()
+                    self.assertEqual(self.req("a", "write", session=self.sid, index=0, data="Ag==").status_code, 200)
+                else:
+                    self.invite()
+                room = self.relay.rooms[self.sid]
+                self.assertEqual(self.req("b", "leave", session=self.sid).status_code, 200)
+                self.assertEqual(self.invite().status_code, 410)
+                self.assertEqual(self.req("a", "poll").json["state"], "idle")
+                self.assertFalse(self.relay.by_user)
+                self.assertTrue(all(not pipe.chunks for pipe in room.pipes))
+                self.assertTrue(all(isinstance(expiry, (int, float)) for expiry in self.relay.ended.values()))
+
+    def test_late_leave_does_not_close_a_new_active_room(self):
+        self.accept()
+        old_sid = self.sid
+        self.req("a", "leave", session=old_sid)
+        self.sid = "e" * 32
+        self.accept()
+        for person in ("a", "b"):
+            self.assertEqual(self.req(person, "leave", session=old_sid).status_code, 200)
+            self.assertEqual(self.req(person, "poll").json["session"], self.sid)
+        self.assertEqual(self.req("a", "invite", peer="b", session="d" * 32).status_code, 409)
+
+    def test_other_account_or_device_cannot_cancel_the_initiators_session(self):
+        self.req("c", "leave", session=self.sid)
+        self.req("a", "leave", device="d" * 32, session=self.sid)
+        self.accept()
+        self.req("a", "leave", device="d" * 32, session=self.sid)
+        self.req("b", "leave", device="d" * 32, session=self.sid)
+        self.req("c", "leave", session=self.sid)
+        self.assertEqual(self.invite().json["state"], "accepted")
+        self.assertEqual(self.req("b", "poll").json["state"], "accepted")
+
+    def test_expired_room_cannot_be_recreated_by_a_delayed_invite(self):
+        self.invite()
+        self.clock += 76
+        self.assertEqual(self.invite().status_code, 410)
+        self.assertFalse(self.relay.rooms)
+        self.assertFalse(self.relay.by_user)
+
+    def test_ended_markers_are_bounded_and_expire_without_another_request(self):
+        with patch("jimi_private_relay._MAX_ENDED", 3):
+            for number in range(5):
+                self.assertEqual(self.req("a", "leave", session=f"{number:032x}").status_code, 200)
+            self.assertEqual(len(self.relay.ended), 3)
+        self.relay.close()
+        self.assertFalse(self.relay.ended)
+        with patch("jimi_private_relay._ENDED_TTL", .03):
+            import time
+            self.relay.now = time.monotonic
+            self.req("a", "leave", session=self.sid)
+            deadline = time.monotonic() + 2
+            while self.relay.ended and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertFalse(self.relay.ended)
+
+    def test_invalid_leave_identifier_is_rejected_even_without_a_room(self):
+        self.assertEqual(self.req("a", "leave", session="invalid").status_code, 400)
 
     def test_login_scope_does_not_accept_chat_token_for_other_accounts_or_password_as_bearer(self):
         self.tokens["a"] = "pa"

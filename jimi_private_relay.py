@@ -139,6 +139,8 @@ _HEX = re.compile(r"[0-9a-f]{32}\Z")
 _CHUNK = 16 * 1024
 _TTL = 75
 _MAX_ROOMS = 128
+_ENDED_TTL = 300
+_MAX_ENDED = 4096
 
 
 def _id(value):
@@ -196,8 +198,25 @@ class PrivateRelay:
         self.condition = threading.Condition()
         self.rooms = {}
         self.by_user = {}
+        self.ended = {}
         self.sweeping = False
         self.attempts = {}
+
+    # 只保留发起设备和随机会话标识，阻止晚于退出到达的邀请重新创建房间。
+    # 标记不含聊天数据，按时间和数量限制；其他账号或设备不能取消本设备邀请。
+    def _remember_ended(self, phone, device, identifier):
+        key = phone, device, identifier
+        self.ended.pop(key, None)
+        while len(self.ended) >= _MAX_ENDED:
+            self.ended.pop(next(iter(self.ended)))
+        self.ended[key] = self.now() + _ENDED_TTL
+        self._wake_sweeper()
+
+    def _wake_sweeper(self):
+        if not self.sweeping:
+            self.sweeping = True
+            threading.Thread(target=self._sweep, name="jimi-transient-relay", daemon=True).start()
+        self.condition.notify_all()
 
     # 移除房间和双方索引，并清空两个内存队列；中继不写入聊天 JSON。
     def _drop(self, room):
@@ -205,23 +224,28 @@ class PrivateRelay:
         for person, pipe in zip(room.people, room.pipes):
             self.by_user.pop(person, None)
             pipe.chunks.clear()
+        self._remember_ended(room.people[0], room.devices[0], room.id)
 
     # 任意一端超过活动期限便释放整个会话，防止离线端无限占住对方。
     def _expire(self):
         now = self.now()
+        for key, expiry in tuple(self.ended.items()):
+            if now >= expiry:
+                self.ended.pop(key, None)
         for room in tuple(self.rooms.values()):
             if now >= min(room.seen) + _TTL:
                 self._drop(room)
 
-    # 只在有房间时保留一个清理线程，条件等待到最近到期点后重查。
+    # 只在有房间或短期结束标记时保留一个清理线程，到最近到期点后重查。
     def _sweep(self):
         with self.condition:
             try:
-                while self.rooms:
+                while self.rooms or self.ended:
                     self._expire()
-                    if self.rooms:
-                        deadline = min(min(r.seen) for r in self.rooms.values()) + _TTL
-                        self.condition.wait(max(0, deadline - self.now()))
+                    deadlines = [min(r.seen) + _TTL for r in self.rooms.values()]
+                    deadlines.extend(self.ended.values())
+                    if deadlines:
+                        self.condition.wait(max(0, min(deadlines) - self.now()))
             finally:
                 self.sweeping = False
 
@@ -229,6 +253,7 @@ class PrivateRelay:
         with self.condition:
             for room in tuple(self.rooms.values()):
                 self._drop(room)
+            self.ended.clear()
             self.attempts.clear()
             self.condition.notify_all()
 
@@ -270,6 +295,8 @@ class PrivateRelay:
         if not isinstance(peer, str) or not 1 <= len(peer) <= 128:
             raise RelayError("好友账号无效")
         ids = self._check_pair(phone, peer)
+        if (phone, device, identifier) in self.ended:
+            raise RelayError("会话已结束", "PRIVATE_CHAT_ENDED", 410)
         if room and (room.id, room.people, room.devices[0], room.uids) == (identifier, (phone, peer), device, ids):
             return room.view(0)
         if room or peer in self.by_user or identifier in self.rooms or len(self.rooms) >= _MAX_ROOMS:
@@ -278,10 +305,7 @@ class PrivateRelay:
         room = _Room(identifier, (phone, peer), ids, [device, None], [now, now])
         self.rooms[identifier] = room
         self.by_user[phone] = self.by_user[peer] = identifier
-        if not self.sweeping:
-            self.sweeping = True
-            threading.Thread(target=self._sweep, name="jimi-transient-relay", daemon=True).start()
-        self.condition.notify_all()
+        self._wake_sweeper()
         return room.view(0)
 
     # 传输的是有限长度不透明字节块；此层不解析或保存明文聊天内容。
@@ -322,11 +346,13 @@ class PrivateRelay:
                 self._expire()
                 room = self.rooms.get(self.by_user.get(phone))
                 if op == "leave":
-                    if room and room.id == _id(data.get("session")):
+                    identifier = _id(data.get("session"))
+                    if room and room.id == identifier:
                         side = room.people.index(phone)
                         if room.devices[side] in (None, device):
                             self._drop(room)
-                            self.condition.notify_all()
+                    else:
+                        self._remember_ended(phone, device, identifier)
                     return {"state": "idle"}
                 if not self.allowed(phone):
                     if room:

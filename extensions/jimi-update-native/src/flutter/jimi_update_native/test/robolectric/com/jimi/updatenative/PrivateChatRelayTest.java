@@ -246,6 +246,160 @@ public class PrivateChatRelayTest {
         }
     }
 
+    @Test public void explicitExitCancelsSlowInvitationBeforeSendingLeave() throws Exception {
+        try (MockWebServer web = new MockWebServer()) {
+            MemoryBridge bridge = new MemoryBridge();
+            CountDownLatch invited = new CountDownLatch(1), left = new CountDownLatch(1);
+            web.setDispatcher(new Dispatcher() {
+                @Override public MockResponse dispatch(RecordedRequest request) {
+                    MockResponse response = bridge.dispatch(request);
+                    if (request.getPath().endsWith("/invite")) {
+                        invited.countDown();
+                        response.setHeadersDelay(4, TimeUnit.SECONDS);
+                    }
+                    if (request.getPath().endsWith("/leave")) left.countDown();
+                    return response;
+                }
+            });
+            web.start();
+            Events events = new Events();
+            try (PrivateChatRelay relay = new PrivateChatRelay(web.url("/").toString(), "alice", "test-A",
+                    Collections.singleton("bob"), events, Runnable::run)) {
+                relay.start(); relay.invite("bob");
+                assertTrue(invited.await(2, TimeUnit.SECONDS));
+                relay.leave();
+                assertTrue("exit was queued behind invite HTTP", left.await(1500, TimeUnit.MILLISECONDS));
+                events.await("idle");
+                assertTrue(bridge.room.isEmpty());
+            }
+        }
+    }
+
+    @Test public void closingActivityCannotCancelFinalLeaveAndTransientFailureIsRetried() throws Exception {
+        try (MockWebServer web = new MockWebServer()) {
+            MemoryBridge bridge = new MemoryBridge();
+            CountDownLatch invited = new CountDownLatch(1), leaving = new CountDownLatch(1), left = new CountDownLatch(1);
+            CountDownLatch reinvited = new CountDownLatch(1);
+            AtomicInteger attempts = new AtomicInteger(), invitations = new AtomicInteger();
+            web.setDispatcher(new Dispatcher() {
+                @Override public MockResponse dispatch(RecordedRequest request) {
+                    if (request.getPath().endsWith("/leave") && attempts.incrementAndGet() == 1) {
+                        leaving.countDown();
+                        return new MockResponse().setResponseCode(503).setHeadersDelay(200, TimeUnit.MILLISECONDS);
+                    }
+                    MockResponse response = bridge.dispatch(request);
+                    if (request.getPath().endsWith("/invite") && response.getStatus().contains("200")) {
+                        if (invitations.incrementAndGet() == 1) invited.countDown();
+                        else reinvited.countDown();
+                    }
+                    if (request.getPath().endsWith("/leave")) left.countDown();
+                    return response;
+                }
+            });
+            web.start();
+            String base = web.url("/").toString();
+            Events events = new Events();
+            PrivateChatRelay relay = new PrivateChatRelay(base, "alice", "test-A",
+                    Collections.singleton("bob"), events, Runnable::run);
+            try {
+                relay.start(); relay.invite("bob");
+                assertTrue(invited.await(2, TimeUnit.SECONDS));
+                String previous = bridge.room;
+                relay.leave();
+                assertTrue(leaving.await(2, TimeUnit.SECONDS));
+                relay.close(); relay.close(); // Activity stop/destroy can both close the same endpoint.
+                assertTrue("the final leave was lost during teardown", left.await(3, TimeUnit.SECONDS));
+                assertEquals(2, attempts.get());
+                assertTrue(bridge.room.isEmpty());
+                Events next = new Events();
+                try (PrivateChatRelay reopened = new PrivateChatRelay(base, "alice", "test-A",
+                        Collections.singleton("bob"), next, Runnable::run)) {
+                    reopened.start(); reopened.invite("bob"); next.await("outgoing");
+                    assertTrue("fresh invitation remained busy", reinvited.await(2, TimeUnit.SECONDS));
+                    assertFalse(bridge.room.isEmpty());
+                    assertNotEquals(previous, bridge.room);
+                }
+            } finally { relay.close(); }
+        }
+    }
+
+    @Test public void queuedOldIdleCannotCloseReinviteWhileCleanupIsStillFinishing() throws Exception {
+        try (MockWebServer web = new MockWebServer()) {
+            MemoryBridge bridge = new MemoryBridge();
+            CountDownLatch invited = new CountDownLatch(1), leaving = new CountDownLatch(1), release = new CountDownLatch(1);
+            BlockingQueue<Runnable> main = new LinkedBlockingQueue<>();
+            web.setDispatcher(new Dispatcher() {
+                @Override public MockResponse dispatch(RecordedRequest request) {
+                    MockResponse response = bridge.dispatch(request);
+                    if (request.getPath().endsWith("/invite")) invited.countDown();
+                    if (request.getPath().endsWith("/leave")) {
+                        leaving.countDown();
+                        try { release.await(2, TimeUnit.SECONDS); }
+                        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    }
+                    return response;
+                }
+            });
+            web.start();
+            Events events = new Events();
+            try (PrivateChatRelay relay = new PrivateChatRelay(web.url("/").toString(), "alice", "test-A",
+                    Collections.singleton("bob"), events, main::add)) {
+                relay.start(); relay.invite("bob");
+                assertTrue(invited.await(2, TimeUnit.SECONDS));
+                Runnable outgoing = main.poll(2, TimeUnit.SECONDS);
+                assertNotNull(outgoing); outgoing.run(); events.await("outgoing");
+                relay.leave();
+                assertTrue(leaving.await(2, TimeUnit.SECONDS));
+                relay.invite("bob"); // UI opened the new room before the worker can begin it.
+                Runnable idle = main.poll(2, TimeUnit.SECONDS);
+                assertNotNull(idle); idle.run();
+                assertTrue("old idle closed the new invitation UI", events.phases.isEmpty());
+            } finally { release.countDown(); }
+        }
+    }
+
+    @Test public void newInviteIntentBeforeOldEndRunsStillSuppressesItsCloseCallback() throws Exception {
+        try (MockWebServer web = new MockWebServer()) {
+            MemoryBridge bridge = new MemoryBridge();
+            CountDownLatch leaving = new CountDownLatch(1), releaseHttp = new CountDownLatch(1);
+            CountDownLatch blocked = new CountDownLatch(1), releaseControl = new CountDownLatch(1);
+            BlockingQueue<Runnable> main = new LinkedBlockingQueue<>();
+            web.setDispatcher(new Dispatcher() {
+                @Override public MockResponse dispatch(RecordedRequest request) {
+                    MockResponse response = bridge.dispatch(request);
+                    if (request.getPath().endsWith("/leave")) {
+                        leaving.countDown();
+                        try { releaseHttp.await(2, TimeUnit.SECONDS); }
+                        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    }
+                    return response;
+                }
+            });
+            web.start();
+            Events events = new Events();
+            try (PrivateChatRelay relay = new PrivateChatRelay(web.url("/").toString(), "alice", "test-A",
+                    Collections.singleton("bob"), events, main::add)) {
+                relay.start(); relay.invite("bob");
+                Runnable outgoing = main.poll(2, TimeUnit.SECONDS);
+                assertNotNull(outgoing); outgoing.run(); events.await("outgoing");
+                java.lang.reflect.Field field = PrivateChatRelay.class.getDeclaredField("control");
+                field.setAccessible(true);
+                ((ExecutorService) field.get(relay)).execute(() -> {
+                    blocked.countDown();
+                    try { releaseControl.await(2, TimeUnit.SECONDS); }
+                    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                });
+                assertTrue(blocked.await(2, TimeUnit.SECONDS));
+                relay.leave(); relay.invite("bob");
+                releaseControl.countDown();
+                assertTrue(leaving.await(2, TimeUnit.SECONDS));
+                Runnable idle = main.poll(2, TimeUnit.SECONDS);
+                assertNotNull(idle); idle.run();
+                assertTrue("old end captured the new room's intent", events.phases.isEmpty());
+            } finally { releaseControl.countDown(); releaseHttp.countDown(); }
+        }
+    }
+
     @Test public void closingAnIdleReceiverDoesNotRejectAnUnansweredInvitation() throws Exception {
         try (MockWebServer web = new MockWebServer()) {
             MemoryBridge bridge = new MemoryBridge();
@@ -280,11 +434,15 @@ public class PrivateChatRelayTest {
                 if (!dev.matches("[0-9a-f]{32}") || !("Bearer test-" + ("alice".equals(who) ? "A" : "B"))
                         .equals(req.getHeader("Authorization"))) return new MockResponse().setResponseCode(401);
                 if ("invite".equals(op)) {
+                    if (!room.isEmpty() && (!room.equals(data.getString("session")) || !dev.equals(inviteDevice)))
+                        return new MockResponse().setResponseCode(409);
                     room=data.getString("session"); caller=who; receiver=data.getString("peer"); inviteDevice=dev;
                 } else if ("accept".equals(op)) {
                     acceptDevice=dev;
                 } else if ("leave".equals(op)) {
-                    chunks.clear(); room=""; acceptDevice=null;
+                    if (room.equals(data.getString("session"))) {
+                        chunks.clear(); room=""; acceptDevice=null;
+                    }
                 } else if (!"poll".equals(op)) {
                     if (room.isEmpty() || !room.equals(data.getString("session")))
                         return new MockResponse().setResponseCode(410);

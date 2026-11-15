@@ -105,6 +105,14 @@ public final class PrivateChatActivity extends Activity {
         return pending != null || activeTicket != null;
     }
 
+    // A room may end before Android consumes its launch ticket. Do not let that
+    // abandoned handoff block the next invite or clear a newer room's ticket.
+    static synchronized void cancelPending(Session session) {
+        if (pending != session) return;
+        pending = null;
+        pendingTicket = null;
+    }
+
     private String ticket;
     private Session session;
     private FrameLayout frame;
@@ -452,23 +460,21 @@ public final class PrivateChatActivity extends Activity {
         phase = null;
         Session old = session;
         session = null;
+        synchronized (PrivateChatActivity.class) {
+            if (ticket != null && ticket.equals(activeTicket)) activeTicket = null;
+        }
         if (old != null) {
             old.observe(null);
             old.leave();
-        }
-        synchronized (PrivateChatActivity.class) {
-            if (ticket != null && ticket.equals(activeTicket)) activeTicket = null;
         }
     }
     private void showClosed(String reason) {
         discard();
         if (isFinishing() || isDestroyed()) return;
-        TextView status = text(reason == null || reason.trim().isEmpty() ? "密聊已结束" : reason, 17, true);
-        status.setPadding(dp(18), 0, dp(18), 0);
-        status.setGravity(Gravity.CENTER);
-        status.setBackgroundColor(PAPER);
-        setContentView(status);
-        status.postDelayed(this::finish, 1600);
+        android.widget.Toast.makeText(getApplicationContext(),
+                reason == null || reason.trim().isEmpty() ? "密聊已结束" : reason,
+                android.widget.Toast.LENGTH_SHORT).show();
+        finish();
     }
     private void end() {
         discard();

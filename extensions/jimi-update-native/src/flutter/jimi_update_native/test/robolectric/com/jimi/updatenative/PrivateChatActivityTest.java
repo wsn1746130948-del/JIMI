@@ -33,6 +33,7 @@ import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.GraphicsMode;
 import org.robolectric.annotation.LooperMode;
+import org.robolectric.shadows.ShadowToast;
 
 import static org.junit.Assert.*;
 import static org.robolectric.Shadows.shadowOf;
@@ -163,17 +164,39 @@ public class PrivateChatActivityTest {
         assertEquals(2, session.left);
     }
 
-    @Test public void peerDepartureClearsConversationBeforeShowingBriefReason() {
+    @Test public void peerDepartureClearsConversationAndFinishesImmediately() {
         PrivateChatActivity ui = show(request());
         acceptAndConnect();
         session.listener.onText(false, "private message".getBytes(StandardCharsets.UTF_8));
         session.listener.onState(PrivateChatActivity.Phase.CLOSED, "对方已离开");
         assertNull(find(root(), ListView.class, null));
         assertNull(find(root(), EditText.class, null));
-        assertNotNull(find(root(), TextView.class, "对方已离开"));
+        assertEquals("对方已离开", ShadowToast.getTextOfLatestToast());
         assertNull(session.listener);
-        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(2));
         assertTrue(ui.isFinishing());
+        assertFalse(PrivateChatActivity.isOpeningOrVisible());
+    }
+
+    @Test public void staleCallbacksAndDestructionCannotCloseNextSession() {
+        PrivateChatActivity old = show(request());
+        PrivateChatActivity.Listener late = session.listener;
+        late.onState(PrivateChatActivity.Phase.CLOSED, "对方已离开");
+        assertTrue(old.isFinishing());
+        FakeSession next = new FakeSession();
+        assertTrue(PrivateChatActivity.open(host.get(), next));
+        Intent launch = shadowOf(host.get()).getNextStartedActivity();
+        ActivityController<PrivateChatActivity> previous = screen;
+        PrivateChatActivity current = show(launch);
+        previous.pause().stop().destroy();
+        late.onState(PrivateChatActivity.Phase.CLOSED, "旧会话回调");
+        byte[] stale = "old message".getBytes(StandardCharsets.UTF_8);
+        late.onText(false, stale);
+        assertArrayEquals(new byte[stale.length], stale);
+        assertFalse(current.isFinishing());
+        assertTrue(PrivateChatActivity.isOpeningOrVisible());
+        assertNotNull(next.listener);
+        assertEquals(0, next.left);
+        assertEquals(1, session.left);
     }
 
     @Test public void transportCannotOpenComposerBeforeLocalVerification() {

@@ -195,7 +195,10 @@ final class PrivateChatHost {
     private void finishRoom(String reason) {
         Room old = room;
         room = null;
-        if (old != null) old.show(PrivateChatActivity.Phase.CLOSED, reason);
+        if (old != null) {
+            PrivateChatActivity.cancelPending(old);
+            old.show(PrivateChatActivity.Phase.CLOSED, reason);
+        }
         if (!foreground && relay != null) stopEndpoint();
     }
 
