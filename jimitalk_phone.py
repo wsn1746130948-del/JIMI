@@ -86,7 +86,7 @@ from jimi_chat_media import ChatMedia
 
 APP_NAME = "JIMI"
 APP_TASK_TITLE = "JIMI"
-APP_VERSION = "1.2.0-mobile"
+APP_VERSION = "2.0.0"
 UPDATE_CHANNEL = "mobile"
 
 AI_NAME = "小基米"
