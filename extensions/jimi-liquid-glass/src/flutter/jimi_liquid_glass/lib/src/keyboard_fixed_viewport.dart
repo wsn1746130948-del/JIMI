@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 把键盘引起的可用高度变化与壁纸布局分开，避免输入时背景整体上移或重新裁切。
+// 只固定应保持的背景／页面空间；输入框自身仍需遵守输入法避让与焦点规则。
+
 import 'dart:math' as math;
 
 import 'package:flet/flet.dart';
@@ -34,6 +38,7 @@ class _KeyboardFixedViewportState extends State<KeyboardFixedViewport> {
 
   @override
   Widget build(BuildContext context) {
+    // 同时读取真实 View 和继承 MediaQuery，避免 Scaffold 已消费键盘 inset 后误认为键盘关闭。
     final media = MediaQuery.maybeOf(context);
     // Scaffold removes viewInsets from its body MediaQuery after resizing it.
     // Read the actual FlutterView too, otherwise that body looks keyboard-free.
@@ -51,6 +56,7 @@ class _KeyboardFixedViewportState extends State<KeyboardFixedViewport> {
         final size = constraints.biggest;
         if (!size.isFinite) return widget.child;
         if (_unobscured == null ||
+            // 旋转/宽度变化必须重新估算；同一键盘过渡复用未遮挡尺寸，背景不随输入法反复裁切。
             keyboard <= 0 ||
             _unobscured!.width != size.width ||
             _window != window) {

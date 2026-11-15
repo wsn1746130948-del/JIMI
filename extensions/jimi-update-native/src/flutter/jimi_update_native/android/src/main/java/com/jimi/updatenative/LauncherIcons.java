@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 在 Android PackageManager 中切换应用图标别名，并同步本地选择。
+// 保持有效入口后再停用旧入口；避免禁用当前任务根导致应用退出，切换失败不能保存虚假的成功状态。
+
 package com.jimi.updatenative;
 
 import android.content.ComponentName;
@@ -82,6 +86,7 @@ final class LauncherIcons {
                     PackageManager.DONT_KILL_APP);
         }
 
+        // 审阅说明：Android 13 起批量原子切换别名；旧系统走先启新入口、再停旧入口的可恢复顺序。
         @Override public void selectExclusive(String icon) {
             if (Build.VERSION.SDK_INT >= 33) {
                 // Identical DONT_KILL_APP flags are required for an atomic batch.

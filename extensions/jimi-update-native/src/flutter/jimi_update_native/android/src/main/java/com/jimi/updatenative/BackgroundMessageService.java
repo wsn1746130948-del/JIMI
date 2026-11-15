@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 独立于 Flutter 引擎的后台收信服务，使用有界 HTTP 等待接收消息。
+// generation、账号和服务器共同标识一次收信会话；旧请求结束后先检查身份再发通知或保存游标。
+// 持续服务通知是系统要求的低打扰标记，新消息使用独立通知渠道；销毁时中断连接并停止工作线程。
+
 package com.jimi.updatenative;
 
 import android.app.Notification;
@@ -40,6 +45,10 @@ public final class BackgroundMessageService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        // Visibility changes and overlapping starts reuse the existing foreground
+        // service. Reposting its notification can produce banners on vendor ROMs.
+        // 审阅说明：重叠启动复用已有收信线程，避免重复长轮询或反复刷新常驻通知。
+        if (started) return START_STICKY;
         BackgroundMessages.channels(this);
         Notification notice = status();
         try {
@@ -73,13 +82,16 @@ public final class BackgroundMessageService extends Service {
         PendingIntent stopAction = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder marker = builder(BackgroundMessages.ONGOING).setSmallIcon(icon()).setContentTitle("JIMI")
                 .setContentText("后台消息服务已开启").setOngoing(true).setOnlyAlertOnce(true)
+                .setDefaults(0).setSound(null).setVibrate(null).setShowWhen(false)
                 .setCategory(Notification.CATEGORY_SERVICE).setPriority(Notification.PRIORITY_LOW)
                 .addAction(new Notification.Action.Builder(null, "停止收信", stopAction).build());
+        if (Build.VERSION.SDK_INT >= 26) marker.setBadgeIconType(Notification.BADGE_ICON_NONE);
         if (Build.VERSION.SDK_INT >= 31)
             marker.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_DEFERRED);
         return marker.build();
     }
 
+    // 审阅说明：账号、服务器与 generation 必须同时匹配，旧响应不能给新账号发通知或推进新游标。
     private boolean current(long epoch, String account, String server) {
         SharedPreferences p = BackgroundMessages.prefs(this);
         return !stopped && epoch == BackgroundMessages.generation && p.getBoolean("enabled", false)
@@ -101,6 +113,7 @@ public final class BackgroundMessageService extends Service {
                     try { token = BackgroundMessages.token(this); }
                     catch (Exception unreadable) { BackgroundMessages.stop(this, true, "credential_unavailable"); break; }
                 }
+                // 审阅说明：一次 session 固定凭据快照；配置变化通过中断唤醒后重新取最新快照。
                 receiveSession(epoch, account, server, token);
                 Thread.interrupted();
                 if (epoch == BackgroundMessages.generation) break;
@@ -147,8 +160,12 @@ public final class BackgroundMessageService extends Service {
                         }
                         synchronized (BackgroundMessages.LOCK) {
                             if (current(epoch, account, server)) {
-                                if ("POLICY_REQUIRED".equals(code) || "ACCOUNT_FULL_BANNED".equals(code)) {
-                                    p.edit().putString("reason", "POLICY_REQUIRED".equals(code) ? "policy_required" : "full_ban").commit();
+                                // 审阅说明：业务暂停保留可恢复令牌，凭据失效才清除；两者对下次前台恢复的含义不同。
+                                if ("POLICY_REQUIRED".equals(code) || "ACCOUNT_FULL_BANNED".equals(code)
+                                        || "FEATURE_DISABLED".equals(code)) {
+                                    String reason = "FEATURE_DISABLED".equals(code) ? "feature_disabled" :
+                                            "POLICY_REQUIRED".equals(code) ? "policy_required" : "full_ban";
+                                    p.edit().putString("reason", reason).commit();
                                     BackgroundMessages.cancelMessages(this);
                                 } else BackgroundMessages.stop(this, true, "credential_expired");
                             }
@@ -173,6 +190,7 @@ public final class BackgroundMessageService extends Service {
                     if (events == null || events.length() > 50) throw new java.io.IOException("receiver_invalid_events");
                     synchronized (BackgroundMessages.LOCK) {
                         if (!current(epoch, account, server)) break;
+                        // 审阅说明：先通知再持久化游标；崩溃重试依靠通知内事件 ID 避免同一事件重复响铃。
                         for (int i = 0; i < events.length(); i++) notifyMessage(events.getJSONObject(i), account);
                         if (!p.edit().putString("cursor", response.getString("cursor")).putString("reason", "").commit())
                             throw new java.io.IOException("receiver_cursor_not_saved");
@@ -187,6 +205,7 @@ public final class BackgroundMessageService extends Service {
                     if (!current(epoch, account, server)) break;
                     // A tunnel may time out a held HTTP request even when short
                     // requests are usable. Resume from the same durable cursor.
+                    // 审阅说明：隧道长等待失败时临时改短轮询，并指数退避；不清空已经确认的持久游标。
                     quickPollUntil = android.os.SystemClock.elapsedRealtime() + 120000;
                     p.edit().putString("reason", "connection_retry").apply();
                     try { Thread.sleep(retry + (long) (Math.random() * 500)); }
@@ -241,6 +260,7 @@ public final class BackgroundMessageService extends Service {
 
     @Override public IBinder onBind(Intent intent) { return null; }
 
+    // 审阅说明：最近任务被移除未必通知 Flutter；服务自行撤销前台可见标记，恢复对话消息通知。
     @Override public void onTaskRemoved(Intent rootIntent) {
         // Android can remove the Activity without delivering a final Flutter
         // visibility callback. The service owns the connection independently.
@@ -254,15 +274,18 @@ public final class BackgroundMessageService extends Service {
         super.onTaskRemoved(rootIntent);
     }
 
+    // 审阅说明：先停止状态机，再断开当前连接和中断线程；不把等待中的 HTTP 请求留在已销毁服务。
     @Override public void onDestroy() {
         stopped = true;
         if (active == this) { active = null; BackgroundMessages.running = false; }
         HttpURLConnection active = connection;
+        connection = null;
         if (active != null) active.disconnect();
         worker.shutdownNow();
         super.onDestroy();
     }
 
+    // 审阅说明：修改配置时同时中断休眠和网络读，让旧 session 尽快观察到新的 generation。
     static void reconfigure() {
         BackgroundMessageService service = active;
         if (service == null) return;

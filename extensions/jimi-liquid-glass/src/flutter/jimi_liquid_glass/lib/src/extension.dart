@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// Flet 扩展注册表：根据控件／服务类型创建项目对应的原生实现。
+// 类型名称是跨 Python 与 Flutter 的协议，不可只改一端；未识别类型交回宿主处理。
+
 import 'package:flet/flet.dart';
 import 'package:flutter/widgets.dart';
 
@@ -23,6 +27,7 @@ import 'functions_grid.dart';
 class Extension extends FletExtension {
   @override
   Widget? createWidget(Key? key, Control control) {
+    // 注册名称与 Python @ft.control 保持逐字一致，未知类型返回 null 让宿主继续查找其他扩展。
     switch (control.type) {
       case 'JimiFunctionsScene':
         return FunctionsSceneControl(key: key, control: control);

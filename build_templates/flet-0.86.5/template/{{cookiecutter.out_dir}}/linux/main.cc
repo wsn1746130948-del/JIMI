@@ -16,6 +16,7 @@
 // Returns true when this process was handled as a multiprocessing child. In
 // that case, exit_code receives the interpreter process exit code.
 static bool maybe_run_python_child(int argc, char** argv, int& exit_code) {
+  // GUI 初始化前识别 Python 子进程；桥缺失或参数不匹配时保留正常 GTK 启动路径。
   typedef int (*sp_argv_fn)(int, char**);
 
   // The shared library, and its Python dependency, would be loaded moments
@@ -41,6 +42,7 @@ static bool maybe_run_python_child(int argc, char** argv, int& exit_code) {
 }
 
 int main(int argc, char** argv) {
+  // 子进程直接传回解释器退出码；正常宿主由 GApplication 管理事件循环和引用释放。
   // Multiprocessing child re-exec? Run it headlessly and exit, instead of starting Flutter GUI.
   int mp_exit_code = 0;
   if (maybe_run_python_child(argc, argv, mp_exit_code)) {

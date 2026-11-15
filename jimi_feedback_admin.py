@@ -17,6 +17,7 @@ def _stamp(value):
     return time.strftime("%m-%d %H:%M", time.localtime(value)) if value else ""
 
 
+# 两列分别展示新反馈和待处理反馈；分页和刷新复用同一服务，不复制数据库。
 def open_window(root, service):
     top = ctk.CTkToplevel(root)
     top.title("意见与反馈")
@@ -32,6 +33,7 @@ def open_window(root, service):
     columns.grid_columnconfigure((0, 1), weight=1, uniform="lane")
     columns.grid_rowconfigure(0, weight=1)
 
+    # 仅当摘要列表改变时重建按钮，周期刷新不反复解码照片。
     def refresh():
         for state, lane in lanes.items():
             try:
@@ -65,6 +67,7 @@ def open_window(root, service):
         lanes[state]["offset"] = max(0, lanes[state]["offset"] + PAGE_SIZE * step)
         refresh()
 
+    # 点击后才取完整详情；界面处理结果通过服务状态迁移提交。
     def open_detail(identifier):
         try:
             item = service.admin_detail(identifier)
@@ -108,6 +111,7 @@ def open_window(root, service):
             editor = ctk.CTkTextbox(detail, height=75, wrap="word")
             editor.pack(fill="x", padx=16, pady=(0, 8))
 
+        # 受理与解决依赖后端预期状态检查；旧窗口提交冲突时刷新列表。
         def apply():
             try:
                 if item["status"] == "new":
@@ -148,11 +152,13 @@ def open_window(root, service):
         cards.pack(fill="both", expand=True, padx=6)
         lanes[state] = dict(offset=0, body=cards, rows=None, prev=prev, next=nxt, page=page)
 
+    # 由 Tk after 驱动单条刷新链，避免为每个列表行创建定时线程。
     def tick():
         nonlocal timer
         refresh()
         timer = top.after(2500, tick)
 
+    # 关闭窗口前取消下一次刷新，防止销毁控件后继续访问。
     def close():
         if timer is not None:
             top.after_cancel(timer)
@@ -162,6 +168,7 @@ def open_window(root, service):
     tick()
 
 
+# 图片解码和缩略图只在本地详情窗口进行，显示尺寸受屏幕范围限制。
 def _picture(parent, data):
     try:
         with Image.open(io.BytesIO(base64.b64decode(data, validate=True))) as image:

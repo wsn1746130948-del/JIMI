@@ -1,3 +1,6 @@
+# Plus 权益展示、订阅报价与收款码页面。
+# 权益来源于宿主同步后的状态；收款码只在当前页面内存中保存，用户显式操作才保存到所选位置。
+
 """Plus entry and subscription UI; payment images live only in the open view."""
 
 from __future__ import annotations
@@ -43,6 +46,7 @@ def menu_card(ui: Any) -> ft.Control:
 
 
 def refresh_membership(ui: Any, *, state: dict[str, Any] | None = None) -> bool:
+    # 更新现有徽章和订阅页引用；只刷新当前账号持有的页面，避免重新挂载导致输入丢失。
     if getattr(ui, "_stopped", False):
         return False
     visible = bool((state if state is not None else ui._plus_quota_state()).get("is_plus"))
@@ -111,6 +115,7 @@ class _SubscriptionPage:
         ]))
 
     def current(self) -> bool:
+        # 页面栈、账号 scope、协议与封禁共同决定是否可接收异步结果。
         ui = self.ui
         return bool(self.active and not ui._stopped and not ui._secondary_closing
                     and not ui._full_account_ban and not ui._policy_pending()
@@ -127,6 +132,7 @@ class _SubscriptionPage:
             self.ui.go_back()
 
     def release(self) -> None:
+        # 离开订阅页立即释放收款码字节和控件引用，避免把支付图片当普通聊天媒体缓存。
         self.active = False
         self.qr_bytes = None
         self.qr_extension = ""
@@ -142,6 +148,7 @@ class _SubscriptionPage:
             _paint(self.view)
 
     async def load_offer(self, _: Any = None) -> None:
+        # 解析服务器报价并验证金额格式；失败时显示不可用状态，不猜测价格。
         if not self.current() or self.offer_busy or self.payment_busy:
             return
         self.offer_busy = True
@@ -186,6 +193,7 @@ class _SubscriptionPage:
                 self.refresh()
 
     async def subscribe(self, _: Any = None) -> None:
+        # 只有显式订阅动作才下载收款码；回填前核对页面仍有效，不落入应用缓存。
         if not self.current() or not self.payment_available or self.offer_busy or self.payment_busy or self.saving:
             return
         self.payment_busy = True
@@ -230,6 +238,7 @@ class _SubscriptionPage:
                 self.refresh()
 
     async def download(self, _: Any = None) -> None:
+        # 用户主动保存才启动系统文件选择器；使用内存中的图片，保留取消操作的正常路径。
         if not self.current() or self.saving or self.payment_busy or self.qr_bytes is None:
             return
         self.saving = True

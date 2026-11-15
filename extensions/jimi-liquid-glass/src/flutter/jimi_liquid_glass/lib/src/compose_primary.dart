@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 将 Flet 主页面模型投影给 Android Compose 宿主，并将原生点击映射回控件事件。
+// 此层是协议适配而非第二套业务数据源；保持 ID、事件名称和 Python 侧数据字段一致。
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ui' as ui;
@@ -46,6 +50,7 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
     WidgetsBinding.instance.addObserver(this);
   }
 
+  // 可见且前台才持有高刷新率租约；用布尔门禁保证 acquire/release 成对。
   void _refreshPreference() {
     final needed = _visible && _foreground;
     if (needed == _refreshHeld) return;
@@ -90,6 +95,7 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
     return rect.isEmpty ? null : rect;
   }
 
+  // 头像图像由此 State 独占，延后一帧释放，避免本帧仍在引用已销毁 GPU 图像。
   void _dropImage() {
     final old = _avatar;
     _avatar = null;
@@ -101,6 +107,7 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
       WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
   }
 
+  // 先请求原生头像恢复再移除 Flutter 替身；序号淘汰旧释放请求，超时仍清本地资源。
   Future<void> _releaseAvatar(int serial) async {
     if (!mounted || serial != _avatarSerial || _avatar == null) return;
     try {
@@ -118,6 +125,7 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
     }
   }
 
+  // 校验原生像素长度与尺寸上限，解码超时后迟到图像立即释放；仅可见视图接受接棒。
   Future<bool> _stageAvatar(Map capture, String id) async {
     final bytes = capture['rgba'], w = capture['width'], h = capture['height'];
     final rect = _localRect(capture['bounds']);
@@ -161,6 +169,7 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
     });
     // The surrogate must already have painted before the Android portrait
     // yields and before the Python route can capture its underlay.
+    // 替身先完成一帧绘制，再隐藏原生源头像；期间离页则撤销接棒，避免双重头像或空白。
     await WidgetsBinding.instance.endOfFrame;
     if (!mounted || serial != _avatarSerial) return false;
     if (!_visible) {
@@ -189,6 +198,7 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
     _refreshPreference();
   }
 
+  // 平台视图替换时解绑旧通道；所有迟到事件同时核对 mounted、通道身份与业务 generation。
   Future<void> attachPlatformView(int id) async {
     if (!mounted) return;
     final viewGeneration = (jsonDecode(_model) as Map)['generation'];
@@ -234,6 +244,7 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
           }
           if (!mounted || !identical(channel, _channel)) return;
         }
+        // 原生 bounds 相对平台视图；回传 Python 前转换为 Flutter 全局逻辑坐标供转场锚点使用。
         final bounds = payload is Map ? payload['bounds'] : null;
         if (bounds is List &&
             bounds.length == 4 &&
@@ -257,6 +268,7 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
     await _flush();
   }
 
+  // 每个通道最多一个发送循环，等待期间合并到最新模型；完整内容先于轻量 shell 增量发送。
   Future<void> _flush() async {
     final channel = _channel;
     if (channel == null || identical(_sendingChannel, channel)) return;
@@ -364,6 +376,7 @@ class _ComposePrimaryControlState extends State<ComposePrimaryControl>
 
   @override
   void dispose() {
+    // 先使在途解码/隐藏回调失效，再释放图像、生命周期监听和刷新租约。
     ++_avatarSerial;
     _dropImage();
     WidgetsBinding.instance.removeObserver(this);
@@ -386,6 +399,7 @@ class RetainedPrimaryProjection extends StatefulWidget {
       _RetainedPrimaryProjectionState();
 }
 
+// 保留旧 Flet 控件树接收业务更新，但停 ticker 并锁定键盘出现前尺寸，避免隐藏页跟随 IME 帧重排。
 class _RetainedPrimaryProjectionState extends State<RetainedPrimaryProjection> {
   Size? _unobscured;
 
@@ -431,6 +445,7 @@ class _RetainedPrimaryProjectionState extends State<RetainedPrimaryProjection> {
   }
 }
 
+// 能力查询失败返回空集合，由上层选择兼容 UI，不在此强行创建不支持的 Android 场景。
 Future<Map<String, dynamic>> originalComposeCapabilities() async {
   if (kIsWeb || defaultTargetPlatform != TargetPlatform.android)
     return const {};

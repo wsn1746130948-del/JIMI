@@ -1,3 +1,6 @@
+# 千禧年 Aero 风格的本地壁纸、矢量装饰与 Flet 视觉适配。
+# 业务控件及事件继续复用；装饰角色标记避免遍历时重复包装头像或改写图片查看器。
+
 """Offline Y2K / Aero presentation helpers for the existing MobileUI controller.
 
 Only visual properties and visual children are handled here.  Application
@@ -24,6 +27,7 @@ _SILVER_EDGE = "#769DBC"
 
 
 def apply_palette(p: Any) -> Any:
+    # 一次生成千禧年完整语义配色；风格切换不在此写账号或设置。
     """Use a fixed daylight palette without changing saved appearance settings."""
     if not getattr(p, "millennium", False):
         p.legacy_accent = p.accent
@@ -65,6 +69,7 @@ def aero_color_scheme(p: Any) -> ft.ColorScheme:
 
 
 def fixed_wallpaper_path() -> str:
+    # 解析随包提供的背景资源，不在布局过程中联网下载素材。
     """Return the asset's absolute path without depending on the process cwd."""
     return str(Path(__file__).resolve().parent / "assets" / _WALLPAPER_ASSET)
 
@@ -253,6 +258,7 @@ def _svg_defs(color: str | None) -> str:
 
 
 def glossy_icon(data: Any, size: float = 22, color: str | None = None) -> ft.Control:
+    # 生成本地矢量高光图标；装饰图形与业务点击回调由外层控件分开持有。
     """Create polished vector artwork, retaining native unrecognised symbols."""
     name = getattr(data, "name", data)
     kind = _ICON_LOOKUP.get(data) or _ICON_LOOKUP.get(name)
@@ -275,6 +281,7 @@ def glossy_icon(data: Any, size: float = 22, color: str | None = None) -> ft.Con
 
 
 def portrait_avatar(ui: Any, avatar: ft.Control) -> ft.Control:
+    # 给现有头像增加装饰边框并标记角色，保留原始头像内容及其图片加载行为。
     """Frame an existing resolved portrait or initial on a silver square mount."""
     if not isinstance(avatar, ft.CircleAvatar):
         return avatar
@@ -317,6 +324,7 @@ def aero_card(
 ) -> ft.Container:
     # Keep the original content directly on the card: the profile refresh code
     # updates its Row positions in place.
+    # 卡片表面提供渐变、边缘和阴影，点击动画仍由共享宿主负责。
     surface = ft.Container(
         content=content, padding=padding, height=height,
         border_radius=min(radius, 10), bgcolor=ui.palette.card,
@@ -449,6 +457,7 @@ def _message_preview(item: dict[str, Any]) -> str:
 
 
 def contact_card(ui: Any, item: dict[str, Any], is_group: bool, *, flight_id: str = "") -> ft.Container:
+    # 复用联系人身份、预览与打开聊天回调；主题包装不能另建联系人状态。
     p = ui.palette
     name = str(item.get("name") or "群聊") if is_group else ui._chat_display_name(item)
     preview = _message_preview(item)
@@ -490,6 +499,7 @@ def contact_card(ui: Any, item: dict[str, Any], is_group: bool, *, flight_id: st
 
 
 def decorate_navigation(ui: Any, navigation: ft.Container) -> ft.Container:
+    # 对已有导航槽位增加视觉装饰，活动页选择与手势逻辑仍由宿主驱动。
     """Restyle the existing dock, keeping its recognisers and motion objects."""
     navigation.border_radius = 10
     navigation.shadow = _surface_shadow(12)
@@ -552,6 +562,7 @@ def decorate_primary_view(ui: Any, view: ft.Control, tab: str) -> ft.Control:
 
 
 def decorate_search_box(ui: Any, box: ft.Container) -> ft.Container:
+    # 改造已登记的搜索外框与光晕，不替换宿主持有的输入控制器。
     """Restyle the existing search field and focus layers in place."""
     border = getattr(ui, "aurora_border", None)
     glow = getattr(ui, "aurora_color_border", None)
@@ -648,6 +659,7 @@ _ICON_SLOTS = ("icon", "selected_icon", "prefix_icon", "suffix_icon")
 
 
 def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
+    # 只走明确的可视属性槽位，跳过输入值、引用和业务 data；聊天气泡保留头像侧圆角及合法边框。
     """Style existing visual controls while preserving their data and handlers.
 
     Values, text contents, selections, scroll offsets, refs and business state
@@ -813,6 +825,7 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
 
 
 def appearance_page(ui: Any, replace: bool = False) -> None:
+    # 外观设置调用共享持久化入口；replace 模式更新当前二级页，不重复播放入场动画。
     """The fixed style needs only the existing UI-version selector."""
     view = ft.Container(
         expand=True, bgcolor=_CLEAR,

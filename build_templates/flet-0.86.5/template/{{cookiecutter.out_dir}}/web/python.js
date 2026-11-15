@@ -1,3 +1,6 @@
+// Web 连接管理：每个 appId 对应一个 Python Worker，二进制消息在 Dart 与 Worker 之间转发。
+// disconnect 删除注册并终止线程；初始化失败须由上层展示错误，此处不会连接 JIMI 聊天服务。
+
 // Pyodide URL is injected per build by flet-web's patch_index.py
 // (sets flet.pyodideUrl). Falls back to the local pyodide/ directory that
 // flet build web / flet publish drop next to the page.
@@ -7,6 +10,7 @@ let _documentUrl = document.URL;
 // This method is called from Dart on backend.connect()
 // dartOnMessage is called on backend.onMessage
 // it accepts "data" of type JSUint8Array
+// 等待 Worker 明确发出初始化结果后才让 Dart 继续连接，字符串错误会被重新抛给上层。
 globalThis.jsConnect = async function(appId, args, dartOnMessage) {
     let app = {
         "dartOnMessage": dartOnMessage
@@ -70,6 +74,7 @@ globalThis.jsSend = async function(appId, data) {
 }
 
 // Called from Dart on channel.disconnect
+// 释放 Worker 和事件处理器，同时从注册表移除；只清 UI 引用而不 terminate 会保留解释器内存。
 globalThis.jsDisconnect = async function(appId) {
     if (appId in _apps) {
         console.log(`Terminating Python worker: ${appId}`);

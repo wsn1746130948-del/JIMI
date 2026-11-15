@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 启动图标别名与主 Activity 的路由决策，保持入口切换后仍能回到已有应用任务。
+// 本类偏向纯决策，避免在判断路径时同时修改 PackageManager 状态。
+
 package com.jimi.updatenative;
 
 import java.util.Collections;
@@ -25,6 +29,7 @@ final class LauncherEntryRoute {
             tasks = Collections.emptyList();
         }
         List<Task> legacyTasks = new ArrayList<>();
+        // 审阅说明：优先前置稳定 Main 根任务，再回退尚存旧入口任务；只有两者都无效才创建新主界面。
         for (Task task : tasks) {
             try {
                 if (task.hasMainRoot()) {

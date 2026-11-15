@@ -1,3 +1,7 @@
+// Web Python 工作线程：下载并准备应用依赖，再启动 Flet 与主线程的消息桥，耗时解释器工作不放在页面线程。
+// 初始化消息与后续协议消息分开处理；应用退出或页面断开时由 python.js 终止 Worker。
+// 本文件含 JavaScript 模板字符串中的 Python，必须同时维护两层转义；此路径不是 Android 内嵌解释器。
+
 self.pyodideUrl = null;
 self.appPackageUrl = null;
 self.micropipIncludePre = false;
@@ -248,6 +252,7 @@ self.receiveCallback = (message) => {
 // Python python_output shim can post pre-encoded msgpack frames.
 self.flet_js.receive_callback = self.receiveCallback;
 
+// 首条消息包含启动配置，之后才是 Flet 帧；initialized 是入口去重标记，不代表解释器已经成功就绪。
 self.onmessage = async (event) => {
     // run only once
     if (!self.initialized) {

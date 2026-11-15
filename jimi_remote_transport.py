@@ -24,6 +24,8 @@ from urllib.parse import urlencode, urlsplit, unquote
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
+# 外层 HTTP 只运输公开身份证明和 TLS 密文；内层认证成功前应用帧限制为 64 KiB。
+# 内层 TLS 负责防篡改/重放，通道编号只是路由索引，不构成登录凭据。
 PREFIX = "/api/admin/v1/"
 MAX_MESSAGE = 16 * 1024 * 1024
 MAX_WIRE = 24 * 1024 * 1024
@@ -55,6 +57,7 @@ def _decode(value):
 
 
 class _TLS:
+    # MemoryBIO 将 OpenSSL 握手与记录读写拆成可由多次 HTTP 往返驱动的状态机。
     def __init__(self, context, *, server=False):
         self.incoming, self.outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
         self.socket = context.wrap_bio(self.incoming, self.outgoing, server_side=server)
@@ -82,6 +85,7 @@ class _TLS:
                 break
 
     def message(self):
+        # 长度前缀针对解密后的 JSON；允许分片等待，完整帧必须是对象且不能超过当前权限上限。
         if len(self.buffer) < 4:
             return None
         size = struct.unpack("!I", self.buffer[:4])[0]
@@ -112,6 +116,7 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 def _http(server_url, endpoint, value=None, timeout=15):
+    # 禁用代理继承与重定向，响应先限量读取再解析；错误信息不回显服务端原始正文。
     parsed = urlsplit(server_url)
     if (parsed.scheme not in {"http", "https"} or not parsed.hostname
             or parsed.username or parsed.password or parsed.query or parsed.fragment):
@@ -155,6 +160,7 @@ class SecureAdminTransport:
 
     @staticmethod
     def fetch_identity(server_url):
+        # 固定更新公钥先核验短期证书授权，再由实际 TLS 握手证明私钥持有；指纹文字不是信任源。
         from jimi_update_protocol import verify_envelope
         result = _http(server_url, "identity")
         certificate = result.get("certificate")
@@ -205,6 +211,7 @@ class SecureAdminTransport:
         raise TransportError("加密连接建立失败。")
 
     def request(self, method, path, *, params=None, values=None, binary=None):
+        # 同一传输实例串行收发，一次 HTTP 交换只允许一条回复；写请求断线不能自动重放。
         with self._lock:
             if self._closed:
                 raise TransportError("管理连接已断开，请重新登录。")
@@ -316,6 +323,7 @@ class ServerTransport:
                     "attestation": self._attestation}
 
     def _dispatch(self, message, address, channel_id, token_digest=None):
+        # 解密后仍限制方法、路径与参数，并把会话摘要绑定到通道；不能借内部转发访问任意路由。
         method, path, params = message.get("method"), message.get("path"), message.get("params", {})
         decoded_path = unquote(path) if isinstance(path, str) else ""
         if (method not in {"GET", "POST", "PUT", "DELETE"} or not isinstance(path, str)
@@ -355,11 +363,13 @@ class ServerTransport:
             return {"status_code": response.status_code, "payload": body}
 
     def _drop_channel_locked(self, identifier):
+        # 通道回收同步撤销其会话，避免已失去 TLS 上下文的令牌继续占用账号会话配额。
         entry = self._channels.pop(identifier, None)
         if entry is not None and entry["token_digest"] is not None:
             self.service.accounts.revoke_session_digest(entry["token_digest"])
 
     def exchange(self, value, address):
+        # 全局锁只管理通道表，每通道锁保护 TLS 顺序；慢业务不占全局锁，繁忙通道不被清理。
         if self._error or not isinstance(value, dict):
             raise ValueError("TLS unavailable")
         now = time.monotonic()

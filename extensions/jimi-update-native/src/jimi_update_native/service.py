@@ -1,3 +1,7 @@
+# 维护说明（职责与约束）
+# 系统能力的 Python 异步服务代理，将结构化参数发送给 jimi_update_native 并接收结果。
+# 返回值既可能是成功也可能是不可用／取消；上层应区分这些状态，不能将调用完成等同于业务成功。
+
 """Android package metadata, system installation and selectable launcher icons."""
 
 from typing import Any
@@ -17,6 +21,34 @@ class UpdateNative(ft.Service):
 
     on_message_click: ft.EventHandler[ft.Event["UpdateNative"]] | None = None
 
+    async def chat_composer_capabilities(self) -> dict:
+        try:
+            result = await self._invoke_method("chat_composer_capabilities", timeout=1)
+            if isinstance(result, dict) and result.get("available") is True and result.get("revision") == 1:
+                return result
+        except Exception:
+            pass
+        return {"available": False, "reason": "chat_composer_unavailable"}
+
+    async def chat_attachment_open(self, path: str, mime: str, title: str) -> dict:
+        try:
+            result = await self._invoke_method("chat_attachment_open", {
+                "path": path, "mime": mime, "title": title}, timeout=30)
+            if isinstance(result, dict) and type(result.get("available")) is bool:
+                return result
+        except Exception:
+            pass
+        return {"available": False, "reason": "attachment_viewer_unavailable"}
+
+    async def chat_attachment_stop(self) -> dict:
+        try:
+            result = await self._invoke_method("chat_attachment_stop", timeout=3)
+            if isinstance(result, dict):
+                return result
+        except Exception:
+            pass
+        return {"available": False}
+
     async def private_chat_configure(self, *, server_url: str, account: str, nickname: str,
                                      friends: dict[str, str], credential: str = "") -> dict:
         return await self._private_chat("private_chat_configure", {
@@ -26,6 +58,7 @@ class UpdateNative(ft.Service):
     async def private_chat_invite(self, peer: str) -> dict:
         return await self._private_chat("private_chat_invite", {"peer": peer})
 
+    # 审阅说明：Python 桥只配置可达账号和打开会话；聊天内容及安全码留在原生受保护界面中。
     async def _private_chat(self, method: str, arguments: dict) -> dict:
         # This channel only configures reachability and opens the native window.
         # Chat messages, verification codes and session keys never cross it.
@@ -50,6 +83,7 @@ class UpdateNative(ft.Service):
     async def background_messages_state(self) -> dict[str, Any]:
         return await self._background_messages("background_messages_state")
 
+    # 审阅说明：启用前规范账号、服务器、令牌和游标；只有显式提供的字段覆盖原生既有配置。
     async def background_messages_configure(
         self, enabled: bool, *, base_url: str = "", phone: str = "",
         token: str | None = None, active_conversation: str = "", visible: bool = True,
@@ -121,6 +155,7 @@ class UpdateNative(ft.Service):
             return {"available": False, "reason": "invalid_native_result"}
         return result
 
+    # 审阅说明：先校验路径非空和摘要格式；原生端继续检查私有目录、包名、签名及完整文件摘要。
     async def install_apk(self, path: str, expected_sha256: str) -> dict[str, Any]:
         if not isinstance(path, str) or not path:
             raise ValueError("path must be a non-empty string")

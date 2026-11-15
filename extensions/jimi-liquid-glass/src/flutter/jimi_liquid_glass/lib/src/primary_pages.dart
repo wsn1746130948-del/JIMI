@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 三个主页面的保留与切换宿主，复用页面状态并安排过渡期间的显示层。
+// 页面模型变更与导航动作分开，避免点击底栏时重新创建所有输入、列表和背景。
+
 import 'package:flet/flet.dart';
 import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
@@ -107,6 +111,7 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
   }
 
   void _placeTarget(int target) {
+    // 页面身份与轨道槽位分离；保留当前已画出的两页，第三次点击只从最近边缘加入新目标。
     final at = _boundedPosition;
     final painted = _paintedPages;
     // Never exchange pixels in an already visible slot. Unseen old targets
@@ -157,6 +162,7 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
   }
 
   Future<void> _retarget() async {
+    // 新目标接管当前位移与速度，代次使被打断动画不能发 settled；稳定后只保留目标槽映射。
     final serial = ++_generation;
     final target = _target;
     final velocity = _position.velocity;
@@ -197,6 +203,7 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
 
   @override
   Widget build(BuildContext context) => LiquidMotionScope(
+    // 页面子树继续保留输入/滚动状态，只有可见页启用 ticker；每帧位置由 RenderPrimaryTrack 绘制。
     motion: _position,
     child: _PrimaryTrack(
       position: _position,
@@ -299,6 +306,7 @@ class RenderPrimaryTrack extends RenderBox
   }
 
   void _tick() {
+    // 位移变化只标记绘制与语义失效，不触发布局；布局尺寸变化仍走正常 performLayout。
     markNeedsPaint();
     markNeedsSemanticsUpdate();
   }
@@ -324,6 +332,7 @@ class RenderPrimaryTrack extends RenderBox
       position.value.clamp(_firstSlot, _lastSlot).toDouble();
 
   Offset _offset(int index) {
+    // 相邻页共用物理像素边界，避免分数像素上的两个透明覆盖边缘露出一像素缝隙。
     final dx =
         ((slots[index] ?? _boundedPosition + 2) - _boundedPosition) *
         size.width;
@@ -358,6 +367,7 @@ class RenderPrimaryTrack extends RenderBox
 
   @override
   bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    // 动画中两页可以同时可见，但点击和无障碍语义只归选中页，防止后台页面接收用户操作。
     RenderBox? child = firstChild;
     var index = 0;
     while (child != null) {

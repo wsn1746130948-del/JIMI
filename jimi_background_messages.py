@@ -1,3 +1,6 @@
+# Android 后台收信的授权引导与原生服务状态协调器。
+# 服务端登录凭据仅在内存交接；设置页、账号 scope 和原生接收器状态各自独立，不能用旧页面状态覆盖新账号。
+
 """Opt-in Android inbox setup and account-scoped native handover."""
 from __future__ import annotations
 
@@ -49,7 +52,8 @@ class BackgroundMessages:
     def allowed(self) -> bool:
         ui = self.ui
         return bool(ui.phone and ui._startup_access_ready and not ui._full_account_ban
-                    and not ui._policy_pending() and not ui._policy_gate_visible)
+                    and not ui._policy_pending() and not ui._policy_gate_visible
+                    and ui.feature_enabled("chat") and ui.feature_enabled("background_messages"))
 
     def conversation(self, next_kind: str | None = None) -> str:
         ui = self.ui
@@ -67,6 +71,12 @@ class BackgroundMessages:
             self._grant = (self.ui._cache_scope(), dict(grant))
 
     def schedule(self, *, next_kind: str | None = None) -> None:
+        # 把高频页面变化合并为一次同步任务；revision 记录同步期间的新意图，最终要追到最新会话。
+        top = self.ui._secondary_stack[-1] if self.ui._secondary_stack else None
+        kind = next_kind if next_kind is not None else (top or {}).get("kind")
+        if kind != "background_messages":
+            self._view = None
+            self._view_scope = ""
         if not self.supported():
             return
         self._revision += 1
@@ -89,6 +99,7 @@ class BackgroundMessages:
         return str(state.get("phone") or "") == phone and str(state.get("base_url") or "").rstrip("/") == server.rstrip("/")
 
     async def sync(self) -> None:
+        # 同一把异步锁串行化查询、清理和配置；先移除其他账号的接收状态，再应用当前账号授权。
         if not self.supported():
             return
         async with self._lock:
@@ -110,7 +121,8 @@ class BackgroundMessages:
                     # native receiver while its startup account probe is pending.
                     # The server checks membership, bans and policies on each poll.
                     if (enabled and phone and not ui._startup_access_ready and not ui._full_account_ban
-                            and not ui._policy_pending() and not ui._policy_gate_visible):
+                            and not ui._policy_pending() and not ui._policy_gate_visible
+                            and ui.feature_enabled("chat") and ui.feature_enabled("background_messages")):
                         self.state = state
                         return
                     if enabled:
@@ -148,7 +160,11 @@ class BackgroundMessages:
                 self.state = {"available": False}
 
     async def clear(self, phone: str, server: str) -> None:
+        # 退出登录时按原手机号与服务器清理；锁内重查身份，避免迟到清理抹掉新账号接收器。
         self._grant = None
+        self._view = None
+        self._view_scope = ""
+        self._guide_open = False
         self._suspended_scope = ""
         self._startup_scope = ""
         if not self.supported():
@@ -164,6 +180,7 @@ class BackgroundMessages:
                 pass
 
     async def startup(self) -> None:
+        # 等待欢迎页与原生状态稳定后消费通知点击；只有仍在原账号且可访问聊天时才展示首次引导。
         if not self.supported():
             return
         scope = self.ui._cache_scope()
@@ -195,7 +212,10 @@ class BackgroundMessages:
         ui = self.ui
         records = ui.store.settings.get("background_messages_guides", {})
         records = dict(records) if isinstance(records, dict) else {}
-        records[ui._cache_scope()] = GUIDE_EDITION
+        scope = ui._cache_scope()
+        records.pop(scope, None)
+        records[scope] = GUIDE_EDITION
+        records = dict(list(records.items())[-32:])
         ui.store.settings["background_messages_guides"] = records
         try:
             ui.store.save_settings()
@@ -290,6 +310,7 @@ class BackgroundMessages:
             self.ui.show_snack("暂时无法打开系统设置，请在手机设置中找到 JIMI", True)
 
     async def set_enabled(self, enabled: bool) -> None:
+        # 用户显式开启时才请求通知权限；权限返回后再次核对账号，凭据交接成功后才从内存释放。
         if self._busy or not self.allowed():
             return
         self._busy = True
@@ -341,6 +362,7 @@ class BackgroundMessages:
                 self.render()
 
     async def consume_click(self) -> bool:
+        # 通知只携带会话定位信息；账号、服务器、联系人关系通过检查后，才导航到当前账号的对应会话。
         ui = self.ui
         if not self.allowed() or not self.visible:
             return False

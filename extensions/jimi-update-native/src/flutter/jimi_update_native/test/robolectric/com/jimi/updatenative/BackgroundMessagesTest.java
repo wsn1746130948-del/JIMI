@@ -1,3 +1,7 @@
+// 测试阅读说明：本文件覆盖“Background Messages”的回归场景。
+// 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+// 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 package com.jimi.updatenative;
 
 import android.app.Application;
@@ -200,6 +204,14 @@ public class BackgroundMessagesTest {
         BackgroundMessages.prefs(app).edit().putBoolean("enabled", true).commit();
         createService(); controller.startCommand(0, 1);
         assertTrue(oldRequest.await(5, TimeUnit.SECONDS));
+        Notification marker = shadowOf(service).getLastForegroundNotification();
+        assertEquals(0, marker.defaults);
+        assertNull(marker.sound);
+        assertNull(marker.vibrate);
+        assertTrue((marker.flags & Notification.FLAG_ONLY_ALERT_ONCE) != 0);
+        controller.startCommand(0, 2);
+        assertSame("an already running receiver must not repost its status", marker,
+                shadowOf(service).getLastForegroundNotification());
         long renewalStarted = System.nanoTime();
         BackgroundMessages.configure(app, config(true, "200", "new-token", base));
         assertTrue("renewal must interrupt rather than wait for the old response", System.nanoTime() - renewalStarted < TimeUnit.SECONDS.toNanos(2));
@@ -258,6 +270,26 @@ public class BackgroundMessagesTest {
         assertNotEquals(messages.get(0).contentIntent, messages.get(1).contentIntent);
         BackgroundMessages.cancelMessages(app);
         assertTrue(shadowOf(app.getSystemService(NotificationManager.class)).getAllNotifications().isEmpty());
+    }
+
+    @Test public void remoteDisablePausesWithoutDiscardingTheLoginCredential() throws Exception {
+        try (okhttp3.mockwebserver.MockWebServer endpoint = new okhttp3.mockwebserver.MockWebServer()) {
+            endpoint.enqueue(new okhttp3.mockwebserver.MockResponse().setResponseCode(403)
+                    .setBody("{\"status\":\"error\",\"code\":\"FEATURE_DISABLED\"}"));
+            endpoint.start(java.net.InetAddress.getByName("127.0.0.1"), 0);
+            BackgroundMessages.configure(app, config(false, "100", "read-only", endpoint.url("/").toString()));
+            BackgroundMessages.prefs(app).edit().putBoolean("enabled", true).commit();
+            createService(); controller.startCommand(0, 1);
+            assertNotNull(endpoint.takeRequest(5, TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (BackgroundMessages.running && System.nanoTime() < deadline) Thread.sleep(10);
+            assertFalse(BackgroundMessages.running);
+            assertEquals("feature_disabled", BackgroundMessages.prefs(app).getString("reason", ""));
+            assertTrue(BackgroundMessages.paused(BackgroundMessages.prefs(app)));
+            assertEquals("read-only", BackgroundMessages.token(app));
+            assertFalse((Boolean) BackgroundMessages.state(app).get("requires_auth"));
+            assertEquals(1, endpoint.getRequestCount());
+        }
     }
 
     /** The JVM provides real AES/GCM; only Android's device-key storage is substituted. */

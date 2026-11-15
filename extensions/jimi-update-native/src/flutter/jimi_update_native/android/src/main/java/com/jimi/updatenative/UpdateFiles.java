@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 安装更新文件的私有目录、尺寸与复制校验工具。
+// 规范化路径后再确认目录归属，防止越界或链接绕过；未完成副本不能作为已验证安装包使用。
+
 package com.jimi.updatenative;
 
 import java.io.File;
@@ -30,6 +34,7 @@ public final class UpdateFiles {
                 file -> !file.getAbsoluteFile().equals(file.getCanonicalFile()));
     }
 
+    // 审阅说明：拒绝路径折叠、越界及任意一级符号链接；只接受应用私有 jimi_updates/apk 内普通文件。
     public static File privateApk(File dataDir, String path, LinkChecker links) throws IOException {
         if (path == null || path.indexOf('\0') >= 0) {
             throw new SecurityException("invalid_path");
@@ -95,6 +100,7 @@ public final class UpdateFiles {
         }
     }
 
+    // 审阅说明：逐块复制同时检查中断、体积及 SHA-256；调用者负责失败时丢弃未完成目标。
     public static long copyVerified(InputStream input, OutputStream output,
             String expected, long limit) throws IOException {
         String hash = sha256Argument(expected);

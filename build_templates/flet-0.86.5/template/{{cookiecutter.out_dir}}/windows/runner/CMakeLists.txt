@@ -1,3 +1,6 @@
+# 桌面外壳构建规则模板：组装宿主、Flutter 引擎、插件和随包资源。
+# 这些是构建时规则；安装目标指向构建产物目录，不应指向项目源代码或用户数据。
+
 cmake_minimum_required(VERSION 3.14)
 project(runner LANGUAGES CXX)
 

@@ -32,6 +32,7 @@ class RelayDirectory:
         self.clock = clock
 
     @staticmethod
+    # 缓存键包含文件身份、大小和高精度时间，识别原子替换后的新权限文件。
     def _stamp(st):
         # os.replace can preserve both the apparent timestamp and file size.
         return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
@@ -40,6 +41,7 @@ class RelayDirectory:
     def _error():
         return RelayError("账号或权限数据暂时无法读取，请稍后重试", "PRIVATE_CHAT_ACL_UNAVAILABLE", 503)
 
+    # 文件变化后重新校验并投影权限；读取失败缓存为拒绝，不沿用过期允许结果。
     def _get(self, key):
         path = self.paths[key]
         try:
@@ -75,6 +77,7 @@ class RelayDirectory:
         return value
 
     @staticmethod
+    # 只保留权限检查所需字段，拒绝异常封禁时间和不完整协议记录。
     def _project(key, data):
         if not isinstance(data, dict):
             raise ValueError()
@@ -125,6 +128,7 @@ class RelayDirectory:
     def friends(self):
         return self._get("friends")
 
+    # 好友中继同时受当前封禁和协议状态限制，不仅检查会话创建时的条件。
     def allowed(self, phone):
         until = self._get("bans").get(phone, 0)
         version, accepted = self._get("policies")
@@ -148,6 +152,7 @@ class _Pipe:
     chunks: deque = field(default_factory=deque)
     first: int = 0
 
+    # 每方向最多八个块；重复序号内容一致可幂等确认，超前或冲突序号拒绝。
     def write(self, index, chunk):
         offset = index - self.first
         if offset == len(self.chunks):
@@ -158,6 +163,7 @@ class _Pipe:
             raise RelayError("转发顺序已变化", "PRIVATE_CHAT_ORDER", 409)
         return {"next": index + 1}
 
+    # 读者通过下一序号确认前一块，再返回当前块，网络重试不会提前丢失未确认内容。
     def read(self, index):
         offset = index - self.first
         if offset not in (0, 1) or offset > len(self.chunks):
@@ -193,18 +199,21 @@ class PrivateRelay:
         self.sweeping = False
         self.attempts = {}
 
+    # 移除房间和双方索引，并清空两个内存队列；中继不写入聊天 JSON。
     def _drop(self, room):
         self.rooms.pop(room.id, None)
         for person, pipe in zip(room.people, room.pipes):
             self.by_user.pop(person, None)
             pipe.chunks.clear()
 
+    # 任意一端超过活动期限便释放整个会话，防止离线端无限占住对方。
     def _expire(self):
         now = self.now()
         for room in tuple(self.rooms.values()):
             if now >= min(room.seen) + _TTL:
                 self._drop(room)
 
+    # 只在有房间时保留一个清理线程，条件等待到最近到期点后重查。
     def _sweep(self):
         with self.condition:
             try:
@@ -223,6 +232,7 @@ class PrivateRelay:
             self.attempts.clear()
             self.condition.notify_all()
 
+    # 每次操作重新检查双向好友、UID 和双方权限，注销重建不会继承旧会话。
     def _check_pair(self, a, b):
         directory = self.uids()
         friends = self.friends()
@@ -231,6 +241,7 @@ class PrivateRelay:
             raise RelayError("当前不能与该好友开启临时加密聊天", "PRIVATE_CHAT_DENIED", 403)
         return directory[a], directory[b]
 
+    # 按请求来源限制密码失败尝试；发放的凭据只属于 private_chat 作用域。
     def _grant(self, phone, password, source):
         # Only issue a scoped grant after password verification, with a bounded retry window.
         with self.condition:
@@ -253,6 +264,7 @@ class PrivateRelay:
             self.attempts.pop(source, None)
         return {"private_chat_token": token}
 
+    # 一账号同一时刻只在一个房间；会话 ID、设备和 UID 一致的重试复用原房间。
     def _invite(self, phone, device, room, data):
         peer, identifier = data.get("peer"), _id(data.get("session"))
         if not isinstance(peer, str) or not 1 <= len(peer) <= 128:
@@ -272,6 +284,7 @@ class PrivateRelay:
         self.condition.notify_all()
         return room.view(0)
 
+    # 传输的是有限长度不透明字节块；此层不解析或保存明文聊天内容。
     def _transfer(self, op, room, side, data):
         index = data.get("index")
         if type(index) is not int or not 0 <= index < 2**53:
@@ -292,6 +305,7 @@ class PrivateRelay:
         room.seen[side] = self.now()
         return result
 
+    # 先取账号数据库锁，再取中继条件锁；各操作必须保持此顺序以避免死锁。
     def dispatch(self, op, data, bearer, source=""):
         if not isinstance(data, dict):
             raise RelayError("请求格式无效")
@@ -341,6 +355,7 @@ class PrivateRelay:
                     raise RelayError("好友尚未同意密聊", "PRIVATE_CHAT_PENDING", 409)
                 return self._transfer(op, room, side, data)
 
+    # HTTP 请求体另限 32 KiB，令牌从 Authorization 头读取，响应禁止缓存。
     def install(self, app):
         self.proof.install(app)
 

@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 过滤或合并主页面模型变化，减少无业务变化时的整树更新。
+// 模型相等性必须覆盖实际影响显示的字段；忽略字段会造成旧内容常驻，比较过宽则会增加刷新。
+
 package com.jimi.liquidglass
 
 import org.json.JSONObject
@@ -14,6 +18,7 @@ internal class PrimaryModelGate(initial: JSONObject) {
     private var latest = initial
     private var pending: JSONObject? = null
 
+    // 壳层增量只能用于当前 generation 与内容版本，防止旧导航确认嫁接到新账号模型。
     fun acceptShell(shell: JSONObject): JSONObject? {
         if (shell.optString("generation") != latest.optString("generation") ||
             shell.optLong("content_revision") != latest.optLong("content_revision")) return null
@@ -24,6 +29,7 @@ internal class PrimaryModelGate(initial: JSONObject) {
         return accept(next)
     }
 
+    // 先按代次/修订拒绝旧输入；转场中延迟昂贵内容，但导航、焦点和安全区仍即时发布。
     fun accept(next: JSONObject): JSONObject? {
         val generationChanged = next.optString("generation") != latest.optString("generation")
         if (!generationChanged && next.optLong("revision") < latest.optLong("revision")) return null
@@ -42,6 +48,7 @@ internal class PrimaryModelGate(initial: JSONObject) {
             if (!immediateChanged(next)) return null
             return publish(next)
         }
+        // 只保留最新待提交业务快照；即时字段单独覆盖 current，保持旧内容图直到动画稳定。
         pending = next
         // A revision/heartbeat is bookkeeping, not a visible shell change.
         // Publishing a new JSONObject here invalidates the whole Compose root
@@ -57,6 +64,7 @@ internal class PrimaryModelGate(initial: JSONObject) {
         return publish(immediate)
     }
 
+    // 旧 composition 的 dispose 回调不能释放新代次的门禁；停止时一次性提交最后待处理内容。
     fun motionChanged(value: Boolean, generation: String = current.optString("generation")): JSONObject? {
         // A disposed old composition must not release a new generation's gate.
         if (generation != current.optString("generation")) return null

@@ -1,0 +1,229 @@
+# 测试阅读说明：本文件覆盖“文件、音频、视频传输与缓存”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 临时文件只属于本次用例，结束后应清理；不要把真实账号、密钥或聊天数据库带进夹具。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
+"""Attachment routes and client retry paths, all local fixtures and mocked I/O."""
+
+import ast
+import asyncio
+import copy
+import io
+from pathlib import Path
+import re
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+import uuid
+import wave
+
+from flask import Flask, jsonify, request, send_file
+from werkzeug.datastructures import FileStorage
+
+import jimi_chat_media_server as media
+from jimi_chat_media import ChatMedia
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def wav(seconds=1):
+    data = io.BytesIO()
+    with wave.open(data, "wb") as output:
+        output.setnchannels(1); output.setsampwidth(2); output.setframerate(8000)
+        output.writeframes(b"\0\0" * int(8000 * seconds))
+    return data.getvalue()
+
+
+class ServerMediaTests(unittest.TestCase):
+    def setUp(self):
+        directory = ROOT / "build" / "test-temp"
+        directory.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=directory)
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.db = {"users": {"a": {}, "b": {}, "c": {}}, "groups": {"g": {"members": ["a", "b"]}}, "chats": {}}
+        self.ban = {}; self.policy = set()
+        app = Flask(__name__); app.testing = True
+        app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
+        names = {"bound_chat_attachment_request", "upload_chat_attachment", "get_chat_attachment", "send_msg",
+                 "enforce_account_ban", "enforce_policy_acceptance", "get_room_id", "recall_message"}
+        tree = ast.parse((ROOT / "123.py").read_text(encoding="utf-8"))
+        selected = [node for node in tree.body if (isinstance(node, ast.FunctionDef) and node.name in names)
+                    or (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in {
+                        "BAN_ACTOR_FIELDS", "PUBLIC_BOOTSTRAP_ENDPOINTS"} for t in node.targets))]
+        self.env = {"app": app, "jsonify": jsonify, "request": request, "send_file": send_file,
+            "chat_media": media, "CHAT_ATTACHMENT_DIR": str(self.root), "DB_LOCK": threading.RLock(),
+            "USER_DB": "users", "GROUP_DB": "groups", "CHAT_DB": "chats", "JIMI_AI_ID": "ai",
+            "time": time, "uuid": uuid, "re": re, "mark_active": Mock(),
+            "load_db": lambda name: copy.deepcopy(self.db[name]), "save_db": lambda name, data: self.db.update({name: copy.deepcopy(data)}),
+            "user_summary": lambda sender: {"nickname": sender}, "moderate_chat_message": Mock(return_value=None),
+            "public_account_ban": lambda phone: None, "queue_group_assistant": Mock(),
+            "account_ban_status": lambda phone: self.ban.get(phone),
+            "policy_status": lambda phone: {"policy_required": phone in self.policy}}
+        exec(compile(ast.Module(body=selected, type_ignores=[]), "isolated-media-server", "exec"), self.env)
+        self.client = app.test_client()
+
+    def upload(self, content=b"document", name="notes.txt", kind="file", **extra):
+        return self.client.post("/api/upload_chat_attachment", data={"sender": "a", "receiver": "b",
+            "target_type": "friend", "kind": kind, "file": (io.BytesIO(content), name), **extra})
+
+    def send(self, uploaded, **extra):
+        return self.client.post("/api/send_msg", json={"sender": "a", "receiver": "b", "target_type": "friend",
+            "content_type": "file", "media_url": uploaded["media_url"], "client_message_id": "fixture-1", **extra})
+
+    def test_files_are_bounded_and_failure_cleans_partial_output(self):
+        for payload in (b"", b"x" * 17):
+            with patch.object(media, "MAX_ATTACHMENT_BYTES", 16):
+                self.assertEqual(self.upload(payload).status_code, 400)
+            self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_filename_mime_and_untrusted_metadata_are_safe_and_canonical(self):
+        uploaded = self.upload(b"<script>alert(1)</script>", "../../hello.html").json
+        self.assertEqual(uploaded["attachment"]["name"], "hello.html")
+        sent = self.send(uploaded, attachment={"name": "faked", "size": 0}).json["message"]
+        self.assertEqual(sent["attachment"], uploaded["attachment"])
+        response = self.client.get(uploaded["media_url"], headers={"X-Jimi-Account": "b"})
+        self.assertTrue(response.headers["Content-Disposition"].startswith("attachment;"))
+        self.assertEqual(response.mimetype, "application/octet-stream")
+        self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        response.close()
+
+    def test_sender_room_type_and_download_membership_are_checked(self):
+        uploaded = self.upload().json
+        for args in ({"sender": "c"}, {"receiver": "c"}, {"content_type": "audio"},
+                     {"media_url": "https://untrusted.invalid/a"}, {"target_type": "other"}):
+            self.assertEqual(self.send(uploaded, **args).status_code, 400)
+        for account in (None, "missing", "c"):
+            headers = {"X-Jimi-Account": account} if account else {}
+            self.assertEqual(self.client.get(uploaded["media_url"], headers=headers).status_code, 403)
+        group = self.upload(receiver="g", target_type="group").json
+        response = self.client.get(group["media_url"], headers={"X-Jimi-Account": "b"})
+        self.assertEqual(response.status_code, 200); response.close()
+        self.db["groups"]["g"]["members"].remove("b")
+        self.assertEqual(self.client.get(group["media_url"], headers={"X-Jimi-Account": "b"}).status_code, 403)
+
+    def test_bans_policies_and_group_access_guard_upload_before_storage(self):
+        self.ban["a"] = {"mode": "chat", "message": "blocked", "until": 999}
+        self.assertEqual(self.upload().status_code, 403)
+        self.ban.clear(); self.policy.add("a")
+        self.assertEqual(self.upload().status_code, 403)
+        self.policy.clear()
+        self.assertEqual(self.upload(receiver="missing", target_type="group").status_code, 403)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_voice_real_duration_and_media_signature(self):
+        result = self.upload(wav(), "voice.wav", "audio", voice="1", duration="59").json
+        self.assertEqual(result["attachment"]["duration"], 1)
+        self.assertTrue(result["attachment"]["voice"])
+        self.assertEqual(self.upload(b"html", "movie.mp4", "video").status_code, 400)
+        self.assertEqual(self.upload(wav(61), "voice.wav", "audio", voice="1").status_code, 400)
+        self.assertEqual(self.upload(wav(), "voice.wav", "audio", duration="nan").status_code, 400)
+
+    def test_retries_are_idempotent_and_moderation_sees_metadata(self):
+        uploaded = self.upload().json
+        first = self.send(uploaded).json
+        second = self.send(uploaded).json
+        self.assertEqual(first["message"]["id"], second["message"]["id"])
+        self.assertEqual(len(self.db["chats"]["a_b"]), 1)
+        checked = self.env["moderate_chat_message"].call_args.args[-1]
+        self.assertEqual(checked["attachment"]["name"], "notes.txt")
+        result = self.client.post("/api/recall_message", json={"phone": "a", "target_id": "b",
+            "target_type": "friend", "message_id": first["message"]["id"]})
+        self.assertIsNone(result.json["message"]["attachment"])
+
+    def test_request_limit_is_only_raised_for_attachment_route(self):
+        # Exercise the route hook with a content length header without allocating 34 MB.
+        with self.env["app"].test_request_context("/api/upload_chat_attachment", method="POST"):
+            self.env["bound_chat_attachment_request"]()
+            self.assertEqual(request.max_content_length, 33 * 1024 * 1024)
+        with self.env["app"].test_request_context("/api/send_msg", method="POST"):
+            self.env["bound_chat_attachment_request"]()
+            self.assertEqual(request.max_content_length, 16 * 1024 * 1024)
+
+
+class ClientMediaTests(unittest.IsolatedAsyncioTestCase):
+    async def test_malformed_cached_attachment_still_renders(self):
+        ui = SimpleNamespace(palette=SimpleNamespace(text="#111111", on_accent="#ffffff"))
+        controller = ChatMedia(ui)
+        for metadata in ("bad", {"duration": "nan", "size": "bad", "voice": True},
+                         {"duration": [], "size": float("inf"), "voice": True}):
+            self.assertIsNotNone(controller.render({"type": "audio", "attachment": metadata}, True))
+
+    async def test_cancelled_recording_removes_only_recorder_temp_file(self):
+        directory = ROOT / "build" / "test-temp"
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=directory) as folder:
+            path = Path(folder) / "jimi_voice" / "voice_123456.wav"
+            path.parent.mkdir(); path.write_bytes(wav())
+            ui = SimpleNamespace(active_chat=None, chat_epoch=1, _cache_scope=lambda: "scope")
+            await ChatMedia(ui).send_recording(str(path), 1)
+            self.assertFalse(path.exists())
+            selected = Path(folder) / "recording.wav"
+            selected.write_bytes(wav())
+            await ChatMedia(ui).send_recording(str(selected), 1)
+            self.assertTrue(selected.exists())
+
+    async def test_download_uses_account_header_and_rejects_external_urls_and_partial_bytes(self):
+        directory = ROOT / "build" / "test-temp"
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=directory) as folder:
+            ui = SimpleNamespace(store=SimpleNamespace(root=Path(folder)),
+                api=SimpleNamespace(absolute_media_url=lambda path: "https://fixture.invalid" + path))
+            controller = ChatMedia(ui)
+            message = {"media_url": "/api/chat_attachment/" + "b" * 48,
+                       "attachment": {"name": "notes.txt", "size": 5}}
+            opener = Mock(); opener.open.return_value = io.BytesIO(b"short")
+            with patch("jimi_chat_media.urllib.request.build_opener", return_value=opener):
+                local = controller._download(message, "scope", "account")
+                self.assertEqual(local.read_bytes(), b"short")
+                self.assertEqual(opener.open.call_args.args[0].get_header("X-jimi-account"), "account")
+                local.unlink()
+                opener.open.return_value = io.BytesIO(b"bad")
+                with self.assertRaisesRegex(ValueError, "不完整"):
+                    controller._download(message, "scope", "account")
+                self.assertEqual(list(local.parent.iterdir()), [])
+                with self.assertRaisesRegex(ValueError, "地址无效"):
+                    controller._download({**message, "media_url": "https://other.invalid/file"}, "scope", "account")
+
+    async def test_failed_send_reuses_upload_and_identifier_on_retry(self):
+        chat = {"id": "b", "type": "friend"}
+        posted = []
+        response = {"status": "success", "message": {"id": "confirmed"}}
+        api = SimpleNamespace(upload_bytes=Mock(), send_message=Mock())
+        ui = SimpleNamespace(active_chat=chat, chat_epoch=3, _cache_scope=lambda: "scope", _sending_ids=set(),
+            _outgoing_room=lambda chat, scope: (scope, chat["type"], chat["id"]),
+            _outgoing_retry_allowed=lambda *args: True, _publish_outgoing=lambda chat, scope, message: posted.append(dict(message)) or message,
+            page=SimpleNamespace(run_task=Mock()), _scroll_outgoing_latest=AsyncMock(),
+            _scroll_chat_to_latest=AsyncMock(), load_chat_messages=AsyncMock(), api=api,
+            _confirm_outgoing=Mock(), show_chat_error=Mock(), call_api=AsyncMock(side_effect=[OSError("offline"), response]))
+        ui._finish_outgoing = ui._sending_ids.discard
+        outgoing = {"sender": "a", "type": "file", "client_message_id": "same-id", "_send_state": "sending",
+                    "media_url": "/api/chat_attachment/" + "a" * 48, "attachment": {"name": "notes.txt", "size": 1}}
+        client = ChatMedia(ui)
+        await client._send(outgoing, chat, "scope", 3)
+        self.assertEqual(posted[-1]["_send_state"], "failed")
+        await client.retry(posted[-1])
+        self.assertEqual(ui.call_api.await_count, 2)
+        for call in ui.call_api.await_args_list:
+            self.assertIs(call.args[0], api.send_message)
+            self.assertEqual(call.args[-2], "same-id")
+        self.assertFalse(ui._sending_ids)
+
+    async def test_scope_change_during_picker_does_not_send(self):
+        ui = SimpleNamespace(active_chat={"id": "b", "type": "friend"}, chat_epoch=3,
+                             _cache_scope=lambda: "scope", show_chat_error=Mock())
+        controller = ChatMedia(ui)
+        async def picked(**kwargs):
+            ui.chat_epoch += 1
+            return [SimpleNamespace(name="file.txt", path=None, bytes=b"data", size=4)]
+        with patch("jimi_chat_media.ft.FilePicker") as picker, patch.object(controller, "_queue", new_callable=AsyncMock) as queue:
+            picker.return_value.pick_files = picked
+            await controller.pick("file")
+            queue.assert_not_awaited()
+
+
+if __name__ == "__main__":
+    unittest.main()

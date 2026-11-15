@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 原生性能模式资源协调，包括预热、生命周期和显示刷新偏好。
+// 预热必须有边界，关闭或后台化时应撤销相关工作；持续占满 CPU/GPU 不能视为流畅保证。
+
 import 'dart:async';
 import 'dart:ui' as ui;
 
@@ -55,6 +59,7 @@ class NativePerformanceMode with WidgetsBindingObserver {
   }
 
   void _sync() {
+    // 用户偏好只有在前台才持有延迟/刷新率租约；后台立即撤销，即使 Python 端暂时没有响应。
     final active = _enabled && _foreground && !_disposed;
     if (active != _active) {
       _active = active;
@@ -83,6 +88,7 @@ class NativePerformanceMode with WidgetsBindingObserver {
   }
 
   Future<void> _warmSafely(int epoch) async {
+    // epoch 使关闭/后台后的异步预热失效；同一失败代次不循环重试，重新启用才创建新的有限尝试。
     bool current() =>
         !_disposed && _active && _warmRequested && epoch == _warmEpoch;
     try {
@@ -126,6 +132,7 @@ class NativePerformanceMode with WidgetsBindingObserver {
 /// These warm the driver pipelines used by actual glass without taking a screen
 /// capture, changing a visible widget, or retaining a second page texture.
 Future<void> warmLiquidMaterialPipelines(bool Function() current) async {
+  // 仅两种 160x96 合成材质，空闲槽间检查取消；没有隐藏页面录制或持续满负荷渲染。
   if (!current() || !ui.ImageFilter.isShaderFilterSupported) return;
   final programs = await Future.wait([
     LiquidProgram.load(),
@@ -236,6 +243,7 @@ Future<void> warmLiquidMaterialPipelines(bool Function() current) async {
       // toImage waits for this synthetic raster, without a CPU readback.
       // Check cancellation before submitting any additional variant.
     } finally {
+      // toImage 返回后所有临时资源按持有关系释放，预热缓存仅在程序层，不保留背景纹理。
       image?.dispose();
       scene?.dispose();
       shell?.dispose();

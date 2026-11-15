@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 安装流程状态的本地记录，跨系统安装确认界面保存待完成操作信息。
+// 状态写入不代表安装成功，最终结果以系统回调为准；过期状态应避免阻止之后的正常更新。
+
 package com.jimi.updatenative;
 
 import android.content.Context;
@@ -18,6 +22,7 @@ final class InstallState {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
+    // 审阅说明：同步写 session 与随机回调 token；状态跨引擎重建保留，但不代表系统安装成功。
     static synchronized void submitted(Context context, int session, String token,
             String hash, String packageName, long versionCode) {
         boolean saved = prefs(context).edit().clear()
@@ -43,6 +48,7 @@ final class InstallState {
         if (!e.commit()) throw new IllegalStateException("install_state_write_failed");
     }
 
+    // 审阅说明：比较当前 session/token 与写入保持同一锁，迟到广播不能覆盖后一次安装状态。
     static synchronized boolean changedIfMatches(Context context, int session, String token,
             String status, int installerStatus, String reason) {
         if (!matches(context, session, token)) return false;

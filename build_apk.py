@@ -23,6 +23,7 @@ import zipfile
 
 from jimi_update_protocol import MAX_FILE_SIZE, android_manifest_fingerprint, apk_inventory
 
+# 此模块导入不会开始构建；main 只有显式传版本/构建号且未选 check-only 才调用 Flet。
 ROOT = Path(__file__).resolve().parent
 ANDROID_ARCHITECTURES = ("arm64-v8a", "armeabi-v7a", "x86_64")
 DEFAULT_ARCHITECTURES = ("arm64-v8a",)
@@ -38,6 +39,8 @@ REQUIRED_APP_FILES = (
     "jimi_modern_ui.py", "jimi_ui_picker.py", "jimi_update_boot.py",
     "jimi_update_client.py", "jimi_update_protocol.py",
     "jimi_functions_ui.py", "jimi_functions_client.py", "jimi_functions_protocol.py",
+    "jimi_feature_flags.py", "jimi_feature_flags_ui.py",
+    "jimi_chat_composer.py", "jimi_chat_media.py",
     "jimi_storage_cleanup.py", "jimi_storage_ui.py", "jimi_server_connection.py",
     "jimi_browser.py", "jimi_compose_ui.py", "jimi_ai.py", "jimi_plus_ui.py", "jimi_group_assistant_ui.py",
     "jimi_background_messages.py", "jimi_private_chat_ui.py", "jimi_ban_appeals_ui.py", "jimi_feedback_ui.py", "jimi_feedback_log.py",
@@ -46,11 +49,13 @@ REQUIRED_APP_FILES = (
 
 
 def packaging_exclusions(root: Path) -> list[str]:
+    # 先合并项目排除项再展开根目录通配符，保留必需手机模块，并阻断私钥/账号库/构建产物打包。
     config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     excluded = set(config["tool"]["flet"]["app"].get("exclude", []))
     # CLI --exclude overrides the TOML list. Merge first and expand patterns
     # ourselves; serious_python compares each argument to a literal path.
     excluded.update({"extensions", "previews", "build", "build_apk.py",
+                     "jimi_feature_flags_server.py", "jimi_chat_media_server.py", "mobile_features.json",
                      "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin",
                      "jimi_group_assistant.py", "jimi_server_runtime.py", "jimi_remote_admin.py",
                      "jimi_ban_appeals_server.py", "jimi_private_relay.py", "bans_db.json",
@@ -77,6 +82,7 @@ def packaging_exclusions(root: Path) -> list[str]:
 
 
 def target_architectures(root: Path, requested: list[str] | None = None) -> tuple[str, ...]:
+    # 显式参数优先于项目默认值；去重但保留顺序，校验产物时要求 ABI 集合完全一致。
     if requested is None:
         config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
         requested = config.get("tool", {}).get("flet", {}).get("android", {}).get(
@@ -108,6 +114,7 @@ def verify_apk_architectures(apk: zipfile.ZipFile, expected: tuple[str, ...]) ->
 
 
 def verify_apk(path: Path, *, architectures: tuple[str, ...] | None = None) -> dict:
+    # 打包成功不等于可发布：继续检查内嵌源码、原生活动声明与更新清单，避免分发不可启动 APK。
     # Explain leaked build files before the publisher's size-limit exception.
     with zipfile.ZipFile(path) as apk:
         data = apk.read("assets/app.zip")
@@ -215,6 +222,7 @@ def build_command(version: str, build_number: int, excluded: list[str],
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Python 下载与 Gradle 使用相同代理；仅检查模式在创建子进程之前返回，不生成或发布 APK。
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version")
     parser.add_argument("--build-number", type=int)

@@ -20,6 +20,7 @@
 // Returns true when this process was handled as a multiprocessing child. In
 // that case, exit_code receives the interpreter process exit code.
 static bool MaybeRunPythonChild(int& exit_code) {
+  // 用系统解析后的 UTF-16 argv 调用可选 Python 桥；分流发生在窗口、COM 和引擎初始化之前。
   using SpArgvFn = int (*)(int, wchar_t **);
 
   int argc = 0;
@@ -52,6 +53,7 @@ static bool MaybeRunPythonChild(int& exit_code) {
   }
 
   ::LocalFree(argv);
+  // argv 由 CommandLineToArgvW 分配；桥句柄保持到进程结束，供后续 Python 插件复用。
   return handled;
 }
 
@@ -81,6 +83,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);
+  // 栈上窗口对象负责退出清理；只有 GUI 路径才进入 Win32 消息循环。
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1280, 720);
   if (!window.Create(L"{{ cookiecutter.product_name }}", origin, size)) {

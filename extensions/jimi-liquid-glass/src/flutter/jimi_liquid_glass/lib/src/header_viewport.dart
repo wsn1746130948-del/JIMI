@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 把页面标题、安全区与渐进模糊组合成统一顶部视口，避免多层硬边遮罩。
+// 尺寸变化时重新计算采样范围；背景需要连续，不能为状态栏另铺不匹配的颜色。
+
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -59,6 +63,7 @@ class NativeHeaderViewport extends StatefulWidget {
 class _NativeHeaderViewportState extends State<NativeHeaderViewport> {
   double _headerHeight = 64, _toolbarHeight = 0;
   void _measured(bool header, Size size) {
+    // 忽略亚像素高度抖动，只有实际高度变化才回写布局，避免测量/重建相互驱动。
     if (!mounted ||
         ((header ? _headerHeight : _toolbarHeight) - size.height).abs() < .5)
       return;
@@ -176,6 +181,7 @@ class _ProgressiveHeaderBlurState extends State<ProgressiveHeaderBlur> {
   @override
   void initState() {
     super.initState();
+    // 程序共享、shader 实例私有；离开页面后的异步加载只缓存程序，不向已销毁控件分配实例。
     if (ui.ImageFilter.isShaderFilterSupported) {
       final loaded = _loadedProgram;
       if (loaded != null) {
@@ -324,6 +330,7 @@ class RenderProgressiveHeaderBlur extends RenderBox {
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    // 渐进强度按当前视口变换逆向计算，冻结截图沿用 SnapshotSpace，旋转/缩放不改变渐隐方向。
     if (size.isEmpty) return;
     final matrix = getTransformTo(
       snapshotOrigin?.currentContext?.findRenderObject(),
@@ -385,6 +392,7 @@ class _MeasuredBox extends RenderProxyBox {
   @override
   void performLayout() {
     super.performLayout();
+    // 帧后上报测量值，且要求仍 attached/尺寸未变，避免布局过程中 setState 或过时高度回写。
     if (previous == size) return;
     previous = size;
     final measured = size;

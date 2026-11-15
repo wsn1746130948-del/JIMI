@@ -1,3 +1,7 @@
+# 维护说明（职责与约束）
+# 液态玻璃与页面宿主的 Flet 控件声明，定义 Python 到 Flutter 的属性／事件协议。
+# 这里只描述控件数据，不启动网络或绘制循环；新增字段需同时实现对应原生解析并考虑旧客户端能力。
+
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -10,6 +14,7 @@ class CenterTip(ft.Container):
 
 
 @ft.control("JimiLiquidGlass")
+# 属性名按 Flet 协议发送到同名 Dart 控件；光学参数是逻辑像素，原生绘制时统一换算 DPR。
 class LiquidGlass(ft.Container):
     """Container using the current Flutter backdrop as a refractive GPU input.
 
@@ -41,6 +46,7 @@ class LiquidTabChangeEvent(ft.Event["LiquidTabs"]):
 
 @dataclass
 class LiquidPageSettledEvent(ft.Event["LiquidPageFrame"]):
+    # motion_epoch 回传上层导航意图，动画迟到完成不能据此销毁已重新打开的页面。
     opened: bool = True
     motion_epoch: int = -1
 
@@ -55,6 +61,7 @@ class ChatAvatarAnchor(ft.LayoutControl):
 
 
 @ft.control("JimiLiquidPageFrame")
+# 页面变形保留业务子树，platform_content 告知原生视图不能被 Flutter 纹理截图捕获。
 class LiquidPageFrame(ft.LayoutControl):
     """Full-size retained page, transformed and clipped entirely on the client."""
 
@@ -175,6 +182,7 @@ class ComposeActionEvent(ft.Event["ComposePrimary"]):
 
 
 @ft.control("JimiComposePrimary")
+# model 是内容模型，shell_model 是较轻壳模型；选择/打开事件走 on_action，不把每帧状态回送 Python。
 class ComposePrimary(ft.LayoutControl):
     """Original Compose/Backdrop primary UI; business actions only cross the bridge."""
 
@@ -211,6 +219,7 @@ class EmbeddedBrowser(ft.LayoutControl):
         await self._invoke_method("reload")
 
     async def navigate(self, url: str) -> None:
+        # 显式 navigate 即使 URL 与入口一致也要导航；普通 url 属性回显则可能形成重复加载循环。
         """Navigate even when the requested URL equals the original URL field."""
         await self._invoke_method("navigate", {"url": url})
 
@@ -243,6 +252,7 @@ class LiquidContacts(ft.LayoutControl):
     async def move_to(self, index: int,
                       animation_curve: ft.AnimationCurve = ft.AnimationCurve.EASE_OUT_CUBIC,
                       animation_duration: Optional[ft.DurationValue] = None):
+        # 两页索引支持 Python 风格负值，拒绝 bool 冒充整数；原生层负责连续手势与动画打断。
         if type(index) is not int or not -2 <= index < 2:
             raise IndexError("contact index must be between -2 and 1")
         resolved = index % 2
@@ -264,6 +274,7 @@ class LiquidCapability(ft.Service):
         return result if isinstance(result, dict) else {}
 
     async def open_function(self, *, root: str, entry: str, name: str, timeout: float = 3.0) -> dict[str, Any]:
+        # 只传已安装功能的位置；真正路径归属与入口安全检查仍由 Android 层执行，不在此运行脚本。
         if not all(isinstance(value, str) and value for value in (root, entry, name)):
             raise ValueError("root, entry and name must be nonempty strings")
         result = await self._invoke_method("open_function", {"root": root, "entry": entry, "name": name}, timeout=timeout)
@@ -274,6 +285,7 @@ class LiquidCapability(ft.Service):
                                   accent: str = "#0088FF", text_color: str = "#15171B",
                                   client_request_id: Optional[str] = None,
                                   timeout: float = 3.5) -> dict[str, Any]:
+        # 请求 ID 与返回会话 ID 分开：超时但原生已排队时可按请求取消，成功后按确切会话关闭。
         """Open one Android Activity without mounting/rebuilding a platform view.
 
         Available on API 24+ independently of glass/shader support. The Activity
@@ -317,6 +329,7 @@ class LiquidCapability(ft.Service):
 
     async def native_browser_state(self, session_id: str,
                                    timeout: float = 2.0) -> dict[str, Any]:
+        # 状态查询只返回生命周期 open，不拉取网页正文或每帧进度，避免桥接参与浏览器渲染。
         self._validate_browser_session(session_id)
         self._validate_metrics_timeout(timeout)
         result = await self._invoke_method("native_browser_state", {
@@ -336,6 +349,7 @@ class LiquidCapability(ft.Service):
 
     async def cancel_native_browser_request(self, client_request_id: str,
                                             timeout: float = 2.0) -> None:
+        # 取消适用于尚无 session_id 的在途启动；它不等价于取消其他已打开的浏览会话。
         """Cancel a queued launch even before it has returned a session id."""
         from re import fullmatch
 
@@ -356,6 +370,7 @@ class LiquidCapability(ft.Service):
     async def set_performance_mode(self, enabled: bool, *,
                                    warm_glass: bool = False,
                                    timeout: float = 3.5) -> dict[str, Any]:
+        # 仅向前台原生层申请调度/刷新偏好；旧客户端可返回不支持，不能因此修改账号或网络状态。
         """Request foreground latency/refresh hints without running idle frames.
 
         Native lifecycle handling releases the hints in the background. Optional
@@ -384,6 +399,7 @@ class LiquidCapability(ft.Service):
     async def start_frame_metrics(self, target_hz: float = 120,
                                   max_samples: int = 240,
                                   timeout: float = 3.5) -> dict[str, Any]:
+        # 调试数据只接受有界样本数/有限帧率；不允许 bool、NaN 或无限超时进入原生诊断。
         """Explicitly record native Flutter UI/raster costs, not phone FPS.
 
         Starting resets the previous bounded recording. Only the most recent

@@ -26,6 +26,8 @@ import tomllib
 import zipfile
 import zlib
 
+# 发布器与手机共用纯本地协议：不联网、不执行 APK 内代码，所有归档读取都受数量/大小/路径约束。
+# native_id 表示不可热替换部分的内容兼容性，bundle_fingerprint 表示完整 UI 快照；均不是版本号。
 MAX_FILE_SIZE = 32 * 1024 * 1024
 MAX_BUNDLE_SIZE = 256 * 1024 * 1024
 MAX_FILES = 2000
@@ -64,6 +66,7 @@ _EXECUTABLE_SUFFIXES = frozenset((
 
 
 def canonical_json(value) -> bytes:
+    # 签名双方必须生成完全相同字节；排序键并拒绝 NaN、非字符串键和过深结构，消除解释歧义。
     """Return deterministic UTF-8 JSON; reject ambiguous/non-JSON input types."""
     def check(item, depth=0):
         if depth > 64:
@@ -111,6 +114,8 @@ def key_id(public_key) -> str:
 
 
 def verify_envelope(envelope, public_key) -> dict:
+    # 只按固定公钥验证严格 PKCS#1 v1.5/SHA-256 编码，完整比较填充块；不接受响应自带的新公钥。
+    # 验签返回 payload 后，调用方还要验证具体业务字段和发布状态，不能直接当作可执行清单。
     """Return the authenticated schema-1 payload, or raise ``ValueError``."""
     n, e = _public_numbers(public_key)
     if type(envelope) is not dict or set(envelope) != {"payload", "signature", "key_id"}:
@@ -169,6 +174,7 @@ def sha256_file(path) -> str:
 
 
 def safe_relative_path(path) -> str:
+    # 同时满足 Android/POSIX 与 Windows 的安全子路径要求，拒绝上跳、盘符、保留名及尾空格。
     """Validate an archive/update path without touching the filesystem."""
     if (type(path) is not str or not path or len(path) > MAX_PATH_LENGTH
             or any(char in path for char in '\\:*?"<>|') or path.startswith("/")
@@ -184,6 +190,7 @@ def safe_relative_path(path) -> str:
 
 
 def is_hot_path(path) -> bool:
+    # 热替换边界只允许入口、非更新核心 jimi 模块和非可执行 assets；原生代码/依赖/信任根留在 APK。
     try:
         safe_relative_path(path)
     except ValueError:
@@ -200,6 +207,8 @@ def is_hot_path(path) -> bool:
 
 
 def _zip_infos(archive, *, app=False):
+    # 外层 APK 不解包，可保留合法大小写差异；会落盘的 app 快照按 casefold 去重避免跨平台覆盖。
+    # 逐项检查压缩方式、文件类型与展开比例，再累加总量，阻止归档炸弹或链接成员进入更新目录。
     infos = archive.infolist()
     if len(infos) > (MAX_FILES if app else MAX_ZIP_MEMBERS):
         raise ValueError("Archive contains too many files")
@@ -239,6 +248,7 @@ def _read_member(archive, info, maximum=MAX_FILE_SIZE):
 
 
 def _dependency_bytes(data):
+    # 发布版本文字不会影响运行兼容；Python 依赖、构建系统与原生插件配置仍参与指纹计算。
     """Project release versions do not change the dependency compatibility ID."""
     try:
         config = tomllib.loads(data.decode("utf-8"))
@@ -284,6 +294,7 @@ def _app_fingerprint_member(path):
 
 
 def _runtime_record_fingerprint(path, data, member_names):
+    # 只归一化已明确未打包的 Windows 启动器哈希；不理解的 RECORD 格式按原字节影响兼容性。
     """Ignore only absent pip-generated Windows console launcher digests.
 
     Cross-building Android wheels on Windows rewrites ../../bin/*.exe on
@@ -319,6 +330,7 @@ def _runtime_record_fingerprint(path, data, member_names):
 
 
 def _runtime_zip_fingerprint(data):
+    # 比较运行库实际路径/内容而非 ZIP 时间戳；识别为 ZIP 却损坏时拒绝，不把损坏结构当普通字节。
     """Fingerprint known runtime archives by paths and actual module contents.
 
     SeriousPython rewrites these stored ZIPs on every Gradle build using current
@@ -359,6 +371,7 @@ def _runtime_zip_fingerprint(data):
 
 
 def android_manifest_fingerprint(data: bytes) -> bytes:
+    # 仅忽略根 manifest 的发布版本属性；权限、组件、资源引用等语义改变仍要求安装完整 APK。
     """Canonicalize bounded Android binary XML, preserving runtime semantics.
 
     Only the root manifest's three Android release version attributes are
@@ -375,6 +388,7 @@ def android_manifest_fingerprint(data: bytes) -> bytes:
 
 
 def _android_manifest_semantics(data):
+    # 手工解析 AXML 时每个偏移、字符串展开与节点数都有上界；不识别结构交给上层保守保留原文。
     if type(data) is not bytes or not 8 <= len(data) <= 4 * 1024 * 1024:
         raise ValueError("Unsupported Android XML size")
     def chunk(offset, end):
@@ -540,6 +554,8 @@ def _android_manifest_semantics(data):
 
 
 def apk_inventory(path) -> dict:
+    # 清单只读归档，热更新需同时具备固定核心、公钥、依赖描述、原生运行库及唯一入口才能启用。
+    # 前后两次整体哈希排除分析期间被替换的 APK；签名信息等容器差异不能冒充原生行为变化。
     """Inspect an APK; unsafe archives fail and unsupported layouts disable hot.
 
     ``files`` is a complete hot snapshot, including its entry module. It is empty
@@ -659,6 +675,7 @@ def _hash_range(stream, offset, length):
 
 
 def _raw_spans(path):
+    # 差分直接复用 ZIP 中已压缩字节，先校验本地头偏移与区间不重叠，不通过解压重打包重建 APK。
     size = Path(path).stat().st_size
     if not 0 < size <= MAX_APK_SIZE:
         raise ValueError("APK exceeds size limit")
@@ -733,6 +750,7 @@ def _common_bytes(left, right, a, b, maximum, *, backward=False):
 
 
 def _member_matches(old, new, *, limit=_MATCH_LIMIT):
+    # 有界锚点搜索只影响压缩率；匹配遗漏可退回 literal，正确性最终由目标整包哈希保证。
     """Return disjoint (new offset, old offset, length) exact byte ranges.
 
     A small number of alternative anchors handles repeated machine instructions.
@@ -792,6 +810,8 @@ def _xor_bytes(left, right):
 
 
 def create_apk_delta(old_path, new_path, output_path, *, residual=False) -> dict:
+    # schema 1 复制/直写兼容旧端，schema 2 可对相近字节做 XOR 残差；不能覆盖任何输入文件。
+    # 补丁写临时文件且再次核对输入哈希后才改名；发布器只保留值得节省流量的差分。
     _different_paths(output_path, old_path, new_path)
     old_size, old_spans = _raw_spans(old_path)
     new_size, new_spans = _raw_spans(new_path)
@@ -931,6 +951,8 @@ def _require_hash(value):
 
 
 def apply_apk_delta(old_path, patch_path, output_path, expected_sha256=None) -> Path:
+    # 调用者应先验证签名清单给出的补丁哈希；这里再验证命令全集、原包与重建目标，不自动联网。
+    # 所有 copy/XOR 源区间和 literal 长度先校验，失败删除临时输出，保留原安装包与既有完成文件。
     """Reconstruct into a temporary file and atomically publish after verification.
 
     The caller must authenticate the downloaded patch hash from a signed release

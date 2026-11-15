@@ -16,6 +16,7 @@ import wakelock_plus
 import window_manager
 import window_to_front
 
+// 模板携带的插件注册表，随 Flutter 依赖生成；这里只连接原生入口，不承载应用业务。
 func RegisterGeneratedPlugins(registry: FlutterPluginRegistry) {
   FPPPackageInfoPlusPlugin.register(with: registry.registrar(forPlugin: "FPPPackageInfoPlusPlugin"))
   PathProviderPlugin.register(with: registry.registrar(forPlugin: "PathProviderPlugin"))

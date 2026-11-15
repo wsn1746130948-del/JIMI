@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// Flutter 平台视图与 Compose 三个主页面之间的宿主，负责输入模型与事件回传。
+// 模型更新和生命周期必须分别处理：重绘不应反复创建整棵 Compose 页面，释放宿主时应释放对应引用。
+
 package com.jimi.liquidglass
 
 import android.app.Activity
@@ -39,6 +43,7 @@ class ComposePrimaryFactory(
     private val messenger: BinaryMessenger,
     private val activity: () -> Activity?,
 ) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
+    // 此工厂要求 Android 13 原生折射能力；每个平台 viewId 对应独立通道与 Compose 宿主。
     override fun create(context: Context, viewId: Int, args: Any?): PlatformView {
         check(Build.VERSION.SDK_INT >= 33) { "Original Backdrop requires Android 13 for refraction" }
         return ComposePrimaryView(context, messenger, viewId, args as? Map<*, *>, activity())
@@ -130,6 +135,7 @@ private class ComposePrimaryView(
         }
     }
 
+    // 在首次测量/挂载前建立私有重组器，使用本宿主生命周期，避免修改 Flutter 共用窗口树。
     private fun ensureCompositionContext() {
         if (disposed || recomposer != null) return
         // The FlutterView window root has no ViewTreeLifecycleOwner. Owners on
@@ -141,6 +147,7 @@ private class ComposePrimaryView(
         view.setParentCompositionContext(next)
     }
 
+    // 释放 composition 与重组器成对执行；再次挂载必须创建新重组器，不能复用已取消实例。
     private fun releaseComposition() {
         view.disposeComposition()
         recomposer?.cancel()
@@ -149,6 +156,7 @@ private class ComposePrimaryView(
         // ensureCompositionContext replaces it before the next attach/measure.
     }
 
+    // 实际可运行生命周期取决于 Activity 和平台视图是否挂载，后台停止预构建预算。
     private fun syncLifecycle(attached: Boolean = host.isAttachedToWindow) {
         if (!disposed) {
             registry.currentState = if (attached) activityState else Lifecycle.State.CREATED
@@ -157,6 +165,7 @@ private class ComposePrimaryView(
         }
     }
 
+    // 只有前台、无内存压力、省电关闭且温度允许时才利用空闲时间预热。
     private fun canPrepare(): Boolean = !disposed && preparationActive && try {
         preparationBudget.allowed(powerManager?.isPowerSaveMode == true,
             powerManager?.currentThermalStatus ?: PowerManager.THERMAL_STATUS_NONE)
@@ -175,6 +184,7 @@ private class ComposePrimaryView(
     override fun onConfigurationChanged(configuration: Configuration) { }
 
     override fun getView(): View = host
+    // 先阻止后续通道事件，再注销系统监听和销毁生命周期；viewModelStore 与子视图最后释放。
     override fun dispose() {
         if (disposed) return
         modelGate.motionChanged(false)?.let { model = it }
@@ -227,6 +237,7 @@ internal class PrimaryPreparationBudget {
     private var foreground = false
     private var memoryLimited = false
 
+    // 内存限制在下一次真实前台进入时重置，不因每个页面重绘而立即恢复昂贵准备。
     fun setForeground(value: Boolean) {
         if (value && !foreground) memoryLimited = false
         foreground = value

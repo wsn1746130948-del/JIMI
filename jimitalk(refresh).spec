@@ -1,6 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
+# 旧版桌面聊天入口的 PyInstaller 配置；只描述打包，不在审查/导入时授权执行构建。
+# customtkinter 的资源和动态导入由钩子收集；账户库、配置私钥不应加入 datas。
+
 datas = []
 binaries = []
 hiddenimports = []
@@ -22,6 +25,8 @@ a = Analysis(
     optimize=0,
 )
 pyz = PYZ(a.pure)
+
+# 无控制台窗口的单文件程序；运行时业务数据应写外部数据目录，不能依赖临时解包目录保存。
 
 exe = EXE(
     pyz,

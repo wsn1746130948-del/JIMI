@@ -1,3 +1,8 @@
+# 测试阅读说明：本文件覆盖“缓存识别、保留规则和实际删除”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 临时文件只属于本次用例，结束后应清理；不要把真实账号、密钥或聊天数据库带进夹具。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Storage tests use disposable D-drive fixtures only, never real app data."""
 from __future__ import annotations
 
@@ -96,6 +101,32 @@ class StorageCleanupTests(unittest.TestCase):
         self.assertTrue(photo.exists())
         for path, data in originals.items():
             self.assertEqual(path.read_bytes(), data)
+
+    def test_attachment_orphans_removed_but_failed_sends_and_referenced_downloads_kept(self):
+        url = self.base + "/api/chat_attachment/" + "a" * 48
+        downloaded = self.file(f"chat_media/{self.scope}/{hashlib.sha256(url.encode()).hexdigest()}.wav")
+        orphan = self.file(f"chat_media/{self.scope}/{'b' * 64}.mp4")
+        sent = self.file(f"outgoing_media/{self.scope}/{'c' * 32}.pdf")
+        failed = self.file(f"outgoing_media/{self.scope}/{'d' * 32}.wav")
+        self.record({"messages": [{"type": "audio", "media_url": url},
+            {"_local_attachment": str(failed), "_send_state": "failed"}]})
+        result = self.cleaner(manual=False).clean()
+        self.assertEqual(result.deleted_files, 2)
+        self.assertTrue(downloaded.exists())
+        self.assertTrue(failed.exists())
+        self.assertFalse(orphan.exists())
+        self.assertFalse(sent.exists())
+
+    def test_manual_cleanup_removes_redownloadable_audio_without_removing_photos(self):
+        audio_url = self.base + "/api/chat_attachment/" + "e" * 48
+        audio = self.file(f"chat_media/{self.scope}/{hashlib.sha256(audio_url.encode()).hexdigest()}.wav")
+        photo_url = self.base + "/api/media/keep.png"
+        photo = self.media(photo_url)
+        self.record({"messages": [{"type": "audio", "media_url": audio_url},
+                                  {"type": "image", "media_url": photo_url}]})
+        self.assertEqual(self.cleaner().clean().deleted_files, 1)
+        self.assertFalse(audio.exists())
+        self.assertTrue(photo.exists())
 
     def test_favorites_other_accounts_and_unknown_relative_scope_are_kept(self):
         scope = "d" * 64

@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 底部导航玻璃镜片的点击、长按拖动和形变实现，业务选页通过事件交给上层。
+// 镜片动画在 Flutter 内完成；不要让 Python 网络延迟决定每一帧的滑块位置。
+
 // Copyright 2025 Kyant. Modified for JIMI's Flutter renderer in 2026.
 // Port of LiquidBottomTabs and DampedDragAnimation, Apache-2.0.
 import 'dart:math' as math;
@@ -155,6 +159,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   // Android may deliver several pointer samples between display frames. Keep
   // their full displacement, but retarget the same analytic chase spring only
   // once per frame, after its previous simulation has advanced to that frame.
+  // 高频指针事件合并到单个显示帧，累计面板位移，避免每个原始样本都重启 spring。
   void _scheduleDragFrame() {
     _dragFrameCallback ??= SchedulerBinding.instance.scheduleFrameCallback((_) {
       _dragFrameCallback = null;
@@ -176,6 +181,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     _pendingPanelDelta = 0;
   }
 
+  // 先应用最后一个尚未绘制的手势样本再吸附，松手不能丢失当帧位移。
   void _endDrag() {
     if (!_interactive) return;
     _dragging = false;
@@ -224,6 +230,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     }
   }
 
+  // 保留当前速度重新定向控制器；已到稳定目标则不申请无意义的新帧。
   bool _spring(
     AnimationController controller,
     double target, {
@@ -273,6 +280,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     _finishRelease();
   }
 
+  // 镜片速度驱动形变；释放等待运动稳定后统一收回按压效果和刷新预算。
   void _trackVelocityAndRelease() {
     if (_dragging) {
       final trackedVelocity =
@@ -293,6 +301,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     _spring(_panel, 0, stiffness: 300);
   }
 
+  // 选中立即反馈到本地几何，业务回调只在有效索引变化时发送，避免逐帧跨 Python 边界。
   void _select(int index) {
     if (!_interactive) return;
     final selected = index
@@ -307,6 +316,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   }
 
   @override
+  // 外部选中、数量或禁用状态改变时协调活动手势；转场副本保持只读且不占交互预算。
   void didUpdateWidget(NativeLiquidTabs oldWidget) {
     super.didUpdateWidget(oldWidget);
     final wasInteractive =
@@ -426,6 +436,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     ),
   );
 
+  // 同一几何快照生成底轨、色图和镜片变换；RTL 仅改变物理位置，选中索引仍是逻辑顺序。
   _LiquidTabsGeometry _geometry(double width, bool ltr) {
     final progress = _press.value.clamp(0.0, 1.0);
     final fraction = (_panel.value / width).clamp(-1.0, 1.0);
@@ -442,6 +453,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     );
   }
 
+  // 底轨和选中色层各采样背景，镜片只负责折射；材质参数在 paint 读取当前运动状态。
   LiquidSettings _settings(int layer, double width, bool ltr) {
     final geometry = _geometry(width, ltr);
     final progress = geometry.press;
@@ -675,6 +687,7 @@ class _LiquidTabsParentData extends ContainerBoxParentData<RenderBox> {
 }
 
 /// The springs repaint retained layers; tab placement never dirties layout.
+// 运动仅标脏 paint 与语义，配置尺寸变化才重新 layout；图层句柄随 RenderObject 释放。
 class _RenderLiquidTabs extends RenderBox
     with ContainerRenderObjectMixin<RenderBox, _LiquidTabsParentData> {
   _RenderLiquidTabs(this._motion, this._geometry, this._width, this._count);
@@ -790,6 +803,7 @@ class _RenderLiquidTabs extends RenderBox
   }
 
   @override
+  // 命中使用与绘制一致的几何变换，避免镜片位移后视觉位置与点击区域错位。
   bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
     final geometry = _geometry();
     var child = lastChild;
@@ -888,6 +902,7 @@ class _LiquidGlyphScale extends SingleChildRenderObjectWidget {
   }
 }
 
+// 字形放大仅在绘制阶段实现并复用 TransformLayer，不把每帧动画传播成布局更新。
 class _RenderLiquidGlyphScale extends RenderProxyBox {
   _RenderLiquidGlyphScale(this.scale);
   ValueGetter<double> scale;

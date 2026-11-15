@@ -1,3 +1,6 @@
+# 群助手名称与模式设置弹窗，复用主应用业务入口。
+# 弹窗保存时复核当前群、群主身份和额度；选择器由弹窗代理宿主管理，关闭时需一并释放。
+
 """Owner-managed group assistant settings with the existing style-picker motion."""
 
 from __future__ import annotations
@@ -99,6 +102,7 @@ class _Settings:
         self.save_button = ft.TextButton("保存", on_click=self.save)
 
     def current(self) -> bool:
+        # 把弹窗、路由、账号及群标识作为一次设置会话，异步结果不能越过其生命周期。
         ui = self.ui
         return bool(not self.closed and self.dialog is not None and self.dialog.open
                     and not ui._stopped and not ui._secondary_closing
@@ -138,6 +142,7 @@ class _Settings:
         _paint(self.dialog)
 
     def select_mode(self, mode: str) -> None:
+        # 本地选择只是草稿；受限模式先检查可用权益，最终仍由保存接口确认。
         if not self.current() or self.busy or mode not in dict(MODE_CHOICES):
             return
         if not self.is_owner():
@@ -160,6 +165,7 @@ class _Settings:
             self.ui._group_assistant_settings_dialog = None
 
     async def save(self, _: Any = None) -> None:
+        # 去除无效名称并复核权限，再提交服务端；只有仍在同一设置上下文才更新群摘要和关闭弹窗。
         if not self.current() or self.busy:
             return
         if not self.is_owner():
@@ -208,6 +214,7 @@ class _Settings:
 
 
 def open_settings(ui: Any, group: dict[str, Any]) -> None:
+    # 先关闭旧设置与选择器，再创建新的弹窗实例；把外部 dismiss 与内部资源释放串起来。
     if (ui._stopped or ui._secondary_closing or ui._full_account_ban or ui._policy_pending()
             or not ui.phone or not str(group.get("id") or "")):
         return

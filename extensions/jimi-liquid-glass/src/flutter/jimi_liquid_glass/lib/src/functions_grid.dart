@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// Flutter 功能入口网格与长按整理交互；本地动画负责让位，上层负责下载和保存顺序。
+// 使用稳定功能 ID 维护拖动状态；布局变动、删除或离开页面时清理未完成的手势。
+
 import 'dart:convert';
 
 import 'package:flet/flet.dart';
@@ -84,6 +88,7 @@ class _FunctionsGridState extends State<FunctionsGridControl>
     _readItems();
   }
 
+  // 先同步数据和顺序再进入 build；集合变化取消拖动，同集合的迟到顺序确认不打断当前手势。
   void _readItems() {
     final values = widget.control.get('items');
     final next = <String, Map>{};
@@ -127,6 +132,7 @@ class _FunctionsGridState extends State<FunctionsGridControl>
         ?.notifier;
   }
 
+  // 只回传稳定 ID 和最终排列；安装、隐藏和持久化都由 Python 功能库负责。
   void _emit(String action, {String? id}) {
     widget.control.triggerEvent('action', {
       'payload': jsonEncode({
@@ -143,6 +149,7 @@ class _FunctionsGridState extends State<FunctionsGridControl>
     _sceneEditing?.value = value;
   }
 
+  // 保留拖动前顺序用于取消回滚；页面缩放提示与网格共用上层 editing 通知器。
   void _startDrag(String id) {
     _edit(true);
     setState(() {
@@ -152,6 +159,7 @@ class _FunctionsGridState extends State<FunctionsGridControl>
     });
   }
 
+  // 把全局手指位置换到网格坐标，中心热区触发让位，边缘只更新连续滚动意图。
   void _moveDrag(Offset global) {
     _pointer = global;
     final render = _grid.currentContext?.findRenderObject();
@@ -184,6 +192,7 @@ class _FunctionsGridState extends State<FunctionsGridControl>
     if (!_scrollTicker.isActive) _scrollTicker.start();
   }
 
+  // 按实际帧间隔累计滚动距离，滚动后重算槽位；没有滚动空间即停止 ticker。
   void _autoScroll(Duration elapsed) {
     final previous = _lastScrollTick;
     _lastScrollTick = elapsed;
@@ -222,6 +231,7 @@ class _FunctionsGridState extends State<FunctionsGridControl>
     _pointer = null;
   }
 
+  // 移出网格或取消时恢复原序；只有有效落点且顺序改变才发送一次 reorder。
   void _finishDrag({bool cancel = false}) {
     if (_dragging == null) return;
     final commit = !cancel && _inside;
@@ -236,6 +246,7 @@ class _FunctionsGridState extends State<FunctionsGridControl>
   @override
   void dispose() {
     _scrollTicker.dispose();
+    // 子节点销毁不可同步标脏正在构建的父级；下一帧尝试退出整理态，父级已销毁则忽略。
     final editing = _sceneEditing;
     if (_editing && editing != null) {
       // Parent can be rebuilding/disposed, so do not dirty it from child dispose.
@@ -341,7 +352,7 @@ class _FunctionsGridState extends State<FunctionsGridControl>
           if (_items.isEmpty)
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 12),
-              child: Text('在设置的功能管理中添加功能', textAlign: TextAlign.center),
+              child: Text('在“我的”页面的功能管理中添加功能', textAlign: TextAlign.center),
             ),
           if (_items.isNotEmpty)
             LayoutBuilder(
@@ -398,6 +409,7 @@ class _FunctionsGridState extends State<FunctionsGridControl>
           child: LongPressDraggable<String>(
             data: id,
             delay: const Duration(milliseconds: 350),
+            // 拖拽反馈放到根覆盖层，避免被网格/滚动区域裁剪；原槽位只保留占位提示。
             rootOverlay: true,
             maxSimultaneousDrags: !widget.control.disabled && _dragging == null
                 ? 1

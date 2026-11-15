@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// Android 系统能力桥：安装包元数据、签名检查、安装确认、启动图标、后台消息和附件操作。
+// 耗时文件校验与复制安排在工作线程，界面与权限操作回到主线程；结果受连接代次保护。
+// 安装前检查包身份与签名兼容，MethodChannel 参数仍需校验，不能因为来自本应用就信任任意路径。
+
 package com.jimi.updatenative;
 
 import android.app.Activity;
@@ -49,10 +54,14 @@ public final class JimiUpdateNativePlugin
     private Activity activity;
     private ActivityPluginBinding activityBinding;
     private PrivateChatHost privateChat;
+    private final ChatAttachments chatAttachments = new ChatAttachments();
+    private int attachmentEpoch;
     private int privateConfigEpoch;
     private final Application.ActivityLifecycleCallbacks messageLifecycle = new Application.ActivityLifecycleCallbacks() {
         @Override public void onActivityStopped(Activity value) {
             if (value == activity) {
+                attachmentEpoch++;
+                chatAttachments.stop();
                 BackgroundMessages.visible = false;
                 if (privateChat != null) privateChat.stopped(value);
             }
@@ -73,6 +82,7 @@ public final class JimiUpdateNativePlugin
     private WelcomeIntro welcome;
     private volatile int generation;
 
+    // 审阅说明：引擎拥有四条独立串行队列；安装、大文件统计和消息设置互不阻塞 UI 主线程。
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
         context = binding.getApplicationContext();
         privateChat = new PrivateChatHost(context);
@@ -93,6 +103,34 @@ public final class JimiUpdateNativePlugin
         boolean cacheCall = "cache_storage_info".equals(call.method);
         final Context app = context;
         final int requestGeneration = generation;
+        if ("chat_attachment_stop".equals(call.method)) {
+            attachmentEpoch++;
+            chatAttachments.stop();
+            result.success(ChatAttachments.answer(true, ""));
+            return;
+        }
+        if ("chat_attachment_open".equals(call.method)) {
+            Object path = call.argument("path"), mime = call.argument("mime"), title = call.argument("title");
+            final Activity host = activity;
+            // 审阅说明：每次打开附件生成新代次；停止、切 Activity 或更新请求使后台完成的旧副本失效。
+            final int openEpoch = ++attachmentEpoch;
+            if (app == null || host == null || !(path instanceof String) || !(mime instanceof String)
+                    || !(title instanceof String) || worker == null) {
+                result.success(unavailable("invalid_arguments")); return;
+            }
+            try { worker.execute(() -> {
+                File staged;
+                try { staged = ChatAttachments.stage(app, (String) path, (String) title); }
+                catch (Exception error) { main.post(() -> result.success(unavailable("attachment_unavailable"))); return; }
+                main.post(() -> {
+                    if (context == null || generation != requestGeneration || activity != host || attachmentEpoch != openEpoch) {
+                        staged.delete(); result.success(unavailable("activity_changed")); return;
+                    }
+                    result.success(chatAttachments.open(host, staged, (String) mime, (String) title));
+                });
+            }); } catch (RejectedExecutionException detached) { result.success(unavailable("engine_detached")); }
+            return;
+        }
         if (call.method.equals("private_chat_configure") || call.method.equals("private_chat_invite")) {
             final PrivateChatHost host = privateChat;
             if (host == null || app == null) { result.success(unavailable("engine_detached")); return; }
@@ -109,6 +147,7 @@ public final class JimiUpdateNativePlugin
                 result.success(unavailable("invalid_arguments")); return;
             }
             int revision = ++privateConfigEpoch;
+            // 审阅说明：账号/服务器切换立即关闭旧密聊，不等新凭据获取完成才隔离旧会话。
             host.changingScope((String) server, (String) owner);
             try {
                 messageWorker.execute(() -> {
@@ -209,6 +248,7 @@ public final class JimiUpdateNativePlugin
             result.notImplemented();
             return;
         }
+        // 审阅说明：原子标记限制同时一次安装准备；系统尚存的 session 还会在工作线程内再次检查。
         if (install && !installing.compareAndSet(false, true)) {
             result.success(unsupported("install_in_progress"));
             return;
@@ -307,6 +347,7 @@ public final class JimiUpdateNativePlugin
         }
         // The snapshot isolates PackageManager's parse and session write from later
         // changes to the downloaded APK. Both copies independently check the hash.
+        // 审阅说明：安装读取自己的临时快照，校验与系统解析使用同一字节版本，防止下载文件被并发替换。
         File snapshot = File.createTempFile("jimi-update-", ".apk", app.getCacheDir());
         int sessionId = -1;
         boolean committed = false;
@@ -318,6 +359,7 @@ public final class JimiUpdateNativePlugin
                 if (!OsConstants.S_ISREG(Os.fstat(fd).st_mode)) {
                     throw new SecurityException("regular_apk_required");
                 }
+                // 审阅说明：复制期间同时检查最大体积和预期摘要；O_NOFOLLOW 与 fstat 拒绝末端链接及非普通文件。
                 UpdateFiles.copyVerified(input, out, hash, UpdateFiles.MAX_APK_BYTES);
                 out.getFD().sync();
             }
@@ -358,6 +400,7 @@ public final class JimiUpdateNativePlugin
                 PendingIntent pending = PendingIntent.getBroadcast(app, sessionId, callback, flags);
                 InstallState.submitted(app, sessionId, token, hash,
                         app.getPackageName(), versionCode(apk));
+                // 审阅说明：submitted 仅表示交给系统安装器，最终成功仍取决于用户确认和状态广播。
                 session.commit(pending.getIntentSender());
                 committed = true;
             }
@@ -367,6 +410,7 @@ public final class JimiUpdateNativePlugin
             value.put("expected_sha256", hash);
             reply(result, value, requestGeneration);
         } catch (Exception error) {
+            // 审阅说明：未提交的 session 失败时主动 abandon；已经提交的系统流程交给回调完成。
             if (sessionId >= 0 && !committed) {
                 try { installer.abandonSession(sessionId); } catch (RuntimeException ignored) {}
                 if (InstallState.prefs(app).getInt("session_id", -1) == sessionId) {
@@ -407,6 +451,7 @@ public final class JimiUpdateNativePlugin
     }
 
     @SuppressWarnings("deprecation")
+    // 审阅说明：应用包名与签名身份都必须兼容；单签名轮换允许候选证书历史包含现有签名者。
     private static boolean compatibleSigning(PackageInfo current, PackageInfo candidate) {
         if (Build.VERSION.SDK_INT < 28) return sameSigners(current.signatures, candidate.signatures);
         if (current.signingInfo == null || candidate.signingInfo == null) return false;
@@ -532,7 +577,10 @@ public final class JimiUpdateNativePlugin
             // Engine detach raced the activity attachment.
         }
     }
+    // 审阅说明：配置重建也终止附件与密聊 UI，欢迎页可保留可恢复状态；不把 Activity 引用留给新宿主。
     @Override public void onDetachedFromActivityForConfigChanges() {
+        attachmentEpoch++;
+        chatAttachments.stop();
         if (privateChat != null) privateChat.detach();
         if (activityBinding != null) activityBinding.removeOnNewIntentListener(this);
         activityBinding = null;
@@ -544,6 +592,8 @@ public final class JimiUpdateNativePlugin
         onAttachedToActivity(binding);
     }
     @Override public void onDetachedFromActivity() {
+        attachmentEpoch++;
+        chatAttachments.stop();
         if (privateChat != null) privateChat.detach();
         if (activityBinding != null) activityBinding.removeOnNewIntentListener(this);
         activityBinding = null;
@@ -552,7 +602,10 @@ public final class JimiUpdateNativePlugin
         activity = null;
     }
 
+    // 审阅说明：先失效回调代次并释放界面资源，再解绑平台通道/生命周期监听并中断所有工作队列。
     @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
+        attachmentEpoch++;
+        chatAttachments.stop();
         if (privateChat != null) privateChat.dispose();
         privateChat = null;
         if (context instanceof Application) ((Application) context).unregisterActivityLifecycleCallbacks(messageLifecycle);

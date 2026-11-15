@@ -1,3 +1,6 @@
+# 用户主动联网搜索的 Android 浏览器入口，流量独立于聊天和 AI 接口。
+# 原生 Activity 持有网页、Cookie 与历史；Python 只接收导航生命周期，关闭页面时按请求 ID 或会话 ID 释放。
+
 """Opt-in web search; browser traffic never goes through the chat or AI API.
 
 Only native navigation state crosses the bridge, never cookies or page content.
@@ -16,6 +19,7 @@ from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
 import flet as ft
+from jimi_feature_flags_ui import allowed as feature_allowed
 
 MAX_QUERY = 4096
 SEARCH_ENGINES = (("baidu", "百度"), ("bing", "Edge（必应）"))
@@ -39,6 +43,7 @@ def preferred_engine(ui: Any) -> str:
 
 
 def search_url(query: str, engine: str = "baidu") -> str:
+    # 查询始终按搜索文本编码到固定搜索引擎地址，不能作为调用者提供的 URL 或脚本执行。
     if not isinstance(query, str) or not query.strip() or len(query) > MAX_QUERY:
         raise ValueError("请输入搜索内容（最多 4096 个字符）")
     # Treat all input as text, not a caller-supplied URL or script.
@@ -48,6 +53,7 @@ def search_url(query: str, engine: str = "baidu") -> str:
 
 
 def safe_web_url(value: Any) -> str:
+    # 仅允许完整 HTTP(S) 地址，拒绝凭据、反斜线、控制字符与非法端口。
     if not isinstance(value, str) or len(value) > 16384 or any(ord(c) < 32 for c in value):
         return ""
     try:
@@ -63,11 +69,13 @@ def safe_web_url(value: Any) -> str:
 
 
 def allowed(ui: Any) -> bool:
-    return not (ui._stopped or ui._full_account_ban or ui._policy_pending()
+    return feature_allowed(ui, "web_search") and not (ui._stopped or ui._full_account_ban or ui._policy_pending()
                 or ui._ui_switch_pending or ui._secondary_closing)
 
 
 def footer(ui: Any, query: str) -> ft.Control:
+    if not feature_allowed(ui, "web_search"):
+        return ft.Container(visible=False)
     return ft.Container(padding=ft.Padding(0, 6, 0, 8), content=ft.Column(
         tight=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         controls=[ui.primary_button("联网搜索",
@@ -76,6 +84,7 @@ def footer(ui: Any, query: str) -> ft.Control:
 
 
 async def open_search(ui: Any, query: str) -> None:
+    # 先探测原生能力再创建唯一控制器；每次 await 后检查原账号与宿主，取消时也要撤销已排队的原生启动。
     if not allowed(ui) or ui._secondary_stack or getattr(ui, "_browser_opening", False):
         return
     previous = getattr(ui, "_embedded_browser", None)
@@ -178,6 +187,7 @@ def intercept_back(ui: Any) -> bool:
 
 
 def detach(ui: Any) -> None:
+    # 解除 Python 所有权并安排原生收尾；旧实例的停止不得关闭后来创建的新浏览器。
     controller = getattr(ui, "_embedded_browser", None)
     if controller is not None:
         controller.detached = True
@@ -208,6 +218,7 @@ class NativeBrowserPage:
         self._watch_task: Any = None
 
     def current(self) -> bool:
+        # 当前性同时依赖账号、宿主及控制器对象身份；相同搜索词并不能证明属于同一窗口。
         ui = self.ui
         return bool(not self.detached and allowed(ui) and self.scope == ui._cache_scope()
                     and self.host is ui.screen_host and not ui._secondary_stack
@@ -242,6 +253,7 @@ class NativeBrowserPage:
             self.ui._embedded_browser = None
 
     async def watch(self) -> None:
+        # 只轮询窗口是否关闭，避免把进度或网页内容跨桥传回；短暂通信错误不重载网页。
         try:
             while self.current() and not self.closing:
                 await asyncio.sleep(self.POLL_INTERVAL)
@@ -279,6 +291,7 @@ class NativeBrowserPage:
             self.navigating_back = False
 
     async def stop(self) -> None:
+        # 尚未取得会话 ID 时按 client_request_id 撤销排队请求，已打开时只关闭对应原生会话。
         session = self.session_id
         try:
             if session is None:
@@ -351,6 +364,7 @@ class BrowserPage:
         self.update()
 
     def state(self, event: Any) -> None:
+        # 旧版嵌入浏览器的事件按白名单解析，进度要求有限数；状态只回填当前路由。
         if not self.current():
             return
         try:

@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 过渡用截图资源的获取、复用和释放；截图只是短时呈现层，业务内容仍由真实页面持有。
+// 异步获取完成后需检查目标仍有效；被替换、过期或离开页面的图像必须及时 dispose。
+
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -56,6 +60,7 @@ class SceneSnapshotState extends State<SceneSnapshot> {
   @override
   void didUpdateWidget(SceneSnapshot oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // 背景借用者不拥有图像：切换生产者/恢复实时绘制时先清引用，由 SnapshotController 释放资源。
     if (oldWidget.backdrop != widget.backdrop) {
       oldWidget.backdrop?._clear();
       _painter.backdrop = widget.backdrop;
@@ -66,6 +71,7 @@ class SceneSnapshotState extends State<SceneSnapshot> {
 
   @override
   Widget build(BuildContext context) => TickerMode(
+    // 冻结仅抑制真实子树动画，子树仍挂载；不经 Python/CPU 回读，不在每一动画帧重复截图。
     enabled: !widget.frozen,
     child: SnapshotSpace(
       origin: _freeze ? _origin : SnapshotSpace.of(context),
@@ -119,6 +125,7 @@ class _ScenePainter extends SnapshotPainter {
     Size sourceSize,
     double pixelRatio,
   ) {
+    // 同一 GPU 图像可被多帧复用；只计新的捕获身份，不把绘制次数误报为截图次数。
     backdrop?._set(image, sourceSize);
     final identity = identityHashCode(image);
     if (_image != identity) {
@@ -141,6 +148,7 @@ class _ScenePainter extends SnapshotPainter {
 /// reading pixels back to the CPU. The producer must paint before the consumer;
 /// SnapshotWidget remains the sole owner of the image and its lifetime.
 class SceneSnapshotBackdrop {
+  // 只借用 SnapshotWidget 所有的图像；消费端不得 dispose，否则会破坏生产端仍在使用的纹理。
   ui.Image? _image;
   Size _sourceSize = Size.zero;
 

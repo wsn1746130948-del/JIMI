@@ -1,8 +1,14 @@
+// 维护说明（职责与约束）
+// Flutter 主程序与原生密聊 Activity 的边界，协调发起、接受、打开和关闭。
+// 页面退出、引擎断开与账号切换都可能早于异步操作完成，需要以当前会话标识判断结果。
+
 package com.jimi.updatenative;
 
 import android.app.Activity;
 import android.app.KeyguardManager;
 import android.content.Context;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -31,6 +37,7 @@ final class PrivateChatHost {
         syncEndpoint();
     }
 
+    // 审阅说明：打开受保护的密聊 Activity 也会停止 Flutter Activity，不能因此误断正在切入的会话。
     void stopped(Activity value) {
         if (value != activity) return;
         foreground = false;
@@ -54,6 +61,7 @@ final class PrivateChatHost {
         if (!account.equals(owner) || !server.equals(base)) disposeConfig();
     }
 
+    // 审阅说明：清空账号、服务器、凭据和好友快照后关闭传输；不同账号不共享会话对象。
     private void disposeConfig() {
         account = nickname = server = credential = "";
         grantNoticeShown = false;
@@ -129,6 +137,7 @@ final class PrivateChatHost {
     private void syncEndpoint() {
         if (account.isEmpty() || friends.isEmpty()) { stopEndpoint(); return; }
         if (!foreground || activity == null || relay != null) return;
+        // 审阅说明：每个 relay 固定一代回调；旧 relay 即使迟到返回也无法操作新会话。
         int epoch = ++generation;
         relay = new PrivateChatRelay(app, server, account, credential, friends.keySet(), new PrivateChatRelay.Listener() {
             public void onState(String phase, String peer, String sas) {
@@ -145,7 +154,17 @@ final class PrivateChatHost {
             }
 
             public void onMessage(String text) {
-                if (epoch == generation && room != null) room.deliver(false, text);
+                onTextBytes(text.getBytes(StandardCharsets.UTF_8));
+            }
+
+            public void onTextBytes(byte[] utf8) {
+                if (epoch == generation && room != null) room.deliver(utf8, false);
+                else Arrays.fill(utf8, (byte) 0);
+            }
+
+            public void onPhoto(byte[] jpeg) {
+                if (epoch == generation && room != null) room.deliver(jpeg, true);
+                else Arrays.fill(jpeg, (byte) 0);
             }
 
             public void onError(String message) {
@@ -172,6 +191,7 @@ final class PrivateChatHost {
         return false;
     }
 
+    // 审阅说明：先断开当前 room 引用再通知界面关闭，避免界面 leave 回调重入旧 room。
     private void finishRoom(String reason) {
         Room old = room;
         room = null;
@@ -179,6 +199,7 @@ final class PrivateChatHost {
         if (!foreground && relay != null) stopEndpoint();
     }
 
+    // 审阅说明：传输代次先失效，再关闭房间和 relay；后台不保留临时聊天连接。
     private void stopEndpoint() {
         generation++;
         PrivateChatRelay old = relay;
@@ -212,8 +233,12 @@ final class PrivateChatHost {
             if (listener != null) listener.onState(next, detail);
             if (next == PrivateChatActivity.Phase.CLOSED) listener = null;
         }
-        void deliver(boolean mine, String text) {
-            if (phase == PrivateChatActivity.Phase.ACTIVE && listener != null) listener.onText(mine, text);
+        // 审阅说明：只有当前活动会话把字节所有权交给界面；无接收者时立即擦除缓冲。
+        void deliver(byte[] content, boolean photo) {
+            if (phase != PrivateChatActivity.Phase.ACTIVE || listener == null) {
+                Arrays.fill(content, (byte) 0);
+            } else if (photo) listener.onPhoto(false, content);
+            else listener.onText(false, content);
         }
         public void accept() {
             if (room != this || phase != PrivateChatActivity.Phase.INVITED) return;
@@ -225,10 +250,14 @@ final class PrivateChatHost {
             show(PrivateChatActivity.Phase.CONFIRMED_WAIT, detail);
             relay.verify();
         }
-        public void send(String text) {
-            if (room != this || phase != PrivateChatActivity.Phase.ACTIVE) return;
-            relay.send(text);
-            if (room == this) deliver(true, text);
+        public boolean supportsPhotos() {
+            return room == this && phase == PrivateChatActivity.Phase.ACTIVE && relay != null && relay.supportsPhotos();
+        }
+        public boolean sendText(byte[] utf8) {
+            return room == this && phase == PrivateChatActivity.Phase.ACTIVE && relay != null && relay.sendTextBytes(utf8);
+        }
+        public boolean sendPhoto(byte[] jpeg) {
+            return supportsPhotos() && relay.sendPhoto(jpeg);
         }
         public void leave() {
             if (room != this) return;

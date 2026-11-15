@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 列表到达边界后的弹性位移和光学采样协调；越界拖动不应切断原本的模糊与折射计算。
+// 位移用于画面而不是改变数据索引；松手恢复时保持背景与前景使用一致的坐标约定。
+
 package com.jimi.liquidglass
 
 import androidx.compose.animation.core.animate
@@ -35,6 +39,7 @@ internal fun OpticalScrollContent(content: @Composable (Modifier) -> Unit) {
     var springJob by remember { mutableStateOf<Job?>(null) }
     val connection = remember(limit) {
         object : NestedScrollConnection {
+            // 反向拖动先消耗已有越界位移，恢复到零后才继续交给列表正常滚动。
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source != NestedScrollSource.UserInput) return Offset.Zero
                 springJob?.cancel()
@@ -44,6 +49,7 @@ internal fun OpticalScrollContent(content: @Composable (Modifier) -> Unit) {
                 if (abs(displacement) < .01f) displacement = 0f
                 return Offset(0f, consumed)
             }
+            // 只消费列表未用完的用户输入；随位移增加阻力并限制最大形变。
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
                 if (source != NestedScrollSource.UserInput || available.y == 0f) return Offset.Zero
                 springJob?.cancel()
@@ -51,6 +57,7 @@ internal fun OpticalScrollContent(content: @Composable (Modifier) -> Unit) {
                 displacement = (displacement + available.y * resistance).coerceIn(-limit, limit)
                 return Offset(0f, available.y)
             }
+            // 越界释放使用同一位移状态弹回，取消旧 spring；普通未越界滚动保留原 fling。
             override suspend fun onPreFling(available: Velocity): Velocity {
                 if (displacement == 0f) return Velocity.Zero
                 springJob?.cancel()

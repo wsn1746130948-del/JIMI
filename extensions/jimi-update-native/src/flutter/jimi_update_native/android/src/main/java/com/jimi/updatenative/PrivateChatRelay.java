@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 密聊加密帧收发与连接状态机；服务端只接触转发用的密文载荷。
+// 发送队列、重试和收包计数都有会话边界；关闭时取消等待并清理暂存的明密文缓冲。
+// 网络失败与对方退出不同，不应把一次超时当作消息已送达。
+
 package com.jimi.updatenative;
 
 import android.content.Context;
@@ -27,7 +32,6 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import okhttp3.CacheControl;
 import okhttp3.MediaType;
@@ -45,10 +49,16 @@ public final class PrivateChatRelay implements AutoCloseable {
     public interface Listener {
         void onState(String phase, String peer, String sas);
         void onMessage(String text);
+        /** The callee owns the bytes and must wipe them when no longer displayed. */
+        default void onTextBytes(byte[] utf8) {
+            try { onMessage(new String(utf8, StandardCharsets.UTF_8)); }
+            finally { Arrays.fill(utf8, (byte) 0); }
+        }
+        default void onPhoto(byte[] jpeg) { Arrays.fill(jpeg, (byte) 0); }
         void onError(String userMessage);
     }
 
-    private static final int CHUNK = 16384, VERIFIED = 1, TEXT = 2;
+    private static final int CHUNK = 16384, VERIFIED = 1, TEXT = 2, PHOTO = 3;
     private final String url, owner, credential, device = id();
     private final Listener listener;
     private final Executor main;
@@ -94,12 +104,13 @@ public final class PrivateChatRelay implements AutoCloseable {
         });
     }
 
+    // 审阅说明：单条调度链管理邀请与确认时限；凭据被拒绝后停轮询，等待前台重新验证。
     private void poll() {
         if (closed || authRejected) return;
         Session s = live;
-        if (s != null && !s.ready && s.expired()) {
+        if (s != null && !s.stopped && !s.ready && s.expired()) {
             end(s, s.connecting ? "安全验证已超时，请重新邀请" : "邀请已超时，请重新邀请", true);
-        } else if (s == null || !s.connecting) {
+        } else if (s == null || (!s.stopped && !s.connecting)) {
             try { observe(post("poll", new JSONObject())); }
             catch (Failure e) {
                 if (e.code == 401) deny();
@@ -113,6 +124,7 @@ public final class PrivateChatRelay implements AutoCloseable {
     private void observe(JSONObject data) throws JSONException {
         String state = data.getString("state");
         Session s = live;
+        if (closed || (s != null && s.stopped)) return;
         if ("idle".equals(state)) {
             if (s != null) end(s, "本次临时聊天已结束", false);
             return;
@@ -188,9 +200,13 @@ public final class PrivateChatRelay implements AutoCloseable {
         } catch (IOException e) { first.close(); throw e; }
     }
 
+    // 审阅说明：会话独占临时 TLS 身份与本地回环连接；网络中继只承载加密后的传输字节。
     private void secure(Session s) {
-        try {
-            SSLContext tls = PrivateChatWire.identity();
+        try (PrivateChatWire.Identity identity = PrivateChatWire.identity()) {
+            synchronized (s) {
+                if (s.stopped) return;
+                s.identity = identity;
+            }
             Socket[] ends = loopbackPair();
             synchronized (s) {
                 if (s.stopped) { ends[0].close(); ends[1].close(); return; }
@@ -198,14 +214,23 @@ public final class PrivateChatRelay implements AutoCloseable {
             }
             s.io.execute(() -> pumpSend(s));
             s.io.execute(() -> pumpRead(s));
-            try (SSLSocket socket = (SSLSocket)tls.getSocketFactory().createSocket(ends[0], "jimi-peer", 0, true)) {
+            try (SSLSocket socket = identity.socket(ends[0])) {
+                synchronized (s) {
+                    if (s.stopped) return;
+                    s.tls = socket;
+                }
+                identity.handshake(socket, s.initiator);
+                synchronized (s) {
+                    if (s.stopped) return;
+                    s.photos = PrivateChatWire.peerSupportsPhotos(socket);
+                }
                 conversation(s, socket);
             }
         } catch (Exception e) { fail(s); }
     }
 
+    // 审阅说明：双方账号与证书参与安全码绑定，双端明确确认前不接受文本或照片帧。
     private void conversation(Session s, SSLSocket socket) throws Exception {
-        PrivateChatWire.handshake(socket, s.initiator);
         DataOutputStream out = new DataOutputStream(socket.getOutputStream());
         DataInputStream in = new DataInputStream(socket.getInputStream());
         if (s.initiator) PrivateChatWire.hello(out, owner, s.peer);
@@ -213,24 +238,55 @@ public final class PrivateChatRelay implements AutoCloseable {
         if (!s.initiator) PrivateChatWire.hello(out, owner, s.peer);
         String code = PrivateChatWire.compareCode(socket, s.initiator, owner, s.peer, in, out);
         socket.setSoTimeout(0); // VPS read loop detects closure/timeout; control owns consent deadline.
-        submit(() -> {
-            if (live == s) { s.out = out; state(s, "verify", code); }
-        });
+        synchronized (s) {
+            if (s.stopped) return;
+            s.out = out;
+        }
+        state(s, "verify", code);
         while (!s.stopped) {
             int tag = in.readUnsignedByte();
             if (tag == VERIFIED && !s.remoteConfirmed) {
                 s.remoteConfirmed = true;
                 submit(() -> ready(s));
-            } else if (tag == TEXT && s.localConfirmed && s.remoteConfirmed) {
-                String text = PrivateChatWire.readText(in, PrivateChatWire.MAX_TEXT);
-                // A hostile participant must not flood the Android main queue.
+            } else if ((tag == TEXT || (tag == PHOTO && s.photos)) && s.localConfirmed && s.remoteConfirmed) {
                 if (s.tooManyMessages()) throw new IOException();
-                submit(() -> {
-                    if (live == s && s.ready)
-                        main.execute(() -> { if (!closed && live == s && !s.stopped) listener.onMessage(text); });
-                });
+                receive(s, tag, in);
             } else throw new IOException();
         }
+    }
+
+    // 审阅说明：先验帧长度再分配受预算约束的缓冲；主线程确认当前会话后才转移给 UI。
+    private void receive(Session s, int tag, DataInputStream in) throws IOException {
+        int length = tag == TEXT ? in.readUnsignedShort() : in.readInt();
+        if (length <= 0 || length > (tag == TEXT ? PrivateChatWire.MAX_TEXT : PrivateChatWire.MAX_PHOTO))
+            throw new IOException();
+        byte[] payload = s.buffer(length, null);
+        if (payload == null) throw new IOException();
+        boolean queued = false;
+        try {
+            in.readFully(payload);
+            if (tag == TEXT) PrivateChatWire.validateText(payload);
+            else if (!jpegEnvelope(payload)) throw new IOException();
+            if (s.stopped) return;
+            submit(() -> {
+                if (live != s || !s.ready) { s.wipe(payload); return; }
+                main.execute(() -> {
+                    if (closed || live != s || !s.transfer(payload)) { s.wipe(payload); return; }
+                    if (tag == PHOTO) listener.onPhoto(payload);
+                    else listener.onTextBytes(payload);
+                });
+            });
+            queued = true;
+        } finally {
+            // A close racing readFully may precede its final copy into this buffer.
+            if (!queued) s.wipe(payload);
+        }
+    }
+
+    private static boolean jpegEnvelope(byte[] data) {
+        int n = data.length;
+        return n >= 4 && data[0] == (byte) 0xff && data[1] == (byte) 0xd8 &&
+                data[n - 2] == (byte) 0xff && data[n - 1] == (byte) 0xd9;
     }
 
     public void verify() {
@@ -244,31 +300,62 @@ public final class PrivateChatRelay implements AutoCloseable {
     }
 
     private void ready(Session s) {
-        if (live == s && s.localConfirmed && s.remoteConfirmed && !s.ready) {
+        if (live == s && !s.stopped && s.localConfirmed && s.remoteConfirmed && !s.ready) {
             s.ready = true; state(s, "ready", "");
         }
     }
 
     public void send(String text) {
-        Session s = live;
-        if (s == null || !s.ready || text == null || text.isEmpty() ||
-                text.getBytes(StandardCharsets.UTF_8).length > PrivateChatWire.MAX_TEXT) {
-            error("请先核对安全码，或缩短消息后再发送"); return;
-        }
-        write(s, TEXT, text);
+        byte[] bytes = text == null ? new byte[0] : text.getBytes(StandardCharsets.UTF_8);
+        try { if (!sendTextBytes(bytes)) error("请先核对安全码，或缩短消息后再发送"); }
+        finally { Arrays.fill(bytes, (byte) 0); }
     }
 
-    private void write(Session s, int tag, String text) {
+    public boolean supportsPhotos() {
+        Session s = live;
+        return !closed && s != null && s.ready && s.photos && !s.stopped;
+    }
+
+    public boolean sendTextBytes(byte[] utf8) {
+        Session s = live;
+        if (closed || s == null || !s.ready || utf8 == null || utf8.length == 0 ||
+                utf8.length > PrivateChatWire.MAX_TEXT) return false;
+        try { PrivateChatWire.validateText(utf8); } catch (IOException invalid) { return false; }
+        return write(s, TEXT, utf8);
+    }
+
+    public boolean sendPhoto(byte[] jpeg) {
+        Session s = live;
+        if (closed || s == null || !s.ready || !s.photos || jpeg == null ||
+                jpeg.length > PrivateChatWire.MAX_PHOTO || !jpegEnvelope(jpeg)) return false;
+        return write(s, PHOTO, jpeg);
+    }
+
+    // 审阅说明：写队列保存自己的字节副本；调用者可清理原输入，队列完成或拒绝时擦除副本。
+    private boolean write(Session s, int tag, byte[] original) {
+        byte[] payload = original == null ? null : s.buffer(original.length, original);
+        if (original != null && payload == null) return false;
         try {
             s.writer.execute(() -> {
-                if (s.stopped) return;
                 try {
-                    s.out.writeByte(tag);
-                    if (tag == TEXT) PrivateChatWire.writeText(s.out, text, PrivateChatWire.MAX_TEXT);
-                    s.out.flush();
+                    DataOutputStream out = s.out;
+                    if (s.stopped || out == null) return;
+                    out.writeByte(tag);
+                    if (payload != null) {
+                        if (tag == TEXT) out.writeShort(payload.length);
+                        else out.writeInt(payload.length);
+                        out.write(payload);
+                    }
+                    out.flush();
                 } catch (IOException e) { fail(s); }
+                finally { if (payload != null) s.wipe(payload); }
             });
-        } catch (RejectedExecutionException e) { fail(s); }
+            return true;
+        } catch (RejectedExecutionException e) {
+            if (payload != null) s.wipe(payload);
+            if (tag == VERIFIED) fail(s);
+            return false;
+        }
     }
 
     private void pumpSend(Session s) {
@@ -304,6 +391,7 @@ public final class PrivateChatRelay implements AutoCloseable {
         } catch (Exception e) { fail(s); }
     }
 
+    // 审阅说明：只在临时失败时重试完全相同的序号和字节，避免接收方重复消费或跳号。
     private JSONObject exchange(Session s, String route, JSONObject data) throws Exception {
         long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(12);
         while (!closed && !s.stopped) {
@@ -319,10 +407,14 @@ public final class PrivateChatRelay implements AutoCloseable {
 
     public void leave() {
         Session s = live;
-        if (s != null) s.explicitExit = true;
+        if (s != null) {
+            s.explicitExit = true;
+            s.stop();
+        }
         submit(() -> { if (live != null && (s == null || live == s)) end(live, null, true); });
     }
 
+    // 审阅说明：先同步停止会话资源并取消 HTTP，再在控制队列尽力通知离开；服务器 TTL 负责最终兜底。
     public void close() {
         closed = true;
         Session s = live;
@@ -335,6 +427,7 @@ public final class PrivateChatRelay implements AutoCloseable {
                     current.stop();
                     // A device that only saw an invitation must not cancel it for another device.
                     if (current.initiator || current.acceptedHere || current.explicitExit) notifyLeave(current);
+                    else current.room = "";
                 }
                 live = null;
                 http.connectionPool().evictAll(); control.shutdownNow();
@@ -350,6 +443,7 @@ public final class PrivateChatRelay implements AutoCloseable {
 
     private void fail(Session s) {
         if (s.stopped || closed) return;
+        s.stop();
         submit(() -> { if (live == s) end(s, "连接已结束，临时消息已清除", true); });
     }
 
@@ -364,10 +458,14 @@ public final class PrivateChatRelay implements AutoCloseable {
             }
         });
         if (tellServer) notifyLeave(s);
+        else s.room = "";
     }
 
     private void notifyLeave(Session s) {
-        try { post("leave", body(s)); } catch (Exception ignored) { /* server TTL also expires it */ }
+        String room = s.room;
+        s.room = ""; // Keep just the routing ID used by this best-effort final request.
+        try { post("leave", new JSONObject().put("session",room)); }
+        catch (Exception ignored) { /* server TTL also expires it */ }
     }
 
     private void state(Session s, String state, String sas) {
@@ -411,8 +509,8 @@ public final class PrivateChatRelay implements AutoCloseable {
         Failure(int code) { this.code = code; }
     }
 
-    private static final class Session {
-        final String room, peer;
+    static final class Session {
+        volatile String room, peer;
         final boolean initiator;
         long verificationStarted = System.nanoTime();
         final ExecutorService io = Executors.newFixedThreadPool(3);
@@ -420,6 +518,12 @@ public final class PrivateChatRelay implements AutoCloseable {
                 new ArrayBlockingQueue<>(32));
         volatile Socket app, pipe;
         volatile DataOutputStream out;
+        PrivateChatWire.Identity identity;
+        SSLSocket tls;
+        volatile boolean photos;
+        // Includes partial reads, queued writes and callbacks waiting on Android's UI.
+        final Set<byte[]> buffers = new HashSet<>();
+        int allocated;
         volatile boolean stopped, localConfirmed, remoteConfirmed, ready, explicitExit;
         boolean connecting, acceptedHere;
         long window;
@@ -428,15 +532,51 @@ public final class PrivateChatRelay implements AutoCloseable {
             this.room=room; this.peer=peer; this.initiator=initiator;
         }
         boolean expired() { return System.nanoTime()-verificationStarted > TimeUnit.SECONDS.toNanos(75); }
-        boolean tooManyMessages() {
+        synchronized boolean tooManyMessages() {
+            if (stopped) return true;
             long now = System.nanoTime();
             if (now-window > TimeUnit.SECONDS.toNanos(1)) { window = now; count = 0; }
             return ++count > 16;
         }
+        // 审阅说明：所有在途明文统一计入四张照片大小的预算及 64 个缓冲上限，包括等待 UI 的回调。
+        synchronized byte[] buffer(int length, byte[] source) {
+            if (stopped || buffers.size() >= 64 || length > 4 * PrivateChatWire.MAX_PHOTO - allocated)
+                return null;
+            byte[] data = source == null ? new byte[length] : source.clone();
+            buffers.add(data);
+            allocated += data.length;
+            return data;
+        }
+        // 审阅说明：转移给 UI 后不再属于会话预算；接收界面承担显示结束后的擦除责任。
+        synchronized boolean transfer(byte[] data) {
+            if (!buffers.remove(data)) return false;
+            allocated -= data.length;
+            return !stopped;
+        }
+        synchronized void wipe(byte[] data) {
+            transfer(data);
+            Arrays.fill(data, (byte) 0);
+        }
+        // 审阅说明：同步失效会话、擦除明文、关闭 socket/临时密钥，最后中断读写执行器。
         synchronized void stop() {
+            if (stopped) return;
             stopped = true;
+            ready = localConfirmed = remoteConfirmed = photos = false;
+            peer = "";
+            count = 0;
+            window = verificationStarted = 0;
+            out = null;
+            for (byte[] data : buffers) Arrays.fill(data, (byte) 0);
+            buffers.clear();
+            allocated = 0;
             for (Closeable item : Arrays.asList(app, pipe))
                 if (item != null) try { item.close(); } catch (IOException ignored) {}
+            app = pipe = null;
+            if (identity != null) { identity.close(); identity = null; }
+            if (tls != null) {
+                try { tls.close(); } catch (IOException ignored) {}
+                tls = null;
+            }
             writer.shutdownNow(); io.shutdownNow();
         }
     }

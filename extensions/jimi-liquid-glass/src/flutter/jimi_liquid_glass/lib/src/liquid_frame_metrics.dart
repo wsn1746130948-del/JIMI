@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 收集帧构建／光栅耗时并生成有界统计，供定位实际掉帧而非凭设备型号猜测。
+// 统计订阅应随诊断生命周期解除；保存样本需有上限，避免诊断本身变成长时间内存增长源。
+
 import 'dart:collection';
 import 'dart:ui';
 
@@ -20,6 +24,7 @@ class LiquidFrameMetrics with WidgetsBindingObserver {
   String? _stopReason;
 
   Map<String, dynamic> start({double targetHz = 120, int maxSamples = 240}) {
+    // 诊断显式启动且限定前台；上限限制样本内存，显示器刷新率与目标预算分别报告。
     if (_disposed) throw StateError('Frame metrics have been disposed');
     if (!targetHz.isFinite || targetHz <= 0 || targetHz > 240) {
       throw ArgumentError.value(targetHz, 'target_hz', 'must be in (0, 240]');
@@ -57,6 +62,7 @@ class LiquidFrameMetrics with WidgetsBindingObserver {
   }
 
   void _onTimings(List<FrameTiming> timings) {
+    // 引擎批量晚送的旧帧按开始时间过滤；只保存最近 capacity 条，不将记录总数当作当前样本数。
     if (!_active) return;
     for (final timing in timings) {
       if (timing.timestampInMicroseconds(FramePhase.vsyncStart) <=
@@ -96,6 +102,7 @@ class LiquidFrameMetrics with WidgetsBindingObserver {
     Iterable<Duration> durations,
     double budget,
   ) {
+    // build/raster 分别计算最近邻秩分位数和超预算比例；这些是耗时统计，不是实测显示 FPS。
     final values = durations.map((d) => d.inMicroseconds / 1000).toList()
       ..sort();
     double? percentile(double p) =>

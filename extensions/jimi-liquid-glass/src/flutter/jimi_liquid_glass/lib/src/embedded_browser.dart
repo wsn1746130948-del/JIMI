@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// Flet 控件到内嵌 Android 浏览器视图的适配，传入查询、配色并接收导航事件。
+// 同一控件更新不代表新搜索；只在 URL 或明确操作变化时触发相应加载。
+
 import 'dart:async';
 import 'dart:convert';
 import 'package:flet/flet.dart';
@@ -96,6 +100,7 @@ class _EmbeddedBrowserControlState extends State<EmbeddedBrowserControl>
   }
 
   Future<void> _flush() async {
+    // 串行发送最新配置，快速连续更新可合并；相同 URL/可见性不重复 configure，更不会每帧刷新网页。
     if (_sending || _channel == null) return;
     _sending = true;
     try {
@@ -121,6 +126,7 @@ class _EmbeddedBrowserControlState extends State<EmbeddedBrowserControl>
   }
 
   Future<void> _created(int id) async {
+    // 通道绑定具体 platform-view ID；事件先校验结构再发给 Flet，网页文本不能注入控件协议。
     if (!mounted) return;
     _channel?.setMethodCallHandler(null);
     _last = null;
@@ -152,6 +158,7 @@ class _EmbeddedBrowserControlState extends State<EmbeddedBrowserControl>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    // TickerMode 与应用前后台共同决定 active，保留的隐藏页面也必须暂停 WebView 活动。
     _visible = TickerMode.valuesOf(context).enabled;
     _queue();
   }
@@ -198,6 +205,7 @@ class _EmbeddedBrowserControlState extends State<EmbeddedBrowserControl>
 
   @override
   void dispose() {
+    // 拆除 Flutter 侧监听并唤醒未完成等待者；真正 WebView 的停止/销毁由 Android PlatformView 所有。
     WidgetsBinding.instance.removeObserver(this);
     widget.control.removeInvokeMethodListener(_invoke);
     _channel?.setMethodCallHandler(null);

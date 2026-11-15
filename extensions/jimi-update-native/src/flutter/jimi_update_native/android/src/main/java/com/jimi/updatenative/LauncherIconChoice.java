@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 图标选择与桌面别名之间的值映射及兼容处理。
+// 持久化值要与 Python 设置和 Manifest 别名一致，未知值使用既有兼容路径。
+
 package com.jimi.updatenative;
 
 import java.util.HashMap;
@@ -12,6 +16,7 @@ final class LauncherIconChoice {
         boolean isEnabled(String icon);
         void setEnabled(String icon, boolean enabled);
 
+        // 审阅说明：失败时先恢复原来可见入口，再停用原本关闭的入口，防止恢复顺序短暂隐藏全部图标。
         default void selectExclusive(String icon) {
             boolean classic = isEnabled(CLASSIC);
             boolean cat = isEnabled(CAT);
@@ -49,6 +54,7 @@ final class LauncherIconChoice {
         return value;
     }
 
+    // 审阅说明：设置后重新读取实际 enabled 状态，系统没有应用修改时不能返回虚假的成功选择。
     static Map<String, Object> select(Backend backend, String icon) {
         if (!valid(icon)) throw new IllegalArgumentException("invalid_icon");
         String other = CLASSIC.equals(icon) ? CAT : CLASSIC;

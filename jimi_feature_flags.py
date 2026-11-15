@@ -1,0 +1,76 @@
+# 手机功能开关的共享数据字典，服务器与客户端使用同一组稳定标识。
+# 默认值兼容旧服务端；父开关关闭只影响生效结果，不改写子开关保存的选择。
+
+"""Small shared catalog for the server-controlled mobile feature switches."""
+from __future__ import annotations
+
+
+_ROWS = (
+    ("chat", "聊天主界面", "主界面", "", True),
+    ("search", "搜索主界面", "主界面", "", True),
+    ("mine", "我的主界面", "主界面", "", True),
+    ("friends", "好友列表与私聊", "聊天", "chat", True),
+    ("groups", "群聊列表与群聊", "聊天", "chat", True),
+    ("add_friend", "添加好友与入群申请", "聊天", "chat", False),
+    ("create_group", "创建群聊", "聊天", "groups", False),
+    ("private_chat", "临时加密聊天", "聊天", "friends", False),
+    ("send_messages", "发送消息", "聊天", "chat", False),
+    ("chat_images", "发送聊天照片", "聊天", "send_messages", False),
+    ("chat_wallpaper", "聊天背景设置", "聊天", "chat", False),
+    ("group_settings", "群聊设置", "聊天", "groups", False),
+    ("group_assistant", "小基米群助手", "聊天", "groups", False),
+    ("local_search", "内容库搜索", "搜索", "search", False),
+    ("ai_search", "基米思考", "搜索", "search", False),
+    ("web_search", "联网搜索", "搜索", "search", False),
+    ("announcement", "广播公告", "搜索", "search", False),
+    ("functions", "下载功能与功能管理", "搜索", "search", False),
+    ("account", "账号资料", "我的", "mine", False),
+    ("appearance", "外观", "我的", "mine", False),
+    ("search_preferences", "搜索偏好", "我的", "mine", False),
+    ("history", "搜索记录", "我的", "mine", False),
+    ("favorites", "收藏", "我的", "mine", False),
+    ("storage_cleanup", "存储清理", "我的", "mine", False),
+    ("updates", "软件更新入口", "我的", "mine", False),
+    ("background_messages", "后台收信", "我的", "chat", False),
+    ("plus", "JIMI Plus", "我的", "mine", False),
+    ("feedback", "意见与反馈", "我的", "mine", False),
+    ("policies", "用户协议与隐私政策入口", "我的", "mine", False),
+    ("ui_style", "界面风格选择", "外观", "appearance", False),
+    ("dark_mode", "深色模式", "外观", "appearance", False),
+    ("app_icon", "应用图标选择", "外观", "appearance", False),
+    ("navigation_style", "底部导航栏样式", "外观", "appearance", False),
+    ("accent", "主题颜色", "外观", "appearance", False),
+    ("wallpaper", "主界面背景设置", "外观", "appearance", False),
+    ("ai_model", "AI 模型选择", "搜索偏好", "search_preferences", False),
+    ("search_engine", "搜索引擎选择", "搜索偏好", "search_preferences", False),
+)
+FEATURE_SPECS = tuple(dict(zip(("key", "label", "group", "parent", "fixed"), row)) for row in _ROWS)
+DEFAULT_FLAGS = {item["key"]: True for item in FEATURE_SPECS}
+PARENTS = {item["key"]: item["parent"] for item in FEATURE_SPECS}
+
+
+def normalize_flags(value, *, strict=False):
+    # 严格模式用于拒绝无效管理员输入；兼容模式跳过未知键和非布尔值，保留历史默认行为。
+    """Missing keys retain historical behavior; only actual booleans are flags."""
+    result = dict(DEFAULT_FLAGS)
+    if not isinstance(value, dict):
+        if strict:
+            raise ValueError("功能开关必须是对象")
+        return result
+    for key, enabled in value.items():
+        if key not in DEFAULT_FLAGS or type(enabled) is not bool:
+            if strict:
+                raise ValueError("功能名称或开关值无效")
+            continue
+        result[key] = enabled
+    return result
+
+
+def effective_enabled(flags, key):
+    # 沿静态父级链检查有效值；查询未知功能时保持兼容默认，字典中的父链应保持无环。
+    """Parent switches suppress children without losing each child's selection."""
+    while key:
+        if flags.get(key, True) is False:
+            return False
+        key = PARENTS.get(key, "")
+    return True

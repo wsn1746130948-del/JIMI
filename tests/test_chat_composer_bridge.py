@@ -1,0 +1,148 @@
+# 测试阅读说明：本文件覆盖“原生语音输入栏与Python业务事件”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
+"""Offline chat input event, route isolation and theme integration contracts."""
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import test_liquid_contacts as fixtures
+from test_ui_versions import walk
+from jimi_chat_composer import NativeChatComposer
+
+
+class ChatComposerBridgeTests(unittest.IsolatedAsyncioTestCase):
+    setUp = fixtures.LiquidContactsTests.setUp
+    make_ui = fixtures.LiquidContactsTests.make_ui
+
+    def open(self, style="legacy", group=False):
+        ui = self.make_ui(style)
+        ui._chat_composer.ready = True
+        with patch.object(ui.store, "read_cache", return_value={"messages": []}):
+            ui.open_chat(ui.groups[0] if group else ui.friends[0], group)
+        return ui, ui._chat_composer
+
+    async def event(self, bridge, action, **extra):
+        await bridge.handle(SimpleNamespace(payload=json.dumps({
+            "session_key": bridge.control.session_key, "action": action, **extra})))
+
+    def test_all_themes_retain_multiline_field_and_group_mentions(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            for group in (False, True):
+                ui, bridge = self.open(style, group)
+                self.assertIsInstance(bridge.control, NativeChatComposer)
+                self.assertIs(bridge.control.input, ui.chat_input)
+                self.assertTrue(ui.chat_input.multiline)
+                self.assertEqual(bridge.control.dark, ui.dark)
+                self.assertEqual(bridge.control.mention is not None, group)
+                self.assertIn(bridge.control, list(walk(ui._secondary_stack[-1]["body"].content)))
+        self.urlopen.assert_not_called()
+
+    async def test_dictation_inserts_only_then_send_uses_current_native_text(self):
+        ui, bridge = self.open()
+        ui.send_chat_message = AsyncMock()
+        await self.event(bridge, "text", text="你好🙂")
+        self.assertEqual(ui.chat_input.value, "你好🙂")
+        self.assertEqual(ui.chat_input.selection.extent_offset, 4)
+        ui.send_chat_message.assert_not_awaited()
+        await self.event(bridge, "send", text="编辑后的内容")
+        self.assertEqual(ui.chat_input.value, "编辑后的内容")
+        ui.send_chat_message.assert_awaited_once()
+
+    async def test_results_cannot_cross_room_or_covered_chat(self):
+        ui, bridge = self.open()
+        ui._chat_media.send_recording = AsyncMock()
+        old = bridge.control.session_key
+        bridge.build(ui.chat_input)
+        await bridge.handle(SimpleNamespace(payload=json.dumps({
+            "session_key": old, "action": "text", "text": "错误房间"})))
+        self.assertFalse(ui.chat_input.value)
+        ui._sync_chat_input_focus("group_settings")
+        await self.event(bridge, "voice", path="ignored.wav", duration_ms=1000)
+        ui._chat_media.send_recording.assert_not_awaited()
+        ui._sync_chat_input_focus("chat")
+        await self.event(bridge, "voice", path="recording.wav", duration_ms=1250)
+        ui._chat_media.send_recording.assert_awaited_once_with("recording.wav", 1.25)
+
+    async def test_attachments_reuse_images_and_route_other_kinds(self):
+        ui, bridge = self.open()
+        ui.open_chat_image_options = Mock()
+        ui._chat_media.pick = AsyncMock()
+        await self.event(bridge, "image")
+        ui.open_chat_image_options.assert_called_once()
+        for kind in ("file", "audio", "video"):
+            await self.event(bridge, kind)
+            ui._chat_media.pick.assert_awaited_with(kind)
+
+    async def test_old_renderer_is_not_sent_unknown_control(self):
+        ui = self.make_ui("legacy")
+        ui._native_updater = SimpleNamespace(chat_composer_capabilities=AsyncMock(return_value={"available": False}))
+        await ui._chat_composer.prepare()
+        ui.open_chat(ui.friends[0], False)
+        self.assertIsNone(ui._chat_composer.control)
+
+    async def test_liquid_startup_also_probes_native_composer(self):
+        ui = self.make_ui("liquid")
+        ui._native_updater = SimpleNamespace(chat_composer_capabilities=AsyncMock(
+            return_value={"available": True, "revision": 1}))
+        with patch.object(ui, "_ensure_liquid_renderer", AsyncMock(return_value=True)):
+            await ui.prepare_saved_ui()
+        self.assertTrue(ui._chat_composer.ready)
+        ui._native_updater.chat_composer_capabilities.assert_awaited_once()
+
+    async def test_late_recording_is_discarded_without_sending(self):
+        ui, bridge = self.open()
+        ui._chat_media.discard_recording = AsyncMock()
+        ui._chat_media.send_recording = AsyncMock()
+        session = bridge.control.session_key
+        bridge.detach()
+        await bridge.handle(SimpleNamespace(payload=json.dumps({
+            "action": "voice", "session_key": session, "path": "late.wav", "duration_ms": 1200})))
+        ui._chat_media.discard_recording.assert_awaited_once_with("late.wav")
+        ui._chat_media.send_recording.assert_not_awaited()
+
+    async def test_typing_and_clearing_updates_button_state(self):
+        ui, bridge = self.open()
+        ui.chat_input.value = "草稿"
+        bridge.changed()
+        self.assertEqual(bridge.control.text_value, "草稿")
+        ui.chat_input.value = ""
+        bridge.changed()
+        self.assertEqual(bridge.control.text_value, "")
+
+    async def test_voice_explanation_confirmation_persists_without_starting_or_sending(self):
+        ui, bridge = self.open()
+        self.assertFalse(bridge.control.voice_intro_seen)
+        ui.send_chat_message = AsyncMock()
+        ui._chat_media.send_recording = AsyncMock()
+        await self.event(bridge, "voice_intro_ack")
+        self.assertTrue(bridge.control.voice_intro_seen)
+        ui.send_chat_message.assert_not_awaited()
+        ui._chat_media.send_recording.assert_not_awaited()
+        self.assertIs(fixtures.app.LocalStore().settings.get("voice_input_intro_seen"), True)
+        ui.store.clear_session()
+        self.assertIs(fixtures.app.LocalStore().settings.get("voice_input_intro_seen"), True)
+        bridge.build(ui.chat_input)
+        self.assertTrue(bridge.control.voice_intro_seen)
+        self.urlopen.assert_not_called()
+
+    async def test_acknowledgement_survives_immediate_chat_close(self):
+        ui, bridge = self.open()
+        session = bridge.control.session_key
+        bridge.detach()
+        await bridge.handle(SimpleNamespace(payload=json.dumps({
+            "action": "voice_intro_ack", "session_key": session})))
+        self.assertIs(fixtures.app.LocalStore().settings.get("voice_input_intro_seen"), True)
+
+    def test_opening_new_chat_does_not_mark_explanation_read(self):
+        ui, bridge = self.open()
+        bridge.detach()
+        bridge.build(ui.chat_input)
+        self.assertFalse(bridge.control.voice_intro_seen)
+        self.assertIsNot(ui.store.settings.get("voice_input_intro_seen"), True)
+
+
+if __name__ == "__main__":
+    unittest.main()

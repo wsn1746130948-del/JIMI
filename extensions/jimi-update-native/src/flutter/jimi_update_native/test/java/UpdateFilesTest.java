@@ -1,3 +1,7 @@
+// 测试阅读说明：本文件覆盖“Update Files”的回归场景。
+// 临时文件只属于本次用例，结束后应清理；不要把真实账号、密钥或聊天数据库带进夹具。
+// 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 package com.jimi.updatenative;
 
 import java.io.ByteArrayInputStream;

@@ -7,6 +7,8 @@ from pathlib import Path
 
 
 def init_keys(private_path, public_path):
+    # 显式初始化固定信任身份；排他创建防止误覆盖，私钥必须留在服务端且不能进入 APK/下载目录。
+    # 两个文件顺序创建并非跨文件事务，第二步失败时应保留原私钥排查，不得直接重新生成替换。
     from cryptography.hazmat.primitives.asymmetric import rsa
     from cryptography.hazmat.primitives import serialization
     private_path, public_path = Path(private_path), Path(public_path)

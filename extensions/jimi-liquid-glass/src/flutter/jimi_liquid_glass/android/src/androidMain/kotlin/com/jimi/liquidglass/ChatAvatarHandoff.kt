@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 在列表头像与聊天标题头像之间传递位置和绘制状态，支撑同一个头像的连续过渡。
+// 坐标和回调属于本次页面切换；旧页面销毁后不能再把旧位置写回新会话。
+
 package com.jimi.liquidglass
 
 import android.app.Activity
@@ -32,6 +36,7 @@ internal class ChatAvatarHandoff(
         if (id.isNotEmpty() && !disposed) positions[id] = bounds
     }
 
+    // 同 ID 可能已挂载新头像；只有回调对象仍匹配时才移除旧锚点。
     fun detach(id: String, bounds: () -> Rect?) {
         if (positions[id] !== bounds) return
         positions.remove(id)
@@ -52,6 +57,7 @@ internal class ChatAvatarHandoff(
         return rect?.let { listOf(it.left / density, it.top / density, it.width / density, it.height / density) }
     }
 
+    // 隐藏原生头像后由 Flutter 副本接棒；解除时等待绘制帧并设上限，避免两边同时消失。
     fun mask(id: String, result: MethodChannel.Result) {
         hidden = id
         maskedBounds = positions[id]?.invoke()
@@ -68,6 +74,7 @@ internal class ChatAvatarHandoff(
         }
     }
 
+    // 仅聊天点击截取有限头像区域；serial 淘汰旧采集，普通动作直接回传业务层。
     fun action(event: JSONObject) {
         if (event.optString("name") != "chat") {
             if (!disposed) channel.invokeMethod("action", event.toString())
@@ -93,6 +100,7 @@ internal class ChatAvatarHandoff(
         val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         // A suspended window may never provide pixels. Open the ordinary
         // route in that case rather than holding the tap behind a capture.
+        // 采集超时仍走普通聊天导航，之后到达的 PixelCopy 结果不能再次打开同一个聊天。
         val timeout = Runnable { if (request == serial) { fallback(); ++serial } }
         main.postDelayed(timeout, 80)
         try {
@@ -121,6 +129,7 @@ internal class ChatAvatarHandoff(
         }
     }
 
+    // 销毁后禁止回传事件并释放锚点闭包；在途 PixelCopy 回调仍负责回收自己持有的 Bitmap。
     fun dispose() {
         disposed = true
         positions.clear()

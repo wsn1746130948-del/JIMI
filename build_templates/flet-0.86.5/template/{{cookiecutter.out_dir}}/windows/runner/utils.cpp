@@ -8,6 +8,7 @@
 #include <iostream>
 
 void CreateAndAttachConsole() {
+  // 仅启动器在调试/父控制台场景调用；重同步 Flutter 输出流不改变业务日志的内容。
   if (::AllocConsole()) {
     FILE *unused;
     if (freopen_s(&unused, "CONOUT$", "w", stdout)) {
@@ -22,6 +23,7 @@ void CreateAndAttachConsole() {
 }
 
 std::vector<std::string> GetCommandLineArguments() {
+  // 引擎只接收参数正文，不包含可执行文件路径；系统分配的 argv 在转换后统一释放。
   // Convert the UTF-16 command line arguments to UTF-8 for the Engine to use.
   int argc;
   wchar_t** argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
@@ -42,12 +44,14 @@ std::vector<std::string> GetCommandLineArguments() {
 }
 
 bool HasEnvironmentVariable(const wchar_t* name) {
+  // 检查“是否存在”而非字符串真值，空值也算显式配置，不能用长度为零直接判不存在。
   ::SetLastError(ERROR_SUCCESS);
   const DWORD value_length = ::GetEnvironmentVariableW(name, nullptr, 0);
   return value_length > 0 || ::GetLastError() != ERROR_ENVVAR_NOT_FOUND;
 }
 
 std::string Utf8FromUtf16(const wchar_t* utf16_string) {
+  // 先问所需 UTF-8 长度再转换；返回字符串不包括输入结尾的 NUL。
   if (utf16_string == nullptr) {
     return std::string();
   }

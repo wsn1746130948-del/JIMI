@@ -1,3 +1,6 @@
+# 测试阅读说明：本文件覆盖“消息气泡朝向头像的圆角”的回归场景。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Offline message geometry checks; no animation or server is started."""
 
 import unittest

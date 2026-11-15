@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// Flet 服务到 Android 平台方法的参数与结果适配，包含更新、存储、图标、消息和聊天能力。
+// 平台不支持时返回能力缺失，不能让桌面预览或旧 APK 接收到不可用的原生控件。
+
 import 'package:flet/flet.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -13,6 +17,7 @@ class UpdateNativeBridge {
   final MethodChannel _channel;
   final bool _isAndroid;
 
+  // 审阅说明：消息点击由单一平台通道转成 Flet 事件；服务销毁时要清除 handler 防止重复接收。
   void listenMessageClick(VoidCallback listener) {
     if (_isAndroid)
       _channel.setMethodCallHandler((call) async {
@@ -57,6 +62,9 @@ class UpdateNativeBridge {
   ]) => _invoke(method, arguments);
 
   Future<Map<String, dynamic>> privateChat(String method, Map<String, dynamic> arguments) =>
+      _invoke(method, arguments);
+
+  Future<Map<String, dynamic>> chatAttachment(String method, [Map<String, dynamic>? arguments]) =>
       _invoke(method, arguments);
 
   Future<Map<String, dynamic>> setLauncherIcon(String icon) {
@@ -121,6 +129,7 @@ class UpdateNativeBridge {
     }
   }
 
+  // 审阅说明：原生返回路径也需要验证绝对路径、无点段和唯一性；体积只是快照而非已回收字节。
   static bool _validCacheStorage(Map<String, dynamic> value) {
     if (value['available'] is! bool) return false;
     if (value['available'] == false) return true;
@@ -164,6 +173,16 @@ class UpdateNativeService extends FletService {
 
   Future<dynamic> _invoke(String method, dynamic arguments) async {
     switch (method) {
+      case 'chat_composer_capabilities':
+        return {'available': true, 'revision': 1};
+      case 'chat_attachment_stop':
+        return _bridge.chatAttachment(method);
+      case 'chat_attachment_open':
+        if (arguments is! Map || arguments['path'] is! String ||
+            arguments['mime'] is! String || arguments['title'] is! String) {
+          return {'available': false, 'reason': 'invalid_arguments'};
+        }
+        return _bridge.chatAttachment(method, Map<String, dynamic>.from(arguments));
       case 'private_chat_configure':
         if (arguments is! Map || arguments['account'] is! String ||
             arguments['nickname'] is! String || arguments['friends'] is! Map ||
@@ -183,6 +202,7 @@ class UpdateNativeService extends FletService {
       case 'background_messages_request_permission':
       case 'background_messages_pending_click':
         return _bridge.backgroundMessages(method);
+      // 审阅说明：此白名单是 Python 到 Android 的中间门槛，必须与两端支持的设置分类保持一致。
       case 'background_messages_open_settings':
         if (arguments is! Map ||
             !const {
@@ -235,6 +255,7 @@ class UpdateNativeService extends FletService {
           return {'available': false, 'reason': 'invalid_icon'};
         }
         return _bridge.setLauncherIcon(arguments['icon'] as String);
+      // 审阅说明：系统安装结果只接受规定状态；提交会话不能当作已经升级成功。
       case 'install_apk':
         if (arguments is! Map ||
             arguments['path'] is! String ||

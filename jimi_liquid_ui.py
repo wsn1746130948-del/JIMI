@@ -1,3 +1,6 @@
+# 液态玻璃风格的 Flet 组合层；原生扩展绘制材质，宿主继续拥有业务回调和持久状态。
+# 原生类型延迟导入，让未含扩展的旧客户端仍可使用其他界面；风格切换前由宿主检查能力。
+
 """Liquid-glass presentation adapters for the existing mobile controller.
 
 The native extension supplies the glass pixels.  This module only composes
@@ -16,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 import flet as ft
+from jimi_feature_flags_ui import allowed, MENU_FEATURES
 
 
 _CLEAR = "#00000000"
@@ -30,6 +34,7 @@ _ACCENT_CHOICES = {
 
 
 def native_controls() -> tuple[type, type, type]:
+    # 从项目扩展位置延迟加载并缓存类型；缺能力时明确抛错，由宿主负责回退，不伪装玻璃效果。
     """Load the real, project-local extension without modifying installation.
 
     Missing native support is reported to the caller, never emulated using a
@@ -79,6 +84,7 @@ def chat_avatar_anchor(avatar: ft.Control, flight_id: str, *, destination: bool 
 
 def contact_avatar_action(ui: Any, avatar: ft.Control, item: dict[str, Any], group: bool,
                           flight_id: str) -> tuple[ft.Control, Callable[[Any], None]]:
+    # 冻结联系人摘要供点击回调使用；头像飞行动画只传稳定 flight_id，聊天打开仍委托宿主。
     target = dict(item)
 
     def open_contact(_: Any) -> None:
@@ -101,6 +107,7 @@ def keyboard_fixed_viewport_type() -> type:
 
 
 def apply_palette(p: Any) -> Any:
+    # 完整设置玻璃风格的语义色，保留用户已选强调色，并关闭其他风格标志。
     """Choose glass-friendly contrast while retaining the saved accent."""
     p.liquid = True
     p.modern = p.millennium = False
@@ -143,6 +150,7 @@ def _content_fill(ui: Any, color: Any) -> Any:
 
 def liquid_surface(ui: Any, content: ft.Control | None = None,
                    *, role: str = "card", **kwargs: Any) -> ft.Container:
+    # 统一创建原生表面并记住普通绘制参数；高级材质只用于固定操作区域，长列表避免逐行实时折射。
     """A native surface with the complete Container/content contract."""
     glass, _, _ = native_controls()
     options = dict(bgcolor=ui.palette.card, border_radius=22,
@@ -178,6 +186,7 @@ def dialog_type() -> type:
 
 
 def prepare_dialog(ui: Any, dialog: ft.AlertDialog) -> None:
+    # 保留输入框与按钮引用，清理重复的 Material 背景；Compose 主界面弹层需要单独提供匹配壁纸。
     """Keep input/button references, with no second Material color surface."""
     normalize_tree(ui, dialog)
     visited: set[int] = set()
@@ -311,6 +320,7 @@ def _preview(item: dict[str, Any]) -> str:
 
 
 def contact_card(ui: Any, item: dict[str, Any], is_group: bool, *, flight_id: str = "") -> ft.Container:
+    # 用同一联系人数据和宿主回调组合头像、未读状态与预览；风格只决定表面和排版。
     p = ui.palette
     name = str(item.get("name") or "群聊") if is_group else ui._chat_display_name(item)
     preview = _preview(item) or (f"{int(item.get('member_count') or len(item.get('members', [])))} 位成员"
@@ -342,6 +352,8 @@ def contact_card(ui: Any, item: dict[str, Any], is_group: bool, *, flight_id: st
 def mine_menu(ui: Any, title: str, subtitle: str, icon: Any,
               on_click: Callable[..., Any], *,
               backdrop_grouped: bool = False) -> ft.Container:
+    if not allowed(ui, MENU_FEATURES.get(title, "")):
+        return ft.Container(visible=False)
     p = ui.palette
     labels: list[ft.Control] = [ft.Text(title, size=15, color=p.text,
                                        weight=ft.FontWeight.W_500)]
@@ -357,6 +369,7 @@ def mine_menu(ui: Any, title: str, subtitle: str, icon: Any,
 
 
 def mine_page(ui: Any, version: str = "") -> ft.Control:
+    # 从宿主读取账号展示与菜单权限；菜单动作继续走宿主，不在风格层另存登录态。
     p = ui.palette
     # Keep this exact Row/avatar/name path for _refresh_mine_profile().
     profile = card(ui, ft.Row(spacing=16, controls=[
@@ -369,6 +382,7 @@ def mine_page(ui: Any, version: str = "") -> ft.Control:
             ft.Text(f"账号 {ui.phone}", size=13, color=p.subtext,
                     max_lines=1, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS)]))]),
         height=112, padding=20, backdrop_grouped=True)
+    profile.visible = allowed(ui, "account")
     ui._mine_profile_card = profile
     menus = [
         # These spaced leaf cards sample the same primary-page input.
@@ -502,6 +516,7 @@ def set_search_focus(ui: Any, active: bool) -> None:
 
 
 def search_page(ui: Any) -> ft.Control:
+    # 复用宿主搜索控件及结果引用，布局完成后再交给共享生命周期管理。
     p = ui.palette
     ui._primary_search_viewport = None
     # These resets match the existing search-page entry behavior.
@@ -513,7 +528,7 @@ def search_page(ui: Any) -> ft.Control:
             ft.Text("公告", size=16, weight=ft.FontWeight.W_600, color=p.text)]),
         ft.SelectionArea(content=ui.announcement_text)]), padding=16)
     ui.search_result_host = ft.Container(expand=True, alignment=ft.Alignment.TOP_CENTER,
-        content=ft.ListView(expand=True, padding=ft.Padding(18, 6, 18, 18),
+        content=ft.ListView(expand=True, spacing=12, padding=ft.Padding(18, 6, 18, 18),
                             controls=[announcement, ui._functions.panel()]))
     controls = [header(ui, "搜索"), search_box(ui),
         ft.Container(padding=ft.Padding(18, 0, 18, 12), content=ft.Row(spacing=12, controls=[
@@ -536,6 +551,7 @@ def search_page(ui: Any) -> ft.Control:
 
 def appearance_page(ui: Any, *, replace: bool = False,
                      accent_choices: Mapping[str, str] | None = None) -> None:
+    # 构建风格、图标、深色、强调色与壁纸选项；液态导航有固定设计，其他风格的导航偏好仍保留。
     from jimi_ui_picker import appearance_section
 
     # This page creates several pickers. Preserve the actual entrance card
@@ -547,7 +563,7 @@ def appearance_page(ui: Any, *, replace: bool = False,
         on_change=lambda event: ui.change_dark_mode(bool(event.control.value)))
     dark_row = appearance_section(ui, ft.Row(spacing=12, controls=[
         ft.Icon(ft.Icons.DARK_MODE_OUTLINED, color=p.accent),
-        ft.Text("深色模式", size=15, color=p.text, expand=True), switch]), padding=16)
+        ft.Text("深色模式", size=15, color=p.text, expand=True), switch]), padding=16, feature="dark_mode")
     swatches: list[ft.Control] = []
     for name, value in (accent_choices or _ACCENT_CHOICES).items():
         selected = value == p.accent
@@ -559,7 +575,7 @@ def appearance_page(ui: Any, *, replace: bool = False,
                             opacity=1.0 if selected else 0.0)))
     colors = appearance_section(ui, ft.Column(tight=True, spacing=13, controls=[
         ft.Text("主题颜色", size=16, weight=ft.FontWeight.W_600, color=p.text),
-        ft.Row(wrap=True, spacing=10, run_spacing=10, controls=swatches)]), padding=16)
+        ft.Row(wrap=True, spacing=10, run_spacing=10, controls=swatches)]), padding=16, feature="accent")
     # Liquid navigation has one native design. Keep the saved dock/orb
     # preference for the other themes, without offering ineffective choices here.
     view = ft.Container(expand=True, bgcolor=_CLEAR, content=ft.Column(expand=True,
@@ -595,6 +611,7 @@ def _message_surface(control: ft.Container) -> bool:
 
 
 def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
+    # 只遍历可视子控件，保护宿主持有的输入和结果节点；已识别消息表面可替换，原内容和事件继续复用。
     """Change only explicitly identified message surfaces and visual colors.
 
     Inputs, lists, images, event handlers, business data and controller-held
@@ -690,6 +707,7 @@ def wallpaper_art(ui: Any, path: str = "", *, chat: bool = False) -> ft.Control:
 
 
 def track_motion(root: Any, moving: bool) -> None:
+    # 只在祖先移动期间通知原生跟踪变换，静止后停止帧时钟，不产生 Python 动画事件循环。
     """Recompute screen-anchored lenses only while an ancestor is moving.
 
     A compositor-only parent transform need not repaint a child. Native glass
@@ -744,6 +762,7 @@ def primary_pages(**kwargs: Any) -> ft.Control:
 
 
 def enable_glass(root: Any, enabled: bool) -> None:
+    # 对保留的结果树切换材质，不卸载控制器引用；关闭玻璃时也停止变换跟踪。
     """Restyle retained AI results without unmounting their referenced controls."""
     visited: set[int] = set()
 

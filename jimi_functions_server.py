@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import tempfile
 import threading
 import zipfile
@@ -14,7 +16,81 @@ import zipfile
 from jimi_functions_protocol import CATALOG_TYPE, inspect_package, validate_catalog
 from jimi_update_protocol import canonical_json, verify_envelope
 
+MAX_COVER_SIZE = 8 * 1024 * 1024
+MAX_COVER_PIXELS = 16_000_000
 
+
+# 图片完整解码后缩为 512 像素并重建 PNG，丢弃原图 EXIF 等附加元数据。
+def _normalize_cover(raw):
+    """Decode bounded raster input and discard metadata before publishing it."""
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    if not 0 < len(raw) <= MAX_COVER_SIZE:
+        raise ValueError("功能封面请使用不超过 8 MB 的图片")
+    try:
+        with Image.open(io.BytesIO(raw)) as source:
+            if source.format not in {"PNG", "JPEG", "WEBP", "GIF"}:
+                raise ValueError("功能封面仅支持 PNG、JPG、WebP 或 GIF")
+            if min(source.size) < 1 or source.width * source.height > MAX_COVER_PIXELS:
+                raise ValueError("功能封面的像素不能超过 1600 万")
+            source.seek(0)
+            with ImageOps.exif_transpose(source) as oriented:
+                oriented.thumbnail((512, 512), Image.Resampling.LANCZOS)
+                with oriented.convert("RGBA") as rgba:
+                    # A new image does not retain EXIF, comments or ICC profiles.
+                    with Image.new("RGBA", rgba.size) as clean:
+                        clean.paste(rgba)
+                        output = io.BytesIO()
+                        clean.save(output, format="PNG")
+                        return output.getvalue()
+    except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
+        raise ValueError("功能封面无法读取，请选择完整的图片文件") from exc
+
+
+# 本地选择的封面必须是普通文件且有大小上限，读取后仍由解码层再次验证。
+def _cover_bytes(path):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("请选择有效的功能封面图片")
+    if not 0 < path.stat().st_size <= MAX_COVER_SIZE:
+        raise ValueError("功能封面请使用不超过 8 MB 的图片")
+    with path.open("rb") as stream:
+        return _normalize_cover(stream.read(MAX_COVER_SIZE + 1))
+
+
+# 在临时 ZIP 中换清单图标引用，使用不冲突的新文件名保留原工具资源。
+def _embed_cover(archive_path, raw):
+    """Replace only the manifest's icon reference; never overwrite tool assets."""
+    fd, replacement = tempfile.mkstemp(prefix=".cover-pack-", suffix=".zip", dir=Path(archive_path).parent)
+    try:
+        os.close(fd)
+        with zipfile.ZipFile(archive_path) as original:
+            occupied = {member.filename.rstrip("/").casefold() for member in original.infolist()}
+            stem = "jimi-cover-" + hashlib.sha256(raw).hexdigest()[:16]
+            name, index = stem + ".png", 1
+            while name.casefold() in occupied:
+                name = f"{stem}-{index}.png"
+                index += 1
+            manifest = json.loads(original.read("function.json").decode("utf-8"))
+            manifest["icon"] = name
+            with zipfile.ZipFile(replacement, "w", zipfile.ZIP_DEFLATED) as output:
+                for member in original.infolist():
+                    if member.filename == "function.json":
+                        continue
+                    with original.open(member) as source, output.open(member, "w") as destination:
+                        shutil.copyfileobj(source, destination, 65536)
+                for filename, data in (("function.json", canonical_json(manifest)), (name, raw)):
+                    member = zipfile.ZipInfo(filename)
+                    member.compress_type = zipfile.ZIP_DEFLATED
+                    output.writestr(member, data)
+        inspect_package(replacement)
+        os.replace(replacement, archive_path)
+    finally:
+        if os.path.exists(replacement):
+            os.remove(replacement)
+
+
+# 生成离线网页示例并先自检，原子替换用户选定的目标 ZIP，不触发 APK 构建。
 def create_example_package(destination):
     """An administrator-selected, ready-to-publish offline example, not an APK asset."""
     destination = Path(destination)
@@ -50,15 +126,20 @@ class FunctionPublisher:
     def __init__(self, root, signer):
         self.root = Path(root).absolute()
         self.packages = self.root / "packages"
+        self.covers = self.root / "covers"
         self.catalog_file = self.root / "catalog.json"
         self.signer = signer
         self.lock = threading.RLock()
 
+    # 只在显式使用发布器时准备目录；关键目录与清单不得是符号链接。
     def _prepare(self):
-        if self.root.is_symlink() or self.packages.is_symlink() or self.catalog_file.is_symlink():
+        if (self.root.is_symlink() or self.packages.is_symlink() or self.covers.is_symlink()
+                or self.catalog_file.is_symlink()):
             raise ValueError("功能目录不能使用文件链接")
         self.packages.mkdir(parents=True, exist_ok=True)
+        self.covers.mkdir(parents=True, exist_ok=True)
 
+    # 已有目录先验签再验结构，规范化前后不一致也拒绝，防止隐式改写签名含义。
     def _read(self):
         if not self.catalog_file.exists():
             return None
@@ -72,18 +153,22 @@ class FunctionPublisher:
             raise ValueError("功能目录字段无效")
         return envelope
 
+    # 规范目录并签名后才写入，签名失败不覆盖当前有效目录。
     def _save(self, items):
         value = validate_catalog({"schema": 1, "type": CATALOG_TYPE, "items": items})
         envelope = self.signer._sign(value, self.signer._signing_key())
         self._write_signed(envelope)
         return envelope
 
+    # 缺失目录时创建签名空目录，因此首次获取目录可能有本地写入。
     def catalog(self):
         with self.lock:
             self._prepare()
             return self._read() or self._save([])
 
-    def publish(self, archive):
+    # 复制为私有临时包后校验、处理封面并签名；先保存产物再切换目录引用。
+    # 失败仅清理本次未被旧目录引用的产物，成功后才回收被替代的旧包。
+    def publish(self, archive, cover=None):
         # Copy first, so a ZIP being modified by another application cannot be
         # validated as one set of bytes then published as another.
         from jimi_functions_protocol import MAX_PACKAGE_SIZE
@@ -105,6 +190,24 @@ class FunctionPublisher:
                     output.flush()
                     os.fsync(output.fileno())
                 info = inspect_package(temporary)
+                cover_data = _cover_bytes(cover) if cover is not None else None
+                if cover_data is not None:
+                    _embed_cover(temporary, cover_data)
+                    info = inspect_package(temporary)
+                    total, digest = 0, hashlib.sha256()
+                    with open(temporary, "rb") as stream:
+                        while chunk := stream.read(65536):
+                            total += len(chunk)
+                            digest.update(chunk)
+                elif info["icon"]:
+                    # Legacy packages remain valid even if their optional icon is
+                    # unreadable. A good bundled icon can still preview in the library.
+                    try:
+                        with zipfile.ZipFile(temporary) as package:
+                            with package.open(info["icon"]) as stream:
+                                cover_data = _normalize_cover(stream.read(MAX_COVER_SIZE + 1))
+                    except (OSError, ValueError):
+                        pass
                 sha = digest.hexdigest()
                 current = self._read()
                 items = current["payload"]["items"] if current else []
@@ -116,16 +219,45 @@ class FunctionPublisher:
                 envelope = self.signer._sign(validate_catalog({"schema": 1, "type": CATALOG_TYPE, "items": updated}),
                                              self.signer._signing_key())
                 destination = self.packages / (sha + ".zip")
-                if destination.is_symlink():
+                cover_destination = self.covers / (sha + ".png")
+                if destination.is_symlink() or cover_destination.is_symlink():
                     raise ValueError("功能资源不能使用文件链接")
-                os.replace(temporary, destination)
-                self._write_signed(envelope)
+                try:
+                    os.replace(temporary, destination)
+                    if cover_data is not None:
+                        self._write_cover(sha, cover_data)
+                    self._write_signed(envelope)
+                except Exception:
+                    # Failed publication must not leave a second unreferenced
+                    # package/cover on disk, nor delete the currently served one.
+                    if not any(item["sha256"] == sha for item in items):
+                        for candidate in (destination, cover_destination):
+                            try:
+                                if not candidate.is_symlink():
+                                    candidate.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    raise
                 self._discard_old(items, updated)
                 return replacement
             finally:
                 if os.path.exists(temporary):
                     os.remove(temporary)
 
+    # 封面以同目录临时文件原子替换，下载时不会读到写了一半的图片。
+    def _write_cover(self, digest, data):
+        fd, temporary = tempfile.mkstemp(prefix=".cover-", suffix=".tmp", dir=self.covers)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.covers / (digest + ".png"))
+        finally:
+            if os.path.exists(temporary):
+                os.remove(temporary)
+
+    # 规范 JSON 字节落盘并 fsync 后替换目录，签名与负载保持同一版本。
     def _write_signed(self, envelope):
         fd, temporary = tempfile.mkstemp(prefix=".catalog-", suffix=".tmp", dir=self.root)
         try:
@@ -138,17 +270,20 @@ class FunctionPublisher:
             if os.path.exists(temporary):
                 os.remove(temporary)
 
+    # 只清理旧目录列出且新目录不再引用的摘要文件；下载占用导致的删除失败允许保留。
     def _discard_old(self, previous, current):
         keep = {item["sha256"] for item in current}
         for item in previous:
             if item["sha256"] not in keep:
-                candidate = self.packages / (item["sha256"] + ".zip")
-                try:
-                    if not candidate.is_symlink():
-                        candidate.unlink(missing_ok=True)
-                except OSError:
-                    pass  # Windows may still be serving an already-open download.
+                for directory, suffix in ((self.packages, ".zip"), (self.covers, ".png")):
+                    candidate = directory / (item["sha256"] + suffix)
+                    try:
+                        if not candidate.is_symlink():
+                            candidate.unlink(missing_ok=True)
+                    except OSError:
+                        pass  # Windows may still be serving an already-open download.
 
+    # 先发布不含该功能的新目录，再尝试清理旧包；已下载到手机的离线副本不会被远程删除。
     def unpublish(self, identifier):
         with self.lock:
             self._prepare()
@@ -159,6 +294,7 @@ class FunctionPublisher:
             self._save(remaining)
             self._discard_old(old, remaining)
 
+    # 摘要格式、当前目录成员和本地路径三重检查，不能按任意路径下载文件。
     def artifact(self, digest):
         if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
             return None
@@ -171,7 +307,19 @@ class FunctionPublisher:
                 return None
             return path
 
+    # 封面必须属于当前可下载功能，且仍满足目录和体积边界。
+    def cover(self, digest):
+        with self.lock:
+            if self.artifact(digest) is None:
+                return None
+            path = self.covers / (digest + ".png")
+            if (path.is_symlink() or not path.is_file() or path.resolve().parent != self.covers.resolve()
+                    or not 0 < path.stat().st_size <= MAX_COVER_SIZE):
+                return None
+            return path
 
+
+# 只暴露签名目录与产物下载；发布操作由本地或独立管理入口发起。
 def install_function_routes(app, publisher):
     from flask import jsonify, send_file
 
@@ -198,13 +346,26 @@ def install_function_routes(app, publisher):
         except (ValueError, OSError, TypeError, KeyError):
             return jsonify(status="error", msg="功能包暂时无法下载"), 503
 
+    @app.get("/api/functions/cover/<digest>")
+    def function_cover(digest):
+        try:
+            path = publisher.cover(digest)
+            if path is None:
+                return jsonify(status="error", msg="功能封面不存在"), 404
+            response = send_file(path, mimetype="image/png", conditional=True, max_age=86400)
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            return response
+        except (ValueError, OSError, TypeError, KeyError):
+            return jsonify(status="error", msg="功能封面暂时无法读取"), 503
 
+
+# 耗时文件和签名处理在线程里执行，队列结果由 Tk 主线程轮询后更新控件。
 def build_functions_tab(parent, publisher):
     """All filesystem/signature work runs off Tk; widget updates stay on Tk."""
     import customtkinter as ctk
     from tkinter import filedialog, messagebox
 
-    info = ctk.CTkLabel(parent, text="发布功能 ZIP，手机用户可在功能管理里选择下载。", wraplength=700)
+    info = ctk.CTkLabel(parent, text="选择功能 ZIP 和封面图发布，手机用户可在功能管理里下载。", wraplength=700)
     info.pack(padx=18, pady=(18, 8))
     status = ctk.CTkLabel(parent, text="")
     status.pack(pady=4)
@@ -215,6 +376,7 @@ def build_functions_tab(parent, publisher):
     busy, closed = False, False
     completed = queue.SimpleQueue()
 
+    # busy 阻止重复提交；后台只传数据与错误文字，不直接修改 Tk 控件。
     def work(operation):
         nonlocal busy
         if busy or closed:
@@ -240,7 +402,10 @@ def build_functions_tab(parent, publisher):
             return
         path = filedialog.askopenfilename(parent=parent, title="选择功能 ZIP", filetypes=[("功能包", "*.zip")])
         if path:
-            work(lambda: publisher.publish(path))
+            cover = filedialog.askopenfilename(parent=parent, title="选择功能封面（不超过 8 MB）",
+                filetypes=[("封面图片", "*.png *.jpg *.jpeg *.webp *.gif")])
+            if cover:
+                work(lambda: publisher.publish(path, cover=cover))
 
     def example():
         if busy:
@@ -256,6 +421,7 @@ def build_functions_tab(parent, publisher):
     ctk.CTkButton(actions, text="创建示例功能包", command=example).pack(side="left", padx=8)
     ctk.CTkButton(actions, text="刷新列表", command=lambda: work(lambda: None)).pack(side="right")
 
+    # 取工作结果后才重建列表；窗口销毁标记阻止继续安排下一轮轮询。
     def poll():
         nonlocal busy
         if closed:
@@ -280,6 +446,7 @@ def build_functions_tab(parent, publisher):
                     ctk.CTkButton(row, text="下架", width=70, command=lambda item=item: remove(item)).pack(side="right", padx=10)
         parent.after(100, poll)
 
+    # 只响应本页自身的销毁事件，子控件重建不会误关闭整页轮询。
     def dispose(event):
         nonlocal closed
         if event.widget is parent:

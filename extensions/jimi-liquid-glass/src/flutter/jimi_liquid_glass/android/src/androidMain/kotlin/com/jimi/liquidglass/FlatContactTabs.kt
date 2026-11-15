@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 好友／群聊顶部选择器的 Compose 实现；静止外观与按住拖动时的材质变化在此组合。
+// 触摸位置驱动选中反馈，正式切换事件应与手势完成时机一致，避免每帧回传引起整页刷新。
+
 package com.jimi.liquidglass
 
 import androidx.compose.animation.core.animateFloatAsState
@@ -43,6 +47,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** Keep the 0.5.8 spring's horizontal overshoot inside this selector's rail. */
+// 将逻辑页进度换成物理方向位移，并预留放大后的镜片边缘，避免弹簧把外框推到轨道外。
 internal fun contactSelectorOffset(slot: Float, progress: Float, expansion: Float, ltr: Boolean): Float {
     val scale = (1f + .04f * expansion).coerceIn(.96f, 1.09f)
     val edge = slot * (scale - 1f).coerceAtLeast(0f) / 2f
@@ -65,6 +70,7 @@ internal fun FlatContactTabs(
     var dragPosition by remember { mutableFloatStateOf(0f) }
     var selection by remember { mutableStateOf<Job?>(null) }
     val ltr = LocalLayoutDirection.current == LayoutDirection.Ltr
+    // 镜片跟随真实 Pager 的连续进度，而非等待 Python 选中事件返回。
     val progress = { (pager.currentPage + pager.currentPageOffsetFraction).coerceIn(0f, 1f) }
     val pageMoving by remember(pager) { derivedStateOf {
         pager.isScrollInProgress || abs(pager.currentPageOffsetFraction) > .001f
@@ -88,6 +94,7 @@ internal fun FlatContactTabs(
     // Restore the old optical order: frost and glyphs are recorded BEFORE
     // the selector. The lens refracts that live capture while the glyphs'
     // layout/font sizes themselves stay fixed. Never sample the lens itself.
+    // 先记录底轨与文字，再让镜片采样；镜片本身不得进入自己的采样输入。
     val frostedRail = rememberLayerBackdrop()
     val selectorBackdrop = rememberCombinedBackdrop(backdrop, frostedRail)
     val choose: (Int) -> Unit = { index ->
@@ -108,6 +115,7 @@ internal fun FlatContactTabs(
         }
         Box(Modifier.fillMaxSize().draggable(
             state = drag, orientation = Orientation.Horizontal,
+            // 新拖动先取消点按动画和旧滚动，再从当前分数进度接手，不能跳回整页索引。
             onDragStarted = {
                 selection?.cancel()
                 pager.stopScroll()
@@ -160,6 +168,7 @@ internal fun FlatContactTabs(
 }
 
 @Composable
+// 每帧前景插值限制在标签子树，避免为颜色变化重组整棵材质/手势树。
 private fun FlatContactLabels(
     pager: PagerState,
     press: MutableInteractionSource,

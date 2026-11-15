@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 密聊页面与原生桥之间的短期授权数据结构。
+// 授权只能用于对应会话；不要把其中的临时材料转存到常规聊天数据库或日志。
+
 package com.jimi.updatenative;
 
 import android.content.Context;
@@ -17,6 +21,7 @@ final class PrivateChatGrant {
                 || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null
                 || uri.getPort() == 0 || uri.getPort() > 65535 || !PrivateChatWire.validAccount(account)
                 || okhttp3.HttpUrl.parse(server) == null || supplied.length() > 2048) throw new IllegalArgumentException();
+        // 审阅说明：这是可跨启动保留的登录授权，密文绑定服务器和账号；不会保存消息、邀请或 TLS 会话密钥。
         String scope = "private-chat:" + server;
         if (!supplied.isEmpty()) {
             String wrapped = BackgroundMessages.encrypt(supplied, scope, account);

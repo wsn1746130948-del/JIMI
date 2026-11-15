@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 管理员手机的设备身份桥：在 Android Keystore 中生成并持有签名私钥，只把公钥与设备名交给上层。
+// 签名入口仅接受规定格式的登录挑战，避免成为可签任意数据的通用接口；forget 用于解绑后的本地密钥清理。
+// MethodChannel 使用后台任务队列；handle 的同步锁防止并发创建或删除同一别名。
+
 package com.jimi.devicekey;
 
 import android.content.Context;
@@ -49,6 +54,7 @@ public final class JimiDeviceKeyPlugin implements FlutterPlugin {
         return Build.MODEL == null || Build.MODEL.trim().isEmpty() ? "Android" : Build.MODEL;
     }
 
+    // 审阅说明：跨方法同步保护同一 Keystore 别名，避免 identity 创建与 forget 删除发生交错。
     private static synchronized void handle(Context context, MethodCall call, MethodChannel.Result result) {
         try {
             KeyStore store = KeyStore.getInstance(STORE);
@@ -68,6 +74,7 @@ public final class JimiDeviceKeyPlugin implements FlutterPlugin {
                     identity.put("name", deviceName(context));
                     result.success(identity);
                     return;
+                // 审阅说明：签名只接受固定登录域及 64 位挑战，私钥不导出，也不提供任意数据签名能力。
                 case "sign":
                     String challenge = call.argument("challenge");
                     if (challenge == null || !challenge.matches(LOGIN_CHALLENGE)) {
@@ -78,6 +85,7 @@ public final class JimiDeviceKeyPlugin implements FlutterPlugin {
                     signature.update(challenge.getBytes(StandardCharsets.US_ASCII));
                     result.success(Base64.encodeToString(signature.sign(), Base64.NO_WRAP));
                     return;
+                // 审阅说明：删除本机绑定私钥不等于服务端解绑；绑定状态仍由上层业务流程管理。
                 case "forget":
                     store.deleteEntry(ALIAS);
                     result.success(true);

@@ -1,3 +1,6 @@
+# UI 调色板和主题色常量；只计算显示数据，不读取账号、持久化或网络。
+# ThemePalette 根据风格优先级选择完整配色，供同一页面的组件共享。
+
 """Shared presentation tokens, independent of the application controller."""
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ import jimi_modern_ui as modern_design
 
 
 def _mix_hex(a: str, b: str, amount: float) -> str:
+    # 按 RGB 通道线性混合，先约束比例到 0..1；调用方提供六位十六进制颜色。
     amount = max(0.0, min(1.0, amount))
     left = a.lstrip("#")
     right = b.lstrip("#")
@@ -46,6 +50,7 @@ class ThemePalette:
     on_accent: str = "#FFFFFF"
 
     def __post_init__(self) -> None:
+        # 特殊风格自行填齐色板后立即返回；经典风格根据深浅模式和强调色派生状态颜色。
         if self.liquid:
             liquid_design.apply_palette(self)
             return

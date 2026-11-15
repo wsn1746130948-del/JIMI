@@ -22,6 +22,7 @@ EXPLICIT_QUESTION_COST = 1
 MAX_REPLY_CHARS = 2000
 
 
+# 限制标识长度及控制字符，防止无界键和不可见字符污染调度状态。
 def _identifier(value: Any) -> str:
     if (not isinstance(value, str) or not value or len(value) > 128
             or value != value.strip() or any(ord(char) < 32 for char in value)):
@@ -29,6 +30,7 @@ def _identifier(value: Any) -> str:
     return value
 
 
+# 拒绝布尔、负数和非有限数，保证等待截止时间可比较。
 def _seconds(value: Any, name: str) -> float:
     try:
         valid = type(value) in (int, float) and math.isfinite(value) and value >= 0
@@ -100,6 +102,7 @@ class GroupAssistantEngine:
         for thread in self._threads:
             thread.start()
 
+    # 在条件锁内去重并检查每群与全局容量；返回 False 表示未入队，不代表请求已处理。
     def submit(self, group_id: str, message_id: str, explicit: bool = False) -> bool:
         """Return False for duplicates, full queues, or a closed engine."""
         group_id, message_id = _identifier(group_id), _identifier(message_id)
@@ -138,6 +141,7 @@ class GroupAssistantEngine:
             self._condition.notify_all()
             return True
 
+    # 显式 @ 优先单条执行；自动消息等待去抖和冷却，选中后旋转群顺序避免饥饿。
     def _take(self) -> tuple[str, _Group, tuple[str, ...], bool] | None:
         with self._condition:
             while not self._closed:
@@ -171,6 +175,7 @@ class GroupAssistantEngine:
                 self._condition.wait(None if next_due is None else max(0.0, next_due - now))
             return None
 
+    # 回调在条件锁外执行；无论成功失败都释放 in-flight 并推进有限去重集合。
     def _worker(self) -> None:
         while (work := self._take()) is not None:
             group_id, group, message_ids, explicit = work
@@ -196,6 +201,7 @@ class GroupAssistantEngine:
                         self._seen.popitem(last=False)
                     self._condition.notify_all()
 
+    # 关闭丢弃排队消息，不强行终止已运行外部请求；回调自身关闭时不互相 join。
     def close(self, wait: bool = True) -> None:
         """Discard queued work; optionally wait for already in-flight callbacks.
 
@@ -218,6 +224,7 @@ class GroupAssistantEngine:
                 thread.join()
 
 
+# 只读取指定截止快照中的有效文本，逆向挑选近期消息并限制总字数。
 def prepare_group_context(records: Iterable[Mapping[str, Any]], assistant_id: str = "__jimi_ai__",
                           max_messages: int = 12, max_chars: int = 6000, *,
                           end_index: int | None = None) -> list[dict[str, str]]:
@@ -281,6 +288,7 @@ def prepare_group_context(records: Iterable[Mapping[str, Any]], assistant_id: st
     return list(reversed(result))
 
 
+# 自动接话必须输出受限 JSON 控制对象；不把普通群聊内容提升为系统指令。
 def conversation_system_prompt(name: str, automatic: bool = True) -> str:
     if not isinstance(name, str) or not name.strip() or len(name) > 128:
         raise ValueError("助手名称无效")
@@ -304,6 +312,7 @@ def conversation_system_prompt(name: str, automatic: bool = True) -> str:
             f"reply最多{MAX_REPLY_CHARS}个字符。不要输出解释、Markdown围栏、其他字段或多轮对话。")
 
 
+# 严格拒绝重复键、额外字段及异常文本；无效结果不会自动结束群会话。
 def parse_conversation_decision(answer: Any, *, strict: bool = False) -> tuple[str | None, bool]:
     """Parse one reply and explicit session-end decision, accepting old replies.
 
@@ -354,11 +363,13 @@ def parse_conversation_decision(answer: Any, *, strict: bool = False) -> tuple[s
         return invalid()
 
 
+# 兼容旧调用者只取回复字段，保持统一的严格解析规则。
 def parse_conversation_reply(answer: Any) -> str | None:
     """Backward-compatible reply-only view of the same strict decision parser."""
     return parse_conversation_decision(answer)[0]
 
 
+# 显式提问可兼容供应商普通文本；自动接话仍必须提供有效结构化决定。
 def parse_conversation_response(answer: Any, *, explicit: bool) -> tuple[str | None, bool]:
     """A direct mention may deliver ordinary prose; automatic decisions stay strict.
 

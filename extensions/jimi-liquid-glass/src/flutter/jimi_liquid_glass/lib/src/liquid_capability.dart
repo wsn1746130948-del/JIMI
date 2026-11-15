@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// Flet 服务入口，向 Python 返回当前原生客户端可用的材质、页面和交互能力。
+// 能力缺失时返回明确结果，调用方才能保持旧界面可用；不要把探测失败冒充为成功。
+
 import 'package:flet/flet.dart';
 import 'package:flutter/services.dart';
 
@@ -23,6 +27,7 @@ class LiquidCapabilityService extends FletService {
   }
 
   Future<dynamic> _invoke(String method, dynamic arguments) async {
+    // 此桥只分派登记的方法；先验证值类型再交原生服务，网络/账号业务仍由 Python 上层控制。
     if (method == 'motion_capabilities') {
       return probeMotionCapabilities(
         browser: embeddedBrowserSupported,
@@ -78,6 +83,7 @@ class LiquidCapabilityService extends FletService {
 
   @override
   void dispose() {
+    // 释放浏览会话、性能租约和统计订阅后移除 Flet 调用监听，避免页面退出后仍持有原生工作。
     _browser.dispose();
     _performance.dispose();
     _metrics.dispose();

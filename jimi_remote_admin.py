@@ -29,6 +29,8 @@ from jimi_remote_accounts import ACTION_NAMES, AdminAccounts, AccountError
 from jimi_feedback_server import FeedbackError
 
 
+# 本模块只适配显式传入的后端；不得为了读取状态导入桌面主程序，否则会启动真实服务/数据库。
+# 列表统一每页 10 条，详情与敏感附件按需读取，API 投影不返回密码、私钥或完整原始配置。
 PAGE_SIZE = 10
 PREFIX = "/api/admin/v1"
 _BLUEPRINT = "jimi_remote_admin"
@@ -41,7 +43,8 @@ _MISSING = object()
 _SECTION_TITLES = {"announcements": "公告", "policies": "用户协议与隐私政策",
                    "updates": "更新发布", "ai": "AI 服务", "plus": "Plus 状态",
                    "moderation": "违禁词与封禁记录", "videos": "视频与信息库",
-                   "feedback": "意见与反馈", "appeals": "封禁申述", "functions": "功能管理"}
+                   "feedback": "意见与反馈", "appeals": "封禁申述", "functions": "功能管理",
+                   "feature_flags": "功能开关"}
 
 
 class _InvalidQuery(ValueError):
@@ -152,6 +155,7 @@ def _media(value):
 
 
 class RemoteAdminService:
+    # 配置损坏时仅关闭管理能力，普通聊天仍可继续；内存设置在原子落盘成功后才更新。
     def __init__(self, backend):
         self.backend = backend
         self.started_at = time.monotonic()
@@ -232,6 +236,7 @@ class RemoteAdminService:
                 os.remove(temporary)
 
     def set_enabled(self, enabled):
+        # 关闭远控同时撤销全部内存会话/挑战/申请；持久管理员账号与设备绑定仍保留。
         if type(enabled) is not bool:
             raise ValueError("enabled must be a boolean")
         with self._lock:
@@ -281,6 +286,7 @@ class RemoteAdminService:
         self._pairing_rates[kind] = (start, count + 1)
 
     def create_pairing_code(self):
+        # 保留旧八位码流程的本地兼容方法；当前注册路由/桌面账号面板使用 AdminAccounts 六位码。
         """Local-console operation, intentionally unavailable through HTTP."""
         with self._lock:
             self._pairing_enabled_locked()
@@ -403,6 +409,7 @@ class RemoteAdminService:
         return isinstance(endpoint, str) and endpoint.startswith(_BLUEPRINT + ".")
 
     def authorize(self):
+        # 这里只认可账号会话；旧配置中的全局 key/设备 token 不参与当前管理员授权。
         with self._lock:
             enabled = self._enabled
         if not enabled:
@@ -431,6 +438,7 @@ class RemoteAdminService:
         return self.backend.get("DB_LOCK") or nullcontext()
 
     def _read(self, name, default=None):
+        # 缺文件可视作首次运行，已存在却无法解析则必须报错，避免损坏数据被当空库覆盖。
         default = {} if default is None else default
         path = self.backend.get(name)
         if not path:
@@ -455,6 +463,7 @@ class RemoteAdminService:
                 "uid": _text(uids.get(identifier), 80), "online": online}
 
     def server_status(self):
+        # 两秒状态快照避免刷新反复解析大库；聊天库仅读取磁盘大小，不为总览展开聊天正文。
         with self._status_lock:
             clock = time.monotonic()
             if self._status_cache is None or clock >= self._status_until:
@@ -495,6 +504,7 @@ class RemoteAdminService:
                 "appeals": {"pending": self.backend["ban_appeals"].pending_count()}}
 
     def audit_target_resolver(self):
+        # 每次生成解析器只缓存本批次需要的名称；历史对象被删除时回退为可读标签，不隐藏审计。
         @cache
         def names(kind):
             if kind == "user":
@@ -544,7 +554,7 @@ class RemoteAdminService:
                 return {"light": "轻度违禁", "repeated": "多次轻度违禁", "medium": "中度违禁",
                         "severe": "严重违禁"}.get(target, target or "违禁规则")
             return {"announcement": "公告", "policy": "用户协议与隐私政策", "plus": "JIMI Plus",
-                    "device": "管理手机"}.get(kind, "服务器")
+                    "device": "管理手机", "feature_flags": "手机功能开关"}.get(kind, "服务器")
 
         def resolve(action, raw):
             try:
@@ -567,6 +577,7 @@ class RemoteAdminService:
         return page
 
     def user(self, identifier):
+        # 用户详情用显式字段投影，Plus 状态尽量复用后端算法；密码及 AI 凭据不出现在响应中。
         with self._db_lock():
             if identifier not in self._read("USER_DB"):
                 raise _NotFound()
@@ -624,6 +635,7 @@ class RemoteAdminService:
             return _page(records(), cursor)
 
     def messages(self, identifier):
+        # before 是原数组中的排他末端索引，从尾部向前每次取 10 条，顺序仍按旧到新返回。
         before = _query_index("before", None)
         with self._db_lock():
             chats = self._read("CHAT_DB")
@@ -733,7 +745,17 @@ class RemoteAdminService:
         return {"diagnostics": self.backend["feedback_service"].admin_log(identifier)}
 
     def _section_records(self, name):
-        if name == "functions":
+        # 各业务库结构各异，在此统一为只读卡片；不要直接透传整个记录，以免将隐藏配置外泄。
+        if name == "feature_flags":
+            from jimi_feature_flags import FEATURE_SPECS, effective_enabled
+            store = self.backend.get("feature_flags")
+            if store is not None:
+                flags = store.snapshot()["flags"]
+                for item in FEATURE_SPECS:
+                    yield {"id": item["key"], "name": item["label"], "group": item["group"],
+                           "enabled": flags.get(item["key"], True),
+                           "effective_enabled": effective_enabled(flags, item["key"])}
+        elif name == "functions":
             publisher = self.backend.get("function_publisher")
             if publisher is not None:
                 for item in publisher.catalog()["payload"]["items"]:
@@ -852,6 +874,7 @@ def _error(code, message, status):
 
 
 def install_remote_admin(app, backend):
+    # 注册可重复调用；所有业务路由要求内部 WSGI 安全标记，外部 HTTP 头不能伪造这一标记。
     existing = app.extensions.get(_BLUEPRINT)
     if existing is not None:
         return existing
@@ -860,6 +883,7 @@ def install_remote_admin(app, backend):
 
     @blueprint.before_request
     def authenticate():
+        # 仅身份证明/密文交换以及通道内设备认证可匿名，其余读取和写入都需有效账号会话。
         if request.endpoint in {_BLUEPRINT + ".secure_identity", _BLUEPRINT + ".secure_exchange"}:
             if not service.enabled:
                 return _error("NOT_FOUND", "远程管理未开启", 404)
@@ -979,6 +1003,7 @@ def install_remote_admin(app, backend):
 
 
 class _RemoteDeviceConsole:
+    # Tk 定时器只更新本地账号面板；窗口销毁必须取消 after，防止回调触碰已销毁控件。
     def __init__(self, panel, service, ctk, messagebox):
         import tkinter as tk
         self.panel, self.service, self.ctk, self.box = panel, service, ctk, messagebox
@@ -1078,6 +1103,7 @@ class _RemoteDeviceConsole:
         self.detail, self.selected, self.code_until = None, None, 0
 
     def open_detail(self, key):
+        # 先打开所选管理员详情，再允许生成绑定码，避免创建账号时直接签发或误绑到其他账号。
         self.close_detail()
         item = self.rows.get(key)
         if item is None:
@@ -1129,6 +1155,7 @@ class _RemoteDeviceConsole:
             self.code_until = 0
 
     def binding(self):
+        # 点击后先刷新绑定代次；已绑定只能确认解绑，未绑定才发码，不把过时按钮解释成新授权。
         key = self.selected
         # A phone may have unbound itself since the last UI refresh. Do not
         # turn a stale unbind click into an unintended new pairing code.
@@ -1155,6 +1182,7 @@ class _RemoteDeviceConsole:
         self.approval, self.approval_id = None, None
 
     def open_approval(self, key):
+        # 设备名来自手机，不能单独信任；必须人工对照双方六位核对码后批准对应申请 ID。
         item = self.requests.get(key)
         if not item:
             return
@@ -1182,6 +1210,7 @@ class _RemoteDeviceConsole:
 
 
 def build_remote_admin_tab(parent, service):
+    # 此处只建立本机管理 UI；创建管理员和批准设备没有网络注册入口，日志显示不回放业务动作。
     """Local-only account creation; no account registration exists on the network."""
     import customtkinter as ctk
     from tkinter import messagebox

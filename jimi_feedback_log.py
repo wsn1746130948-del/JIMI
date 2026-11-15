@@ -1,3 +1,6 @@
+# 按账号隔离、数量和时间均有限制的本地诊断摘要。
+# 日志只记录错误类别与源码位置；反馈提交成功后按游标确认删除，不把密码、请求参数或异常原文写入日志。
+
 """Small, account-scoped mobile diagnostic log for bug reports."""
 from contextlib import contextmanager
 import logging
@@ -32,6 +35,7 @@ class FeedbackLog:
                 db.close()
 
     def _append(self, info):
+        # 写入与裁剪在同一 SQLite 事务中完成；诊断失败不得打断正常使用。
         now = time.time()
         try:
             with self._connection() as db:
@@ -55,6 +59,7 @@ class FeedbackLog:
     def error(self, operation, exc):
         # Source locations and exception classes diagnose failures without
         # copying request arguments, error messages, source lines or locals.
+        # 只遍历项目堆栈的文件名、函数名和行号；不读取局部变量、源码行或异常正文。
         frames = []
         trace = exc.__traceback__
         while trace:
@@ -74,6 +79,7 @@ class FeedbackLog:
         self._append("page_error " + kind)
 
     def snapshot(self):
+        # 导出最近摘要及最大 ID；提交期间出现的新日志应由 acknowledge 的游标边界保留。
         if not self.path.is_file():
             return 0, ""
         with self._connection() as db:
@@ -86,6 +92,7 @@ class FeedbackLog:
             for _, at, info in reversed(rows))
 
     def acknowledge(self, cursor):
+        # 仅删除当前账号中已被服务器确认的旧记录，避免跨账号清除或丢失新错误。
         if not cursor or not self.path.is_file():
             return
         with self._connection() as db:
@@ -104,6 +111,7 @@ class _FletErrorLog(logging.Handler):
 
 
 def capture_flet_errors(ui):
+    # 替换同类旧日志处理器，弱引用当前 UI，避免重建页面后重复记录并长期持有旧对象。
     logger = logging.getLogger("flet")
     for handler in tuple(logger.handlers):
         if isinstance(handler, _FletErrorLog):

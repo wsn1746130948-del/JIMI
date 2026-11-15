@@ -1,3 +1,6 @@
+# 简约风格的组件、主页面与已有业务页视觉归一化。
+# 模块只组织展示并转发宿主事件；输入值、聊天记录、账号和请求状态仍由 MobileUI 持有。
+
 """Neutral mobile presentation helpers; application state stays in MobileUI.
 
 This module has no application imports and performs no network or storage reads.
@@ -12,6 +15,7 @@ from dataclasses import dataclass, field, fields, is_dataclass
 from typing import Any, Callable
 
 import flet as ft
+from jimi_feature_flags_ui import allowed, MENU_FEATURES
 
 from jimi_liquid_ui import contact_avatar_action
 
@@ -44,6 +48,7 @@ class FunctionsScene(ft.LayoutControl):
 
 
 def apply_palette(p: Any) -> Any:
+    # 生成简约风格的中性色语义色板；后续控件共享同一份配色，避免各页自行派生。
     """Apply the new neutral palette while retaining the saved legacy accent."""
     if not getattr(p, "modern", False):
         p.legacy_accent = p.accent
@@ -179,6 +184,7 @@ for _kind, _names in _ICON_NAMES.items():
 
 
 def line_icon(data: Any, size: float = 22, color: str = "#242422") -> ft.Control:
+    # 用本地图形替换静态图标，输出保留指定尺寸与前景色的控件。
     """Draw known icons with one SVG line style; retain native unknown icons."""
     name = getattr(data, "name", data)
     kind = _ICON_LOOKUP.get(data) or _ICON_LOOKUP.get(name)
@@ -207,6 +213,7 @@ def modern_card(
     radius: int = 18, height: int | None = None,
     on_click: Callable[..., Any] | None = None, border_color: str | None = None,
 ) -> ft.Container:
+    # 表面与交互分离：普通卡片直接返回，点击卡片通过宿主的共享按压反馈包装。
     surface = ft.Container(
         content=content, padding=padding, height=height, border_radius=radius,
         bgcolor=ui.palette.card,
@@ -301,6 +308,7 @@ def _message_preview(item: dict[str, Any]) -> str:
 
 
 def new_contact_card(ui: Any, item: dict[str, Any], is_group: bool, *, flight_id: str = "") -> ft.Container:
+    # 联系人预览与未读数来自宿主数据，点击仍调用共享聊天入口。
     p = ui.palette
     name = str(item.get("name") or "群聊") if is_group else ui._chat_display_name(item)
     preview = _message_preview(item)
@@ -343,6 +351,8 @@ def new_contact_card(ui: Any, item: dict[str, Any], is_group: bool, *, flight_id
 def new_mine_menu(
     ui: Any, title: str, subtitle: str, icon: Any, on_click: Callable[..., Any],
 ) -> ft.Container:
+    if not allowed(ui, MENU_FEATURES.get(title, "")):
+        return ft.Container(visible=False)
     p = ui.palette
     surface = ft.Container(
         height=62, padding=ft.Padding(18, 8, 16, 8), bgcolor="#00000000", ink=False,
@@ -357,7 +367,7 @@ def new_mine_menu(
 
 def _group(ui: Any, rows: list[ft.Control]) -> ft.Container:
     controls: list[ft.Control] = []
-    for index, row in enumerate(rows):
+    for index, row in enumerate(row for row in rows if row.visible is not False):
         if index:
             controls.append(ft.Container(
                 margin=ft.Margin(18, 0, 18, 0), height=0.7, bgcolor=ui.palette.border,
@@ -371,6 +381,7 @@ def _group(ui: Any, rows: list[ft.Control]) -> ft.Container:
 
 
 def new_mine_page(ui: Any, version: str = "") -> ft.Control:
+    # 复用宿主菜单及账号展示引用，依据功能开关决定可见入口。
     p = ui.palette
     version = version or str(getattr(ui, "app_version", ""))
     profile = modern_card(ui, ft.Row(spacing=14, controls=[
@@ -383,6 +394,7 @@ def new_mine_page(ui: Any, version: str = "") -> ft.Control:
         ])),
     ]), padding=20, radius=20, height=106)
     # _refresh_mine_profile relies on the row/avatar/name positions above.
+    profile.visible = allowed(ui, "account")
     ui._mine_profile_card = profile
     menus = [
         new_mine_menu(ui, "账号", "", ft.Icons.ACCOUNT_CIRCLE_OUTLINED, lambda _: ui.open_account_page()),
@@ -416,6 +428,7 @@ def new_mine_page(ui: Any, version: str = "") -> ft.Control:
 
 
 def new_search_box(ui: Any) -> ft.Container:
+    # 构建并登记宿主需要保留的输入引用，搜索执行仍由现有回调驱动。
     p = ui.palette
     ui.aurora_active = False
     ui.aurora_generation += 1
@@ -456,10 +469,13 @@ def _secondary_button(ui: Any, label: str, action: Callable[..., Any], icon: Any
         content=ft.Row(alignment=ft.MainAxisAlignment.CENTER, spacing=7,
             controls=[line_icon(icon, 19, p.text), ft.Text(label, size=14, color=p.text, weight=ft.FontWeight.W_600)]),
     )
-    return _press(ui, surface, action)
+    result = _press(ui, surface, action)
+    result.visible = allowed(ui, "ai_search") if label == "基米思考" else True
+    return result
 
 
 def new_search_page(ui: Any) -> ft.Control:
+    # 组合搜索框、公告与结果容器；复用宿主结果区域以便异步查询只更新当前页面。
     p = ui.palette
     ui._primary_search_viewport = None
     ui.ai_context = []
@@ -475,9 +491,10 @@ def new_search_page(ui: Any) -> ft.Control:
         ]),
         ft.SelectionArea(content=ui.announcement_text),
     ]), padding=18, radius=20)
+    announcement.visible = allowed(ui, "announcement")
     ui.search_result_host = ft.Container(
         expand=True, alignment=ft.Alignment.TOP_CENTER,
-        content=ft.ListView(expand=True, spacing=10,
+        content=ft.ListView(expand=True, spacing=12,
                             padding=ft.Padding(20, 4, 20, ui._primary_navigation_clearance() + 18),
                             controls=[announcement, ui._functions.panel(padding=18, radius=20)]),
     )
@@ -487,7 +504,7 @@ def new_search_page(ui: Any) -> ft.Control:
             ui_header(ui, "搜索"), new_search_box(ui),
             ft.Container(padding=ft.Padding(20, 0, 20, 20), content=ft.Row(spacing=10, controls=[
                 ui_primary_button(ui, "搜索", lambda _: ui.page.run_task(ui.perform_normal_search),
-                                  icon=ft.Icons.SEARCH_ROUNDED, expand=True),
+                                  icon=ft.Icons.SEARCH_ROUNDED, expand=True) if allowed(ui, "local_search") else ft.Container(visible=False),
                 _secondary_button(ui, "基米思考", lambda _: ui.page.run_task(ui.perform_ai_search),
                                   ft.Icons.AUTO_AWESOME_ROUNDED),
             ])),
@@ -505,6 +522,7 @@ def ui_version_selector(ui: Any) -> ft.Container:
 
 
 def new_appearance_page(ui: Any, *, replace: bool = False) -> None:
+    # 外观页面只调用宿主的持久化设置入口，重建时沿用二级路由的替换语义。
     from jimi_ui_picker import appearance_section
 
     p = ui.palette
@@ -535,7 +553,7 @@ def new_appearance_page(ui: Any, *, replace: bool = False) -> None:
                 content=ft.Column(expand=True, scroll=ft.ScrollMode.AUTO, spacing=18,
                     horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                     controls=[ui_version_selector(ui), ui.app_icon_settings_card(),
-                              appearance_section(ui, dark_row, padding=0),
+                              appearance_section(ui, dark_row, padding=0, feature="dark_mode"),
                               ui.wallpaper_settings_card()])),
         ]),
     )
@@ -576,6 +594,7 @@ def _chromatic_color(color: Any) -> bool:
 
 
 def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
+    # 递归只访问可视字段，跳过照片与事件；根据父背景校正对比度，输入控件保持原对象。
     """Normalize existing business-page visuals without changing their data/actions.
 
     Images, message values, phone values, keys, handlers and controller members

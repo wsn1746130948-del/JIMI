@@ -1,3 +1,6 @@
+# 测试阅读说明：本文件覆盖“好友群聊选择条磨砂背景完整性”的回归场景。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Layering contracts for the top contact selector's two optical surfaces.
 
 GPU refraction cannot be pixel-validated by the JVM's software renderer. Keep

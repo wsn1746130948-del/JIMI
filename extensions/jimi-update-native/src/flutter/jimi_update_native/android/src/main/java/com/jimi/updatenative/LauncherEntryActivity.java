@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 桌面别名启动入口，把不同图标的启动统一路由到同一个应用任务。
+// 切图标不应新建重复主页面或杀死当前任务；历史任务根的处理需考虑旧版本升级。
+
 package com.jimi.updatenative;
 
 import android.app.Activity;

@@ -1,3 +1,7 @@
+# 测试阅读说明：本文件覆盖“test_service”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -6,6 +10,21 @@ from jimi_update_native import UpdateNative
 
 
 class UpdateNativeContractTests(unittest.TestCase):
+    def test_attachment_viewer_and_composer_capabilities_fall_back_on_old_clients(self):
+        service = UpdateNative()
+        with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:
+            invoke.return_value = {"available": True, "revision": 1}
+            self.assertTrue(asyncio.run(service.chat_composer_capabilities())["available"])
+            self.assertEqual(invoke.call_args.kwargs, {"timeout": 1})
+            invoke.return_value = {"available": True, "opened": True}
+            self.assertTrue(asyncio.run(service.chat_attachment_open("/private/chat_media/a.wav", "audio/wav", "语音"))["opened"])
+            self.assertEqual(invoke.call_args.args, ("chat_attachment_open", {
+                "path": "/private/chat_media/a.wav", "mime": "audio/wav", "title": "语音"}))
+            invoke.side_effect = RuntimeError("old client")
+            self.assertFalse(asyncio.run(service.chat_composer_capabilities())["available"])
+            self.assertFalse(asyncio.run(service.chat_attachment_open("/private/a", "text/plain", "name"))["available"])
+            self.assertFalse(asyncio.run(service.chat_attachment_stop())["available"])
+
     def test_private_channel_only_configures_account_or_starts_an_invitation(self):
         service = UpdateNative()
         with patch.object(UpdateNative, "_invoke_method", new_callable=AsyncMock) as invoke:

@@ -1,3 +1,6 @@
+# 普通好友列表进入 Android 临时密聊的控制桥。
+# Python 只同步当前账号、好友和授权凭据；密聊内容由原生窗口处理，不写入普通聊天记录。
+
 """Friend-only entry to the Android private window. Message content never crosses this bridge."""
 from __future__ import annotations
 
@@ -5,6 +8,7 @@ import asyncio
 from urllib.parse import urlsplit
 
 import flet as ft
+from jimi_feature_flags_ui import allowed
 
 
 class PrivateChat:
@@ -41,15 +45,17 @@ class PrivateChat:
             self.schedule()
 
     def _snapshot(self):
+        # 账号检查、好友检查、协议和功能开关共同决定能否下发配置；缺任一条件就撤销目标配置。
         ui = self.ui
         scope = ui._cache_scope()
-        if (not ui.phone or not ui._startup_access_ready or ui._stopped or ui._full_account_ban
+        if (not allowed(ui, "private_chat") or not ui.phone or not ui._startup_access_ready or ui._stopped or ui._full_account_ban
                 or ui._ban_appeals.chat_scope == scope or ui._policy_pending()
                 or ui._policy_gate_visible or self.account_scope != scope or self.contacts_scope != scope):
             return None
         return (ui.api.base_url, ui.phone, str(ui.session.get("nickname") or ui.phone), self.members)
 
     def schedule(self):
+        # 只记录最新目标；跨账号或撤权先安排清空，后续 sync 用同一把锁消化目标变化。
         if not self.supported:
             return
         if self._grant and self._grant[0] != self.ui._cache_scope():
@@ -74,6 +80,7 @@ class PrivateChat:
         self.schedule()
 
     async def sync(self):
+        # 配置途中账号可能改变，因此循环比较目标与已应用快照；旧凭据仅在同一对象仍有效时释放。
         async with self._lock:
             while self._clear_required or self._target != self._applied or (self._target and self._grant):
                 clearing = self._clear_required
@@ -96,6 +103,9 @@ class PrivateChat:
             return ""
 
     async def invite(self, peer, current):
+        # 先同步原生好友和账号状态，再复核当前页面；缺凭据时通过密码验证补充授权。
+        if not allowed(self.ui, "private_chat"):
+            return
         if self._inviting or not current():
             return
         if not self._snapshot() or peer not in self.members:
@@ -129,6 +139,7 @@ class PrivateChat:
             self._inviting = False
 
     def _verify_dialog(self, peer, current):
+        # 验证属于当前邀请上下文；密码只用于此次请求，返回后需再确认页面与账号仍有效。
         ui = self.ui
         password = ui.input_field("账号密码", password=True)
         error = ft.Text("", color=ui.palette.danger)

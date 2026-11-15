@@ -1,3 +1,6 @@
+# 四套界面共享的组件工厂：统一调用约定，同时把业务状态和动画留给宿主 MobileUI。
+# 表面标记用来精确定位皮肤可改区域，不能依靠任意控件树形状猜测并替换用户内容。
+
 """Shared presentation boundary; business state and motion stay on the host.
 
 These root-level modules intentionally fit the existing signed file-update
@@ -31,6 +34,7 @@ class SkinAdapter:
     header: str
 
     def build(self, role: str, host: Any, *args: Any, **kwargs: Any) -> ft.Control:
+        # 按角色转发到选定风格的实现，保持按钮回调、内容和尺寸参数由调用方提供。
         return getattr(self.module, getattr(self, role))(host, *args, **kwargs)
 
 
@@ -64,6 +68,7 @@ class UIComponents:
         return getattr(control, "_jimi_ui_component_surface", control)
 
     def _build(self, role: str, *args: Any, **kwargs: Any) -> ft.Control:
+        # 先由风格构建完整手势树，再登记可装饰表面；危险或禁用按钮保留其语义颜色。
         host = self.host
         adapter = SKINS[host.ui_version]
         control = adapter.build(role, host, *args, **kwargs)
@@ -118,6 +123,7 @@ class UIComponents:
     def input_field(self, hint: str, *, value: str = "", password: bool = False,
                     multiline: bool = False, prefix_icon: Any | None = None,
                     on_submit: Callable[..., Any] | None = None) -> ft.TextField:
+        # 统一输入框样式与提交回调；密码、换行和文本值来自业务页面，不在工厂保存账号状态。
         p = self.host.palette
         return ft.TextField(
             value=value, hint_text=hint, password=password,
@@ -133,6 +139,7 @@ class UIComponents:
 
     def avatar(self, name: str, avatar_url: str = "", *, radius: int = 24,
                is_group: bool = False) -> ft.Control:
+        # 通过宿主解析并缓存头像地址，缺图时显示昵称首字；只有千禧年外观追加装饰。
         host = self.host
         absolute = host.api.absolute_media_url(avatar_url)
         initial = (str(name).strip() or "?")[:1]

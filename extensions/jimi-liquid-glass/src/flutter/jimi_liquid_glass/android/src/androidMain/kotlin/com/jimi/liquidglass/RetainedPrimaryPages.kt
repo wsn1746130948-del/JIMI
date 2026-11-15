@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 管理三页保留状态和页面切换期间的可见性，避免每次导航都销毁再创建页面。
+// 保留页面不等于无限缓存；宿主结束时需要释放页面、回调和绘制资源。
+
 package com.jimi.liquidglass
 
 import androidx.compose.animation.core.animateFloat
@@ -44,6 +48,7 @@ internal fun RetainedPrimaryPages(
     canPrepare: () -> Boolean = { true },
     content: @Composable (Int) -> Unit,
 ) {
+    // 保留三页 composition；动画只改变图层位移，业务内容不随每个 spring 帧重新创建。
     val transition = updateTransition(selected, label = "primary pages")
     val notify by rememberUpdatedState(onMotionChanged)
     val moving = transition.isRunning || transition.currentState != selected ||
@@ -53,6 +58,7 @@ internal fun RetainedPrimaryPages(
     // 0 -> 2 -> 0 retarget, whose net selected value has not changed.
     LaunchedEffect(moving, requestSerial) { notify(moving) }
     DisposableEffect(Unit) { onDispose { notify(false) } }
+    // 参与者包括当前与退出页；直接跨页导航不绘制夹在中间、从未选中的页面。
     var participants by remember { mutableStateOf(setOf(selected)) }
     // Measure each page once during the initial layout, before the user can
     // switch tabs. Unplaced pages subsequently have no draw/input/semantics.
@@ -69,6 +75,7 @@ internal fun RetainedPrimaryPages(
     val shown = participants + selected
     val eligible by rememberUpdatedState(canPrepare)
     val prepared = remember(performanceMode, preparationKey) { mutableSetOf<Int>() }
+    // 预热完成通知只保留最新值，随 composition 销毁关闭，避免跨生命周期等待。
     val recorded = remember { Channel<Int>(Channel.CONFLATED) }
     DisposableEffect(recorded) { onDispose { recorded.close() } }
     var preparing by remember { mutableStateOf<Int?>(null) }
@@ -79,6 +86,7 @@ internal fun RetainedPrimaryPages(
     // This is bounded preparation, not a promise to pin GPU clocks: a driver
     // may still defer native shader compilation until a layer is visible.
     val preparationLayer = if (performanceMode && preparationActive) rememberGraphicsLayer() else null
+    // 准备过程由交互和模型键控制，导航或按下指针就取消本轮；每次只记录一个未显示兄弟页。
     LaunchedEffect(preparationAllowed, preparationKey, selected, requestSerial) {
         preparing = null
         if (preparationAllowed) {
@@ -113,6 +121,7 @@ internal fun RetainedPrimaryPages(
                     transitionSpec = { spring(dampingRatio = 1f, stiffness = 500f) },
                     label = "primary page $page",
                 ) { target -> if (target == page) 0f else if (target > page) -1f else 1f }
+                // 离场页虽然短暂可见，必须取消语义与命中，不能触发旧 tab 中的业务按钮。
                 val inactive = if (page == selected) Modifier else Modifier
                     .clearAndSetSemantics { }
                     .pointerInput(Unit) {

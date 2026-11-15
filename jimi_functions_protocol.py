@@ -22,6 +22,7 @@ _ICONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 _RESERVED = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?\Z", re.I)
 
 
+# ZIP 内路径使用可移植白名单；拒绝绝对路径、隐藏段及 Windows 保留设备名。
 def package_path(value: str) -> str:
     """A portable URL-relative archive path; never a host filesystem path."""
     if (not isinstance(value, str) or not 1 <= len(value) <= 160
@@ -40,6 +41,7 @@ def _text(value, *, limit, required=False):
     return value.strip()
 
 
+# 规范功能 ID、版本、入口和图标路径；只保留协议允许的描述字段。
 def validate_manifest(value) -> dict:
     if not isinstance(value, dict) or not isinstance(value.get("id"), str) or not _ID.fullmatch(value["id"]):
         raise ValueError("功能 ID 需以小写字母开头，仅含小写字母、数字和连字符，最多 48 位")
@@ -59,6 +61,8 @@ def validate_manifest(value) -> dict:
             "description": _text(value.get("description", ""), limit=300)}
 
 
+# 逐项校验大小、数量、路径、类型和 CRC；拒绝链接、重复路径与目录文件冲突。
+# 验证期间仅流式读取 ZIP，不执行网页脚本，也不解压到宿主目录。
 def inspect_package(path) -> dict:
     path = Path(path)
     if path.is_symlink() or not 0 < path.stat().st_size <= MAX_PACKAGE_SIZE:
@@ -121,6 +125,7 @@ def inspect_package(path) -> dict:
         raise ValueError("功能 ZIP 文件损坏或说明文件无效") from exc
 
 
+# 目录最多一百项；下载地址必须与 SHA-256 摘要完全对应，不能任意跳转。
 def validate_catalog(value) -> dict:
     if (not isinstance(value, dict) or type(value.get("schema")) is not int or value["schema"] != 1
             or value.get("type") != CATALOG_TYPE or not isinstance(value.get("items"), list)):

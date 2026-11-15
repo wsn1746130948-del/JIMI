@@ -1,3 +1,6 @@
+// Web 编译占位：提供与原生桥相同的接口形状，禁止在 Web 中导入 FFI 依赖。
+// 返回空值表示能力不存在；调用运行时操作会明确抛错，调用方须先按平台分支。
+
 // Web stub for `native_runtime.dart`. Selected by `main.dart`'s conditional
 // import on platforms where `dart:ffi` is NOT available (web).
 //

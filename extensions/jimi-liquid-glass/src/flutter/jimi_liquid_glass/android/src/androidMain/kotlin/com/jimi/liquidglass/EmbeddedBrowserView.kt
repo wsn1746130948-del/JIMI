@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 持有 Android WebView 的平台视图实现，统一导航、滚动、输入法、视频以及工具栏状态。
+// 网页加载进度和原生动画优先留在本层；往返 Python 的事件只用于页面操作和业务状态。
+// 离开页面时应解除监听并销毁 WebView，避免旧页面回调重新触发加载或留下 Activity 引用。
+
 package com.jimi.liquidglass
 
 import android.app.Activity
@@ -207,6 +212,7 @@ internal class BrowserSession(
 
     @Suppress("DEPRECATION", "SetJavaScriptEnabled")
     private fun createWeb(): WebView? {
+        // 延迟创建并保持单实例；禁本地文件/内容、混合内容、新窗口及自动播放，权限回调另行拒绝。
         if (disposed) return null
         web?.let { return it }
         return try {
@@ -293,6 +299,7 @@ internal class BrowserSession(
     }
 
     private fun emit(throttleProgress: Boolean = false) {
+        // 百毫秒节流只限制桥接进度事件，不限制 WebView 绘制；去重后发送，日志只留有界主机名。
         if (disposed) return
         val now = SystemClock.uptimeMillis()
         if (throttleProgress && now - lastProgressAt < 100) {
@@ -340,6 +347,7 @@ internal class BrowserSession(
     }
 
     private fun beginNavigation(url: String) {
+        // 显式新导航重置文档 nonce 和截止时间，重定向沿用此预算，不允许无限延长看门狗。
         finishNavigation()
         resetMediaDocument()
         callbacksBlocked = false
@@ -405,6 +413,7 @@ internal class BrowserSession(
     }
 
     fun configure(url: String, dark: Boolean, bgcolor: String, active: Boolean = true) {
+        // 主题/可见性更新不等于重新搜索；只有入口 URL 变化才 navigate，保留当前网页和历史。
         operation(Unit) {
             this.dark = dark
             this.active = active
@@ -437,6 +446,7 @@ internal class BrowserSession(
 
     /** Browser back exits the video first, rather than navigating its document. */
     fun exitFullscreen(): Boolean {
+        // 先清全屏所有权再回调宿主/提供方，支持回调重入且每个 CustomViewCallback 只释放一次。
         val callback = fullscreenCallback ?: return false
         fullscreenCallback = null
         fullscreenSource = null
@@ -511,6 +521,7 @@ internal class BrowserSession(
     }
 
     private fun installMediaObserver(view: WebView, refresh: Boolean = false) {
+        // 观察脚本只报告本次文档 nonce 下的播放布尔值，没有注入可被网页调用的 Android 特权对象。
         if (!observeMedia || !acceptCallbacks(view) || !hasDocument || !active || !foreground ||
             !refresh && installedMediaNonce == mediaNonce) return
         // This observer exposes no Android object or privileged methods to the
@@ -580,6 +591,7 @@ internal class BrowserSession(
     }
 
     fun restoreState(saved: Bundle): Boolean {
+        // 优先保留恢复文档的地址；厂商历史恢复失败时提示显式重试，不重放最初的搜索查询。
         return operation(false) {
             val state = saved.getBundle("browser_document") ?: return@operation false
             val savedUrl = saved.getString("browser_current_url").orEmpty()
@@ -654,6 +666,7 @@ internal class BrowserSession(
     }
 
     private inner class BrowserClient : WebViewClient() {
+        // 所有回调核对当前 WebView/取消标记；已停止或失败的导航不能被晚到的重定向回调复活。
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
             if (!isCurrent(view)) return true
             if (BrowserUrlPolicy.allowed(request.url.toString())) {
@@ -819,6 +832,7 @@ internal class BrowserSession(
     private fun acceptCallbacks(view: WebView): Boolean = isCurrent(view) && !callbacksBlocked
 
     private fun applyLifecycle() {
+        // 暂停本实例即可，不能调用进程级 pauseTimers 误暂停其他 WebView；恢复后按需刷新观察脚本。
         if (active && foreground) web?.onResume() else web?.onPause()
         if (active && foreground) web?.let {
             installSearchChrome(it, refresh = true)
@@ -829,6 +843,7 @@ internal class BrowserSession(
     }
 
     private fun destroyWeb() {
+        // 先断开当前引用和计时器，再撤监听并销毁；不清全局 cookie/DOM 存储，避免影响别的浏览组件。
         resetMediaDocument()
         trace("destroy")
         hasDocument = false
@@ -850,6 +865,7 @@ internal class BrowserSession(
     }
 
     fun dispose() {
+        // 幂等永久关闭：停止看门狗/延迟进度、注销 Activity 监听，再释放提供方资源。
         if (disposed) return
         disposed = true
         finishNavigation()

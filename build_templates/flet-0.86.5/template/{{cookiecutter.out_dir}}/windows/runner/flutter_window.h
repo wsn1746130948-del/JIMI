@@ -9,6 +9,7 @@
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
+// Flutter 控制器以 unique_ptr 独占，生命周期跟随这个顶层窗口。
 class FlutterWindow : public Win32Window {
  public:
   // Creates a new FlutterWindow hosting a Flutter view running |project|.

@@ -1,3 +1,6 @@
+# 外观设置的弹出选择器与玻璃表面适配。
+# 每次展开冻结宿主、布局和弹层上下文；选择在关闭动画完成后提交，避免重建 UI 打断退出动画。
+
 """Anchored appearance menu matching the supplied mobile settings recording.
 
 Only animation endpoints cross the Python/client boundary. Two fixed-size
@@ -11,6 +14,7 @@ import asyncio
 from typing import Any
 
 import flet as ft
+from jimi_feature_flags_ui import allowed
 
 
 UI_VERSION_CHOICES = (
@@ -32,8 +36,11 @@ MENU_PADDING = 8.0
 
 def appearance_section(ui: Any, content: ft.Control, *,
                        padding: int | ft.Padding = 18,
-                       height: float | None = None, **kwargs: Any) -> ft.Container:
+                       height: float | None = None, feature: str = "", **kwargs: Any) -> ft.Container:
+    # 根据可用原生能力选择设置项表面；传入内容与回调不在此改写。
     """The style row's borderless surface, also for always-open settings."""
+    if feature and not allowed(ui, feature):
+        return ft.Container(visible=False)
     surface_type = ft.Container
     if getattr(ui, "liquid_ui", False):
         from jimi_liquid_ui import native_controls
@@ -170,6 +177,7 @@ class StylePicker:
             }
 
     def _layout_menu(self, anchor: dict[str, float], width: float, height: float) -> tuple[float, float]:
+        # 根据锚点、视口与选项数量计算菜单位置，并将菜单约束在可见区域内。
         """Lay out both endpoints around the chevron, including spring bounds."""
         gutter = min(16.0, width / 4.0, height / 4.0)
         # Scalar .96 -> 1 with Flutter easeOutBack peaks below 1.004.
@@ -259,6 +267,7 @@ class StylePicker:
         self._release_press(event, update=not getattr(self.ui, "_stopped", False))
 
     def _same_context(self) -> bool:
+        # 异步展开/关闭期间检查宿主身份，防止旧弹层继续操作重建后的页面。
         stack = getattr(self.ui, "_secondary_stack", ())
         return (stack[-1] if stack else None) is self.context
 
@@ -269,6 +278,7 @@ class StylePicker:
         return any(control is self.overlay for control in controls)
 
     def open(self, event: Any = None) -> None:
+        # 只允许一个活动选择器；记录打开上下文，按原生能力选择菜单实现和关闭路径。
         if self._native_panel is not None and self.closing and self._mounted():
             if self.is_busy() or getattr(self.ui, "_stopped", False):
                 return
@@ -460,6 +470,7 @@ class StylePicker:
         self._update()
 
     def _native_settled(self, frame: Any, event: Any) -> None:
+        # 原生关闭完成回调到达时再核对挂载与上下文，然后提交仍有效的选择。
         if frame is not self._native_panel or not self.is_open or not self._mounted():
             return
         epoch = getattr(event, "motion_epoch", -1)
@@ -553,6 +564,7 @@ class StylePicker:
         await self._finish_close(version)
 
     async def _finish_close(self, version: str | None = None) -> None:
+        # 退出动画后移除覆盖层再调用选择回调；页面已离开时只收尾，不回写新页面。
         if not self.is_open:
             return
         generation = self.generation
@@ -611,6 +623,7 @@ class StylePicker:
             self.on_select(version)
 
     def dispose(self, *, update: bool = True) -> None:
+        # 立即解除弹层和活动引用，用于卸载/切换账号；此路径不提交尚未确认的选项。
         """Remove immediately; disconnected scene teardown can skip transport."""
         self.generation += 1
         controls = self.host.controls if self.host is not None else self.page.overlay
@@ -630,6 +643,8 @@ class StylePicker:
 
 
 def ui_version_selector(ui: Any) -> ft.Container:
+    if not allowed(ui, "ui_style"):
+        return ft.Container(visible=False)
     return StylePicker(ui).control
 
 

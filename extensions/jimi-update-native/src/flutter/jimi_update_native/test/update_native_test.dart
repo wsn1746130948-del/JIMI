@@ -1,3 +1,7 @@
+// 测试阅读说明：本文件覆盖“原生服务参数、能力与生命周期”的回归场景。
+// 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+// 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 import 'package:flet/flet.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -31,6 +35,32 @@ void main() {
   tearDown(() {
     messenger.setMockMethodCallHandler(channel, null);
     debugDefaultTargetPlatformOverride = null;
+  });
+
+  test('chat media capability and open bridge remain optional and validated', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return {'available': true, 'opened': true};
+    });
+    final control = Control(id: 97, type: 'JimiUpdateNative', properties: {}, backend: OfflineBackend());
+    final service = Extension().createService(control)!;
+    service.init();
+    final capability = await control.invokeMethod('chat_composer_capabilities', {}, const Duration(seconds: 2));
+    expect(capability, {'available': true, 'revision': 1});
+    expect(calls, isEmpty);
+    final opened = await control.invokeMethod('chat_attachment_open', {
+      'path': '/private/chat_media/voice.wav', 'mime': 'audio/wav', 'title': 'Voice',
+    }, const Duration(seconds: 2));
+    expect(opened['opened'], true);
+    expect(calls.single.method, 'chat_attachment_open');
+    final invalid = await control.invokeMethod('chat_attachment_open', {'path': 2}, const Duration(seconds: 2));
+    expect(invalid['available'], false);
+    expect(calls.length, 1);
+    await control.invokeMethod('chat_attachment_stop', {}, const Duration(seconds: 2));
+    expect(calls.last.method, 'chat_attachment_stop');
+    service.dispose();
   });
 
   test('private chat bridge forwards the friend only, without text or session content', () async {

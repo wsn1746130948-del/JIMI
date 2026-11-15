@@ -1,3 +1,8 @@
+# 测试阅读说明：本文件覆盖“远控各功能页面布局与入口”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 临时文件只属于本次用例，结束后应清理；不要把真实账号、密钥或聊天数据库带进夹具。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Android control actions exercised without production accounts or a device."""
 from __future__ import annotations
 
@@ -58,6 +63,26 @@ class AdminWritesTransportTests(unittest.TestCase):
             with self.assertRaisesRegex(remote.RemoteError, "已取消"):
                 client.upload_file(str(filename), cancelled=lambda: True)
             self.assertEqual(client.post.call_args.args[0], "uploads/fixture-upload/cancel")
+
+    def test_cover_upload_checks_size_and_format_before_transmitting(self):
+        with tempfile.TemporaryDirectory(prefix=".cover-upload-", dir=ROOT) as folder:
+            path = Path(folder) / "cover.png"
+            path.write_bytes(b"fixture")
+            client = remote.AdminClient("http://example.invalid", TOKEN)
+            client.post = Mock(return_value={"upload": {"id": "cover", "chunk_size": 4194304}})
+            client._request = Mock(return_value={"upload": {"offset": 7}})
+            self.assertEqual(client.upload_file(str(path), purpose="function_cover"), "cover")
+            self.assertEqual(client.post.call_args.args[1]["purpose"], "function_cover")
+            client.post.reset_mock()
+            with path.open("wb") as stream:
+                stream.truncate(8 * 1024 * 1024 + 1)
+            with self.assertRaisesRegex(remote.RemoteError, "封面"):
+                client.upload_file(str(path), purpose="function_cover")
+            bad = Path(folder) / "not-an-image.zip"
+            bad.write_bytes(b"fixture")
+            with self.assertRaisesRegex(remote.RemoteError, "封面"):
+                client.upload_file(str(bad), purpose="function_cover")
+            client.post.assert_not_called()
 
 
 class RemoteControlsUITests(unittest.IsolatedAsyncioTestCase):
@@ -131,6 +156,28 @@ class RemoteControlsUITests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(app.detail_page, origin)
         self.assertEqual(app.client.get.call_count, 1)
 
+    async def test_feature_switch_category_opens_boolean_controls_and_releases_old_form_data(self):
+        app = self.app("feedback")
+        app.manage_origin = {"detail_data": {"_image": b"previous image"}}
+        app.form_files = {"image": b"previous upload"}
+        app._submission_uploads = {"image": b"previous upload"}
+        schema = {"id": "feature_flags.save", "title": "手机功能开关", "destructive": False,
+                  "fields": [{"name": "chat", "label": "聊天", "type": "boolean", "value": True,
+                              "group": "主界面"}]}
+        app.client.get.return_value = {"forms": [schema], "revision": "fixture-revision"}
+        await app.show_category("feature_flags")
+        app.client.get.assert_called_once_with("manage/feature_flags", target_id="")
+        self.assertEqual(app.level, "form")
+        self.assertEqual(app.form_files, {})
+        self.assertEqual(app.manage_origin["detail_data"], {})
+        app.form_inputs["chat"].value = False
+        self.assertEqual(app.collect_form_values(), {"chat": False})
+        self.assertTrue(app._form_screen())
+        await app.show_category("more")
+        self.assertEqual(app.forms, [])
+        self.assertEqual(app.form_inputs, {})
+        self.assertIsNone(app.manage_origin)
+
     async def test_required_and_json_validation_stop_before_any_post(self):
         app = self.app()
         app.choose_form(self.schema())
@@ -142,21 +189,32 @@ class RemoteControlsUITests(unittest.IsolatedAsyncioTestCase):
         app.client.post.assert_not_called()
         self.assertTrue(app.error)
 
-    async def test_function_publication_uploads_a_zip_once_with_its_own_purpose(self):
+    async def test_function_publication_uploads_zip_and_cover_once_with_their_own_purpose(self):
         app = self.app("functions")
         self.assertIn("functions", app.MORE)
         app.manage_target, app.manage_revision = "", "function-revision"
         app.choose_form({"id": "function.publish", "title": "发布功能", "destructive": True,
             "fields": [{"name": "upload_id", "label": "功能 ZIP", "type": "file", "required": True,
-                        "upload": True, "purpose": "function", "max_bytes": 16 * 1024 * 1024}]})
-        app.client.upload_file.return_value = "f" * 32
+                        "upload": True, "purpose": "function", "max_bytes": 16 * 1024 * 1024},
+                       {"name": "cover_upload_id", "label": "功能封面图", "type": "file", "required": True,
+                        "upload": True, "purpose": "function_cover", "max_bytes": 8 * 1024 * 1024}]})
+        app.client.upload_file.side_effect = ["f" * 32, "c" * 32]
         app.client.post.side_effect = remote.RemoteError("结果尚未确认")
-        values = {"upload_id": {"local_path": "D:/fixture/counter.zip", "name": "counter.zip", "size": 1024}}
+        values = {"upload_id": {"local_path": "D:/fixture/counter.zip", "name": "counter.zip", "size": 1024},
+                  "cover_upload_id": {"local_path": "D:/fixture/cover.png", "name": "cover.png", "size": 200}}
+        app.form_files = values
+        self.assertTrue(app._form_screen())
+        self.assertEqual(app.collect_form_values(), values)
         await app.execute_form(values, confirmed=True)
         await app.execute_form(values, confirmed=True)
-        app.client.upload_file.assert_called_once()
-        self.assertEqual(app.client.upload_file.call_args.kwargs["purpose"], "function")
-        self.assertEqual(app.client.post.call_args.args[1]["values"], {"upload_id": "f" * 32})
+        self.assertEqual(app.client.upload_file.call_count, 2)
+        self.assertEqual([call.kwargs["purpose"] for call in app.client.upload_file.call_args_list],
+                         ["function", "function_cover"])
+        self.assertEqual(app.client.post.call_args.args[1]["values"],
+                         {"upload_id": "f" * 32, "cover_upload_id": "c" * 32})
+        app.form_files.pop("cover_upload_id")
+        with self.assertRaisesRegex(remote.RemoteError, "功能封面图"):
+            app.collect_form_values()
 
     async def test_uncertain_retry_reuses_request_id_and_changed_values_get_a_new_id(self):
         app = self.app()
@@ -172,6 +230,27 @@ class RemoteControlsUITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["revision"], "fixture-rev")
         await app.execute_form({**values, "reason": "changed"}, confirmed=True)
         self.assertNotEqual(first["request_id"], app.client.post.call_args.args[1]["request_id"])
+        self.assertFalse(app.write_busy)
+
+    async def test_failed_function_job_reuploads_both_files_on_retry(self):
+        app = self.app("functions")
+        app.manage_target, app.manage_revision = "", "fixture-revision"
+        app.choose_form({"id": "function.publish", "fields": [
+            {"name": "upload_id", "type": "file", "upload": True, "purpose": "function"},
+            {"name": "cover_upload_id", "type": "file", "upload": True, "purpose": "function_cover"}]})
+        app.client.upload_file.side_effect = ["a" * 32, "b" * 32, "c" * 32, "d" * 32]
+        app.client.post.return_value = {"job": {"id": "fixture-job"}}
+        app.client.get.return_value = {"job": {"state": "error", "msg": "封面图片无效"}}
+        values = {"upload_id": {"local_path": "D:/fixture/counter.zip"},
+                  "cover_upload_id": {"local_path": "D:/fixture/cover.png"}}
+        with patch("asyncio.sleep", new=AsyncMock()):
+            await app.execute_form(values, confirmed=True)
+            self.assertEqual(app._submission_uploads, {})
+            await app.execute_form(values, confirmed=True)
+        self.assertEqual(app.client.upload_file.call_count, 4)
+        first, second = [call.args[1] for call in app.client.post.call_args_list]
+        self.assertNotEqual(first["request_id"], second["request_id"])
+        self.assertEqual(second["values"], {"upload_id": "c" * 32, "cover_upload_id": "d" * 32})
         self.assertFalse(app.write_busy)
 
     async def test_destructive_action_needs_explicit_confirmation_and_busy_blocks_navigation(self):

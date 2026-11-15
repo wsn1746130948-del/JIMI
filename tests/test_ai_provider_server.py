@@ -1,3 +1,7 @@
+# 测试阅读说明：本文件覆盖“服务端AI配置与分发”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """AI admin/configuration routes isolated from real files, GUI, and inference."""
 
 import ast
@@ -66,6 +70,7 @@ def isolated_server():
             databases[path] = copy.deepcopy(value)
 
     env = {"app": app, "jsonify": jsonify, "request": request, "json": json, "uuid": uuid,
+           "feature_flags": SimpleNamespace(enabled=Mock(return_value=True)),
            "DB_LOCK": threading.RLock(), "AI_SERVICES_DB": "config", "ai_runtime": jimi_ai,
            "group_ai_runtime": jimi_group_assistant, "hashlib": hashlib, "threading": threading,
            "unicodedata": unicodedata, "atexit": Mock(), "_GROUP_ASSISTANT_LOCKS": {},

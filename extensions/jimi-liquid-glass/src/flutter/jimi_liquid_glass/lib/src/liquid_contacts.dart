@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 好友／群聊两段选择器，维护长按、左右拖动、选中滑块与玻璃采样。
+// 图标文字与镜片坐标来自同一布局；连续滑动时复用动画状态，避免 Python 每帧重建。
+// 保留用户指定的横向形变与圆角，不能用关掉折射来替代性能修复。
+
 import 'dart:math' as math;
 import 'package:flet/flet.dart';
 import 'package:flutter/foundation.dart' show ValueListenable;
@@ -189,6 +194,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
     }
   }
 
+  // 滚动通知更新高刷新率预算；停止时才核对最终选中，途中分数页进度只留在客户端。
   void _scrollStateChanged() {
     if (!_pages.hasClients) return;
     final scrolling = _pages.position.isScrollingNotifier.value;
@@ -196,6 +202,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
     if (!scrolling) _finalSelection();
   }
 
+  // 跟踪真实 PageController 的连续位置及像素速度，给镜片和下一次中断 spring 共享同一运动来源。
   void _updatePage() {
     if (widget.advancedMaterial && _pages.hasClients) {
       final scheduler = SchedulerBinding.instance;
@@ -221,6 +228,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
     );
   }
 
+  // 仅接受到达整页且不在分段拖动中的稳定结果，避免纵向子列表通知或中间帧提交错误选中。
   void _finalSelection() {
     if (!_interactive ||
         _segmentDragging ||
@@ -266,6 +274,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
     if (mounted && token == _generation) _finalSelection();
   }
 
+  // 用 ScrollHoldController 接管当前页活动，让手指停住时不会被旧自动吸附拉走。
   void _startSegmentDrag() {
     if (!_interactive || !_pages.hasClients) return;
     _generation++;
@@ -294,6 +303,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
     moveTo(_page.round());
   }
 
+  // 松手先解除 hold，再将逻辑速度交回分页物理模型，由一个可中断 spring 完成吸附。
   void _releaseAdvancedSegment(double velocity) {
     if (!_segmentDragging) return;
     _segmentDragging = false;
@@ -315,6 +325,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
   }
 
   @override
+  // 宿主选中变化、禁用和切换材质分别处理；旧异步动画通过 generation 失效。
   void didUpdateWidget(NativeLiquidContacts oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!_interactive) {
@@ -350,6 +361,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
   @override
   void dispose() {
     _generation++;
+    // Scrollable 自身负责销毁当前活动；这里不在控制器拆卸期间再次启动或取消滚动。
     _hold = null; // The disposed Scrollable owns disposal of its activity.
     _pages.removeListener(_updatePage);
     _pages.dispose();
@@ -434,6 +446,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
 
 /// Native ballistic activity owns one interruptible spring. Direct drags use
 /// PageView's own gesture arena; no catch-up animation is queued per sample.
+// 目标页来自显式点按或速度预测；像素速度先归一成页/秒，减少动态效果时直接到最终页。
 class _AdvancedContactPhysics extends ScrollPhysics {
   const _AdvancedContactPhysics({
     required this.target,
@@ -495,6 +508,7 @@ class _ContactPage extends StatefulWidget {
   State<_ContactPage> createState() => _ContactPageState();
 }
 
+// 好友、群聊各保留独立采样层和滚动子树，横滑时两页同时绘制也不能相互采样卡片。
 class _ContactPageState extends State<_ContactPage>
     with AutomaticKeepAliveClientMixin {
   // Each retained page owns its input. During a horizontal swipe both pages
@@ -645,6 +659,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
     }
   }
 
+  // 统一横拖和长按的结束路径，取消不提交新目标，松手速度按阅读方向换成逻辑方向。
   void _end({double velocity = 0, bool canceled = false}) {
     if (!_dragging) return;
     _dragging = false;
@@ -731,6 +746,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
   @override
   Widget build(BuildContext context) {
     final ltr = Directionality.of(context) == TextDirection.ltr;
+    // 中性与选中文字预先构建；镜片仅改变选中色裁剪区，文字不随镜片缩放或折射。
     final neutral = _labels(
       widget.dark ? const Color(0xffb5bfce) : const Color(0xff596779),
     );
@@ -794,6 +810,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                     final sx = widget.advancedMaterial
                         ? (_sx.value + _edge.value.abs() * .1).clamp(.97, 1.07)
                         : _sx.value.clamp(0.96, 1.09);
+                    // 按变形后的可见宽度限制镜片中心，弹簧越界时仍保留轨道内边距。
                     final visualWidth = math.min(_slot * sx, width - 6);
                     final centerX =
                         (3 + _slot / 2 + (ltr ? value : 1 - value) * _slot)

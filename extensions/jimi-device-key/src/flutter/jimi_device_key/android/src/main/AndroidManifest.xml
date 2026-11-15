@@ -1,1 +1,5 @@
+<!--
+  设备密钥插件不另行声明导出组件；签名操作经应用内部 MethodChannel 到 Android Keystore。
+-->
+
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" />

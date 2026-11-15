@@ -1,3 +1,7 @@
+# 测试阅读说明：本文件覆盖“离线功能包格式、下载、安装与运行入口”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Real signed catalog and public ZIP endpoints, connected to a local phone store."""
 import asyncio
 import io
@@ -69,6 +73,36 @@ class FunctionLibraryTests(unittest.TestCase):
             phone.install("clock")
         self.assertEqual(before, self.phone().opening("clock"))
 
+    def test_cover_downloads_with_signed_function_and_survives_offline_reopen(self):
+        from PIL import Image
+        cover = self.root / "cover.png"
+        Image.new("RGB", (32, 24), (30, 100, 220)).save(cover)
+        published = self.publisher.publish(self.pack("calc"), cover=cover)
+        phone = self.phone()
+        self.refresh(phone)
+        remote = phone.cover_source(phone.catalog[0])
+        self.assertEqual(remote, "http://localhost/api/functions/cover/" + published["sha256"])
+        with self.client.get(urlsplit(remote).path) as response:
+            self.assertEqual(response.status_code, 200)
+        phone.install("calc")
+        installed = phone.installed()[0]
+        local = phone.cover_source(installed)
+        self.assertEqual(local, installed["icon"])
+        self.assertTrue(Path(local).is_file())
+        reopened = self.phone()
+        with patch.object(reopened.opener, "open", side_effect=AssertionError("offline")):
+            self.assertEqual(reopened.cover_source(reopened.installed()[0]), local)
+            self.assertEqual(reopened.opening("calc")["entry"], "index.html")
+        # A newly published cover must not display the old installed thumbnail.
+        Image.new("RGB", (32, 24), (220, 100, 30)).save(cover)
+        changed = self.publisher.publish(self.pack("calc", version="1.1.0"), cover=cover)
+        self.refresh(reopened)
+        self.assertEqual(reopened.cover_source(reopened.catalog[0]),
+                         "http://localhost/api/functions/cover/" + changed["sha256"])
+        reopened.install("calc")
+        self.assertFalse(Path(local).exists())
+        self.assertTrue(Path(reopened.cover_source(reopened.installed()[0])).is_file())
+
 
 class FunctionManagementTests(unittest.TestCase):
     setUp = mobile.UIVersionTests.setUp
@@ -85,6 +119,10 @@ class FunctionManagementTests(unittest.TestCase):
                 self.assertIn(ui.announcement_text, list(mobile.walk(children[0])))
                 self.assertTrue(any(getattr(c, "_c", "") == "JimiFunctionsGrid"
                                     for c in mobile.walk(children[1])))
+                self.assertGreaterEqual(ui.search_result_host.content.spacing, 12)
+                self.assertNotIn("管理", mobile.labels(children[1]))
+                mine = ui.build_mine_page()
+                self.assertEqual(mobile.labels(mine).count("功能管理"), 1)
 
     def test_entry_and_catalog_error_work_offline(self):
         ui = self.make_ui("new")

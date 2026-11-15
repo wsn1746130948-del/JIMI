@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 居中圆角提示框的原生覆盖层，承接上层提示事件并处理显示时长与退出。
+// 提示属于页面宿主；替换或销毁宿主后不得保留定时器或继续向旧 Overlay 插入控件。
+
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -24,6 +28,7 @@ class _RootCenterTipState extends State<RootCenterTip>
   @override
   void initState() {
     super.initState();
+    // 帧后向根 Overlay 插入非交互提示，位于当前对话框之上；3200ms 后退场，销毁时取消定时器。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _entry = OverlayEntry(
@@ -58,6 +63,7 @@ class _RootCenterTipState extends State<RootCenterTip>
   }
 
   void _remove() {
+    // 先置空再移除/释放，允许动画取消完成回调和 dispose 重入而不重复释放同一 OverlayEntry。
     final entry = _entry;
     _entry = null;
     entry?.remove();

@@ -25,6 +25,8 @@ from jimi_update_protocol import (CURRENT_CHALLENGE_HEADER, apk_inventory, apply
                                   canonical_json, current_proof_payload, is_hot_path,
                                   sha256_file, verify_envelope)
 
+# 更新端只准备文件和状态，不负责界面/安装授权；所有下载内容均由 APK 固定公钥认证。
+# 单文件、清单、解压总量和 APK 分别设限，不能只以压缩包大小判断资源消耗。
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_FILE = 32 * 1024 * 1024
 MAX_BUNDLE = 256 * 1024 * 1024
@@ -117,6 +119,7 @@ def _file_descriptor(value: dict, maximum=MAX_APK, *, minimum=1) -> dict:
 
 
 def validate_payload(payload: dict) -> dict:
+    # 验签之后仍需校验结构、路径、大小和引用一致性；签名可信不代表格式可以无限制处理。
     if not isinstance(payload, dict) or payload.get("schema") != 1:
         raise UpdateError("更新协议不受支持")
     if type(payload.get("enabled")) is not bool:
@@ -184,6 +187,7 @@ def hot_release_failed(state, release_id, hot_id):
 
 
 class HybridUpdateClient:
+    # 相同私有目录共享状态锁/检查锁/缓存租约；这些仅跨实例线程共享，不是跨进程文件锁。
     def __init__(self, storage_root, server_url, public_key, *, opener=None):
         self.root = Path(storage_root).resolve() / "jimi_updates"
         if _is_link(self.root):
@@ -234,6 +238,7 @@ class HybridUpdateClient:
             raise UpdateError("更新已暂停，下次可继续")
 
     def _own_path(self, path):
+        # 清理或写缓存前同时检查字面归属、符号链接和解析后的归属，防止目录跳转越界。
         path = Path(path)
         try:
             path.relative_to(self.root)
@@ -268,6 +273,8 @@ class HybridUpdateClient:
             return self._fetch_manifest()
 
     def _fetch_manifest(self):
+        # HTTP 的签名清单还需随机挑战证明“当前发布”，避免网络重放已撤回的旧签名内容。
+        # HTTPS 路径依赖传输认证；观察到批次变化后撤销旧 pending，但不直接替换当前运行代码。
         self._check_cancel()
         headers = {"Accept": "application/json", "Cache-Control": "no-cache, no-store"}
         nonce = None
@@ -341,6 +348,7 @@ class HybridUpdateClient:
             raise UpdateError("此更新已被撤回或发布已改变，请重新检查")
 
     def set_runtime(self, apk_path):
+        # 原生桥必须传 Android sourceDir；只有物理安装包能做差分基准，下载缓存不能冒充运行版。
         """Called with Android's sourceDir, not a downloaded or user-selected APK."""
         path = Path(apk_path)
         stamp = runtime_stamp(path)
@@ -434,6 +442,7 @@ class HybridUpdateClient:
                     and self._inventory and self._inventory.get("files"))
 
     def verify_slot(self, record):
+        # 启动验收要求文件集合精确匹配清单，额外 Python 文件也会使整槽失效，防止导入遮蔽。
         if not isinstance(record, dict) or not _RELEASE.fullmatch(str(record.get("slot", ""))):
             return None
         folder = self.root / "releases" / record["slot"]
@@ -469,6 +478,8 @@ class HybridUpdateClient:
             return self._download_owned(descriptor, destination, progress)
 
     def _download_owned(self, descriptor, destination: Path, progress=None):
+        # 断点文件以内容哈希命名；严格核对 206 区间，200 则重写，完整长度和哈希通过后原子改名。
+        # 取消在网络分块间响应并保留可续传片段；不会把未校验的 .part 当作完成文件。
         """Resume only a SHA-keyed partial; a 200 response always replaces it."""
         _file_descriptor(descriptor, minimum=0)
         self._own_path(destination)
@@ -549,6 +560,8 @@ class HybridUpdateClient:
             self.prune_cache()
 
     def _stage_hot(self, envelope):
+        # 优先复用已验槽/APK 内相同内容，缺失部分才下载；所有文件完成后才提交 pending 指针。
+        # 暂存和网络阶段释放状态锁，提交前重验当前发布与物理 APK，避免旧下载覆盖新状态。
         payload = validate_payload(verify_envelope(envelope, self.public_key))
         if not payload["enabled"]:
             raise UpdateError("更新已经撤下")
@@ -667,6 +680,7 @@ class HybridUpdateClient:
             self.prune_cache()
 
     def _prepare_apk(self, payload, progress=None, *, allow_full_fallback=False):
+        # 按体积尝试与物理 APK 匹配的已签名差分；失败切换完整包必须由调用方明确允许。
         if not payload["enabled"]:
             raise UpdateError("更新已经撤下")
         self._require_current_release(self.state(), payload["release_id"])
@@ -704,6 +718,7 @@ class HybridUpdateClient:
         return self._download(payload["apk"], output, progress)
 
     def record_install_request(self, expected_hash, release_id=None):
+        # 此处只记录安装意图；下次检测物理 APK 哈希匹配后，才可向用户显示安装完成。
         with self.lock:
             state = self.state()
             if release_id is not None:
@@ -727,6 +742,7 @@ class HybridUpdateClient:
         return None
 
     def cleanup_cache(self, progress=None, *, manual=False, protected_paths=()):
+        # 清理宁可少删：状态损坏/使用租约存在时跳过，并保护运行槽、回滚槽及交给安装器的 APK。
         """Remove only updater-owned expendable files; never installed code/data.
 
         Progress is processed candidate bytes (failed deletes still count as

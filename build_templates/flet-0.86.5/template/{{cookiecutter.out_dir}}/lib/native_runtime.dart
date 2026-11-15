@@ -1,3 +1,7 @@
+// 原生 Python 运行时桥：本模块拥有协议端口、退出端口及每个二进制数据通道的生命周期。
+// Android 复用进程时重连已有解释器，不能再启动一份 Python；Web 必须走同接口的占位模块。
+// 断线与解释器退出是两件事：断线只停订阅，专用数据通道 close 才释放自己创建的端口。
+
 // Native-only embedded-Python runtime: PythonBridge transport,
 // SeriousPython.runProgram, exit-bridge wiring. This file is selected by
 // `main.dart`'s conditional import on platforms where `dart:ffi` exists
@@ -40,6 +44,7 @@ PythonBridge? _exitBridge;
 /// loaded with handlers on the previous (now-dead) ports — it dispatches
 /// the new port numbers to the running Python session-restart subscribers
 /// so they can rewire transparently. See libdart_bridge >= 1.3.0.
+// 由 Dart 分配端口，再把新端口通知仍运行的 Python；环境变量只用于首次初始化，复用会话另走通知。
 String initBridges(Map<String, String> envVars) {
   _bridge = PythonBridge();
   _exitBridge = PythonBridge();
@@ -119,6 +124,7 @@ DataChannelFactory? get dataChannelFactory => _PythonBridgeDataChannelFactory();
 /// Boot the embedded interpreter and wait for it to exit. Returns the
 /// captured console output on error exit; calls `exit(code)` directly on
 /// normal exit codes.
+// 只负责启动和等待退出；异常退出读取控制台用于错误画面，正常退出交回宿主进程。
 Future<String?> runPython({
   required String moduleName,
   required String appDir,
@@ -145,6 +151,7 @@ Future<String?> runPython({
   StringBuffer pythonExitBuf = StringBuffer();
   StreamSubscription<Uint8List>? exitSub;
 
+  // 退出流属于当前解释器启动；先取消订阅再读取退出码，避免后续协议包被当作业务消息。
   void onExitSignal() async {
     await exitSub?.cancel();
     int exitCode = int.tryParse(pythonExitBuf.toString().trim()) ?? 0;
@@ -226,6 +233,7 @@ class _DartBridgeBackendChannel implements FletBackendChannel {
     _retrySend(packet);
   }
 
+  // 解释器的接收器短暂未就绪时按 50ms 重试，最多 30 秒；每个待发包各有计时器，不是持久发送队列。
   void _retrySend(Uint8List packet) {
     const interval = Duration(milliseconds: 50);
     const deadline = Duration(seconds: 30);
@@ -259,6 +267,7 @@ class _DartBridgeBackendChannel implements FletBackendChannel {
 /// embedded native mode. Each open() mints a fresh bridge with its own
 /// native port; the bridge's `port` becomes the channel id we propagate
 /// to Python (via the widget's `data_channel_open` event).
+// 专用高吞吐通道独立拥有端口；closed 阻止关闭后发送并使重复关闭安全。
 class _PythonBridgeDataChannel implements DataChannel {
   _PythonBridgeDataChannel(this._bridge);
   final PythonBridge _bridge;

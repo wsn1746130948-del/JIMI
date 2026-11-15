@@ -1,3 +1,6 @@
+# 测试阅读说明：本文件覆盖“服务端管理页面分类导航”的回归场景。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Exercise the real console widgets without starting Flask or opening server data."""
 import ast
 from pathlib import Path
@@ -51,7 +54,7 @@ class ConsoleNavigationTests(unittest.TestCase):
                 self.select(self.selector, name)
                 self.assertEqual(self.visible(), [name])
                 reached.add(name)
-        self.assertEqual(reached, {"服务器总览", "实时审查中心", "强推全网公告", "视频库管理", "功能管理", "更新发布",
+        self.assertEqual(reached, {"服务器总览", "实时审查中心", "强推全网公告", "视频库管理", "功能管理", "功能开关", "更新发布",
                                    "状态监测", "AI 服务", "Plus开通状况", "远程管理"})
         self.select(self.groups, "内容与发布")
         self.select(self.selector, "强推全网公告")

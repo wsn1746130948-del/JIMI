@@ -1,3 +1,6 @@
+// 这是参与打包的模板源文件；构建时才替换 Jinja 变量并生成 Dart 扩展列表。
+// 应用模块、启动画面参数与扩展注册在此集中传递；应改模板或项目配置，不改构建目录里的生成副本。
+
 // GENERATED FILE — do not edit.
 //
 // All build-time (cookiecutter / jinja) declarations live here so that

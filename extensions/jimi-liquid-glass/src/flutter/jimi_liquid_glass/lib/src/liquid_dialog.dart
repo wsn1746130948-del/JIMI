@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 玻璃对话框的原生显示与退出动画，将背景采样、内容切换和交互可用性分开。
+// 动画中避免多个内容层同时可点击；退出完成后才能释放对应 Overlay 和动画控制器。
+
 import 'dart:math' as math;
 
 import 'package:flet/flet.dart';
@@ -31,6 +35,7 @@ class _AdvancedLiquidDialogRoute extends RawDialogRoute<void> {
   /// Keep the live route until the latest close reaches its endpoint. Opening
   /// again during that motion takes over the same shell and form state.
   Future<void> retarget(bool open, VoidCallback onClosed) async {
+    // 意图递增使旧动画完成回调失效；关闭途中重新打开接管原路由/表单，保留输入与动画速度。
     final intent = ++_intent;
     final animation = controller;
     if (animation == null || !isActive) return;
@@ -87,6 +92,7 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
   Control get control => widget.control;
 
   Widget _dialog(BuildContext context, Animation<double> animation) {
+    // 仅遮罩淡入；玻璃本体保持真实背景采样，不能连同滤镜放进透明离屏层造成光学内容冻结。
     return ControlInheritedNotifier(
       notifier: control,
       child: Builder(
@@ -141,6 +147,7 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
   }
 
   Widget _shell(BuildContext context) {
+    // 单一材质壳包裹原 Flet 内容，光学开关不改变表单业务；键盘布局只作用于壳的位置。
     final theme = Theme.of(context);
     final dialogTheme = DialogTheme.of(context);
     final shape =
@@ -434,6 +441,7 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
   }
 
   void _open() {
+    // 开关事件先排到当前帧之后；重复打开复用活跃高级路由，关闭通知只认仍由本控件持有的路由。
     if (!mounted || !control.getBool('open', false)!) return;
     final existing = _dialogRoute;
     if (existing is _AdvancedLiquidDialogRoute && existing.isActive) {
@@ -478,6 +486,7 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
 
   @override
   Widget build(BuildContext context) {
+    // _open 是本地同步标记，open 是 Python 意图；不在 build 内直接 push/pop 导航栈。
     final open = control.getBool('open', false)!;
     final lastOpen = control.getBool('_open', false)!;
     if (open && !lastOpen) {
@@ -515,6 +524,7 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
   @override
   void dispose() {
     final route = _dialogRoute;
+    // 先解除路由所有权，再延迟移除，旧 completed 回调不会把新对话框状态写回为关闭。
     _dialogRoute = null;
     control.updateProperties({'_open': false}, python: false);
     if (route != null) {
@@ -616,6 +626,7 @@ class _DialogBackdropPosition extends FlowDelegate {
 
   @override
   void paintChildren(FlowPaintingContext context) {
+    // 显式壁纸使用当前壳变换的逆矩阵对齐屏幕；这是已知壁纸，不是对原生 WebView 内容截图。
     final render = host();
     if (render == null || !render.attached || context.childCount == 0) return;
     final inverse = Matrix4.tryInvert(render.getTransformTo(null));

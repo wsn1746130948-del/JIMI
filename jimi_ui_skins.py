@@ -1,3 +1,6 @@
+# 仅数据驱动的本地皮肤覆盖层；可改已登记表面和图标，不负责导航、业务或动画状态。
+# 配置与素材在显式加载/刷新时验证；控件拥有绑定状态，弱引用注册表避免关闭页面仍被皮肤系统持有。
+
 """Data-only overrides for retained UI surfaces; no navigation or animation code.
 
 ``assets/skins/<style>.json`` uses schema 1 and a matching ``style`` key. Optional
@@ -122,6 +125,7 @@ class SkinRuntime:
         self.last_error = ""
 
     def _local(self, relative):
+        # 皮肤素材必须留在 assets/skins 内；拒绝路径穿越及越界符号链接。
         if (not isinstance(relative, str) or not _PATH.fullmatch(relative)
                 or any(part in ("", ".", "..") for part in relative.split("/"))):
             raise SkinError("Skin artwork must stay inside assets/skins")
@@ -142,6 +146,7 @@ class SkinRuntime:
         return path, value
 
     def _art(self, relative):
+        # 按文件魔数和扩展名验证素材；SVG 只允许本地静态图形，排除脚本、外链和动画。
         path, data = self._read(relative, MAX_ART_BYTES)
         suffix = path.suffix.lower()
         if suffix == ".svg":
@@ -180,6 +185,7 @@ class SkinRuntime:
         return str(path.resolve()), hashlib.sha256(data).hexdigest()
 
     def _load(self, version):
+        # 严格白名单校验 schema、主题、属性和值范围；所有图标先验证，才能构建可应用配置。
         _, raw = self._read(f"skins/{version}.json", MAX_CONFIG_BYTES)
         try:
             data = json.loads(raw.decode("utf-8"), object_pairs_hook=_object,
@@ -255,6 +261,7 @@ class SkinRuntime:
                         error_content=original, **properties)
 
     def bind(self, surface, role, *, version, dark, icon_key=None):
+        # 把原始值和最后应用值绑定到控件；同一控件不得由两个皮肤运行时共同管理。
         _style(version)
         if role not in ROLES or type(dark) is not bool:
             raise SkinError("Invalid UI skin binding")
@@ -272,6 +279,7 @@ class SkinRuntime:
         return surface
 
     def _prepare(self, surface, binding, config, dark):
+        # 先生成变更计划，不立即写控件；若业务层已改动同一属性，更新基线而非恢复陈旧值。
         mode = config["dark" if dark else "light"]
         props = mode["components"].get(binding.role, {})
         desired = {("border" if key == "border_color" else key): value for key, value in props.items()}
@@ -327,6 +335,7 @@ class SkinRuntime:
 
     @staticmethod
     def _commit(plans):
+        # 顺序应用全部计划，任一设置失败则反向恢复已改属性；绑定状态仅在控件提交成功后更新。
         completed = []
         try:
             for plan in plans:
@@ -353,6 +362,7 @@ class SkinRuntime:
         return surface
 
     def reload(self, version, dark):
+        # 完整验证与计划成功后才替换缓存；刷新失败保留上一份有效外观并返回空变更列表。
         _style(version)
         if type(dark) is not bool:
             raise SkinError("Invalid UI skin mode")

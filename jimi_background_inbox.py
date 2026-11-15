@@ -20,6 +20,7 @@ from flask import jsonify, request
 
 
 class InboxError(Exception):
+    # 将稳定业务错误代码与 HTTP 状态绑定，路由无需暴露内部异常详情。
     def __init__(self, code: str, message: str, status: int = 403):
         super().__init__(message)
         self.code, self.status = code, status
@@ -30,6 +31,7 @@ class BackgroundInbox:
     RETENTION_SECONDS = 7 * 86400
     TOKEN_LIFETIME = 180 * 86400
 
+    # 事件日志与主聊天 JSON 分离；SQLite 连接由同一条件锁串行访问，长轮询另有并发上限。
     def __init__(self, path: str, snapshot: Callable[[], dict], *, max_waiters: int = 6):
         self._snapshot = snapshot
         self._changed = threading.Condition(threading.RLock())
@@ -75,6 +77,7 @@ class BackgroundInbox:
             self._db.close()
             raise
 
+    # 先标记关闭并唤醒等待者，再关闭数据库；重复关闭不重复释放资源。
     def close(self) -> None:
         with self._changed:
             if self._closed:
@@ -83,11 +86,13 @@ class BackgroundInbox:
             self._changed.notify_all()
             self._db.close()
 
+    # 先获取应用快照再进入通知锁，保持 DB_LOCK → 通知锁的固定顺序。
     def refresh(self) -> None:
         # The callback acquires the app's DB_LOCK before our journal lock.
         # No waiter ever takes those locks in the reverse order.
         self.reconcile(self._snapshot())
 
+    # 全量重建索引视图；首次初始化仅登记历史，不把历史消息当作新通知推送。
     def reconcile(self, state: dict) -> None:
         with self._changed:
             if self._closed:
@@ -103,6 +108,7 @@ class BackgroundInbox:
             self._dirty = False
             self._changed.notify_all()
 
+    # 在主 JSON 提交后增量维护通知日志；失败回滚 SQL 并设置脏标记供下次重建。
     def database_saved(self, kind: str, data: Any) -> None:
         with self._changed:
             if self._closed:
@@ -121,9 +127,11 @@ class BackgroundInbox:
                 self._dirty = True
                 raise
 
+    # 保存密码的带密钥摘要而非密码本身，密码改变会使旧后台令牌失效。
     def _password_tag(self, password: str) -> str:
         return hmac.new(self._secret, password.encode("utf-8"), hashlib.sha256).hexdigest()
 
+    # 账号删除或完全封禁时拒绝后台收信；普通聊天封禁仍可收取消息。
     def _allowed(self, phone: str) -> None:
         if phone not in self._state.get("users", {}):
             raise InboxError("BACKGROUND_AUTH_REQUIRED", "账号凭据已失效，请重新登录")
@@ -136,6 +144,7 @@ class BackgroundInbox:
             if active:
                 raise InboxError("ACCOUNT_FULL_BANNED", "账号已被完全封禁，后台收信已暂停")
 
+    # 通知发送前要求接受当前协议，避免后台绕过前台协议确认。
     def _policy_allowed(self, phone: str) -> None:
         policies = self._state.get("policies", {})
         published = policies.get("published") or {}
@@ -150,6 +159,7 @@ class BackgroundInbox:
     def _cursor(self, number: int) -> str:
         return f"{self._generation}:{number}"
 
+    # 只向密码匹配的账号发放随机令牌；库中保存摘要，并限制每账号有效令牌数量。
     def _register(self, phone: str, password: str) -> dict:
         current = self._state.get("users", {}).get(phone)
         if not isinstance(current, str) or not hmac.compare_digest(current.encode("utf-8"), password.encode("utf-8")):
@@ -165,6 +175,7 @@ class BackgroundInbox:
         self._db.commit()
         return {"status": "success", "token": token, "phone": phone, "cursor": self._cursor(self._latest())}
 
+    # 把来源与账号组成有限速率记录；失败请求累积次数，成功后释放该键。
     def register(self, phone: Any, password: Any, *, source: str = "") -> dict:
         if not isinstance(phone, str) or not phone or len(phone) > 80 or not isinstance(password, str) or not password or len(password) > 4096:
             raise InboxError("BACKGROUND_AUTH_REQUIRED", "请填写账号和密码", 400)
@@ -189,6 +200,7 @@ class BackgroundInbox:
             self._attempts.pop(key, None)
             return result
 
+    # 每次读取都校验到期时间、账号状态及当前密码标签，不依赖发放时的权限快照。
     def _authenticate(self, token: str) -> str:
         if self._closed:
             raise InboxError("BACKGROUND_UNAVAILABLE", "后台收信服务暂时不可用", 503)
@@ -205,6 +217,7 @@ class BackgroundInbox:
             raise InboxError("BACKGROUND_AUTH_REQUIRED", "密码已修改，请重新登录")
         return phone
 
+    # 持有令牌即可撤销它，包括已经因改密或封禁而不能读取消息的令牌。
     def revoke(self, token: str) -> None:
         with self._changed:
             if self._closed:
@@ -217,6 +230,7 @@ class BackgroundInbox:
             self._db.commit()
             self._changed.notify_all()
 
+    # 按发送者推导唯一另一方；账号中存在分隔符歧义时不猜测收件人。
     def _private_peer(self, room: str, sender: str) -> str | None:
         candidates = set()
         if room.startswith(sender + "_"):
@@ -227,6 +241,7 @@ class BackgroundInbox:
                       and room == f"{min(p, sender)}_{max(p, sender)}"}
         return next(iter(candidates)) if len(candidates) == 1 else None
 
+    # 群成员与双向好友关系以当前权限快照决定，取消息时还会再次检查。
     def _recipients(self, room: str, sender: str) -> set[str]:
         users, friends = self._state.get("users", {}), self._state.get("friends", {})
         if room.startswith("group:"):
@@ -238,14 +253,22 @@ class BackgroundInbox:
         return set()
 
     @staticmethod
+    # 通知只保留短摘要；附件使用类型和文件名，不在通知数据库保存附件正文。
     def _summary(message: dict) -> str:
         kind = message.get("type", "text")
         if kind == "image":
             return "[图片]"
         if kind == "share":
             return "[分享]"
+        if kind in {"file", "audio", "video"}:
+            metadata = message.get("attachment")
+            metadata = metadata if isinstance(metadata, dict) else {}
+            label = "语音" if kind == "audio" and metadata.get("voice") else {"file": "文件", "audio": "音频", "video": "视频"}[kind]
+            name = str(metadata.get("name") or "").replace("\x00", "")
+            return f"[{label}] {name}"[:240]
         return str(message.get("msg") or "新消息").replace("\x00", "")[:240]
 
+    # 逐房间发现新 ID 并登记收件人；撤回或删除清空事件正文，保留游标连续性。
     def _index(self, chats: dict, *, emit: bool) -> None:
         current: dict[tuple[str, str], int] = {}
         present: set[tuple[str, str]] = set()
@@ -262,7 +285,7 @@ class BackgroundInbox:
                     continue
                 key = (room, identifier)
                 present.add(key)
-                if message.get("type", "text") not in {"text", "image", "share", "system"}:
+                if message.get("type", "text") not in {"text", "image", "share", "system", "file", "audio", "video"}:
                     continue
                 current[key] = position
                 if key not in self._seen and key not in discovered:
@@ -296,6 +319,7 @@ class BackgroundInbox:
             self._db.executemany("DELETE FROM seen WHERE room=? AND message=?", obsolete)
             self._seen.difference_update(obsolete)
 
+    # 数据库先按收件人筛选，再过滤已读、撤回和权限变化；游标可前进但不返回无权事件。
     def _read(self, phone: str, after: int, limit: int) -> tuple[int, list[dict]]:
         latest = self._latest()
         rows = self._db.execute("SELECT e.seq,e.room,e.message,e.sender,e.sender_name,e.text,e.removed FROM events e "
@@ -323,6 +347,7 @@ class BackgroundInbox:
             cursor = latest
         return cursor, events
 
+    # 条件等待释放通知锁；每次唤醒重新鉴权，最多六个长等待者，超额请求改为立即返回。
     def poll(self, token: str, *, cursor: Any = "", wait: Any = 25, limit: Any = 50) -> dict:
         if (not isinstance(cursor, str) or len(cursor) > 100 or isinstance(wait, bool)
                 or not isinstance(wait, (float, int)) or not math.isfinite(wait) or not 0 <= wait <= 25
@@ -360,6 +385,7 @@ class BackgroundInbox:
                 self._waiters.release()
 
 
+# 只注册后台读信相关路由和登录附加令牌，不修改普通聊天的写入接口。
 def install_background_inbox(app, path: str, snapshot: Callable[[], dict]) -> BackgroundInbox:
     inbox = BackgroundInbox(path, snapshot)
 

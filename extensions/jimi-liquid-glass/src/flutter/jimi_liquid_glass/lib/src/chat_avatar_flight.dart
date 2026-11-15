@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// Flutter 聊天头像共享过渡：配对源、目标锚点并按同一轨迹绘制飞行头像。
+// 锚点坐标在布局完成后读取，页面退出后要撤销飞行状态；普通头像更新不应重复启动过渡。
+
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -95,6 +99,7 @@ class _AvatarAnchor extends RenderRepaintBoundary {
   bool destination;
   final BuildContext context;
 
+  // 锚点场景或 ID 改变时先注销旧身份再注册新身份，避免复用列表项污染其他会话。
   void update(ChatAvatarRegistry? value, int? sceneId, String key, bool dest) {
     if (registry == value &&
         scene == sceneId &&
@@ -176,6 +181,7 @@ class ChatAvatarRegistry {
     if (entries?.isEmpty ?? false) _anchors.remove(anchor.id);
   }
 
+  // 同 ID 可以存在多个保留场景，只隐藏本次来源与目标页的两枚头像，并标脏相关锚点。
   void _mask(String id, ({int source, int header})? pair) {
     final affected = pair ?? _masked[id];
     if (affected == null) return;
@@ -192,6 +198,7 @@ class ChatAvatarRegistry {
     }
   }
 
+  // 确认来源/目标唯一、可见且属于正确场景后才捕获；缺一项就交给普通页面转场。
   ChatAvatarFlight? begin(
     String id, {
     required RenderBox frame,
@@ -239,6 +246,7 @@ class ChatAvatarRegistry {
     final visual = opening ? source : header;
     // Borrow the last painted layer, including a cached photo, initials or the
     // millennium frame. No file IO, codec lookup, or CPU pixel readback.
+    // 捕获最近绘制的头像图层，不重新读文件；返回的 ui.Image 由 ChatAvatarFlight 独占并释放。
     final image = visual.capture(devicePixelRatio);
     if (image == null) return null;
     _mask(id, (source: scene.previous!, header: scene.id));
@@ -253,6 +261,7 @@ class ChatAvatarRegistry {
     return node == ancestor;
   }
 
+  // 逐层检查祖先视口裁剪，列表保活但已滚出视野的头像不能作为可见飞行起点。
   static bool _visibleInScrollView(_AvatarAnchor anchor) {
     // A covered return scene is offstage until the next frame. Its *inner*
     // hidden tabs and clipped scroll rows are never valid landing targets.
@@ -374,6 +383,7 @@ class ChatAvatarFlight {
   Rect at(AnimationController controller) =>
       _currentArc(controller).at(controller.value);
 
+  // 中途反向先沿旧弧线制动，再从实际转向点接新弧线，保持位置与速度连续。
   Simulation travelTo(AnimationController controller, bool opening) {
     final incoming = _currentArc(controller);
     final simulation = _AvatarTravelSimulation(
@@ -393,6 +403,7 @@ class ChatAvatarFlight {
   }
 
   void dispose() {
+    // 取消/完成都先恢复两端原头像，然后释放唯一的飞行图像。
     _registry._mask(id, null);
     image.dispose();
   }
@@ -422,6 +433,7 @@ class ChatAvatarPainter extends CustomPainter {
 // Monotone cubic interpolation of the first recorded gesture's vertical
 // displacement. Samples determine timing only; the Flutter ticker continuously
 // evaluates between them at the display's own refresh rate.
+// 采样表仅定义归一化时间曲线；单调三次插值由本机 ticker 连续求值，不播放离散截图帧。
 class ChatAvatarTravel extends Curve {
   const ChatAvatarTravel({required this.opening});
   final bool opening;

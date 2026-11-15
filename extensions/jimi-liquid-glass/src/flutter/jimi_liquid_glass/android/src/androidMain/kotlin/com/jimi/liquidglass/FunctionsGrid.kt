@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 搜索页已下载功能的图标网格，负责长按整理、拖动让位、删除入口和顺序回传。
+// 功能 ID 是排序身份，不能用当前索引代替；拖动中的临时位置与最终保存顺序分开维护。
+
 package com.jimi.liquidglass
 
 import androidx.compose.animation.core.animateIntOffsetAsState
@@ -41,6 +45,7 @@ import org.json.JSONObject
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
+// 以稳定 ID 移动一个条目，非法目标和缺失条目保持原列表引用，调用方决定何时持久化。
 internal fun reorderedFunctions(ids: List<String>, dragged: String, target: Int): List<String> {
     val from = ids.indexOf(dragged)
     if (from < 0 || target !in ids.indices || from == target) return ids
@@ -89,6 +94,7 @@ private fun FunctionsGridContent(rows: List<JSONObject>, listState: LazyListStat
     val cellHeight = with(density) { itemHeight.toPx() }
     val rowLookup = remember(rows) { rows.associateBy { it.optString("id") } }
 
+    // 结束拖动先解除指针状态，再让抬起项动画归位；取消恢复原顺序，成功才回传一次最终排列。
     fun finish(commit: Boolean) {
         val id = dragged
         dragged = null
@@ -111,6 +117,7 @@ private fun FunctionsGridContent(rows: List<JSONObject>, listState: LazyListStat
         editing = false
         editingChanged(false)
     }
+    // 把根坐标手指转换到网格位置，仅进入单元格中心热区时让位，防止边界抖动反复排序。
     fun moveGap() {
         val id = dragged ?: return
         if (gridWidth <= 0f || order.isEmpty()) return
@@ -125,6 +132,7 @@ private fun FunctionsGridContent(rows: List<JSONObject>, listState: LazyListStat
             kotlin.math.abs(local.y - center.y) < cellHeight * .40f)
             order = reorderedFunctions(order, id, candidate)
     }
+    // 宿主返回的新 ID 列表在此同步本地排序；集合改变时取消旧拖动，不能保存已经删除的条目。
     LaunchedEffect(ids) {
         if (ids != order) {
             if (ids.toSet() != order.toSet()) finish(false)
@@ -133,6 +141,7 @@ private fun FunctionsGridContent(rows: List<JSONObject>, listState: LazyListStat
     }
     LaunchedEffect(active) { if (!active) endEditing() }
     DisposableEffect(Unit) { onDispose { editingChanged(false) } }
+    // 拖动期间按帧计算边缘自动滚动；松手/取消后 effect 取消，不保留常驻滚动循环。
     LaunchedEffect(dragged) {
         var previous = withFrameNanos { it }
         while (isActive && dragged != null) {
@@ -150,15 +159,13 @@ private fun FunctionsGridContent(rows: List<JSONObject>, listState: LazyListStat
             }
         }
     }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("功能", modifier = Modifier.weight(1f), fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
         if (editing) TextButton(onClick = { endEditing() }) { Text("完成") }
-        else TextButton(onClick = { dispatch("functions", null) }) { Text("管理") }
     }
     if (ids.isEmpty()) {
-        Text("在功能管理中添加你需要的功能", modifier = Modifier.fillMaxWidth().clickable {
-            dispatch("functions", null)
-        }.padding(vertical = 16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
+        Text("在“我的”页面的功能管理中添加功能", modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp)
         return
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -167,6 +174,7 @@ private fun FunctionsGridContent(rows: List<JSONObject>, listState: LazyListStat
         Box(Modifier.fillMaxWidth().height(itemHeight * ((order.size + columns - 1) / columns))
             .onGloballyPositioned { coordinates = it; gridWidth = it.size.width.toFloat(); gridColumns = columns }) {
             for ((index, id) in order.withIndex()) key(id) {
+                // 这里要求 order 中的每个 ID 都存在于本轮 rows；数据删除与本地顺序同步必须维护此不变量。
                 val row = rowLookup.getValue(id)
                 val origin = IntOffset((index % columns * cellWidth).roundToInt(), (index / columns * cellHeight).roundToInt())
                 val position by animateIntOffsetAsState(origin, spring(dampingRatio = .88f, stiffness = 600f), label = "function placement")

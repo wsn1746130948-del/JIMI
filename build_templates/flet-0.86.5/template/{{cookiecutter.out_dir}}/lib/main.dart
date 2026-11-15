@@ -1,3 +1,7 @@
+// 应用外壳入口：先初始化扩展，再准备本地 Python 环境，最后把 Flet 页面放到启动覆盖层下方。
+// 生产 Android 使用进程内桥；桌面调试与 Web 使用各自的连接方式。这里的启动状态不是聊天服务器连接状态。
+// 保持启动层身份不变可避免开屏重建闪烁；异步结束后必须检查 mounted，监听器由各 State 在 dispose 中解绑。
+
 import 'dart:async';
 import 'dart:io';
 import 'dart:ui';
@@ -42,6 +46,7 @@ String assetsDir = "";
 String appDir = "";
 Map<String, String> environmentVariables = Map.from(Platform.environment);
 
+// 启动顺序不可交换：URL 策略、深链、扩展注册都要先于首个 Flet 页面，否则冷启动可能丢路由或找不到控件。
 void main(List<String> args) async {
   // On web the URL strategy must be selected before ANYTHING reads the initial
   // location: FletDeepLinkingBootstrap.install() (below) calls
@@ -126,6 +131,7 @@ class _BootHostState extends State<BootHost> {
     _boot();
   }
 
+  // 延迟 400ms 才显示解包阶段，避免快速启动也闪出准备画面；成功和异常都要取消这个临时计时器。
   Future<void> _boot() async {
     // The "preparing" stage is only meaningful while the app bundle is being
     // unpacked, which happens on Android's first launch after install/update.
@@ -197,6 +203,7 @@ class _ProdApp extends StatefulWidget {
   State<_ProdApp> createState() => _ProdAppState();
 }
 
+// 解释器只在 State 初始化时启动；build 可以重复执行，不能在 build 内再次启动 Python。
 class _ProdAppState extends State<_ProdApp> {
   @override
   void initState() {
@@ -254,6 +261,7 @@ class _BootOverlayState extends State<_BootOverlay> {
     _onStatus();
   }
 
+  // 这里只响应一次 ready：覆盖层撤掉后，后续断线交由业务页面处理，不重新播放开屏。
   void _onStatus() {
     if (_fadingOut || !widget.status.value.done) return;
     // With a zero fade duration the AnimatedOpacity below completes
@@ -310,6 +318,7 @@ class _BootOverlayState extends State<_BootOverlay> {
   }
 }
 
+// 协议调用可能携带后台收信凭据或密聊参数；连调试日志也过滤这些调用，不把参数打入控制台。
 String? _redactBackgroundMessageLog(String? message) {
   if (message?.contains(".background_messages_configure(") == true) {
     return "JIMI background receipt configuration [redacted]";
@@ -320,6 +329,7 @@ String? _redactBackgroundMessageLog(String? message) {
   return message;
 }
 
+// 准备三类私有目录：data 可持久化、cache 可再生、temp 可随时消失；不要把用户数据写入只读应用包。
 Future prepareApp() async {
   if (!_args.contains("--debug") && isRelease) {
     // ignore: avoid_returning_null_for_void
@@ -417,6 +427,7 @@ Future prepareApp() async {
   return "";
 }
 
+// Android 返回桌面不总会杀进程；旧解释器仍在时只换桥接端口，避免两个事件循环争用同一页面。
 Future<String?> runPythonApp(List<String> args) async {
   // Process-reuse path: Android may keep the OS process alive across a
   // back-button quit and restart only the Dart VM. libdart_bridge stays

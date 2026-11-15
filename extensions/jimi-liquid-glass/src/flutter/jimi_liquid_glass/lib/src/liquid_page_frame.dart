@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 二级页面原生外框，协调源内容框、页面背景、缩放位移和退出时的内容遮盖。
+// 页面与背景分别保留，避免切换聊天壁纸时先显示上一页面底色；异步准备结果需匹配当前页面。
+
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -183,6 +187,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     }
   }
 
+  // 冷壁纸加载有超时和取消监听；只等待解码就绪，不让转场永久依赖文件成功。
   Future<void> _prepareBackground(ImageProvider image) {
     // Use the same provider/cache key as the mounted wallpaper. Capturing its
     // first empty paint would otherwise hide a later decode until route settle.
@@ -213,6 +218,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     return ready.future;
   }
 
+  // 一次目标变化分配一代令牌；等待壁纸/布局后的回调先验代次，旧开页不能覆盖新关页。
   Future<void> _retarget() async {
     final generation = ++_generation;
     _cancelPendingBackground?.call();
@@ -325,6 +331,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
     }
   }
 
+  // 只有铺满目标窗口的页面才通知祖先覆盖状态；锚定菜单不能隐藏整张底页。
   void _notifyCoverage(bool covered) {
     // An anchored menu never covers its whole ancestor scene. In particular,
     // it must neither hide that background nor uncover an unrelated route.
@@ -335,6 +342,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
 
   @override
   void dispose() {
+    // 销毁先使异步准备失效，再撤销监听、头像飞行和动画预算，避免迟到回调操作旧页面。
     ++_generation;
     _cancelPendingBackground?.call();
     _avatarFlight?.dispose();
@@ -347,6 +355,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
 
   @override
   Widget build(BuildContext context) {
+    // 兼容材质可冻结 Flutter 前景；高级材质和原生平台内容保持实时，以维护正确采样/平台层合成。
     final freezeForeground =
         _snapshotting && !widget.advancedMaterial && !widget.platformContent;
     // Keep the original scene visible while a cold local photo decodes. The
@@ -484,6 +493,7 @@ class _PagePaint extends MultiChildRenderObjectWidget {
 
 class _PageParentData extends ContainerBoxParentData<RenderBox> {}
 
+// 内容按目标页面尺寸排一次版，动画只变换现有图层；绘制、命中和语义必须使用同一页变换。
 class RenderLiquidPageFrame extends RenderBox
     with
         ContainerRenderObjectMixin<
@@ -578,6 +588,7 @@ class RenderLiquidPageFrame extends RenderBox
     motion.addListener(_tick);
   }
 
+  // 每帧只请求绘制与语义位置更新，避免转场带动完整业务控件树重排。
   void _tick() {
     markNeedsPaint();
     markNeedsSemanticsUpdate();
@@ -635,6 +646,7 @@ class RenderLiquidPageFrame extends RenderBox
   double get returnHandover =>
       (closing || advancedMaterial) ? _smooth((.20 - progress) / .20) : 0;
 
+  // 归一化边距换成当前窗口矩形并约束到有效范围，防止极小窗口产生负宽高。
   Rect _normalizedRect(EdgeInsets insets) {
     final left = (size.width * insets.left).clamp(
       0.0,
@@ -671,6 +683,7 @@ class RenderLiquidPageFrame extends RenderBox
     return true;
   }
 
+  // 渐变按颜色和矩形缓存；关闭尾段遮罩与壁纸共享同一几何时间，避免边缘接缝。
   Paint _backgroundPaint(Rect rect, {double opacity = 1, bool veil = false}) {
     if (backgroundColors.length == 4) {
       if (_backgroundShader == null || _backgroundShaderBounds != rect) {
@@ -713,6 +726,7 @@ class RenderLiquidPageFrame extends RenderBox
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    // 退出完成后即停止绘制，即使 Python 路由节点稍后才移除也不会残留缩略页。
     if (size.isEmpty || retired) return;
     context.canvas.drawRect(
       offset & size,

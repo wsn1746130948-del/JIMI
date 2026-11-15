@@ -13,6 +13,7 @@
 #include <window_manager/window_manager_plugin.h>
 #include <window_to_front/window_to_front_plugin.h>
 
+// 模板中的生成注册表；registrar 临时引用由 g_autoptr 回收，插件实例的生命周期属于引擎。
 void fl_register_plugins(FlPluginRegistry* registry) {
   g_autoptr(FlPluginRegistrar) record_linux_registrar =
       fl_plugin_registry_get_registrar_for_plugin(registry, "RecordLinuxPlugin");

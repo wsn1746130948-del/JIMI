@@ -1,3 +1,6 @@
+// 独立验证 Compose 插件配置的 Gradle 检查脚本；检查插件边界和实际依赖，不用于生成安装包。
+// 失败时先核对 Kotlin/Compose 插件是否重复应用，勿修改全局 Flutter SDK 掩盖问题。
+
 // Run against the real generated Flutter host without producing/installing APKs:
 // gradlew -I <this-file> :jimi_liquid_glass:verifyJimiComposeConfiguration
 //         :jimi_liquid_glass:compileReleaseKotlinAndroid

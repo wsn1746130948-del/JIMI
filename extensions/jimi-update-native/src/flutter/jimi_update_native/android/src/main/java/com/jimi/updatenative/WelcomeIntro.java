@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 首次进入／指定版本升级的欢迎视频与开始使用流程，管理播放器、跳过和收尾动画。
+// 播放器监听、定时回调和窗口引用随欢迎页关闭释放；跳过应进入结尾阶段而不是重复初始化播放器。
+
 package com.jimi.updatenative;
 
 import android.app.Activity;
@@ -557,6 +561,7 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
         focusListener = null;
     }
 
+    // 审阅说明：按准备计时器、播放器、Surface、音频焦点的顺序释放，窗口重建前不保留旧渲染资源。
     private void releasePlayer() {
         main.removeCallbacks(prepareTimeout);
         pause();
@@ -570,11 +575,13 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
         abandonFocus();
     }
 
+    // 审阅说明：配置重建保留业务进度但释放旧窗口；普通离开则关闭整个欢迎流程。
     void detach(boolean retain) {
         if (!retain) { close(false); return; }
         releaseWindow();
     }
 
+    // 审阅说明：先释放媒体，再解除对话框监听及动画，最后清空 Activity 和控件引用，防止回调重入。
     private void releaseWindow() {
         releasePlayer();
         Dialog previous = dialog;
@@ -595,6 +602,7 @@ final class WelcomeIntro implements Application.ActivityLifecycleCallbacks {
         leaving = false;
     }
 
+    // 审阅说明：只有正常到达结尾并主动进入应用才记已看完；取消、超时或生命周期中断不冒充完成。
     void close(boolean completed) {
         if (completed && active && ended && endFrameReady && leaving && edition != null) {
             app.getSharedPreferences("jimi_welcome", Context.MODE_PRIVATE).edit().putBoolean(edition, true).apply();

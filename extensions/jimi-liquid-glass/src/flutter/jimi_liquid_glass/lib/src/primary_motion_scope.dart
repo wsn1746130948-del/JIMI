@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 为主页面切换传播运动状态，让相关材质只在需要时参与刷新。
+// 作用域属于当前视图树；页面销毁应解除订阅，不能用全局永久运动标志驱动所有页面。
+
 import 'package:flet/flet.dart';
 import 'package:flutter/widgets.dart';
 
@@ -50,6 +54,7 @@ class _NativePrimaryMotionScopeState extends State<NativePrimaryMotionScope> {
   bool _forceFrames = false;
 
   void _sync() {
+    // 优先复用原生轨道的动画信号；只有旧式 Python moving 路径且无祖先信号才订阅回退时钟。
     final ticker = TickerMode.valuesOf(context);
     final ancestor = ticker.enabled ? LiquidMotionScope.maybeOf(context) : null;
     if (!identical(ancestor, _ancestor)) {

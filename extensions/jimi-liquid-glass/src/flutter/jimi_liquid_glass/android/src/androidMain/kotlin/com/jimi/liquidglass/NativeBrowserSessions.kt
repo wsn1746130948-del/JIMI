@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 按随机会话 ID 管理浏览器 Activity 的创建、绑定和关闭，避免重复点击打开多个页面。
+// 注册表持有 Activity 弱引用；取消请求和已关闭 ID 都有数量上限，用于拦截晚到的打开请求。
+// 所有注册表操作同步化；close 先移除注册记录，再结束窗口，防止待执行的 onCreate 复活页面。
+
 package com.jimi.liquidglass
 
 import android.app.Activity
@@ -62,6 +67,7 @@ object NativeBrowserSessions {
     }
 
     @JvmStatic @Synchronized fun open(owner: Activity, values: Map<*, *>): Map<String, Any> {
+        // 原生注册先于 startActivity，关闭/取消可以赢过尚未执行的 onCreate；同请求只返回现有会话。
         require(supported(owner)) { "Native browser is unavailable" }
         val args = checked(values)
         require((args["client_request_id"] as String) !in cancelledRequests) { "Browser request was cancelled" }
@@ -116,6 +122,7 @@ object NativeBrowserSessions {
     }
 
     @Synchronized fun attach(id: String, activity: NativeBrowserActivity): Map<String, Any?>? {
+        // 仅同进程配置重建可恢复；进程重启后孤立 Intent 不能绕过 Python 的账号/封禁/协议前置判断。
         if (!id.matches(Regex("[0-9a-f]{32}")) || id in closed) return null
         // An orphan restored Activity must not resurrect a web session before
         // Python has re-established account, full-ban and agreement gates.
@@ -130,6 +137,7 @@ object NativeBrowserSessions {
     }
 
     @Synchronized fun detached(id: String, activity: NativeBrowserActivity, closing: Boolean) {
+        // 旧 Activity 的迟到销毁只清自己的弱引用，不得撤销已交接到新 Activity 的会话。
         val entry = entries[id] ?: return
         if (entry.activity?.get() !== activity) return
         entry.activity = null

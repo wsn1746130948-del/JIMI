@@ -10,6 +10,7 @@
 // A class abstraction for a high DPI-aware Win32 Window. Intended to be
 // inherited from by classes that wish to specialize with custom
 // rendering and input handling
+// 只管理 HWND、DPI 与子窗口关系，Flutter 引擎由派生类负责创建和销毁。
 class Win32Window {
  public:
   struct Point {

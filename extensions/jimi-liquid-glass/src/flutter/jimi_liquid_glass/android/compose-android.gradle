@@ -1,3 +1,7 @@
+// Compose 与上游 Backdrop 的构建配置；本文件集中拥有 Kotlin Multiplatform 插件，避免入口重复应用 Kotlin Android。
+// commonMain 使用保留的上游代码，androidMain 接 Android 实现；Android 清单与资源目录需显式接入。
+// 单元测试的仓库和代理只影响本机测试依赖，不是程序访问服务端的地址。
+
 // Applied by build.gradle. The entry-script boundary prevents Flutter's Kotlin
 // Android auto-migration from treating this KMP library as a Kotlin Android one.
 apply plugin: "com.android.library"

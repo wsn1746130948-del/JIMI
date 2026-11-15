@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 共享实时壁纸预处理层，不保存页面截图；各玻璃卡片仍在各自坐标处独立采样折射。
+// prepared 与 source 不能指向同一层；绘制时只记录预处理结果，不把它直接盖在可见壁纸上。
+// 节点脱离时清除坐标和效果缓存，避免下一页面沿用失效的位置。
+
 package com.jimi.liquidglass
 
 import androidx.compose.foundation.layout.Box
@@ -35,6 +40,7 @@ internal class LiveGlassBackdropPass(val source: Backdrop, val prepared: LayerBa
 }
 
 @Composable
+// 一份源壁纸共享一层预处理资源；卡片只做各自位置相关的折射，避免重复全屏模糊。
 internal fun rememberLiveGlassBackdrop(source: Backdrop): LiveGlassBackdropPass {
     val prepared = rememberLayerBackdrop()
     return remember(source, prepared) { LiveGlassBackdropPass(source, prepared) }
@@ -72,6 +78,7 @@ private class LiveGlassPreparationNode(var pass: LiveGlassBackdropPass) :
         override val shape: Shape get() = RectangleShape
     }
 
+    // 仅尺寸/密度变化时重建效果；每次记录最新源层，但不把预处理层直接绘制到窗口。
     override fun ContentDrawScope.draw() {
         if (effects.update(this)) {
             effects.apply { vibrancy(); blur(8.dp.toPx()) }
@@ -92,6 +99,7 @@ private class LiveGlassPreparationNode(var pass: LiveGlassBackdropPass) :
         }
     }
 
+    // 清空采样坐标与效果缓存，旧页面的定位信息不得被重新挂载的节点复用。
     override fun onDetach() {
         pass.prepared.layerCoordinates = null
         coordinates = null

@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 主页面顶部渐进虚化区域，协调大标题、安全区和滚动内容经过标题下沿时的模糊。
+// 模糊边界来自布局测量，不用固定遮罩截断列表；避免在状态栏与内容区之间出现色带。
+
 package com.jimi.liquidglass
 
 import androidx.compose.foundation.layout.*
@@ -34,6 +38,7 @@ internal fun PrimaryHeaderViewport(
 ) {
     val list = rememberLayerBackdrop()
     val input = rememberCombinedBackdrop(backdrop, list)
+    // 先测量标题和受限工具栏，再把合计高度传给内容留白；列表仍覆盖全窗口背景。
     SubcomposeLayout(modifier.fillMaxSize()) { constraints ->
         val topInset = safeTop.roundToPx().coerceIn(0, constraints.maxHeight)
         val loose = constraints.copy(minHeight = 0, maxHeight = constraints.maxHeight - topInset)
@@ -43,6 +48,7 @@ internal fun PrimaryHeaderViewport(
             }
         }.map { it.measure(loose) }
         val titleHeight = titles.maxOfOrNull { it.height } ?: 0
+        // 工具栏只占剩余高度的有限部分，内部允许滚动，避免键盘/大字体把结果区域完全挤掉。
         val maxToolbar = ((constraints.maxHeight - topInset - titleHeight).coerceAtLeast(0) * .45f).toInt()
         val tools = subcompose("toolbar") {
             if (toolbar != null) Box(Modifier.fillMaxWidth().heightIn(max = maxToolbar.toDp())
@@ -69,6 +75,7 @@ internal fun PrimaryHeaderViewport(
                         }
                     }, highlight = null, shadow = null))
         }.map { it.measure(constraints.copy(minHeight = 0)) }
+        // 绘制顺序固定为内容、渐变模糊、清晰标题与工具栏，模糊不能再次覆盖前景文字。
         layout(constraints.maxWidth, constraints.maxHeight) {
             pages.forEach { it.placeRelative(0, 0) }
             filter.forEach { it.placeRelative(0, 0) }

@@ -1,3 +1,6 @@
+# 经典界面的卡片、图标按钮、主按钮和标题栏适配器。
+# 仅构造外观；点击反馈统一委托宿主，因此切换外观不会另建账号或请求状态。
+
 """Classic presentation adapters; controller callbacks and motion stay shared."""
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ def card(
     on_click: Callable[..., Any] | None = None,
     border_color: str | None = None,
 ) -> ft.Container:
+    # 可点击卡片使用共享按压反馈，普通内容卡保持纯容器；装饰参数不影响业务回调。
     surface = ft.Container(
         content=content,
         bgcolor=ui.palette.card,
@@ -77,6 +81,7 @@ def primary_button(
     danger: bool = False,
     disabled: bool = False,
 ) -> ft.Container:
+    # 禁用按钮移除回调，危险操作使用危险色；普通图标可接受数据皮肤替换。
     color = ui.palette.danger if danger else ui.palette.accent
     controls: list[ft.Control] = []
     if icon is not None:
@@ -114,6 +119,7 @@ def header(
     subtitle: str | None = None,
     title_control: ft.Text | None = None,
 ) -> ft.Container:
+    # 有返回入口时居中标题，无返回入口时按主页面排版；传入 title_control 可保留实时标题引用。
     right_controls = actions or [ft.Container(width=44)]
     title_column = ft.Column(
         controls=[

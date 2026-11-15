@@ -1,3 +1,7 @@
+# 应用私有存储的保守清理器；只枚举已知可再生成文件，不删除聊天库、设置、历史、收藏和账号数据。
+# 扫描先建立引用快照，删除前再核对路径、文件指纹和元数据；异常时宁可保留文件。
+# CACHE_GUARD 与短期租约连接写入者和清理者，避免刚选中但尚未落入引用数据的文件被删。
+
 """Conservative app-storage maintenance, independent of Flet and the network.
 
 Only known disposable files are candidates. Chat databases, saved preferences,
@@ -26,6 +30,8 @@ _next_lease_sweep = 0.0
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _IMAGE = re.compile(r"[0-9a-f]{64}\.img\Z")
 _OUTGOING = re.compile(r"[0-9a-f]{32}\.img\Z")
+_ATTACHMENT = re.compile(r"[0-9a-f]{64}\.[a-z0-9]{1,10}\Z")
+_OUTGOING_ATTACHMENT = re.compile(r"[0-9a-f]{32}\.[a-z0-9]{1,10}\Z")
 _WALLPAPER = re.compile(r"[0-9a-f]{64}\.(?:jpg|png|webp)\Z")
 _PICKER_IMAGE = re.compile(r"IMAGE_\d{8}_\d{6}_[\w-]+\.(?:jpeg|jpg|png|webp)\Z")
 _SNAPSHOT = re.compile(r"jimi-update-[\w-]+\.apk\Z")
@@ -59,6 +65,7 @@ class _Candidate:
 
 
 def protect_cache_path(path, seconds=300):
+    # 登记单调时钟到期的短期租约；读取或选择文件时续租，不为每帧读取额外写盘。
     """Lease an already displayed/selected file without disk writes per frame."""
     global _next_lease_sweep
     if not path:
@@ -81,6 +88,7 @@ def _is_link(info):
 
 
 def _safe_stat(path: Path, boundary: Path):
+    # 逐级 lstat 拒绝符号链接和 Windows 重解析点；最终规范路径必须仍在允许边界内。
     """No traversal through symlinks/junctions, including the allowed root."""
     try:
         relative = path.relative_to(boundary)
@@ -133,6 +141,7 @@ class StorageCleaner:
                  server_url="", cache_roots=None, manual=True, native_installing=False,
                  clear_downloaded_chat_media=False, downloaded_media_scope="",
                  protected_media_scopes=(), picker_busy=False):
+        # 冻结这次清理的根目录、账号范围与活动文件；缓存根必须与持久化根互不包含。
         self.root = Path(storage_root).resolve()
         self.protected = set()
         for path in protected_paths:
@@ -215,6 +224,7 @@ class StorageCleaner:
         return json.loads(path.read_text(encoding="utf-8"))
 
     def _references(self):
+        # 从所有账号的设置、历史、收藏及缓存建立引用集合；未知服务器的相对媒体地址保守保护整个账号目录。
         paths = set(self.protected)
         hashes, keep_scopes = set(), set(self.protected_media_scopes)
         settings = self._read_json("settings.json", {})
@@ -278,14 +288,19 @@ class StorageCleaner:
                 for scope, name, payload in db.execute("SELECT scope, name, payload FROM cache"):
                     value = json.loads(payload)
                     removable = set()
-                    if (self.clear_downloaded_chat_media and scope == current_scope
-                            and scope == self.downloaded_media_scope
+                    if (self.manual and scope == current_scope
                             and isinstance(name, str) and name.startswith("chat:")
                             and isinstance(value, dict)):
                         messages = value.get("messages")
                         for message in messages if isinstance(messages, list) else ():
-                            if (not isinstance(message, dict) or message.get("type") != "image"
-                                    or message.get("_local_image")):
+                            if not isinstance(message, dict):
+                                continue
+                            kind = message.get("type")
+                            clear_image = (kind == "image" and self.clear_downloaded_chat_media
+                                and scope == self.downloaded_media_scope)
+                            clear_attachment = kind in {"file", "audio", "video"}
+                            if (not (clear_image or clear_attachment)
+                                    or message.get("_local_image") or message.get("_local_attachment")):
                                 continue
                             url = message.get("media_url")
                             if not isinstance(url, str) or not url.strip():
@@ -298,7 +313,8 @@ class StorageCleaner:
                             # Preserve local-only attachments and unknown URL schemes.
                             if scheme in {"http", "https"} or (not scheme and base
                                     and text.startswith(("/api/media/", "api/media/",
-                                                         "/uploads/", "uploads/"))):
+                                                         "/uploads/", "uploads/",
+                                                         "/api/chat_attachment/", "api/chat_attachment/"))):
                                 removable.add(text)
                     collect(value, scope, removable)
             finally:
@@ -343,6 +359,7 @@ class StorageCleaner:
                 yield from self._files(path, boundary, depth + 1)
 
     def _plan(self):
+        # 引用元数据在扫描前后必须一致才生成候选；手动与静默清理使用不同宽限期。
         before = None
         try:
             with CACHE_GUARD:
@@ -356,14 +373,15 @@ class StorageCleaner:
         grace = 300 if self.manual else _DAY
         result = []
         if valid:
-            for folder, pattern in (("chat_media", _IMAGE), ("outgoing_images", _OUTGOING),
+            for folder, pattern in (("chat_media", _ATTACHMENT), ("outgoing_images", _OUTGOING),
+                                    ("outgoing_media", _OUTGOING_ATTACHMENT),
                                     ("wallpapers", _WALLPAPER)):
                 directory = self.root / folder
                 for path, info in self._files(directory, self.root):
                     relative = path.relative_to(directory)
                     if len(relative.parts) != 2 or not _HASH.fullmatch(relative.parts[0]):
                         continue
-                    temporary = path.suffix == ".tmp" and now - info.st_mtime > _DAY
+                    temporary = path.suffix in {".tmp", ".partial"} and now - info.st_mtime > _DAY
                     if not temporary and not pattern.fullmatch(path.name):
                         continue
                     if str(path) in paths or now - info.st_mtime < grace:
@@ -432,6 +450,7 @@ class StorageCleaner:
             return None
 
     def clean(self, progress=None):
+        # 逐个候选重新核对文件指纹、引用快照和租约；只删仍符合计划的文件，结果区分失败与跳过。
         emit = progress or (lambda value: None)
         emit(CleanupProgress("scanning", 0))
         plan, metadata, valid = self._plan()
@@ -479,6 +498,7 @@ class StorageCleaner:
 
 
 def maintain_storage(storage_root, **kwargs):
+    # 静默维护每天最多成功一次；存在失败或跳过时不写完成标记，留待下次重试。
     """Quiet daily maintenance; never remove referenced offline media."""
     root = Path(storage_root).resolve()
     marker = root / "storage_maintenance.json"

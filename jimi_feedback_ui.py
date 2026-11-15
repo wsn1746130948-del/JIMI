@@ -1,3 +1,6 @@
+# 意见反馈列表、详情和带截图的新建表单。
+# 每页绑定账号与二级路由；提交用稳定请求 ID 保留失败重试，诊断日志只在确认成功后按游标清除。
+
 """Mobile feedback history, composition and owner-only detail views."""
 from __future__ import annotations
 
@@ -26,6 +29,7 @@ def _time_label(value: Any) -> str:
 
 
 def _read_image(selected) -> bytes:
+    # 读取上限外多一个字节识别超限，并按魔数检查截图；选择器提供的数据也须遵守大小限制。
     if (selected.size or 0) > IMAGE_LIMIT:
         raise ValueError("每张图片不能超过 2 MB。")
     data = selected.bytes
@@ -75,6 +79,7 @@ class _Screen:
         return self.current()
 
     def current(self, *, covered=False):
+        # 同时检查账号、协议和页面栈归属，作为异步回填前的统一有效性判断。
         stack = self.ui._secondary_stack
         return (self.generation == self.owner.generation and self.scope == self.ui._cache_scope()
                 and not self.ui._stopped and not self.ui._full_account_ban and not self.ui._policy_pending()
@@ -82,6 +87,7 @@ class _Screen:
                 and (any(item is self.entry for item in stack) if covered else stack[-1] is self.entry))
 
     def proof(self):
+        # 优先使用当前账号短期凭据；没有凭据时由表单提供密码，不能从其他账号借用。
         if self.owner.token:
             return {"feedback_token": self.owner.token}
         self.password.visible = True
@@ -123,6 +129,7 @@ class Feedback:
         self.token_scope, self._token = scope, token if isinstance(token, str) else ""
 
     def reset(self):
+        # 释放列表/详情上下文及未提交草稿的账号关联，防止账号切换泄漏截图或诊断内容。
         self.generation += 1
         self.token_scope = self._token = ""
         self.attempt = self.history = None
@@ -170,6 +177,7 @@ class _History(_Screen):
         await self._load(self.count)
 
     async def _load(self, offset):
+        # 分页请求在同一表单忙碌状态下执行；离开页面的结果不再追加到控件树。
         if not self.current(covered=True):
             return
         self.serial += 1
@@ -300,6 +308,7 @@ class _Compose(_Screen):
             self.ui.page.update()
 
     async def pick(self, _=None):
+        # 截图读取放到工作线程，完成后重新核对页面，避免在新草稿中混入旧选择结果。
         if not self.current() or self.picker.disabled:
             return
         self.working = True
@@ -324,6 +333,7 @@ class _Compose(_Screen):
                 self.ui.page.update()
 
     async def send(self, _=None):
+        # 冻结本次文本、图片与诊断快照；失败保留同一提交 ID，成功才确认清理对应日志游标。
         if not self.current() or self.sent or self.working:
             return
         attempt = self.owner.attempt

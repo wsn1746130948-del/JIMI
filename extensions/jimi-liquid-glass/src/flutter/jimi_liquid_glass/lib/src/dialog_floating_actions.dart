@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 弹窗底部操作按钮的悬浮布局，依据实际高度为滚动内容提供渐隐区域。
+// 内容区与按钮区应共享尺寸测量，避免键盘出现时把列表再压缩一大块安全区。
+
 import 'dart:math' as math;
 
 import 'package:flutter/rendering.dart';
@@ -84,6 +88,7 @@ class _ActionExtent {
   final clearances = <_RenderActionClearance>{};
 
   void update(double next) {
+    // 按钮测量结果通过共享布局状态直接失效净空，不在键盘动画期间额外触发 setState 循环。
     if (value == next) return;
     value = next;
     for (final box in clearances) {
@@ -156,6 +161,7 @@ class _RenderFloatingLayout extends RenderBox
   @override
   void performLayout() {
     final scroll = firstChild!;
+    // 先测按钮高度再给正文预留尾部可滚动净空；模糊与按钮叠画，不额外压缩正文视口高度。
     final blur = childAfter(scroll)!;
     final actions = childAfter(blur)!;
     final width = constraints.maxWidth;

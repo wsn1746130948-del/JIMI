@@ -1,2 +1,5 @@
+// Apple 平台构建配置模板：按 Debug/Release 引入生成配置及公共规则，路径由相对目录解析。
+// 项目标识与产物信息在生成时替换；不要把机器私有签名信息写入共享模板。
+
 #include? "Pods/Target Support Files/Pods-Runner/Pods-Runner.debug.xcconfig"
 #include "ephemeral/Flutter-Generated.xcconfig"

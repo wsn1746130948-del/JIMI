@@ -1,3 +1,7 @@
+# 测试阅读说明：本文件覆盖“帧耗时诊断收集与上限”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Opt-in native timing bridge contracts, without a device or network IO."""
 import asyncio
 import math

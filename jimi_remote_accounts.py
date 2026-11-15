@@ -20,6 +20,8 @@ import time
 import unicodedata
 
 
+# 持久层只保存管理员、设备公钥及审计；会话/配对码/挑战全部驻留内存，重启后需重新认证。
+# 下列上限同时约束猜码成本和内存占用，不能把手机显示昵称当作身份凭据。
 SESSION_SECONDS = 8 * 3600
 MAX_SESSIONS = 128
 MAX_ACCOUNTS = 100
@@ -30,6 +32,7 @@ _TOKEN = re.compile(r"[0-9a-f]{64}\Z")
 _REQUEST = re.compile(r"[0-9a-f]{32}\Z")
 ACTION_NAMES = {
     "function.publish": "发布功能", "function.unpublish": "下架功能",
+    "feature_flags.save": "修改手机功能开关",
     "feedback.accept": "受理反馈", "feedback.resolve": "解决反馈",
     "appeal.approve": "同意申诉并解封", "appeal.reject": "拒绝申诉",
     "user.rename": "修改用户昵称", "user.password": "重置用户密码",
@@ -75,6 +78,7 @@ def _derive(password, salt):
 
 
 def _device_key(value):
+    # 只接受规范 DER 编码的 P-256 公钥，避免同一把钥匙以多种编码绕过唯一绑定约束。
     from cryptography.exceptions import UnsupportedAlgorithm
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -94,6 +98,7 @@ def _device_key(value):
 
 
 class AdminAccounts:
+    # 一把可重入锁协调内存凭据与 SQLite 事务；数据库外键保证删除账号时同步移除绑定。
     def __init__(self, base_dir):
         self.path = Path(base_dir) / "remote_admin_accounts.sqlite3"
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -197,6 +202,7 @@ class AdminAccounts:
                 raise AccountError("未找到管理账号。", 404)
 
     def _change(self, username, query, values=()):
+        # 重置密码、停用、删除统一撤销旧挑战与会话，generation 则兜底拒绝并发旧认证。
         lookup = _username(username).casefold()
         with self._lock, self._db() as db:
             row = db.execute("SELECT id FROM accounts WHERE lookup=?", (lookup,)).fetchone()
@@ -247,6 +253,7 @@ class AdminAccounts:
         return hmac.digest(self._code_secret, code.encode("ascii"), "sha256")
 
     def issue_device_code(self, username):
+        # 入口要求先选中已启用账号；已绑定时拒绝发码，由桌面先确认解绑，绝不覆盖现有手机。
         now = time.time()
         with self._lock, self._db() as db:
             self._prune_device_attempts(now)
@@ -266,6 +273,7 @@ class AdminAccounts:
             return {"code": code, "expires_at": expires_at}
 
     def claim_device(self, code, public_key, device_name, peer=""):
+        # 六位码仅换取待审批申请并立即消费；比较码供电脑与手机核对，批准前不能登录。
         now = time.time()
         with self._lock, self._db() as db:
             self._device_rate("claim", peer, now, per_peer=6, total=24)
@@ -314,6 +322,7 @@ class AdminAccounts:
         return item
 
     def approve_device(self, request_id):
+        # 事务内复查账号代次并利用唯一约束保证一账号一手机；成功后禁用旧密码认证材料。
         with self._lock, self._db() as db:
             item = self._pending_request(request_id)
             db.execute("BEGIN IMMEDIATE")
@@ -347,6 +356,7 @@ class AdminAccounts:
             return {"state": item["state"], "nickname": row[0] if row else ""}
 
     def revoke_device(self, username, *, actor=None, expected_generation=None):
+        # 只删除设备关系并提高代次；账号、昵称、曾绑定标记和审计历史留存，支持重新绑定。
         with self._lock, self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT id,generation FROM accounts WHERE lookup=?", (_username(username).casefold(),)).fetchone()
@@ -364,6 +374,7 @@ class AdminAccounts:
             self._sessions = {key: p for key, p in self._sessions.items() if p["id"] != row["id"]}
 
     def device_challenge(self, public_key, channel, peer=""):
+        # 挑战绑定内层 TLS 通道和账号代次，另一连接截获签名也不能拿来创建会话。
         now = time.time()
         with self._lock, self._db() as db:
             self._device_rate("challenge", peer, now, per_peer=20, total=120)
@@ -383,6 +394,7 @@ class AdminAccounts:
             return {"challenge": challenge}
 
     def device_login(self, public_key, challenge, signature, channel):
+        # 先消费一次性挑战再验证签名；失败重试需新挑战，成功提交审计后才发出会话令牌。
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives import hashes
         from cryptography.hazmat.primitives.asymmetric import ec
@@ -416,6 +428,7 @@ class AdminAccounts:
             self._rates[key] = (start, count + 1)
 
     def login(self, username, password, peer=""):
+        # KDF 在账号锁外执行并以信号量限并发；返回前重新检查代次，防止密码计算期间被停用。
         # Invalid input and unknown usernames have the same public error.
         if not isinstance(username, str) or not isinstance(password, str) or len(username) > 64 or len(password) > 256:
             raise AccountError("管理账号或密码不正确。", 401, "ADMIN_UNAUTHORIZED")
@@ -455,6 +468,7 @@ class AdminAccounts:
         return {"token": token, "principal": public, "expires_at": principal["expires_at"]}
 
     def authenticate(self, token):
+        # 内存只索引令牌摘要；每次认证重读启用状态/代次/昵称，不把旧会话当永久授权。
         if not isinstance(token, str) or not _TOKEN.fullmatch(token):
             return None
         digest = hashlib.sha256(token.encode()).hexdigest()
@@ -510,6 +524,7 @@ class AdminAccounts:
                            (target_label[:200], event_key))
 
     def audit_page(self, cursor=0):
+        # 用递增审计 ID 向旧记录翻页，比偏移量分页更能容忍翻页期间新增日志或淘汰旧日志。
         if type(cursor) is not int or not 0 <= cursor <= 10**12:
             raise AccountError("日志分页参数无效。")
         with self._lock, self._db() as db:

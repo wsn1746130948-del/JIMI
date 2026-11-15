@@ -1,3 +1,8 @@
+# 测试阅读说明：本文件覆盖“远控操作校验、去重及审计”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 临时文件只属于本次用例，结束后应清理；不要把真实账号、密钥或聊天数据库带进夹具。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Remote writes against isolated data files; never import the desktop entry."""
 from __future__ import annotations
 
@@ -163,6 +168,51 @@ class RemoteActionTests(unittest.TestCase):
         self.assertEqual(self.client.post(PREFIX + "/actions/user.rename", json=body, headers=self.headers).status_code, 404)
         self.assertEqual(self.writes, [])
 
+    def test_feature_switches_use_authorization_atomic_revision_and_existing_audit(self):
+        from jimi_feature_flags_server import FeatureFlagStore
+        from jimi_feature_flags import FEATURE_SPECS
+        store = FeatureFlagStore(self.folder / "mobile_features.json")
+        self.backend["feature_flags"] = store
+        initial = store.snapshot()
+        form = self.forms("feature_flags")
+        fields = form["forms"][0]["fields"]
+        self.assertEqual({row["name"] for row in fields}, {row["key"] for row in FEATURE_SPECS})
+        self.assertTrue(all(row["type"] == "boolean" and row["value"] is True for row in fields))
+        body = self.body("feature_flags", "feature_flags.save", {"chat": False, "ai_search": False})
+        path = PREFIX + "/actions/feature_flags.save"
+        self.assertEqual(self.client.post(path, json=body).status_code, 401)
+        self.assertEqual(store.snapshot(), initial)
+        store.update({"web_search": False})
+        self.assertEqual(self.client.post(path, json=body, headers=self.headers).status_code, 409)
+        self.assertTrue(store.snapshot()["flags"]["chat"])
+        self.act("feature_flags", "feature_flags.save", {"chat": False, "ai_search": False})
+        flags = store.snapshot()["flags"]
+        self.assertFalse(flags["chat"])
+        self.assertFalse(flags["web_search"])
+        self.assertTrue(flags["friends"])
+        self.assertEqual(self.audit.call_args.args[:3], ("feature_flags.save", "手机功能开关", True))
+        page = self.client.get(PREFIX + "/sections/feature_flags", headers=self.headers)
+        self.assertEqual(page.status_code, 200, page.json)
+        self.assertEqual(len(page.json["items"]), 10)
+        friend = next(row for row in page.json["items"] if row["id"] == "friends")
+        self.assertTrue(friend["enabled"])
+        self.assertFalse(friend["effective_enabled"])
+
+    def test_feature_switches_recheck_revision_inside_the_store(self):
+        from jimi_feature_flags_server import FeatureFlagStore
+        store = FeatureFlagStore(self.folder / "mobile_features.json")
+        self.backend["feature_flags"] = store
+        body = self.body("feature_flags", "feature_flags.save", {"chat": False})
+        update = store.update
+        def raced_update(patch, expected_revision=None):
+            update({"mine": False})
+            return update(patch, expected_revision)
+        store.update = raced_update
+        response = self.client.post(PREFIX + "/actions/feature_flags.save", json=body, headers=self.headers)
+        self.assertEqual(response.status_code, 409, response.json)
+        self.assertTrue(store.snapshot()["flags"]["chat"])
+        self.assertFalse(store.snapshot()["flags"]["mine"])
+
     def test_explicit_user_rename_password_and_invalid_input(self):
         self.act("users", "user.rename", {"nickname": "新昵称"}, "a")
         self.act("users", "user.password", {"password": "new-password"}, "a")
@@ -321,6 +371,21 @@ class RemoteActionTests(unittest.TestCase):
         self.assertEqual(different.status_code, 409)
         bad = self.client.post(PREFIX + "/uploads/begin", json={"filename": "../file.apk", "size": 1}, headers=self.headers)
         self.assertEqual(bad.status_code, 400)
+        self.assertEqual(self.client.post(PREFIX + f"/uploads/{identifier}/cancel", headers=self.headers).status_code, 200)
+        self.assertEqual(list((self.folder / "updates" / "remote-upload").iterdir()), [])
+
+    def test_function_cover_upload_cannot_be_seen_or_cancelled_by_another_admin(self):
+        response = self.client.post(PREFIX + "/uploads/begin", json={"filename": "cover.png", "size": 4,
+            "purpose": "function_cover"}, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.json)
+        identifier = response.json["upload"]["id"]
+        self.service.accounts.create("otheradmin", "other-fixture-password123")
+        other = self.service.accounts.login("otheradmin", "other-fixture-password123")
+        headers = {"Authorization": "Bearer " + other["token"]}
+        self.assertEqual(self.client.get(PREFIX + f"/uploads/{identifier}", headers=headers).status_code, 404)
+        self.assertEqual(self.client.post(PREFIX + f"/uploads/{identifier}/cancel", headers=headers).status_code, 404)
+        self.assertEqual(self.client.put(PREFIX + f"/uploads/{identifier}/chunks?offset=0", data=b"test",
+                                         headers=self.headers).status_code, 200)
         self.assertEqual(self.client.post(PREFIX + f"/uploads/{identifier}/cancel", headers=self.headers).status_code, 200)
         self.assertEqual(list((self.folder / "updates" / "remote-upload").iterdir()), [])
 

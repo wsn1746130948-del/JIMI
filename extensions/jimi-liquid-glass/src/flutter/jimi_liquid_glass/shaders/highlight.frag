@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 玻璃边缘高光着色器；高光来自形状法线与光照方向的组合，不是另加一条横向白色带。
+// 参数布局由材质宿主提供；颜色透明度与圆角裁剪要共同验证。
+
 // Copyright 2025 Kyant. Apache-2.0; see LICENSE.
 // Modified for JIMI: DefaultHighlightShaderString AGSL -> Flutter GLSL.
 // Source: AndroidLiquidGlass commit 65ab177e90e5c1d8c62e70cf7755841982da65f6.
@@ -31,6 +35,7 @@ vec2 gradSdRoundedRect(vec2 coord, vec2 halfSize, float radius) {
 }
 
 void main() {
+  // 按压高光与边缘定向高光共用程序但由独立 shader 实例持有 uniform，互不覆盖交互参数。
   if (u_interactive > 0.5) {
     float glow = 1.0 - smoothstep(u_pointerRadius * 0.5, u_pointerRadius,
       length(FlutterFragCoord().xy - u_pointer));

@@ -1,3 +1,8 @@
+# 测试阅读说明：本文件覆盖“后台收信游标、读取范围及消息去重”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 临时文件只属于本次用例，结束后应清理；不要把真实账号、密钥或聊天数据库带进夹具。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Offline account-scoped background delivery and durable cursor regressions."""
 import copy
 import ast
@@ -74,6 +79,14 @@ class BackgroundInboxTests(unittest.TestCase):
         self.assertEqual(len(second["events"]), 1)
         self.assertNotEqual(first["events"][0]["id"], second["events"][0]["id"])
         self.assertEqual(final["events"], [])
+
+    def test_attachment_messages_are_delivered_with_safe_short_previews(self):
+        for kind in ("file", "audio", "video"):
+            item = message("attachment-" + kind, kind=kind, text="")
+            item["attachment"] = {"name": "fixture", "voice": kind == "audio"}
+            self.add(item)
+        self.assertEqual([event["text"] for event in self.poll()["events"]],
+                         ["[文件] fixture", "[语音] fixture", "[视频] fixture"])
 
     def test_membership_and_message_removal_are_checked_again_at_delivery(self):
         self.add(message("private"))

@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 液态玻璃采样、折射和高光的核心绘制层，持有着色器与相关图像资源。
+// 几何边界与采样范围必须匹配；缩放、滚动和越界弹性都会影响采样坐标。
+// 图像、动画和监听有明确生命周期；替换资源时释放旧对象，不能将整页截图无限保存在缓存。
+
 // Copyright 2025 Kyant; JIMI Flutter adaptation 2026. Apache-2.0.
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -169,6 +174,7 @@ class LiquidProgram {
   static final _warming = RecoverableCapabilityWarmup(_warm);
 
   static Future<ui.FragmentProgram> load() {
+    // 先确认引擎支持 shader image filter，再共享程序加载；失败清空 Future，允许后续重试。
     if (!ui.ImageFilter.isShaderFilterSupported) {
       return Future.error(
         UnsupportedError('液态玻璃需要支持 shader image filter 的 Impeller 客户端'),
@@ -200,6 +206,7 @@ class LiquidProgram {
       );
 
   static Future<Map<String, dynamic>> _warm() async {
+    // 探测必须真正绘制并回读一个像素，不能只凭 shader 文件成功打开就宣称 GPU 已就绪。
     if (!ui.ImageFilter.isShaderFilterSupported) {
       return {
         'available': false,
@@ -295,6 +302,7 @@ class LiquidProgram {
         'reason': '原生玻璃着色器不可用：$error',
       };
     } finally {
+      // 探测创建的是短命 GPU 资源；无论成功/失败均释放，常驻缓存仅保留可复用程序。
       image?.dispose();
       picture?.dispose();
       shader?.dispose();
@@ -421,6 +429,7 @@ class LiquidVerticalScrollPhysics extends ScrollPhysics {
 /// One display-frame callback serves all mounted transform-tracking surfaces.
 /// It stops as soon as the final tracked surface leaves the transition.
 class LiquidTransformClock {
+  // 所有跟踪外部变换的表面共享一个时钟；最后一个订阅取消后停止，不为空闲界面制造逐帧任务。
   static final _listeners = <VoidCallback, bool>{};
   static final _budget = LiquidMotionBudget();
   static final _ticker = Ticker((_) {
@@ -513,6 +522,7 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
   @override
   void initState() {
     super.initState();
+    // 每个表面独占可变 uniform 的 shader 实例，共享的仅是 FragmentProgram，避免控件互相改参数。
     LiquidRefreshBudget.acquire();
     if (LiquidProgram.readyProgram != null &&
         LiquidProgram.readyHighlightProgram != null) {
@@ -538,6 +548,7 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
   }
 
   void _updateTransformTracking() {
+    // 保留但不可见的页面服从 TickerMode；forceFrames 变化也需更新订阅，不能只比较启停状态。
     final values = TickerMode.valuesOf(context);
     final tracking = widget.trackTransform && values.enabled;
     if (tracking == _trackingTransform &&
@@ -564,6 +575,7 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    // 重新显示时立即失效绘制，并迁移滚动/祖先动画订阅；否则首帧可能沿用隐藏前的屏幕坐标。
     _paintEnabled = TickerMode.valuesOf(context).enabled;
     // A retained page can become visible at a different global transform.
     // Its ticker was muted, so waiting for the next motion event would reuse
@@ -594,6 +606,7 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
 
   @override
   void dispose() {
+    // 先拆监听/共享预算，再释放本表面的三个 shader；RenderObject 只持有借用引用和图层句柄。
     _ancestorMotion?.removeListener(_repaint);
     LiquidRefreshBudget.release();
     if (_trackingTransform) LiquidTransformClock.removeListener(_repaint);
@@ -606,6 +619,7 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
 
   @override
   Widget build(BuildContext context) {
+    // build 选择材质/无障碍回退，不驱动动画；不支持 Impeller 时高级材质保留可操作的实色内容。
     final media = MediaQuery.maybeOf(context);
     LiquidSettings resolve(LiquidSettings settings, {bool fallback = false}) {
       if (!widget.advancedMaterial) return settings;
@@ -842,6 +856,7 @@ class RenderLiquidSurface extends RenderProxyBox {
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    // 高频路径只更新光学几何与必要 filter；缓存的是滤镜对象，背景像素仍由引擎每帧实时采样。
     _paintCount++;
     if (child == null || size.isEmpty) return;
     _settings = _paintSettings?.call() ?? _settings;
@@ -859,6 +874,7 @@ class RenderLiquidSurface extends RenderProxyBox {
     } else {
       // Recomputed during paint, including native transforms and scroll offsets.
       final matrix = getTransformTo(
+        // 冻结场景的纹理以局部原点采样，实时场景则以屏幕原点采样；不可混用两套坐标。
         _snapshotOrigin?.currentContext?.findRenderObject(),
       );
       final globalOrigin = MatrixUtils.transformPoint(matrix, Offset.zero);
@@ -947,6 +963,7 @@ class RenderLiquidSurface extends RenderProxyBox {
   }
 
   void _cacheInputFilter() {
+    // 饱和度 -> 模糊 -> 折射顺序保持固定；仅 blur/saturation/DPR 变化才重建前两级滤镜。
     ui.ImageFilter? inputFilter;
     if (_settings.saturation != 1) {
       final s = math.max(_settings.saturation, 0);
@@ -1014,6 +1031,7 @@ class RenderLiquidSurface extends RenderProxyBox {
   }
 
   void _paintInnerShadow(Canvas canvas, Offset offset) {
+    // 几何缓存只覆盖最近的尺寸/圆角/按压量，拖动平移由祖先承担，不重复执行路径布尔运算。
     if (!_settings.innerShadow || _settings.press <= 0) return;
     final progress = _settings.press.clamp(0.0, 1.0);
     final rect = Offset.zero & size;

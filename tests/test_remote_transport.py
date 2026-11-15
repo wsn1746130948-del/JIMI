@@ -1,3 +1,8 @@
+# 测试阅读说明：本文件覆盖“远程管理加密通道与帧验证”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 临时文件只属于本次用例，结束后应清理；不要把真实账号、密钥或聊天数据库带进夹具。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Real OpenSSL TLS over a local Flask transport, with no production requests."""
 import base64
 import copy
@@ -104,6 +109,7 @@ class RemoteTransportTests(unittest.TestCase):
         self.assertGreaterEqual(len(self.outer), 8)
 
     def test_encrypted_function_publish_uses_bounded_chunks_and_audited_jobs(self):
+        from PIL import Image
         from jimi_functions_server import FunctionPublisher, create_example_package
         from jimi_remote_control import AdminClient, RemoteError
         from jimi_update_protocol import verify_envelope
@@ -119,11 +125,17 @@ class RemoteTransportTests(unittest.TestCase):
         upload = admin.upload_file(str(archive), purpose="function", progress=lambda n, total: progress.append((n, total)))
         self.assertEqual(len(progress), 2)
         self.assertEqual(progress[-1][0], archive.stat().st_size)
+        cover = Path(self.folder.name) / "private-cover.png"
+        Image.new("RGB", (96, 96), (30, 100, 200)).save(cover)
+        cover_upload = admin.upload_file(str(cover), purpose="function_cover")
         forms = admin.get("manage/functions")
         form = forms["forms"][0]
         self.assertEqual(form["id"], "function.publish")
+        self.assertEqual([field["name"] for field in form["fields"]], ["upload_id", "cover_upload_id"])
+        self.assertTrue(all(field["required"] for field in form["fields"]))
         result = admin.post("actions/function.publish", {"request_id": uuid.uuid4().hex, "target_id": "",
-            "revision": forms["revision"], "confirmed": True, "values": {"upload_id": upload}})
+            "revision": forms["revision"], "confirmed": True,
+            "values": {"upload_id": upload, "cover_upload_id": cover_upload}})
         for _ in range(200):
             job = admin.get("manage/jobs/" + result["job"]["id"])["job"]
             if job["state"] != "running":
@@ -132,11 +144,15 @@ class RemoteTransportTests(unittest.TestCase):
         self.assertEqual(job["state"], "done", job)
         payload = verify_envelope(library.catalog(), self.public_key)
         self.assertEqual(payload["items"][0]["id"], "counter")
+        self.assertTrue(payload["items"][0]["icon"].endswith(".png"))
+        with zipfile.ZipFile(library.artifact(payload["items"][0]["sha256"])) as bundle:
+            self.assertTrue(bundle.read(payload["items"][0]["icon"]).startswith(b"\x89PNG"))
         self.assertFalse(list((Path(self.folder.name) / "updates/remote-upload").iterdir()))
         self.assertEqual(admin.get("sections/functions")["items"][0]["name"], "计数器")
         entries = admin.get("audit")["items"]
         self.assertTrue(any(entry.get("action") == "function.publish" and entry.get("success") for entry in entries))
         self.assertNotIn('"filename": "function.zip"', "".join(self.outer))
+        self.assertNotIn("private-cover.png", "".join(self.outer))
         with self.assertRaises(RemoteError):
             admin.post("uploads/begin", {"filename": "too-big.zip", "size": 16 * 1024 * 1024 + 1, "purpose": "function"})
         forms = admin.get("manage/functions", target_id="counter")
@@ -154,6 +170,8 @@ class RemoteTransportTests(unittest.TestCase):
         self.login()
         begun = self.client.request("POST", "uploads/begin", values={"filename": "fixture.zip", "size": 10,
                                                                     "purpose": "function"})["upload"]["id"]
+        cover = self.client.request("POST", "uploads/begin", values={"filename": "fixture.png", "size": 10,
+                                                                    "purpose": "function_cover"})["upload"]["id"]
         self.client.request("PUT", f"uploads/{begun}/chunks", params={"offset": 0}, binary=b"12345")
         repeated = self.client.request("PUT", f"uploads/{begun}/chunks", params={"offset": 0}, binary=b"12345")
         self.assertEqual(repeated["upload"]["offset"], 5)
@@ -165,7 +183,76 @@ class RemoteTransportTests(unittest.TestCase):
         with self.assertRaises(wire.TransportError) as denied:
             other.request("GET", f"uploads/{begun}")
         self.assertEqual(denied.exception.status_code, 404)
+        with self.assertRaises(wire.TransportError) as denied:
+            other.request("GET", f"uploads/{cover}")
+        self.assertEqual(denied.exception.status_code, 404)
         self.client.request("POST", f"uploads/{begun}/cancel", values={})
+        self.client.request("POST", f"uploads/{cover}/cancel", values={})
+
+    def test_function_cover_rejects_missing_invalid_incomplete_and_wrong_purpose(self):
+        from jimi_functions_server import FunctionPublisher, create_example_package
+        from jimi_remote_control import AdminClient, RemoteError
+        library = FunctionPublisher(Path(self.folder.name) / "functions", self.publisher)
+        self.backend["function_publisher"] = library
+        self.login()
+        admin = AdminClient("http://fixture", self.client.token, transport=self.client)
+        archive = Path(self.folder.name) / "function.zip"
+        create_example_package(archive)
+        upload = admin.upload_file(str(archive), purpose="function")
+        revision = admin.get("manage/functions")["revision"]
+        for filename, size in [("bad.zip", 10), ("huge.png", 8 * 1024 * 1024 + 1)]:
+            with self.assertRaises(RemoteError):
+                admin.post("uploads/begin", {"filename": filename, "size": size, "purpose": "function_cover"})
+        unfinished = admin.post("uploads/begin", {"filename": "test.png", "size": 10,
+                                                "purpose": "function_cover"})["upload"]["id"]
+        for extra in ({}, {"cover_upload_id": upload}, {"cover_upload_id": unfinished}):
+            with self.assertRaises(RemoteError):
+                admin.post("actions/function.publish", {"request_id": uuid.uuid4().hex, "target_id": "",
+                    "revision": revision, "confirmed": True, "values": {"upload_id": upload, **extra}})
+        self.assertEqual(library.catalog()["payload"]["items"], [])
+        admin.post(f"uploads/{upload}/cancel", {})
+        admin.post(f"uploads/{unfinished}/cancel", {})
+
+    def test_failed_function_publication_locks_and_cleans_both_uploads(self):
+        from jimi_functions_server import FunctionPublisher, create_example_package
+        from jimi_remote_control import AdminClient, RemoteError
+        library = FunctionPublisher(Path(self.folder.name) / "functions", self.publisher)
+        self.backend["function_publisher"] = library
+        self.login()
+        admin = AdminClient("http://fixture", self.client.token, transport=self.client)
+        archive = Path(self.folder.name) / "function.zip"
+        create_example_package(archive)
+        cover = Path(self.folder.name) / "broken.png"
+        cover.write_bytes(b"not an image")
+        upload = admin.upload_file(str(archive), purpose="function")
+        cover_upload = admin.upload_file(str(cover), purpose="function_cover")
+        revision = admin.get("manage/functions")["revision"]
+        started, release = threading.Event(), threading.Event()
+        original = library.publish
+        def slow_publish(*args):
+            started.set()
+            release.wait(5)
+            return original(*args)
+        with patch.object(library, "publish", side_effect=slow_publish):
+            result = admin.post("actions/function.publish", {"request_id": uuid.uuid4().hex, "target_id": "",
+                "revision": revision, "confirmed": True,
+                "values": {"upload_id": upload, "cover_upload_id": cover_upload}})
+            try:
+                self.assertTrue(started.wait(3))
+                for identifier in (upload, cover_upload):
+                    with self.assertRaises(RemoteError) as denied:
+                        admin.post(f"uploads/{identifier}/cancel", {})
+                    self.assertEqual(denied.exception.status_code, 409)
+            finally:
+                release.set()
+            for _ in range(200):
+                job = admin.get("manage/jobs/" + result["job"]["id"])["job"]
+                if job["state"] != "running":
+                    break
+                time.sleep(.005)
+        self.assertEqual(job["state"], "error")
+        self.assertEqual(library.catalog()["payload"]["items"], [])
+        self.assertFalse(list((Path(self.folder.name) / "updates/remote-upload").iterdir()))
 
     def test_one_login_event_and_no_read_events_on_browsing(self):
         result = self.login()

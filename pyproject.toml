@@ -1,3 +1,7 @@
+# 手机项目打包边界：依赖、入口、排除规则、本地扩展与外壳模板在这里汇总。
+# app.exclude 为显式排除，cleanup 是打包副本的第二道过滤；不得把运行数据、私钥、服务端源码打进手机包。
+# 这里的项目版本与发布命令的版本参数不同；发行前以 build_apk.py 的校验结果为准。
+
 [project]
 name = "jimi"
 version = "1.0.0"
@@ -31,6 +35,7 @@ exclude = [
     "feedback-diagnostics.sqlite3", "feedback-diagnostics.sqlite3-journal",
     "feedback-diagnostics.sqlite3-shm", "feedback-diagnostics.sqlite3-wal",
     "jimi_functions_server.py", "functions", "功能开发文档.txt",
+    "jimi_feature_flags_server.py", "jimi_chat_media_server.py", "mobile_features.json",
     "jimi_private_relay.py", "jimi_background_inbox.py", "background_messages.sqlite3", "background_messages.sqlite3-journal",
     "background_messages.sqlite3-wal", "background_messages.sqlite3-shm",
     "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin",
@@ -53,6 +58,7 @@ app = false
 [tool.flet.cleanup]
 app_files = [
     "jimi_functions_server.py", "functions", "功能开发文档.txt", "jimi_private_relay.py",
+    "jimi_feature_flags_server.py", "jimi_chat_media_server.py", "mobile_features.json",
     "extensions", "previews", "tests", "build_templates", "dist", ".git", ".idea",
     ".venv", "venv", ".flet", "updates", "jimi_updates", "build_apk.py",
     "123.py", "serve plus.py", "jimi_update_server.py", "jimi_update_setup.py", "jimi_server_runtime.py", "jimi_remote_admin.py", "jimi_remote_actions.py", "jimi_remote_accounts.py", "jimi_remote_transport.py", "jimi_remote_control.py", "build_remote_control.py", "remote_admin_settings.json", "remote_admin_accounts.sqlite3", "remote_admin_accounts.sqlite3-*", "logs", "jimi_group_assistant.py",

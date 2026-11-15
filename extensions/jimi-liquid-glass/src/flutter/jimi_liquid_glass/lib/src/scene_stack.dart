@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 原生二级页面堆栈，处理入栈、退栈与页面过渡的生命周期。
+// 快速返回或连续打开时以当前栈身份为准，防止旧动画收尾把已退出的内容重新挂回主界面。
+
 import 'package:flet/flet.dart';
 import 'package:flutter/widgets.dart';
 
@@ -65,6 +69,7 @@ class _NativeSceneStackState extends State<NativeSceneStack> {
   @override
   void didUpdateWidget(NativeSceneStack oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // 退栈清理失去身份的焦点节点；切前景先释放旧输入连接，Offstage 本身不会关闭键盘连接。
     _coverage.removeWhere((id, _) => !widget.ids.contains(id));
     if (oldWidget.ids.lastOrNull != widget.ids.lastOrNull) {
       final previous = _focusScopes[oldWidget.ids.lastOrNull];
@@ -93,6 +98,7 @@ class _NativeSceneStackState extends State<NativeSceneStack> {
   }
 
   bool _motion(int id, SceneMotionNotification event) {
+    // 覆盖通知推迟到帧后，序号和栈顶 ID 双重检查，防止上一次动画迟到回调改变新栈的可见性。
     _coverage[id] = event.covered;
     if (widget.ids.lastOrNull != id) return true;
     final serial = ++_notification;
@@ -112,6 +118,7 @@ class _NativeSceneStackState extends State<NativeSceneStack> {
 
   @override
   Widget build(BuildContext context) => ChatAvatarScope(
+    // 最多画前景和相邻返回页；更深页面仍保留状态，但失去焦点、命中、ticker 和绘制资格。
     registry: _avatars,
     child: Stack(
       fit: StackFit.expand,

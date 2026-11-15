@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 高级材质动效的参数和数学响应集中定义，供控件共享一致的弹性节奏。
+// 调整曲线时需同时检查快速连续操作和反向手势，避免只优化单次正向播放。
+
 import 'dart:math' as math;
 
 import 'package:flutter/physics.dart';
@@ -38,6 +42,7 @@ abstract final class AdvancedMotion {
     double max, {
     double limit = overscrollLimit,
   }) {
+    // 区间内保持手指位移；越界后指数压缩并渐近到 limit，调用者提供有序边界与正上限。
     if (value >= min && value <= max) return value;
     final edge = value < min ? min : max;
     final distance = value - edge;
@@ -48,6 +53,7 @@ abstract final class AdvancedMotion {
   static double boundedVelocity(double velocity) =>
       velocity.isFinite ? velocity.clamp(-velocityLimit, velocityLimit) : 0;
 
+  // 用受限速度预测落点再夹到槽位范围；空集合仍返回 0，是否存在可选页由调用者判断。
   static int snap(double position, double velocity, int count) =>
       (position + boundedVelocity(velocity) * projectionSeconds).round().clamp(
         0,

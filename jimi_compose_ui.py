@@ -1,3 +1,7 @@
+# Android Compose 主界面的 Python 数据与动作桥。
+# 原生层拥有布局和主导航表现；Python 发布有限 JSON 模型并继续调用现有业务入口。
+# 控制器绑定账号 scope 与页面宿主，异步动作返回后只更新仍属于自己的主界面。
+
 """Android Compose presentation bridge; business operations stay in MobileUI.
 
 There are no frame callbacks here. The native view owns gestures, springs and
@@ -15,6 +19,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import flet as ft
+from jimi_feature_flags_ui import allowed
 
 TABS = ("chat", "search", "mine")
 
@@ -22,6 +27,7 @@ TABS = ("chat", "search", "mine")
 def _safe_insets(ui: Any) -> dict[str, float]:
     # Flet media padding is already in logical pixels and reflects the current
     # safe region. Keyboard view_insets must not become navigation padding.
+    # 把平台安全区和键盘遮挡转换为有限非负数，避免异常媒体指标进入原生布局。
     padding = (getattr(getattr(ui.page, "media", None), "padding", None)
                if getattr(ui, "_compose_edge_to_edge_ready", False) else None)
     result = {}
@@ -97,6 +103,7 @@ def dismiss_focus(ui: Any) -> bool:
 
 
 def show_primary(ui: Any, tab: str, version: str, *, native_event: bool = False) -> bool:
+    # 能力就绪时建立或复用 Compose 控制器，同时让现有主页面状态与导航选择保持一致。
     if not enabled(ui):
         return False
     controller = current(ui)
@@ -151,6 +158,7 @@ class Controller:
         self._content_revision = 0
 
     def current(self) -> bool:
+        # 控件归属、账号和主页面宿主一起决定有效期；旧控制器不能只凭同一 tab 继续更新。
         ui = self.ui
         return (enabled(ui) and not ui._stopped and self.scope == ui._cache_scope()
                 and self.host is ui.screen_host and self.control is not None
@@ -204,10 +212,12 @@ class Controller:
         return result
 
     def model(self) -> dict:
+        # 从当前联系人、功能开关、搜索结果和调色板投影展示模型；不把完整业务对象交给原生。
         ui = self.ui
         self._missing_avatars.clear()
         status = getattr(ui, "_contacts_status", None)
         return {"generation": self.generation, "nav_ack": self.nav_ack,
+            "features": ui._feature_flags.effective() if hasattr(ui, "_feature_flags") else {},
             "tab": TABS.index(ui.active_tab) if ui.active_tab in TABS else 0,
             "safe_insets": _safe_insets(ui),
             "dark": ui.dark, "accent": ui.palette.accent, "advanced": ui.advanced_material_active,
@@ -218,13 +228,14 @@ class Controller:
             "plus_active": bool(ui._quota_state_for_profile(None, self.scope)["is_plus"]),
             "phone": ui.phone,
             "avatar": self.media(ui.session.get("avatar")),
-            "friends": self.rows(False), "groups": self.rows(True),
+            "friends": self.rows(False) if allowed(ui, "friends") else [],
+            "groups": self.rows(True) if allowed(ui, "groups") else [],
             "contact_tab": int(ui.contact_mode == "groups"), "requests": len(ui.pending_friend_requests()),
             "contacts_loading": bool(status and status.controls[0].visible),
             "contacts_error": str(status.controls[1].value or "") if status else "",
             "query": ui.search_draft, "dismiss_focus": self.dismiss_focus,
-            "announcement": ui._announcement_display_text(),
-            "functions": ui._functions.rows(),
+            "announcement": ui._announcement_display_text() if allowed(ui, "announcement") else "",
+            "functions": ui._functions.rows() if allowed(ui, "functions") else [],
             "functions_revision": ui._functions.grid_revision,
             "searched": self.searched, "search_error": self.error,
             "search_loading": "search" in self.busy or bool(ui._normal_search_pending),
@@ -233,7 +244,7 @@ class Controller:
             "web_available": bool(getattr(ui, "_embedded_browser_ready", False)),
             "results": [{"title": str(row.get("title") or ui.search_draft),
                          "domain": urlparse(str(row.get("url") or "")).netloc,
-                         "favorite": ui.is_favorite("result", row)} for row in self.results]}
+                         "favorite": ui.is_favorite("result", row)} for row in self.results] if allowed(ui, "local_search") else []}
 
     def media_ready(self, url: str) -> None:
         # Neighboring avatars often finish together. Publish their paths in
@@ -296,6 +307,7 @@ class Controller:
             await self.ui.refresh_contacts(False)
 
     def _publish(self, model: dict, *, update: bool = True) -> None:
+        # 序列化模型并抑制重复下发；布局/导航等增量更新保留其他字段。
         if model == self._model:
             return
         self._model = model
@@ -325,6 +337,7 @@ class Controller:
                 pass  # Initial mount; the enclosing page update sends the model.
 
     def origin(self, payload: dict) -> None:
+        # 原生点击矩形只接受四个有限数；用于转场起点，不能当作可信业务标识。
         self.ui._last_press_source = None
         bounds = payload.get("bounds")
         if (isinstance(bounds, list) and len(bounds) == 4
@@ -334,6 +347,7 @@ class Controller:
                 timestamp=time.monotonic(), radius=22, control=None)
 
     async def action(self, event: Any) -> None:
+        # 解析动作后重新检查账号、页面和功能开关；原生传入标识必须在当前 Python 数据中解析。
         ui = self.ui
         if not self.current():
             return
@@ -367,6 +381,12 @@ class Controller:
                 self.nav_ack = serial
                 ui.aurora_active = False
                 show_primary(ui, TABS[index], self.version, native_event=True)
+            return
+        feature = {"ai": "ai_search", "search": "local_search", "cleanup": "storage_cleanup",
+                   "update": "updates", "function_open": "functions", "function_remove": "functions",
+                   "functions_reorder": "functions", "result_favorite": "favorites",
+                   "result_share": "send_messages", "result_open": "local_search"}.get(name, name)
+        if not allowed(ui, feature) or not allowed(ui, ui.active_tab):
             return
         if name == "contact_tab":
             if type(payload.get("index")) is int and payload["index"] in (0, 1):

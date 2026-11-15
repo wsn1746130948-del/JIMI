@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// Android 液态玻璃插件入口，注册原生视图和平台调用并管理 Activity 绑定。
+// 能力探测应反映已安装客户端实际可用的类与系统版本；不能仅凭 Python 控件存在就报告支持。
+// 引擎或 Activity 分离时解除通道和宿主引用，异步回调需确认仍属于当前连接。
+
 package com.jimi.liquidglass;
 
 import android.app.Activity;
@@ -25,6 +30,7 @@ public final class JimiLiquidGlassPlugin
     private float requestedRate;
 
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
+        // 平台视图绑定当前引擎 messenger；Activity 使用动态提供者，旋转重建后不能保留旧宿主。
         binding.getPlatformViewRegistry().registerViewFactory(
                 "jimi/compose_primary", new ComposePrimaryFactory(binding.getBinaryMessenger(), () -> activity));
         binding.getPlatformViewRegistry().registerViewFactory(
@@ -42,6 +48,7 @@ public final class JimiLiquidGlassPlugin
     }
 
     @Override public void onMethodCall(MethodCall call, MethodChannel.Result result) {
+        // 每个登记方法独立返回；浏览器身份用 session/request 区分，不能用一次迟到关闭结束新会话。
         if ("openFunction".equals(call.method)) {
             try {
                 if (!(call.arguments instanceof java.util.Map)) throw new IllegalArgumentException();
@@ -132,6 +139,7 @@ public final class JimiLiquidGlassPlugin
 
     @SuppressWarnings("deprecation")
     private void apply() {
+        // 只选当前分辨率支持的刷新率，并保存进入前的窗口偏好；系统仍可按电量/温度限制实际刷新。
         if (activity == null || saved) return;
         Display display = activity.getWindowManager().getDefaultDisplay();
         Display.Mode current = display.getMode();
@@ -160,6 +168,7 @@ public final class JimiLiquidGlassPlugin
     }
 
     private void restore() {
+        // 仅当窗口仍保留本插件所写偏好才恢复，避免覆盖其他组件在期间设置的更新偏好。
         if (activity != null && saved) {
             Window window = activity.getWindow();
             WindowManager.LayoutParams params = window.getAttributes();
@@ -205,6 +214,7 @@ public final class JimiLiquidGlassPlugin
     }
 
     @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
+        // 引擎销毁是最终所有者：撤监听、结束其独立浏览会话并恢复窗口偏好，防止桥接失去清理入口。
         restoreSafely();
         active = false;
         NativeBrowserSessions.setClosedListener(null);

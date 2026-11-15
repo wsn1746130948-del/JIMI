@@ -1,5 +1,6 @@
 // Offline, synthetic DOM regression fixtures: these are not captured Baidu pages.
 // Run with Playwright on NODE_PATH; optionally set PLAYWRIGHT_EXECUTABLE_PATH.
+// 离线 DOM 回归：从 Kotlin 抽取实际脚本，校验只隐藏已知搜索外壳，结果正文和播放器仍可见。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -8,6 +9,7 @@ const { chromium } = require('playwright');
 const source = fs.readFileSync(path.join(__dirname,
   '../android/src/androidMain/kotlin/com/jimi/liquidglass/BaiduSearchChrome.kt'), 'utf8');
 const raw = source.match(/val script = """([\s\S]*?)"""\.trimIndent\(\)/);
+// 按 trimIndent 的共同缩进还原脚本，防止测试维护一份与产品实现逐渐漂移的副本。
 assert.ok(raw, 'Extract the actual production JavaScript, not a copied implementation');
 const lines = raw[1].replace(/^\s*\n/, '').replace(/\n\s*$/, '').split('\n');
 const indent = Math.min(...lines.filter(line => line.trim()).map(line => line.match(/^\s*/)[0].length));
@@ -43,6 +45,7 @@ const mobile = base + '<header id="header"><div class="se-head"><a class="se-hea
     let documentRequests = 0;
     let otherRequests = 0;
     await context.route('**/*', route => {
+      // 所有页面请求都由内存夹具响应，其余请求一律阻止；测试中的站点 URL 不会访问公网。
       if (route.request().isNavigationRequest() && route.request().frame().parentFrame() === null) {
         documentRequests++;
         return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: fixture });
@@ -95,6 +98,7 @@ const mobile = base + '<header id="header"><div class="se-head"><a class="se-hea
 
     // The same document moves into/out of a player route: remove and restore cosmetics only.
     const beforeHistory = documentRequests;
+    // 同一文档切换 SPA 地址时只添加/撤销本脚本的样式，不能重载、隐藏播放器或改 iframe。
     await page.evaluate(() => history.replaceState({}, '', '/video/page?pd=video_page&nid=123456789'));
     await page.evaluate(script);
     await styleCount(0);
@@ -175,6 +179,7 @@ const mobile = base + '<header id="header"><div class="se-head"><a class="se-hea
     await context.close();
     console.log(`PASS: ${assertions} offline Baidu-search chrome assertions (synthetic DOM fixtures).`);
   } finally {
+    // 无论断言是否通过都关闭浏览器进程，不留下本地测试后台实例。
     await browser.close();
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });

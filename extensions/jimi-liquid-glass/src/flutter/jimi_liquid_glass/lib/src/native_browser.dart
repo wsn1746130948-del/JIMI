@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 独立原生浏览器 Activity 的 Flet 服务桥，提供打开、状态、关闭和取消待启动请求。
+// 请求 ID 用于去重与防止晚到结果打开旧页面；不把网页内容或每帧滚动数据传回 Python。
+
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -45,6 +49,7 @@ class NativeBrowserBridge {
   }
 
   Future<Map<String, dynamic>> open(Map args) async {
+    // 双层验证：Dart 先限制网址/颜色/请求 ID，Android 仍独立校验；允许 HTTP(S) 不等于页面可信。
     if (_disposed) throw StateError('Browser service has been disposed');
     final url = args['url'];
     final parsed = url is String ? Uri.tryParse(url) : null;
@@ -126,6 +131,7 @@ class NativeBrowserBridge {
     final session = _sessionId(result['session_id']);
     if (_disposed ||
         (request != null && _cancelledRequests.contains(request))) {
+      // 打开结果可能在取消后才返回；按确切 session 关闭，只回收这一请求，不误关后来打开的页面。
       await _close(session);
       throw StateError('Browser request was cancelled during launch');
     }
@@ -154,6 +160,7 @@ class NativeBrowserBridge {
   }
 
   Future<void> cancelRequest(Map args) async {
+    // 取消墓碑覆盖“还未创建 Activity”的窗口；最多留 64 个，且原生层维护同样的请求取消语义。
     final request = _requestId(args['client_request_id']);
     if (_cancelledRequests.length >= 64 &&
         !_cancelledRequests.contains(request)) {
@@ -190,6 +197,7 @@ class NativeBrowserBridge {
   }
 
   void dispose() {
+    // dispose 不等待桥接调用，但逐一取消在途请求并关闭已接管会话，清理调用自身有两秒上限。
     if (_disposed) return;
     _disposed = true;
     for (final request in _pendingRequests.toList()) {

@@ -1,7 +1,12 @@
+// 测试阅读说明：本文件覆盖“Private Chat Activity”的回归场景。
+// 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+// 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 package com.jimi.updatenative;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.os.Bundle;
 import android.os.Looper;
 import android.view.View;
@@ -10,10 +15,14 @@ import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.ListView;
 import android.widget.TextView;
 
 import java.time.Duration;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -22,6 +31,7 @@ import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
+import org.robolectric.annotation.GraphicsMode;
 import org.robolectric.annotation.LooperMode;
 
 import static org.junit.Assert.*;
@@ -39,6 +49,7 @@ public class PrivateChatActivityTest {
         PrivateChatActivity.Listener listener;
         int accepted, verified, left;
         String sent;
+        boolean photos = true;
         public String myNickname() { return "水印昵称"; }
         public String myAccount() { return "fixture-account"; }
         public String peerName() { return "朋友"; }
@@ -48,7 +59,9 @@ public class PrivateChatActivityTest {
         }
         public void accept() { accepted++; listener.onState(PrivateChatActivity.Phase.VERIFY, "1234-ABCD-EF00"); }
         public void confirm() { verified++; listener.onState(PrivateChatActivity.Phase.CONFIRMED_WAIT, "1234-ABCD-EF00"); }
-        public void send(String text) { sent = text; listener.onText(true, text); }
+        public boolean supportsPhotos() { return photos; }
+        public boolean sendText(byte[] text) { sent = new String(text, StandardCharsets.UTF_8); return true; }
+        public boolean sendPhoto(byte[] jpeg) { return photos; }
         public void leave() { left++; }
     }
 
@@ -70,7 +83,9 @@ public class PrivateChatActivityTest {
     }
     private static <T extends View> T find(View v, Class<T> type, String label) {
         if (type.isInstance(v) && (label == null ||
-                (v instanceof TextView && label.contentEquals(((TextView)v).getText())))) return type.cast(v);
+                (v instanceof TextView && label.contentEquals(((TextView)v).getText())) ||
+                (v.getContentDescription() != null && label.contentEquals(v.getContentDescription()))))
+            return type.cast(v);
         if (v instanceof ViewGroup group) {
             for (int i = 0; i < group.getChildCount(); i++) {
                 T result = find(group.getChildAt(i), type, label);
@@ -95,7 +110,7 @@ public class PrivateChatActivityTest {
         assertTrue((ui.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0);
         assertNotNull(find(root(), PrivateChatActivity.Watermark.class, null));
         assertNull(find(root(), EditText.class, null));
-        session.listener.onText(false, "too early");
+        session.listener.onText(false, "too early".getBytes(StandardCharsets.UTF_8));
         find(root(), Button.class, "同意邀请").performClick();
         assertEquals(1, session.accepted);
         assertNotNull(find(root(), TextView.class, "1234-ABCD-EF00"));
@@ -111,13 +126,13 @@ public class PrivateChatActivityTest {
         find(root(), Button.class, "发送").performClick();
         assertEquals("a message", session.sent);
         assertEquals("", draft.getText().toString());
-        session.listener.onText(false, "reply");
+        session.listener.onText(false, "reply".getBytes(StandardCharsets.UTF_8));
         assertEquals(2, find(root(), ListView.class, null).getCount());
         Bundle saved = new Bundle();
         screen.saveInstanceState(saved);
         assertTrue(saved.isEmpty());
         draft.setText("private draft");
-        ui.onBackPressed();
+        find(root(), Button.class, "退出").performClick();
         assertEquals("", draft.getText().toString());
         assertNull(find(root(), EditText.class, null));
         assertEquals(1, session.left);
@@ -151,7 +166,7 @@ public class PrivateChatActivityTest {
     @Test public void peerDepartureClearsConversationBeforeShowingBriefReason() {
         PrivateChatActivity ui = show(request());
         acceptAndConnect();
-        session.listener.onText(false, "private message");
+        session.listener.onText(false, "private message".getBytes(StandardCharsets.UTF_8));
         session.listener.onState(PrivateChatActivity.Phase.CLOSED, "对方已离开");
         assertNull(find(root(), ListView.class, null));
         assertNull(find(root(), EditText.class, null));
@@ -167,4 +182,77 @@ public class PrivateChatActivityTest {
         assertNull(find(root(), EditText.class, null));
         assertEquals(1, session.left);
     }
+
+    @Test public void incompatiblePeerCanStillChatAndDoesNotLaunchAPicker() {
+        session.photos = false;
+        show(request());
+        assertNull(find(root(), Button.class, "照片"));
+        acceptAndConnect();
+        find(root(), Button.class, "照片").performClick();
+        assertNotNull(find(root(), TextView.class, "对方需要更新 JIMI 才能接收密聊照片。"));
+        assertNotNull(find(root(), EditText.class, null));
+    }
+
+    @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    public void photoPreviewTextAndIndicesAreWipedOnExitAndLatePhotoIsDiscarded() throws Exception {
+        show(request());
+        PrivateChatActivity.Listener late = session.listener;
+        byte[] early = {11, 22};
+        late.onPhoto(false, early);
+        assertArrayEquals(new byte[early.length], early);
+        acceptAndConnect();
+        byte[] message = "private".getBytes(StandardCharsets.UTF_8);
+        late.onText(false, message);
+        assertArrayEquals(new byte[message.length], message);
+        ListView list = find(root(), ListView.class, null);
+        PrivateChatTranscript adapter = (PrivateChatTranscript)list.getAdapter();
+        PrivateChatTranscript.Line text = adapter.getItem(0);
+        char[] chars = text.text;
+        FrameLayout oldRow = (FrameLayout)adapter.getView(0, null, list);
+        assertEquals("private", ((TextView)oldRow.getChildAt(0)).getText().toString());
+        byte[] jpeg = sampleJpeg();
+        late.onPhoto(false, jpeg);
+        PrivateChatTranscript.Line photo = adapter.getItem(1);
+        awaitPhoto(photo);
+        assertArrayEquals(new byte[jpeg.length], jpeg);
+        Bitmap displayed = photo.bitmap;
+        assertNotNull(displayed);
+        View photoRow = adapter.getView(1, null, list);
+        photoRow.performClick();
+        ImageView preview = find(root(), ImageView.class, "关闭密聊照片");
+        assertNotNull(preview);
+        late.onState(PrivateChatActivity.Phase.CLOSED, "对方已离开");
+        assertNull(preview.getDrawable());
+        assertNull(((ImageView)((FrameLayout)photoRow).getChildAt(0)).getDrawable());
+        assertTrue(displayed.isRecycled());
+        assertNull(text.text);
+        assertArrayEquals(new char[chars.length], chars);
+        assertNull(oldRow.getTag());
+        assertNull(photoRow.getTag());
+        assertNull(photo.bitmap);
+        assertEquals(0, adapter.getCount());
+        byte[] stale = {33, 44};
+        late.onPhoto(false, stale);
+        assertArrayEquals(new byte[stale.length], stale);
+        assertEquals(1, session.left);
+    }
+
+    private static byte[] sampleJpeg() {
+        Bitmap source = Bitmap.createBitmap(10, 9, Bitmap.Config.ARGB_8888);
+        source.eraseColor(0xff0077aa);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        assertTrue(source.compress(Bitmap.CompressFormat.JPEG, 90, out));
+        source.recycle();
+        return out.toByteArray();
+    }
+
+    private static void awaitPhoto(PrivateChatTranscript.Line line) throws InterruptedException {
+        for (int i = 0; i < 200; i++) {
+            synchronized (line) { if (line.bitmap != null) break; }
+            Thread.sleep(5);
+        }
+        shadowOf(Looper.getMainLooper()).idle();
+        assertNotNull(line.bitmap);
+    }
+
 }

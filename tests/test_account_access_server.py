@@ -1,3 +1,8 @@
+# 测试阅读说明：本文件覆盖“服务端普通账号入口及访问边界”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 临时文件只属于本次用例，结束后应清理；不要把真实账号、密钥或聊天数据库带进夹具。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Account gates exercised with real Flask routes and memory-only fixtures.
 
 Never import the server GUI, read account files, open a socket or sign a release.

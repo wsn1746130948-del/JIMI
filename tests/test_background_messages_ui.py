@@ -1,3 +1,7 @@
+# 测试阅读说明：本文件覆盖“后台收信设置与权限提示”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Android inbox setup never changes session identity or exposes its token."""
 import unittest
 from types import SimpleNamespace
@@ -13,6 +17,7 @@ class BackgroundMessagesUITests(unittest.IsolatedAsyncioTestCase):
 
     def prepared(self, style="legacy", *, enabled=False, credential=True):
         ui = self.make_ui(style)
+        ui.feature_enabled = Mock(return_value=True)
         ui._startup_access_ready = True
         ui._mount_scene_host()
         state = {"available": True, "enabled": enabled, "running": enabled,
@@ -143,6 +148,35 @@ class BackgroundMessagesUITests(unittest.IsolatedAsyncioTestCase):
         ui._full_account_ban = None
         await ui._background_messages.sync()
         self.assertIs(native.background_messages_configure.await_args.args[0], True)
+
+    async def test_remote_disable_stops_receiver_even_during_startup_and_resumes_existing_opt_in(self):
+        for disabled in ("chat", "background_messages"):
+            ui, native, state = self.prepared(enabled=True)
+            ui._startup_access_ready = False
+            ui.feature_enabled.side_effect = lambda key: key != disabled
+            await ui._background_messages.sync()
+            self.assertFalse(state["enabled"])
+            self.assertTrue(state["credential_ready"])
+            self.assertFalse(await ui._background_messages.consume_click())
+            native.background_messages_pending_click.assert_not_awaited()
+            ui.feature_enabled.side_effect = None
+            ui._startup_access_ready = True
+            await ui._background_messages.sync()
+            self.assertTrue(state["enabled"])
+
+    async def test_leaving_settings_releases_its_control_tree_and_enabling_has_no_success_popup(self):
+        ui, native, _ = self.prepared()
+        helper = ui._background_messages
+        await helper.open_page()
+        self.assertIsNotNone(helper._view)
+        with patch.object(ui, "show_snack") as snack, patch.object(ui, "show_dialog") as dialog:
+            await helper.set_enabled(True)
+            await helper.sync()
+            snack.assert_not_called()
+            dialog.assert_not_called()
+        helper.schedule(next_kind="account")
+        self.assertIsNone(helper._view)
+        self.assertEqual("", helper._view_scope)
 
     async def test_enable_reuses_login_grant_without_password_or_registration(self):
         ui, native, _ = self.prepared(credential=False)

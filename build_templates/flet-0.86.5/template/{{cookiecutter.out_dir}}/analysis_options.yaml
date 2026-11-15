@@ -1,3 +1,6 @@
+# Dart 静态检查配置：继承 Flutter 规则，局部豁免应在源码说明具体原因。
+# 此文件只影响开发检查，不是客户端功能开关。
+
 # This file configures the analyzer, which statically analyzes Dart code to
 # check for errors, warnings, and lints.
 #

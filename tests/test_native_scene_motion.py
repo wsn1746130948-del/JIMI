@@ -1,3 +1,7 @@
+# 测试阅读说明：本文件覆盖“原生页面入栈退栈动画”的回归场景。
+# 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Offline route integration: new clients use retained motion in every theme."""
 import asyncio
 from types import SimpleNamespace

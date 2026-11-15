@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  粉猫自适应图标的前景安全区；内缩避免不同桌面图标蒙版裁掉图案。
+-->
 <inset xmlns:android="http://schemas.android.com/apk/res/android"
     android:drawable="@drawable/jimi_cat_launcher_art"
     android:inset="8dp" />

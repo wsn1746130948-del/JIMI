@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 简约 UI 底部选择条的原生动效，统一外框和选择块的圆角与边界。
+// 极限左右位置需要保持裁剪连续，避免相邻选项之间露出竖线；手势结束后发送最终选择。
+
 import 'package:flet/flet.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/physics.dart';
@@ -22,6 +26,7 @@ class _MinimalTabsState extends State<MinimalTabsControl>
   );
   bool _pressed = false;
 
+  // 兼容导航只动画选中拇指的位置；重新定向继承当前速度，减少动态效果直接落到目标。
   void _aim(int index) {
     if (_target == index) return;
     _target = index;
@@ -43,6 +48,7 @@ class _MinimalTabsState extends State<MinimalTabsControl>
     }
   }
 
+  // 本地索引先更新，再把一次选中事件交给宿主；业务路由不由此控件持有。
   void _select(int index) {
     _aim(index);
     if (_selected == index) return;
@@ -52,6 +58,7 @@ class _MinimalTabsState extends State<MinimalTabsControl>
   }
 
   @override
+  // 宿主更新选中后同步本地索引与动画目标，不再次发送选中事件造成回传循环。
   void didUpdateWidget(MinimalTabsControl oldWidget) {
     super.didUpdateWidget(oldWidget);
     final index = widget.control.getInt('selected_index', 0)!;
@@ -168,6 +175,7 @@ class _MinimalTabsState extends State<MinimalTabsControl>
 }
 
 /// Listen in paint so moving the thumb cannot relayout the dock or repaint its labels.
+// Flow 只改变拇指绘制变换；布局约束跟随标签数，RTL 将逻辑页映射到相反物理槽位。
 class _ThumbPosition extends FlowDelegate {
   const _ThumbPosition(this.position, this.count, this.direction)
     : super(repaint: position);

@@ -1,3 +1,6 @@
+# 测试阅读说明：本文件覆盖“群助手介入、静默退出和名称注入”的回归场景。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Bounded background scheduling with fake callbacks, no network or storage."""
 from __future__ import annotations
 

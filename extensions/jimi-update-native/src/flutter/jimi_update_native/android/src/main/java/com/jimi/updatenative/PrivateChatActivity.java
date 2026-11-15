@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 临时密聊的原生安全窗口，显示文本／照片、水印并控制录入和退出。
+// FLAG_SECURE 是系统截屏限制；会话生命周期与普通聊天缓存隔离，退出需撤销任务并清理内存引用。
+// 异步图片解码和网络回调必须匹配当前会话，不能把已关闭会话的内容重新加入视图。
+
 package com.jimi.updatenative;
 
 import android.app.Activity;
@@ -20,15 +25,18 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
-import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
 
-import java.util.ArrayList;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.UUID;
 
 /** Foreground-only secure surface. The intent contains no account, keys, or chat data. */
@@ -36,7 +44,9 @@ public final class PrivateChatActivity extends Activity {
     public enum Phase { INVITED, WAITING, VERIFY, CONFIRMED_WAIT, ACTIVE, CLOSED }
     public interface Listener {
         void onState(Phase phase, String codeOrReason);
-        void onText(boolean mine, String text);
+        /** These callbacks take ownership, including when the screen is closing. */
+        void onText(boolean mine, byte[] utf8);
+        void onPhoto(boolean mine, byte[] jpeg);
     }
     public interface Session {
         String myNickname();
@@ -46,7 +56,9 @@ public final class PrivateChatActivity extends Activity {
         void observe(Listener listener);
         void accept();
         void confirm();
-        void send(String text);
+        boolean supportsPhotos();
+        boolean sendText(byte[] utf8);
+        boolean sendPhoto(byte[] jpeg);
         void leave();
     }
 
@@ -57,6 +69,7 @@ public final class PrivateChatActivity extends Activity {
     private static final int PAPER = 0xfff4f7fa, INK = 0xff183441, ACCENT = 0xff205f80;
 
     /** Must be called on main. Only a live process can consume the one-use ticket. */
+    // 审阅说明：仅通过进程内一次性 ticket 交付会话对象，Intent 不携带聊天历史或密钥。
     public static boolean open(Activity host, Session session) {
         if (Looper.myLooper() != Looper.getMainLooper() || host == null || session == null
                 || host.isFinishing() || host.isDestroyed()) return false;
@@ -98,7 +111,11 @@ public final class PrivateChatActivity extends Activity {
     private LinearLayout body;
     private ListView messages;
     private EditText draft;
-    private Transcript transcript;
+    private PrivateChatTranscript transcript;
+    private PrivateChatPhotoPicker picker;
+    private PrivateChatTranscript.Line previewLine;
+    private ImageView preview;
+    private TextView feedback;
     private Phase phase;
     private boolean invited, accepted;
     private String displayedCode, confirmedCode;
@@ -147,7 +164,7 @@ public final class PrivateChatActivity extends Activity {
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.addView(text("临时加密聊天", 22, true), weightWidth());
-        header.addView(button("离开", false, this::end), wrap());
+        header.addView(button("退出", false, this::end), wrap());
         column.addView(header);
         column.addView(text(session.peerName(), 16, false));
         body = new LinearLayout(this);
@@ -155,19 +172,97 @@ public final class PrivateChatActivity extends Activity {
         column.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
         frame.addView(new Watermark(this, session.myNickname(), session.myAccount()), fill());
         setContentView(frame);
-        transcript = new Transcript();
+        transcript = new PrivateChatTranscript(this);
         session.observe(new Listener() {
             @Override public void onState(Phase next, String value) {
                 if (ended || next == null) return;
                 if (next == Phase.CLOSED) showClosed(value);
                 else render(next, value);
             }
-            @Override public void onText(boolean mine, String value) {
-                if (ended || phase != Phase.ACTIVE || value == null || value.isEmpty()) return;
-                transcript.append(mine, value);
-                messages.setSelection(transcript.getCount() - 1);
+            @Override public void onText(boolean mine, byte[] value) {
+                receive(mine, value, false);
+            }
+            @Override public void onPhoto(boolean mine, byte[] value) {
+                receive(mine, value, true);
             }
         });
+    }
+
+    // 审阅说明：状态失效时应擦除传入字节；有效消息交给有总内存预算的 transcript 持有。
+    private void receive(boolean mine, byte[] value, boolean photo) {
+        if (value == null) return;
+        if (ended || phase != Phase.ACTIVE || transcript == null) {
+            Arrays.fill(value, (byte) 0);
+            return;
+        }
+        if (photo) transcript.appendPhoto(mine, value);
+        else transcript.appendText(mine, value);
+        if (transcript.getCount() > 0) messages.setSelection(transcript.getCount() - 1);
+    }
+
+    private void photoSelected(byte[] jpeg) {
+        if (!ended && phase == Phase.ACTIVE && session.sendPhoto(jpeg)) {
+            receive(true, jpeg, true);
+        } else {
+            Arrays.fill(jpeg, (byte) 0);
+            report("照片暂未发送，请稍后再试。");
+        }
+    }
+
+    private void report(String message) {
+        if (!ended && feedback != null) {
+            feedback.setText(message);
+            feedback.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void sendDraft() {
+        if (ended || phase != Phase.ACTIVE || android.text.TextUtils.getTrimmedLength(draft.getText()) == 0) return;
+        char[] characters = new char[draft.length()];
+        draft.getText().getChars(0, characters.length, characters, 0);
+        ByteBuffer encoded = StandardCharsets.UTF_8.encode(CharBuffer.wrap(characters));
+        byte[] utf8 = new byte[encoded.remaining()];
+        encoded.get(utf8);
+        Arrays.fill(characters, '\0');
+        if (encoded.hasArray()) Arrays.fill(encoded.array(), (byte) 0);
+        if (session.sendText(utf8)) {
+            clearDraft();
+            receive(true, utf8, false);
+        } else {
+            Arrays.fill(utf8, (byte) 0);
+            report("暂未发送，请稍后再试。");
+        }
+    }
+
+    private void clearDraft() {
+        if (draft == null) return;
+        int length = draft.length();
+        if (length != 0) draft.getText().replace(0, length, CharBuffer.wrap(new char[length]));
+        draft.getText().clear();
+    }
+
+    void preview(PrivateChatTranscript.Line line) {
+        if (ended || line.bitmap == null || line.wiped || frame == null) return;
+        dismissPreview(previewLine);
+        previewLine = line;
+        preview = new ImageView(this);
+        preview.setSaveEnabled(false);
+        preview.setContentDescription("关闭密聊照片");
+        preview.setBackgroundColor(PAPER);
+        preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        preview.setImageBitmap(line.bitmap);
+        preview.setOnClickListener(v -> dismissPreview(line));
+        // Keep the viewer in the same FLAG_SECURE surface, below the watermark.
+        frame.addView(preview, frame.getChildCount() - 1, fill());
+    }
+
+    void dismissPreview(PrivateChatTranscript.Line line) {
+        if (preview == null || line != previewLine) return;
+        preview.setImageDrawable(null);
+        preview.setOnClickListener(null);
+        frame.removeView(preview);
+        preview = null;
+        previewLine = null;
     }
 
     private void render(Phase next, String value) {
@@ -201,8 +296,19 @@ public final class PrivateChatActivity extends Activity {
             messages.setStackFromBottom(true);
             messages.setAdapter(transcript);
             body.addView(messages, new LinearLayout.LayoutParams(-1, 0, 1));
+            feedback = text("", 13, false);
+            feedback.setVisibility(View.GONE);
+            body.addView(feedback);
             LinearLayout compose = new LinearLayout(this);
             compose.setGravity(Gravity.CENTER_VERTICAL);
+            compose.addView(button("照片", false, () -> {
+                if (!session.supportsPhotos()) {
+                    report("对方需要更新 JIMI 才能接收密聊照片。");
+                    return;
+                }
+                if (picker == null) picker = new PrivateChatPhotoPicker(this, this::photoSelected, this::report);
+                picker.open();
+            }), wrap());
             draft = new PrivateInput(this);
             draft.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE |
                     InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -217,14 +323,7 @@ public final class PrivateChatActivity extends Activity {
             draft.setBackground(shape(0xffffffff, 20));
             draft.setPadding(dp(14), dp(9), dp(10), dp(9));
             compose.addView(draft, weightWidth());
-            compose.addView(button("发送", true, () -> {
-                if (ended || phase != Phase.ACTIVE) return;
-                String message = draft.getText().toString();
-                if (!message.trim().isEmpty()) {
-                    draft.getText().clear();
-                    session.send(message);
-                }
-            }), wrap());
+            compose.addView(button("发送", true, this::sendDraft), wrap());
             body.addView(compose);
             return;
         }
@@ -271,7 +370,7 @@ public final class PrivateChatActivity extends Activity {
         return b;
     }
 
-    private TextView text(String value, int sp, boolean bold) {
+    TextView text(String value, int sp, boolean bold) {
         TextView t = new TextView(this);
         t.setText(value);
         t.setTextSize(sp);
@@ -282,8 +381,8 @@ public final class PrivateChatActivity extends Activity {
         return t;
     }
 
-    private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
-    private GradientDrawable shape(int color, int radius) {
+    int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }
+    GradientDrawable shape(int color, int radius) {
         GradientDrawable d = new GradientDrawable();
         d.setColor(color);
         d.setCornerRadius(dp(radius));
@@ -298,41 +397,6 @@ public final class PrivateChatActivity extends Activity {
         @Override public boolean onTextContextMenuItem(int id) {
             if (id == android.R.id.copy || id == android.R.id.cut || id == android.R.id.shareText) return false;
             return super.onTextContextMenuItem(id);
-        }
-    }
-
-    private static final class Line {
-        final boolean mine;
-        final String text;
-        Line(boolean mine, String text) { this.mine = mine; this.text = text; }
-    }
-    private final class Transcript extends BaseAdapter {
-        // Bound foreground RAM even if a peer floods a long-running session.
-        private static final int MAX_LINES = 2000;
-        private final ArrayList<Line> lines = new ArrayList<>();
-        void append(boolean mine, String text) {
-            if (lines.size() == MAX_LINES) lines.remove(0);
-            lines.add(new Line(mine, text));
-            notifyDataSetChanged();
-        }
-        @Override public int getCount() { return lines.size(); }
-        @Override public Line getItem(int index) { return lines.get(index); }
-        @Override public long getItemId(int index) { return index; }
-        @Override public View getView(int index, View recycled, ViewGroup parent) {
-            FrameLayout row = recycled instanceof FrameLayout ? (FrameLayout) recycled : new FrameLayout(parent.getContext());
-            Line line = getItem(index);
-            TextView bubble;
-            if (row.getChildCount() == 0) {
-                bubble = text("", 16, false);
-                bubble.setPadding(dp(13), dp(8), dp(13), dp(8));
-                row.addView(bubble);
-            } else bubble = (TextView) row.getChildAt(0);
-            bubble.setText(line.text);
-            bubble.setBackground(shape(line.mine ? 0xffcce9eb : 0xffffffff, 17));
-            FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-2, -2, line.mine ? Gravity.END : Gravity.START);
-            p.setMargins(dp(line.mine ? 32 : 3), dp(3), dp(line.mine ? 3 : 32), dp(3));
-            bubble.setLayoutParams(p);
-            return row;
         }
     }
 
@@ -367,27 +431,25 @@ public final class PrivateChatActivity extends Activity {
         }
     }
 
+    // 审阅说明：先置 ended 防止重入，再释放选图器、预览、草稿、消息及会话监听。
     private void discard() {
         if (ended) return;
         ended = true;
         displayedCode = null;
         confirmedCode = null;
-        if (draft != null) draft.getText().clear();
-        if (messages != null) {
-            for (int i = 0; i < messages.getChildCount(); i++) {
-                View row = messages.getChildAt(i);
-                if (row instanceof FrameLayout bubble && bubble.getChildAt(0) instanceof TextView text)
-                    text.setText("");
-            }
-            messages.setAdapter(null);
-        }
-        if (transcript != null) transcript.lines.clear();
+        if (picker != null) { picker.close(); picker = null; }
+        dismissPreview(previewLine);
+        clearDraft();
+        if (transcript != null) transcript.close();
+        if (messages != null) messages.setAdapter(null);
         if (frame != null) frame.removeAllViews();
         draft = null;
         messages = null;
         transcript = null;
         body = null;
         frame = null;
+        feedback = null;
+        phase = null;
         Session old = session;
         session = null;
         if (old != null) {
@@ -412,9 +474,17 @@ public final class PrivateChatActivity extends Activity {
         discard();
         if (!isFinishing()) finish();
     }
-    @Override public void onBackPressed() { end(); }
+    @Override public void onBackPressed() {
+        if (preview != null) dismissPreview(previewLine);
+        else end();
+    }
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (!ended && picker != null) picker.onRequestPermissionsResult(code);
+    }
     @Override protected void onStop() { end(); super.onStop(); }
     @Override protected void onDestroy() { end(); super.onDestroy(); }
+    // 审阅说明：禁止 Android Bundle 恢复临时会话内容；离开后需要重新邀请并核对安全码。
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.clear(); // Do not recreate a chat or its contents from an Android Bundle.

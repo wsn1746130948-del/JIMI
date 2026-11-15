@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 按欢迎视频阶段选择周边背景颜色，让细长屏幕留白与视频边缘衔接。
+// 颜色切换时间应与实际视频素材保持同步；素材替换后需重新核对黑场和结尾。
+
 package com.jimi.updatenative;
 
 import android.graphics.Color;

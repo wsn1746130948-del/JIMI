@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 百度页面上层控件的识别与隐藏规则，供内嵌浏览器协调 JIMI 搜索框和视频沉浸模式。
+// 页面脚本可能随百度布局变化而失效；修改选择规则时同时验证普通结果页、竖屏视频和退出播放。
+
 package com.jimi.liquidglass
 
 import android.net.Uri
@@ -7,6 +11,7 @@ import java.util.Locale
  * player modifier. Unknown hosts/layouts deliberately retain the original UI.
  */
 internal object BaiduSearchChrome {
+    // 先使用浏览器 URL 策略，再收窄到明确百度主机与路径；未知结果布局保持原网页。
     fun appliesTo(url: String): Boolean {
         if (!BrowserUrlPolicy.allowed(url)) return false
         return try {
@@ -24,6 +29,7 @@ internal object BaiduSearchChrome {
 
     // A stylesheet automatically covers lazily inserted matching headers.
     // No DOM polling, mutation observer, history hooks, reloads or native bridge.
+    // 仅插入一次带作用域的样式表，不增加桥接、定时抓取或页面内容读取；脚本会再次核对当前 URL。
     val script = """
         (() => {
           const root = document.documentElement;

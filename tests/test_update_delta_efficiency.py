@@ -1,3 +1,7 @@
+# 测试阅读说明：本文件覆盖“差分下载是否确实只传变化部分”的回归场景。
+# 临时文件只属于本次用例，结束后应清理；不要把真实账号、密钥或聊天数据库带进夹具。
+# 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 """Real ZIP/byte fixtures for incremental transfer size and exact APK recovery.
 
 These APK-shaped archives are synthetic, are never installed, and require no

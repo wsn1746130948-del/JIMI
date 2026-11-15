@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 接收 PackageInstaller 的状态回调，分别处理待用户确认、成功和失败。
+// 只接受当前安装流程的结果，用户确认请求必须交给系统界面，不能当作静默安装成功。
+
 package com.jimi.updatenative;
 
 import android.content.BroadcastReceiver;
@@ -27,11 +31,13 @@ public final class InstallStatusReceiver extends BroadcastReceiver {
         } else {
             confirmation = intent.getParcelableExtra(Intent.EXTRA_INTENT);
         }
+        // 审阅说明：广播返回前转为异步持有；后台写入或主线程确认界面完成后必须恰好结束此结果。
         PendingResult pending = goAsync();
         // No receiver, executor, or Activity reference remains after this work.
         new Thread(() -> {
             boolean handedToMain = false;
             try {
+                // 审阅说明：待用户确认与安装完成是不同状态，只有系统 SUCCESS 广播能记为成功。
                 if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
                     if (!InstallState.changedIfMatches(app, session, token,
                             "pending_user_action", status,

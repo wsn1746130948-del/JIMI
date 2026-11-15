@@ -22,8 +22,12 @@ from urllib.parse import urlsplit
 
 from flask import g, jsonify, request
 from jimi_functions_protocol import MAX_PACKAGE_SIZE
+from jimi_functions_server import MAX_COVER_SIZE
+from jimi_feature_flags import FEATURE_SPECS
 
 
+# HTTP 层与本模块共同校验权限：这里只允许显式登记动作，不接受任意函数名或服务端文件路径。
+# 表单由服务端生成，revision 防止覆盖陈旧快照，request_id 防止短期重传重复执行。
 MAX_UPLOAD = 1024 * 1024 * 1024
 CHUNK_SIZE = 4 * 1024 * 1024
 _ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -42,6 +46,7 @@ _SECTIONS = {
     "feedback.accept": "feedback", "feedback.resolve": "feedback",
     "appeal.approve": "appeals", "appeal.reject": "appeals",
     "function.publish": "functions", "function.unpublish": "functions",
+    "feature_flags.save": "feature_flags",
 }
 _UNITS = [("小时", "小时"), ("天", "天"), ("星期", "星期"), ("月", "月")]
 _MODES = [("chat", "聊天封禁"), ("full", "完全封禁")]
@@ -106,6 +111,12 @@ class RemoteActions:
         return store[target]
 
     def _snapshot(self, section, target):
+        # 乐观锁覆盖会影响动作判断的相关状态；不同分区采用各自的记录/全集，保持与表单读取一致。
+        if section == "feature_flags":
+            store = self.backend.get("feature_flags")
+            if store is None:
+                raise ActionError("服务端尚不支持功能开关，请更新服务端。", 503, "ACTION_UNAVAILABLE")
+            return store.snapshot()
         if section == "functions":
             return self._function_publisher().catalog()["payload"]["items"]
         if section in ("feedback", "appeals"):
@@ -139,6 +150,8 @@ class RemoteActions:
         return value
 
     def _revision(self, section, target):
+        if section == "feature_flags":
+            return self._snapshot(section, target)["revision"]
         return hashlib.sha256(_canonical(self._snapshot(section, target))).hexdigest()
 
     def manage(self, section, target):
@@ -147,11 +160,19 @@ class RemoteActions:
             return {"status": "success", "forms": forms, "revision": self._revision(section, target)}
 
     def _forms(self, section, target):
+        # 表单是允许操作的声明，不授予权限；提交时仍重新生成并校验，密码/API key 不填回客户端。
         f = _field
+        if section == "feature_flags":
+            flags = self._snapshot(section, target)["flags"]
+            return [_form("feature_flags.save", "手机功能开关", [
+                f(item["key"], item["label"], "boolean", flags.get(item["key"], True),
+                  group=item["group"]) for item in FEATURE_SPECS])]
         if section == "functions":
             forms = [_form("function.publish", "上传并发布功能", [f("upload_id", "功能 ZIP", "file",
                 maximum=MAX_PACKAGE_SIZE, max_bytes=MAX_PACKAGE_SIZE, transport="chunks", upload=True,
-                purpose="function")], True)]
+                purpose="function"), f("cover_upload_id", "功能封面图", "file",
+                maximum=MAX_COVER_SIZE, max_bytes=MAX_COVER_SIZE, transport="chunks", upload=True,
+                purpose="function_cover")], True)]
             if target:
                 self._target(target, {row["id"]: row for row in self._snapshot(section, target)})
                 forms.append(_form("function.unpublish", "下架功能", [], True))
@@ -281,6 +302,7 @@ class RemoteActions:
         return time.strftime("%Y-%m-%d %H:%M", time.localtime(value)) if isinstance(value, (int, float)) and value > 0 else ""
 
     def _validate(self, fields, values):
+        # 类型校验拒绝布尔冒充整数、未知字段及越界文件；大文件字段只引用上传编号，不接收路径。
         if not isinstance(values, dict) or set(values) - {f["name"] for f in fields}:
             raise ActionError("表单字段无效，请重新打开操作界面。")
         result = {}
@@ -317,7 +339,7 @@ class RemoteActions:
             elif kind == "file":
                 if field.get("upload"):
                     if not isinstance(value, str) or not _ID.fullmatch(value):
-                        raise ActionError("更新文件尚未上传完成。")
+                        raise ActionError(f"{field['label']}尚未上传完成。")
                 else:
                     if not isinstance(value, dict) or set(value) - {"name", "base64"} or not isinstance(value.get("base64"), str):
                         raise ActionError("请选择有效的图片。")
@@ -339,6 +361,8 @@ class RemoteActions:
         return result
 
     def execute(self, action, body):
+        # 固定顺序：账号+请求号去重 -> 数据锁内验版本/二次确认/字段 -> 执行业务 -> 缓存结果并审计。
+        # 回执仅驻内存且有容量/时效，不能当作永久 exactly-once 保证；不确定失败也缓存避免立即重放。
         if action not in _SECTIONS:
             raise ActionError("未找到该管理操作。", 404, "NOT_FOUND")
         if not isinstance(body, dict) or set(body) - {"request_id", "target_id", "revision", "confirmed", "values"}:
@@ -382,6 +406,13 @@ class RemoteActions:
                 try:
                     if asynchronous:
                         result = self._start_publication(action, values, audit)
+                    elif action == "feature_flags.save":
+                        # Desktop edits use the same store revision check atomically.
+                        try:
+                            self.backend["feature_flags"].update(values, expected_revision=current)
+                        except ValueError as exc:
+                            raise ActionError(str(exc), 409, "REVISION_CONFLICT") from exc
+                        result = {"msg": "功能开关已发布，手机联网同步后生效。"}
                     else:
                         result = getattr(self, "_do_" + action.replace(".", "_"))(target, values)
                 except Exception as exc:
@@ -417,6 +448,8 @@ class RemoteActions:
         # URLs, entered passwords, API keys, message bodies or policy contents.
         if action.startswith("update."):
             target = values["channel"]
+        elif action == "feature_flags.save":
+            target = "手机功能开关"
         elif action == "function.publish":
             target = "功能库"
         elif action == "moderation.words":
@@ -504,6 +537,7 @@ class RemoteActions:
                 states.pop(room_id, None)
 
     def _do_user_delete(self, target, v):
+        # 多个 JSON 文件先在内存准备再依次保存，并非跨文件事务；中途故障必须由调用方提示核对。
         users = self._read("USER_DB")
         self._target(target, users)
         # Prepare every affected file before the first write. UID allocation is
@@ -529,6 +563,7 @@ class RemoteActions:
         self.backend.get("online_users_map", {}).pop(target, None)
 
     def _do_message_delete(self, target, v):
+        # 管理删除写回撤回占位，不压缩消息数组，以维持增量拉取游标和消息标识的稳定性。
         chats = self._read("CHAT_DB")
         messages = self._target(target, chats)
         message = next((m for m in messages if m.get("id") == v["message_id"]), None)
@@ -577,6 +612,7 @@ class RemoteActions:
         self._save("GROUP_DB", groups)
 
     def _do_group_assistant(self, target, v):
+        # 配置变化推进 ai_revision，让旧回答任务识别过期；关闭时把已显示的等待消息转为终止说明。
         groups, chats = self._read("GROUP_DB"), self._read("CHAT_DB")
         group = self._target(target, groups)
         if "@" in v["name"] or not v["name"] or any(unicodedata.category(c).startswith("C") or unicodedata.category(c) in {"Zl", "Zp"} for c in v["name"]):
@@ -616,6 +652,7 @@ class RemoteActions:
         self._call("publish_policies", v["agreement"], v["privacy"])
 
     def _do_ai_save(self, target, v):
+        # 编辑时空密钥表示保留现有值；保存草稿与发布启用分离，不能在此顺带调用外部 AI 服务。
         previous = next((p for p in self._read("AI_SERVICES_DB").get("profiles", []) if p.get("id") == (target or v["id"])), {})
         profile = dict(v)
         profile["id"] = target or v["id"] or secrets.token_hex(12)
@@ -705,6 +742,7 @@ class RemoteActions:
         self._save("VIDEO_DB", entries)
 
     def _do_update_edit(self, target, v):
+        # 本入口写旧式版本文件中的说明；签名发布快照为不可变记录，不能直接修改其签名字节。
         if self._publishing:
             raise ActionError("已有更新正在发布，请完成后再修改说明。", 409, "PUBLICATION_RUNNING")
         manifest = self._call("load_update_manifest", migrate=False)
@@ -745,7 +783,7 @@ class RemoteActions:
                 self._drop_upload(identifier)
         if self.upload_dir.is_dir():
             for path in self.upload_dir.iterdir():
-                if (path.is_file() and not path.is_symlink() and re.fullmatch(r"[0-9a-f]{32}\.(?:apk|exe|zip|msi|bin|aab)", path.name)
+                if (path.is_file() and not path.is_symlink() and re.fullmatch(r"[0-9a-f]{32}\.(?:apk|exe|zip|msi|bin|aab|png|jpg|jpeg|webp|gif)", path.name)
                         and time.time() - path.stat().st_mtime > 86400
                         and not any(u["path"] == path for u in self._uploads.values())):
                     path.unlink()
@@ -760,11 +798,12 @@ class RemoteActions:
             self._uploads.pop(identifier, None)
 
     def begin_upload(self, body):
+        # 服务端生成文件名并记录账号/用途/会话归属；容量预算按声明总大小计算，上传本身不发布。
         if not isinstance(body, dict):
             raise ActionError("上传信息无效。")
         name, size = body.get("filename"), body.get("size")
         purpose = body.get("purpose", "update")
-        if not isinstance(purpose, str) or purpose not in {"update", "function"}:
+        if not isinstance(purpose, str) or purpose not in {"update", "function", "function_cover"}:
             raise ActionError("上传用途无效。")
         if (not isinstance(name, str) or len(name) > 160 or name != Path(name).name
                 or "/" in name or "\\" in name or any(ord(c) < 32 for c in name)
@@ -773,7 +812,10 @@ class RemoteActions:
         suffix = Path(name).suffix.lower()
         if purpose == "function" and (suffix != ".zip" or size > MAX_PACKAGE_SIZE):
             raise ActionError("功能请选择不超过 16 MB 的 ZIP 文件。")
-        if suffix not in {".apk", ".exe", ".zip", ".msi", ".bin", ".aab"}:
+        if purpose == "function_cover" and (suffix not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+                                             or size > MAX_COVER_SIZE):
+            raise ActionError("封面请选择不超过 8 MB 的 PNG、JPG、WebP 或 GIF 图片。")
+        if purpose == "update" and suffix not in {".apk", ".exe", ".zip", ".msi", ".bin", ".aab"}:
             raise ActionError("此更新文件类型不受支持。")
         with self._lock:
             self._clean_uploads()
@@ -793,7 +835,8 @@ class RemoteActions:
         self._clean_uploads()
         value = self._uploads.get(identifier)
         if (not value or value["owner"] != self._principal()
-                or (value.get("purpose") == "function" and value.get("session") != self._upload_session())):
+                or (value.get("purpose") in {"function", "function_cover"}
+                    and value.get("session") != self._upload_session())):
             raise ActionError("上传任务已过期或不存在，请重新选择文件。", 404, "UPLOAD_NOT_FOUND")
         return value
 
@@ -807,6 +850,7 @@ class RemoteActions:
             return {"status": "success", "upload": self._upload_view(identifier)}
 
     def upload_chunk(self, identifier):
+        # 只接受当前尾部追加或内容完全一致的已写片段重传；拒绝间隙/部分重叠，避免错误续传拼接。
         offset = request.args.get("offset", "")
         if not re.fullmatch(r"[0-9]{1,12}", offset):
             raise ActionError("上传位置无效。")
@@ -845,6 +889,7 @@ class RemoteActions:
         return {"status": "success", "msg": "上传已取消，临时文件已清理。"}
 
     def _start_publication(self, action, values, audit):
+        # 验证完整上传与用途后交给后台任务；业务回调沿用桌面发布服务，不从手机执行任意脚本。
         if self._publishing:
             raise ActionError("已有更新正在发布，请稍后重试。", 409, "PUBLICATION_RUNNING")
         if action.startswith("function."):
@@ -859,9 +904,16 @@ class RemoteActions:
                     or upload["path"].suffix != ".zip" or upload["offset"] != upload["size"]
                     or upload["path"].stat().st_size != upload["size"]):
                 raise ActionError("功能 ZIP 尚未上传完成，请重新选择文件。")
-            return self._queue_job(lambda: publisher.publish(upload["path"]), upload_id, audit=audit,
+            cover_id = values["cover_upload_id"]
+            cover = self._upload(cover_id)
+            if (cover.get("purpose") != "function_cover" or cover["size"] > MAX_COVER_SIZE
+                    or cover["path"].suffix not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+                    or cover["offset"] != cover["size"] or cover["path"].stat().st_size != cover["size"]):
+                raise ActionError("功能封面图尚未上传完成，请重新选择图片。")
+            return self._queue_job(lambda: publisher.publish(upload["path"], cover["path"]), upload_id,
+                extra_upload_ids=(cover_id,), audit=audit,
                 success_message="功能已签名发布，用户可在功能管理中下载。",
-                failure_message="功能发布失败，请检查 ZIP 结构、function.json 与服务端签名配置。",
+                failure_message="功能发布失败，请检查封面图片、ZIP 结构、function.json 与服务端签名配置。",
                 start_message="正在校验并发布功能…")
         if action == "update.withdraw":
             return self._queue_job(lambda: self._do_update_withdraw("", values), audit=audit, success_message="更新已撤回。")
@@ -897,10 +949,13 @@ class RemoteActions:
         principal = getattr(g, "remote_admin_principal", {})
         return str(principal.get("session_id") or "") if isinstance(principal, dict) else ""
 
-    def _queue_job(self, callback, upload_id=None, *, audit, success_message="更新已发布。",
+    def _queue_job(self, callback, upload_id=None, *, audit, extra_upload_ids=(), success_message="更新已发布。",
                    failure_message="更新发布失败，请检查 APK、签名配置或下载地址后重试。",
                    start_message="正在后台发布更新…"):
-        upload = self._uploads.get(upload_id) if upload_id else None
+        # 工作线程只带已复制的审计身份，不能访问请求上下文；运行期间锁定临时上传，完成后清理。
+        # 任务与回执不持久化，服务重启后客户端需核对实际发布状态，不能把消失的任务直接重试。
+        upload_ids = list(dict.fromkeys(([upload_id] if upload_id else []) + list(extra_upload_ids)))
+        uploads = [(key, self._upload(key)) for key in upload_ids]
         identifier, owner = secrets.token_hex(16), self._principal()
         while len(self._jobs) >= 32:
             old = next((k for k, j in self._jobs.items() if j["state"] != "running"), None)
@@ -909,7 +964,7 @@ class RemoteActions:
             self._jobs.pop(old)
         self._jobs[identifier] = {"id": identifier, "state": "running", "msg": start_message, "owner": owner}
         self._publishing = True
-        if upload:
+        for _, upload in uploads:
             upload["publishing"] = True
 
         def work():
@@ -925,10 +980,10 @@ class RemoteActions:
                     self._publishing = False
                     self._jobs[identifier].update(state=state, msg=message)
                     self.service._status_until = 0
-                    if upload:
+                    for key, upload in uploads:
                         upload["publishing"] = False
                         try:
-                            self._drop_upload(upload_id)
+                            self._drop_upload(key)
                         except OSError:
                             # Retry normal cleanup later if antivirus briefly
                             # holds the completed file; never lose ownership.
@@ -939,7 +994,7 @@ class RemoteActions:
         except Exception:
             self._jobs.pop(identifier, None)
             self._publishing = False
-            if upload:
+            for _, upload in uploads:
                 upload["publishing"] = False
             raise
         return {"msg": start_message, "job": {"id": identifier, "state": "running"}}

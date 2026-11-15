@@ -19,6 +19,7 @@ private typealias SPArgvFn = @convention(c) (
 private let processHandle = dlopen(nil, RTLD_NOW)
 
 private func spResolve(_ name: String) -> SPArgvFn? {
+  // 动态查询可选桥函数，兼容未导出多进程入口的旧运行库，不要求启动时静态链接该符号。
   guard let processHandle,
         let sym = dlsym(processHandle, name) else {
     return nil
@@ -26,6 +27,7 @@ private func spResolve(_ name: String) -> SPArgvFn? {
   return unsafeBitCast(sym, to: SPArgvFn.self)
 }
 
+// 必须在 AppKit 启动之前分流 Python 子进程，否则 spawn 会误开第二个应用窗口。
 if let isMpInvocation = spResolve("serious_python_is_mp_invocation"),
    let runPythonMain = spResolve("serious_python_main"),
    isMpInvocation(CommandLine.argc, CommandLine.unsafeArgv) != 0

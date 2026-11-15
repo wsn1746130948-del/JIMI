@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 聊天列表保持全屏视口，标题与输入栏独立悬浮在列表之上。
+// 通过测得的标题／输入栏高度设置列表滚动内边距；输入框变高时复用原来的滚动控制器。
+// SafeArea 只保护可点击控件，背景仍延伸到摄像头和系统栏区域。
+
 import 'package:flet/flet.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
@@ -30,6 +35,7 @@ class _FloatingChatControlState extends State<FloatingChatControl> {
 
   @override
   Widget build(BuildContext context) {
+    // 内容列表始终占完整视口，用滚动内边距为悬浮头/输入栏留空间，保留原控制器和消息行身份。
     final media = MediaQuery.of(context);
     final top = _headerHeight ?? media.padding.top + 70;
     final bottom = _composerHeight ?? media.padding.bottom + 70;
@@ -107,6 +113,7 @@ class _MeasureRenderBox extends RenderProxyBox {
   @override
   void performLayout() {
     super.performLayout();
+    // 尺寸只在实际变化后帧尾上报，回调要求 render 仍附着，避免已退出聊天的旧测量改变布局。
     if (_previous == size) return;
     _previous = size;
     final measured = size;

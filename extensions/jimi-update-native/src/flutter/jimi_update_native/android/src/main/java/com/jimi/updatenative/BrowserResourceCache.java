@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 浏览器缓存目录的识别与清理辅助，供用户主动清理可再下载的网页资源。
+// 不要将登录数据、聊天记录或未发送附件按浏览器缓存处理；删除边界由调用方和路径校验共同控制。
+
 package com.jimi.updatenative;
 
 import java.util.HashMap;
@@ -14,6 +18,7 @@ final class BrowserResourceCache {
         ResourceView create();
     }
 
+    // 审阅说明：临时创建的 WebView 无论清缓存成功与否都销毁；只清资源缓存，不碰 Cookie 和站点存储。
     static Map<String, Object> clear(Factory factory) {
         ResourceView view = null;
         Map<String, Object> result = new HashMap<>();

@@ -1,7 +1,12 @@
+# 维护说明（职责与约束）
+# 玻璃弹窗的 Python 控件协议，向原生层提供内容、定位与打开／关闭状态。
+# 保持属性命名和 Dart 渲染器一致，默认值应允许未启用新能力的客户端继续工作。
+
 import flet as ft
 
 
 @ft.control("JimiLiquidDialog")
+# 复用 AlertDialog 的内容/操作/关闭事件协议；这里只声明视觉属性，不改变按钮业务与会话生命周期。
 class LiquidDialog(ft.AlertDialog):
     """AlertDialog contract rendered with one live native refractive surface.
 

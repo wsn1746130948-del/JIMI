@@ -1,3 +1,7 @@
+# 有界主页面预构建、聊天尾部预读与原生材质性能模式协调。
+# 控件树只在 UI 循环创建；磁盘预读走工作线程，不发隐藏网络请求。
+# 聊天预览是可丢弃的尾部副本，完整历史仍由 LocalStore 持有，部分预览不得直接覆盖历史。
+
 """Bounded UI preparation and opt-in optics. No hidden animation busy loops."""
 from __future__ import annotations
 
@@ -17,6 +21,7 @@ CHAT_PREVIEW_BYTES = 128 * 1024
 
 
 def make_chat_preview(value: dict) -> dict:
+    # 从最新记录向前截取，并同时限制条数与编码字节；遇超大最新记录即停止，不能伪装成更新的旧尾部。
     """Copy a bounded newest-message suffix, preserving its partial-history flag."""
     messages = value.get("messages", [])
     if not isinstance(messages, list):
@@ -119,6 +124,7 @@ class PerformanceMode:
                     and not ui._full_account_ban and not ui._policy_pending())
 
     def cancel(self) -> None:
+        # 增加两类代次令牌，使主页面预构建和聊天预读同时失效；取消准备不改持久聊天数据。
         self.generation += 1
         self.pending = None
         self.chat_generation += 1
@@ -145,6 +151,7 @@ class PerformanceMode:
         self.ui.page.run_task(self._apply_native)
 
     async def _apply_native(self) -> None:
+        # 按能力探测串行追赶最新启用意图；调用超时可能已在原生成功，因此尝试显式释放不确定租约。
         setter = None
         try:
             service = self.ui._motion_service()
@@ -206,6 +213,7 @@ class PerformanceMode:
                 and self._quiet())
 
     def _quiet(self) -> bool:
+        # 预构建只能发生在无导航、无弹层、无聊天和无手势交互时，避免抢占关键帧或重置输入控制器。
         ui = self.ui
         return (not ui._navigation_transitioning and not ui._ui_switch_pending
                 and not ui._secondary_stack and not ui._secondary_closing
@@ -218,6 +226,7 @@ class PerformanceMode:
                             for dialog in getattr(getattr(ui.page, "_dialogs", None), "controls", ())))
 
     def begin_cache_write(self, scope: str, name: str) -> tuple | None:
+        # 写入开始即使预览失效，并记录最新写序号，避免在途预读覆盖新消息。
         if not name.startswith("chat:"):
             return None
         self.chat_write_serial += 1
@@ -260,6 +269,7 @@ class PerformanceMode:
             self.chat_recent.popitem(last=False)
 
     def remember_chat(self, scope: str, name: str, value: dict) -> None:
+        # 预览按账号分区、LRU 淘汰，并受总内存预算约束；marshal 仅用于本进程创建的快照。
         if (not name.startswith("chat:") or not self.chat_allowed()
                 or not self._ensure_chat_scope(scope)):
             return
@@ -303,6 +313,7 @@ class PerformanceMode:
                 and token == (self.chat_generation, self.ui._cache_scope()))
 
     async def _prepare_chats(self, token: tuple) -> None:
+        # 每轮只预读有限候选；读取后检查账号、空闲状态及写序号，旧磁盘结果不能替换更新的内存预览。
         """A bounded idle pass: disk/JSON off the UI loop, no network requests."""
         ui = self.ui
         try:
@@ -336,6 +347,7 @@ class PerformanceMode:
                 self.chat_pending = None
 
     async def _prepare(self, token: tuple) -> None:
+        # 在主页面动画稳定后逐页预构建；保留 AI 上下文，并只更新离屏面板。
         ui = self.ui
         try:
             # Let the visible page and its entry transition settle first.

@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+// Win32 启动辅助契约集中在此；字符串编码、控制台和环境读取不应访问业务账号状态。
 // Creates a console for the process, and redirects stdout and stderr to
 // it for both the runner and the Flutter library.
 void CreateAndAttachConsole();

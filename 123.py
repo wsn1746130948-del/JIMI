@@ -27,6 +27,8 @@ from jimi_ban_appeals_server import BanAppeals
 from jimi_feedback_server import FeedbackService
 from jimi_private_relay import PrivateRelay, RelayDirectory
 from jimi_functions_server import FunctionPublisher, install_function_routes, build_functions_tab
+from jimi_feature_flags_server import FeatureFlagStore, install_feature_flag_routes, build_feature_flags_tab
+import jimi_chat_media_server as chat_media
 import jimi_server_runtime as server_runtime
 import jimi_ai as ai_runtime
 import jimi_group_assistant as group_ai_runtime
@@ -52,6 +54,15 @@ runtime_logger = server_runtime.configure_runtime_logging(BASE_DIR, app=app)
 server_runtime.install_exception_hooks(runtime_logger)
 # Bound request-body memory; an 8 MB multipart chat image still fits.
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
+
+
+@app.before_request
+# 附件上传单独放宽请求体上限；必须早于解析 multipart 的钩子运行。
+def bound_chat_attachment_request():
+    # Set the per-request bound before any hook parses multipart form data.
+    # Existing routes retain their original, smaller body limit.
+    if request.endpoint == "upload_chat_attachment":
+        request.max_content_length = chat_media.MAX_ATTACHMENT_BYTES + 1024 * 1024
 
 USER_DB = os.path.join(BASE_DIR, "users_db.json")
 UID_DB = os.path.join(BASE_DIR, "uids_db.json")
@@ -85,8 +96,11 @@ except (ValueError, OSError):
 install_update_routes(app, mobile_update_publisher)
 function_publisher = FunctionPublisher(os.path.join(BASE_DIR, "functions"), mobile_update_publisher)
 install_function_routes(app, function_publisher)
+feature_flags = FeatureFlagStore(os.path.join(BASE_DIR, "mobile_features.json"))
+install_feature_flag_routes(app, feature_flags)
 COMPLIANCE_DIR = os.path.join(BASE_DIR, "uploads", "compliance")
 MEDIA_DIR = os.path.join(BASE_DIR, "uploads", "media")
+CHAT_ATTACHMENT_DIR = os.path.join(BASE_DIR, "uploads", "chat_attachments")
 
 UPDATE_CHANNELS = ("desktop", "mobile", "server")
 UPDATE_CHANNEL_LABELS = {
@@ -135,6 +149,7 @@ AI_TYPING_TIMEOUT_MS = 120000
 server_http_state = "starting"
 
 
+# 只修复遗留占位的显示状态；不重新调用 AI、不重复扣除群主额度。
 def finalize_stale_ai_typing(messages, now_ms=None):
     """把异常中断后遗留的 AI 占位转成可重试提示，避免永久显示哈气中。"""
     current_ms = int(now_ms if now_ms is not None else time.time() * 1000)
@@ -156,6 +171,8 @@ def finalize_stale_ai_typing(messages, now_ms=None):
     return changed
 
 
+# 通用 JSON 读取遇到异常会退回默认值；权限、协议、编号等关键数据需使用各自严格读取函数。
+# 单次读写有锁不等于读—改—写事务，跨步骤更新仍需由调用者持有 DB_LOCK。
 def load_db(file_name, default_type=None):
     if default_type is None: default_type = {}
     with DB_LOCK:
@@ -168,6 +185,8 @@ def load_db(file_name, default_type=None):
     return default_type
 
 
+# 先持久化临时文件，再原子替换正式 JSON；后台通知索引只在主数据提交后更新。
+# 通知索引失败不回滚已提交聊天，避免客户端重试产生重复发送。
 def save_db(file_name, data):
     """同目录临时文件原子替换，避免并发请求写坏 JSON。"""
     with DB_LOCK:
@@ -196,6 +215,7 @@ def save_db(file_name, data):
                     runtime_logger.exception("background_inbox_commit_failed")
 
 
+# 公开群号登记与内部群 ID 分离；迁移、补号和计数更新统一在数据库锁内完成。
 def ensure_group_numbers(groups=None):
     """公开群号只追加；内部群 ID 不变，解散后的号码和计数也不回收。"""
     with DB_LOCK:
@@ -254,6 +274,7 @@ def ensure_group_numbers(groups=None):
         return state
 
 
+# 公开输入限定为七位 ASCII 数字，避免 Unicode 数字和前导零产生多个同义群号。
 def normalize_group_number(value):
     number = str(value or "").strip()
     if not number.isascii() or not number.isdigit() or len(number) != 7 or number[0] == "0":
@@ -261,6 +282,7 @@ def normalize_group_number(value):
     return str(int(number))
 
 
+# 只通过登记表查询现存群；历史保留号码不会自动复活已经解散的群。
 def find_group_by_number(number, groups=None):
     groups = load_db(GROUP_DB) if groups is None else groups
     numbers = ensure_group_numbers(groups)["groups"]
@@ -270,6 +292,7 @@ def find_group_by_number(number, groups=None):
     return None, None
 
 
+# 搜索结果仅投影基础资料及查看者的成员状态，不返回聊天内容。
 def group_preview(group_id, group, viewer):
     members = list(dict.fromkeys(group.get("members", [])))
     return {"id": group_id, "group_number": ensure_group_numbers()["groups"][group_id],
@@ -277,6 +300,7 @@ def group_preview(group_id, group, viewer):
             "member_count": len(members), "is_member": viewer in members}
 
 
+# 入群申请包含幂等处理状态，损坏时抛错而不是覆盖为空集合。
 def load_group_requests():
     """申请数据库损坏不能静默清空，否则会丢失待处理申请和幂等状态。"""
     if not os.path.exists(GROUP_REQUEST_DB):
@@ -288,6 +312,7 @@ def load_group_requests():
     return records
 
 
+# 兼容客户端平台别名；未知值返回 None，由路由决定是否拒绝。
 def normalize_update_channel(value, default="desktop"):
     """把新旧客户端使用的渠道名称统一成服务端内部名称。"""
     text = str(value or "").strip().lower()
@@ -296,6 +321,7 @@ def normalize_update_channel(value, default="desktop"):
     return UPDATE_CHANNEL_ALIASES.get(text)
 
 
+# 构造每个更新渠道的独立空记录，避免共享可变默认配置。
 def empty_update_entry():
     return {
         "display_version": "",
@@ -311,6 +337,7 @@ def empty_update_entry():
     }
 
 
+# 旧记录没有发布批次时按内容生成稳定标识，使读取兼容且不反复触发同一更新。
 def normalize_update_entry(value, channel):
     """补齐更新记录字段，并为旧版单渠道记录生成稳定的发布批次编号。"""
     source = value if isinstance(value, dict) else {}
@@ -340,6 +367,7 @@ def normalize_update_entry(value, channel):
     return entry
 
 
+# 只读取 APK 内的 Flet 应用包计算摘要；不安装 APK，也不执行包内代码。
 def mobile_bundle_fingerprint(apk_path):
     """Identify the Flet program packed into a local APK, without relying on its display version."""
     try:
@@ -352,6 +380,7 @@ def mobile_bundle_fingerprint(apk_path):
         return ""
 
 
+# 统一三渠道结构；migrate=True 的读取可能写回兼容后的配置。
 def load_update_manifest(migrate=True):
     """读取三渠道更新配置，并自动兼容早期扁平 version.json。"""
     raw = load_db(VERSION_FILE, {})
@@ -371,6 +400,7 @@ def load_update_manifest(migrate=True):
     return manifest
 
 
+# 手机旧记录缺少应用摘要时从已发布本地 APK 补算，其他渠道不扫描包内容。
 def get_update_entry(channel):
     entry = load_update_manifest().get(channel, empty_update_entry())
     if channel == "mobile" and not entry.get("bundle_fingerprint"):
@@ -405,6 +435,7 @@ if not os.path.exists(ANNOUNCE_FILE):
     with open(ANNOUNCE_FILE, "w", encoding="utf-8") as f: f.write("🎉 欢迎来到基米talk！")
 
 
+# UID 记录只追加；账号注销后重建会换号，从而隔离申诉、反馈等按 UID 归属的记录。
 def ensure_user_uids(new_account=None):
     """首次为老用户补号；之后只追加，保留计数以免注销后的编号被复用。"""
     with DB_LOCK:
@@ -485,6 +516,7 @@ def ensure_user_uids(new_account=None):
 ensure_user_uids()
 
 
+# 封禁数据使用严格加载，读取失败不能把被限制账号当作正常账号放行。
 def load_account_bans():
     """不能像普通缓存一样忽略损坏的文件，否则封禁可能失效。"""
     with DB_LOCK:
@@ -497,6 +529,7 @@ def load_account_bans():
         return bans
 
 
+# 以服务器时间判断未撤销且尚未到期的封禁，历史记录仍保留。
 def active_account_ban(phone, now=None):
     record = load_account_bans().get(phone)
     if record and not record.get("revoked_at") and float(record["until"]) > (time.time() if now is None else now):
@@ -504,6 +537,7 @@ def active_account_ban(phone, now=None):
     return None
 
 
+# 将管理员输入的时长单位换算为服务器截止时间；月年使用日历边界处理。
 def account_ban_deadline(amount, unit, now=None):
     text = str(amount).strip()
     if not text.isascii() or not text.isdigit() or not 0 < int(text) <= 876000:
@@ -530,6 +564,7 @@ def account_ban_deadline(amount, unit, now=None):
         raise ValueError("封禁单位或时长无效，请选择有效单位和 100 年以内的正整数时长") from exc
 
 
+# 建立新的封禁事件并保留历史；事件标识用于申诉与重复审核隔离。
 def set_account_ban(phone, amount, unit, now=None, mode="chat", reason="管理员手动封禁",
                     source="管理员", notice="", moderation=None, public_reason=None):
     if mode not in ("chat", "full"):
@@ -561,6 +596,7 @@ def set_account_ban(phone, amount, unit, now=None, mode="chat", reason="管理�
         return record
 
 
+# 通过撤销时间解除限制而非删除封禁记录，便于保留审查历史。
 def release_account_ban(phone):
     with DB_LOCK:
         bans = load_account_bans()
@@ -572,6 +608,7 @@ def release_account_ban(phone):
             save_db(BAN_DB, bans)
 
 
+# 整理面向用户的封禁原因，兼容早期没有完整理由的记录。
 def account_ban_reason(record):
     reason = str(record.get("public_reason") or record.get("reason") or "").strip()
     if record.get("source") == "违禁词自动检测":
@@ -582,6 +619,7 @@ def account_ban_reason(record):
     return reason
 
 
+# 将内部封禁记录整理为统一状态字段，供账号状态和申诉复用。
 def account_ban_details(record):
     full = record.get("mode", "chat") == "full"
     until = float(record["until"])
@@ -600,6 +638,7 @@ def account_ban_details(record):
             "until_text": until_text, "reason": reason, "message": message}
 
 
+# 返回当前有效封禁；用于请求拦截和界面状态，而不是身份验证。
 def account_ban_status(phone):
     record = active_account_ban(phone)
     return account_ban_details(record) if record else None
@@ -614,6 +653,7 @@ list_ban_appeals = ban_appeals.list_appeals
 review_ban_appeal = ban_appeals.review
 
 
+# 输出好友可见的限制摘要，避免直接返回完整管理员审查记录。
 def public_account_ban(phone):
     record = active_account_ban(phone)
     if not record:
@@ -625,6 +665,7 @@ def public_account_ban(phone):
             "message": f"该用户已被{'完全封禁' if mode == 'full' else '聊天封禁'}，暂时无法回复。\n解封时间：{until_text}（服务器时间）"}
 
 
+# 创建独立的默认审核规则，读配置前无需修改现有规则文件。
 def default_moderation_rules():
     return {
         "light": {"words": [], "message": "您的消息含有轻度违禁内容，已拒绝发送，请修改后再发送。"},
@@ -637,12 +678,14 @@ def default_moderation_rules():
     }
 
 
+# 把待匹配文本规范化，减少大小写和字符形态差异造成的漏匹配。
 def normalize_moderation_text(text):
     # 普通子串匹配，不执行管理员输入的正则；统一全半角、大小写并移除零宽字符。
     return "".join(c for c in unicodedata.normalize("NFKC", str(text)).casefold()
                    if unicodedata.category(c) != "Cf")
 
 
+# 严格验证管理员规则结构与边界；不直接相信客户端或损坏文件中的类型。
 def validate_moderation_rules(value):
     if not isinstance(value, dict):
         raise ValueError("违禁词配置格式错误")
@@ -677,6 +720,7 @@ def validate_moderation_rules(value):
     return result
 
 
+# 规则缺失可使用默认配置；格式错误应传给调用层决定拒绝发布。
 def load_moderation_rules():
     if not os.path.exists(MODERATION_CONFIG):
         return default_moderation_rules()
@@ -684,6 +728,7 @@ def load_moderation_rules():
         return validate_moderation_rules(json.load(stream))
 
 
+# 审核发生在写入聊天之前；同一消息标识用来关联审查事件，降低重试重复记录。
 def moderate_chat_message(sender, room_id, client_message_id, message):
     """调用者持有 DB_LOCK；拒绝回执、计次、处罚、审计在同一个原子文件提交。"""
     bans = load_account_bans()
@@ -710,7 +755,7 @@ def moderate_chat_message(sender, room_id, client_message_id, message):
                 "msg": status["message"], "account_ban": status, "banned_until": status["until"]}
     rules = load_moderation_rules()
     pieces = [str(message.get("msg") or "")]
-    pending = [message.get("share_data")]
+    pending = [message.get("share_data"), message.get("attachment")]
     while pending:
         item = pending.pop()
         if isinstance(item, str):
@@ -779,7 +824,7 @@ def moderate_chat_message(sender, room_id, client_message_id, message):
 BAN_ACTOR_FIELDS = {
     # 聊天封禁：允许登录、搜索、账号管理和读取已有会话；禁止聊天交互。
     "add_friend": "my_phone", "delete_friend": "my_phone", "respond_friend_request": "phone",
-    "upload_chat_image": "sender", "send_msg": "sender", "recall_message": "phone",
+    "upload_chat_image": "sender", "upload_chat_attachment": "sender", "send_msg": "sender", "recall_message": "phone",
     "create_group": "owner", "set_group_avatar": "phone",
     "request_group_join": "phone", "respond_group_request": "phone",
     "set_group_ai_avatar": "phone", "group_invite": "owner", "group_kick": "owner",
@@ -794,11 +839,13 @@ BAN_ACTOR_FIELDS = {
 PUBLIC_BOOTSTRAP_ENDPOINTS = frozenset({
     "ping", "mobile_capabilities", "check_update", "download_update",
     "mobile_update_manifest", "mobile_update_artifact",
-    "function_catalog", "function_package",
+    "function_catalog", "function_package", "mobile_features",
 })
 
 
 @app.before_request
+# 此钩子按请求声明的账号执行封禁规则；普通账号接口沿用既有无统一会话验证设计。
+# 远程管理、私聊中继使用自身权限边界；公开更新入口必须允许旧客户端恢复。
 def enforce_account_ban():
     if request.endpoint == "private_chat_relay":
         # The relay authenticates both endpoints itself. Do not parse unbounded
@@ -818,7 +865,7 @@ def enforce_account_ban():
     if not hasattr(data, "get"):
         data = {}
     actor_field = field or {
-        "get_msg": "p1", "get_friends": "phone", "search_group": "phone", "mark_read": "phone",
+        "get_msg": "p1", "get_chat_attachment": "phone", "get_friends": "phone", "search_group": "phone", "mark_read": "phone",
         "group_info": "phone", "set_avatar": "phone", "change_nickname": "phone",
         "change_password": "phone", "update_location": "phone", "upload_photo": "phone",
         "get_command": "phone", "mobile_ai_search": "phone",
@@ -844,6 +891,7 @@ def enforce_account_ban():
     return None
 
 
+# 协议版本和接受记录是权限数据；损坏时不能静默降级为未发布协议。
 def load_policy_store():
     if not os.path.exists(POLICY_DB):
         return {"draft": {"agreement": "", "privacy": ""}, "published": None, "acceptances": {}}
@@ -859,6 +907,7 @@ def load_policy_store():
     return data
 
 
+# 只保存管理端草稿，不改变用户当前必须接受的已发布版本。
 def save_policy_draft(agreement, privacy):
     with DB_LOCK:
         store = load_policy_store()
@@ -866,6 +915,7 @@ def save_policy_draft(agreement, privacy):
         save_db(POLICY_DB, store)
 
 
+# 正文发生变化才生成新版本；版本改变后客户端需重新确认协议。
 def publish_policies(agreement, privacy):
     agreement, privacy = agreement.strip(), privacy.strip()
     if not agreement or not privacy:
@@ -884,6 +934,7 @@ def publish_policies(agreement, privacy):
         return published
 
 
+# 按账号接受版本与当前发布版本比较，仅投影状态不替用户同意。
 def policy_status(phone):
     with DB_LOCK:
         store = load_policy_store()
@@ -905,6 +956,7 @@ atexit.register(private_relay.close)
 
 
 @app.route('/api/policies', methods=['GET'])
+# 公开提供当前协议正文，读取失败用 503 提示客户端保留当前状态。
 def get_policies():
     try:
         with DB_LOCK:
@@ -914,6 +966,7 @@ def get_policies():
 
 
 @app.route('/api/policies/accept', methods=['POST'])
+# 必须明确同意且版本一致才写入接受记录；账号来源仍遵循旧接口信任边界。
 def accept_policies():
     data = request.get_json(silent=True) or {}
     phone = str(data.get("phone") or "")
@@ -930,6 +983,7 @@ def accept_policies():
 
 
 @app.before_request
+# 只检查已声明账号是否同意协议；不能把此业务检查当作登录凭据校验。
 def enforce_policy_acceptance():
     if request.endpoint == "private_chat_relay":
         return None  # The relay checks both accounts' current policies inside the operation.
@@ -943,7 +997,7 @@ def enforce_policy_acceptance():
     data = request.get_json(silent=True) if request.is_json else request.form
     data = data if hasattr(data, "get") else {}
     field = BAN_ACTOR_FIELDS.get(request.endpoint) or {
-        "get_msg": "p1", "get_friends": "phone", "search_group": "phone", "mark_read": "phone", "group_info": "phone",
+        "get_msg": "p1", "get_chat_attachment": "phone", "get_friends": "phone", "search_group": "phone", "mark_read": "phone", "group_info": "phone",
         "set_avatar": "phone", "change_nickname": "phone", "change_password": "phone",
         "update_location": "phone", "get_command": "phone", "upload_photo": "phone", "mobile_ai_search": "phone",
     }.get(request.endpoint)
@@ -960,16 +1014,19 @@ def enforce_policy_acceptance():
     return None
 
 
+# 在线状态只驻留内存；心跳和业务请求共同更新最后活动时间。
 def mark_active(phone):
     if phone:
         with DB_LOCK:
             online_users_map[phone] = time.time()
 
 
+# 生成相对媒体 URL，具体服务器地址由客户端当前连接决定。
 def public_media_url(filename):
     return f"/api/media/{filename}" if filename else ""
 
 
+# 读取公开昵称、头像、UID；不把用户密码投影到账号摘要。
 def user_summary(phone, profiles=None, avatars=None):
     profiles = profiles if profiles is not None else load_db(PROFILE_DB)
     avatars = avatars if avatars is not None else load_db(AVATAR_DB)
@@ -978,6 +1035,7 @@ def user_summary(phone, profiles=None, avatars=None):
             "uid": load_db(UID_DB).get("accounts", {}).get(phone, "")}
 
 
+# 这里仅做长度和文件头检查，保留原始图片字节；不是完整解码或元数据清洗。
 def save_uploaded_image(file_storage, prefix, max_bytes=8 * 1024 * 1024):
     if file_storage is None or not file_storage.filename:
         raise ValueError("没有选择图片")
@@ -1008,11 +1066,13 @@ def save_uploaded_image(file_storage, prefix, max_bytes=8 * 1024 * 1024):
     return public_media_url(filename)
 
 
+# 助手名称以群配置优先，旧群无自定义值时回退默认显示名。
 def group_assistant_name(group):
     value = group.get("ai_name")
     return value.strip() if isinstance(value, str) and value.strip() else JIMI_AI_NAME
 
 
+# 为界面拼装成员、助手和未读提及状态；读取已保存消息，不触发 AI 推理。
 def group_summary(group_id, group, profiles=None, avatars=None, viewer=None, chats=None, read_states=None):
     members = list(dict.fromkeys(group.get("members", [])))
     member_details = [user_summary(p, profiles, avatars) for p in members]
@@ -1052,6 +1112,7 @@ def group_summary(group_id, group, profiles=None, avatars=None, viewer=None, cha
     }
 
 
+# 已读游标是房间列表位置，统计游标之后由对方发送的记录。
 def conversation_unread_count(viewer, other_phone, chats=None, read_states=None):
     chats = chats if chats is not None else load_db(CHAT_DB)
     read_states = read_states if read_states is not None else load_db(READ_DB)
@@ -1069,6 +1130,7 @@ class GroupAIQuotaUnavailable(AIServiceUnavailable):
     """The owner's finite Plus bucket cannot reserve this group request."""
 
 
+# 集中维护单人搜索的系统角色提示，客户端历史无法覆盖此系统消息。
 def jimi_system_prompt():
     return (
         "你叫小基米，是一只可爱、呆萌、友善又聪明的猫娘。"
@@ -1079,6 +1141,7 @@ def jimi_system_prompt():
     )
 
 
+# 群助手提示使用当前群内名称，具体接话模式由调用层继续补充。
 def group_jimi_system_prompt(name=None):
     return (
         f"你的名字是{name or JIMI_AI_NAME}。"
@@ -1087,6 +1150,7 @@ def group_jimi_system_prompt(name=None):
     )
 
 
+# 此处只构造供应商的联网检索参数；实际付费调用由 AI 请求层执行。
 def web_search_tools(query):
     return [{"type": "web_search", "web_search": {
         "enable": True,
@@ -1095,6 +1159,7 @@ def web_search_tools(query):
     }}]
 
 
+# 密钥只从部署环境或同目录配置读入，不把密钥写进日志或错误提示。
 def load_zhipu_api_key():
     """只允许从环境变量或服务端同目录文件读取密钥。"""
     key = str(os.environ.get("ZHIPUAI_API_KEY", "")).strip()
@@ -1114,6 +1179,7 @@ def load_zhipu_api_key():
     return key
 
 
+# 延迟导入供应商 SDK，未安装依赖时普通聊天仍可启动。
 def create_zhipu_client():
     try:
         from zhipuai import ZhipuAI
@@ -1122,6 +1188,7 @@ def create_zhipu_client():
     return ZhipuAI(api_key=load_zhipu_api_key())
 
 
+# 限制历史条数和单条长度，丢弃外部 system 角色，系统提示由服务端负责。
 def normalize_ai_history(raw_messages):
     """只接受用户/助手历史；系统提示始终由服务端注入。"""
     if raw_messages in (None, ""):
@@ -1143,6 +1210,7 @@ def normalize_ai_history(raw_messages):
     return normalized
 
 
+# 兼容旧智谱调用路径；此函数会发起真实外部请求，离线检查必须替换调用依赖。
 def run_zhipu_chat(client, system_prompt, messages, search_query):
     response = client.chat.completions.create(
         model=AI_MODEL,
@@ -1153,6 +1221,7 @@ def run_zhipu_chat(client, system_prompt, messages, search_query):
     return str(response.choices[0].message.content or "").strip()
 
 
+# 价格以规范化字符串保存，避免二进制浮点舍入改变管理员输入。
 def normalize_plus_offer_price(value):
     if value is None:
         return None
@@ -1170,6 +1239,7 @@ def normalize_plus_offer_price(value):
     return f"{whole}.{fraction.ljust(2, '0')}"
 
 
+# 同时校验额度策略、设备计数和群助手事件；损坏时抛错以免错误发放额度。
 def load_plus_store():
     with DB_LOCK:
         if not os.path.exists(PLUS_DB):
@@ -1242,6 +1312,7 @@ def load_plus_store():
         return store
 
 
+# 修改重置窗口会换策略标识并清空设备窗口；单纯修改额度不重置已用次数。
 def save_plus_policy(limit, reset_seconds=0, reset_anchor=None, *, plus_question_limit=...):
     if type(limit) is not int or not 0 <= limit <= 1_000_000_000:
         raise ValueError("普通用户体验次数请填写 0 到 1000000000 的整数")
@@ -1270,6 +1341,7 @@ def save_plus_policy(limit, reset_seconds=0, reset_anchor=None, *, plus_question
         return store
 
 
+# 有效会员续期从较晚的当前时间或原到期时间累加，避免损失剩余时长。
 def set_user_plus(phone, enabled, duration_seconds=None):
     if type(enabled) is not bool:
         raise ValueError("Plus 权限必须为开启或关闭")
@@ -1295,6 +1367,7 @@ def set_user_plus(phone, enabled, duration_seconds=None):
         save_db(PLUS_DB, store)
 
 
+# 在同一快照内汇总设备用量和群助手费用，适合列表批量展示。
 def plus_status_from_store(phone, store, device_id="", now=None):
     """Project an already-validated snapshot without rereading whole DBs per row."""
     account = store["users"].get(phone, {})
@@ -1317,6 +1390,7 @@ def plus_status_from_store(phone, store, device_id="", now=None):
     return ai_runtime.validate_plus_status(status)
 
 
+# 先确认账号仍存在，再读取并投影服务端额度状态。
 def plus_status_for(phone, device_id=""):
     with DB_LOCK:
         if phone not in load_db(USER_DB):
@@ -1324,6 +1398,7 @@ def plus_status_for(phone, device_id=""):
         return plus_status_from_store(phone, load_plus_store(), device_id)
 
 
+# 客户端累计计数按最大值合并，重传不会增加次数；只接受当前策略窗口。
 def merge_plus_usage(phone, report):
     if (not isinstance(report, dict) or not isinstance(report.get("device_id"), str)
             or not re.fullmatch(r"[0-9a-f]{32}", report["device_id"])
@@ -1356,12 +1431,14 @@ def merge_plus_usage(phone, report):
         return plus_status_from_store(phone, store, report["device_id"])
 
 
+# 价格和收款图片可用性一起展示，文件存在并不代表任何支付已经完成。
 def current_plus_offer():
     with DB_LOCK:
         price = (load_plus_store().get("offer") or {}).get("price")
         return {"price": price, "payment_available": price is not None and os.path.isfile(PLUS_PAYMENT_CODE)}
 
 
+# 只更新报价字段，保留会员、额度和历史使用记录。
 def save_plus_offer_price(value):
     price = normalize_plus_offer_price(value)
     with DB_LOCK:
@@ -1373,6 +1450,7 @@ def save_plus_offer_price(value):
     return price
 
 
+# 先验证格式与像素上限，再完整解码，阻止截断图片进入收款码发布。
 def validate_plus_payment_code(raw):
     if not isinstance(raw, bytes) or not raw or len(raw) > PLUS_PAYMENT_MAX_BYTES:
         raise ValueError("收款码图片不能为空，且不能超过2MiB")
@@ -1392,6 +1470,7 @@ def validate_plus_payment_code(raw):
     return mime
 
 
+# 验证成功后在同目录原子替换收款码，失败时原图片继续可用。
 def save_plus_payment_code(raw):
     mime = validate_plus_payment_code(raw)
     with DB_LOCK:
@@ -1410,6 +1489,7 @@ def save_plus_payment_code(raw):
     return mime
 
 
+# 只删除收款图片；缺失视为已删除，报价和会员记录不受影响。
 def delete_plus_payment_code():
     with DB_LOCK:
         try:
@@ -1418,6 +1498,7 @@ def delete_plus_payment_code():
             pass
 
 
+# AI 草稿和已发布快照分别保存；读取失败不能自动覆盖管理员配置。
 def load_ai_service_store():
     """Strict reads preserve damaged configuration instead of replacing it."""
     with DB_LOCK:
@@ -1438,6 +1519,7 @@ def load_ai_service_store():
         return {"schema": 1, "profiles": profiles, "published": published}
 
 
+# 编辑只更新草稿列表；发布动作才会切换客户端看到的配置。
 def save_ai_service_profile(profile):
     normalized = ai_runtime.profile_for_publication(profile)
     with DB_LOCK:
@@ -1452,6 +1534,7 @@ def save_ai_service_profile(profile):
     return normalized
 
 
+# 保留单模型发布兼容路径，发布前检查 Plus 体验额度是否已配置。
 def publish_ai_service(profile_id):
     with DB_LOCK:
         store = load_ai_service_store()
@@ -1471,6 +1554,7 @@ def publish_ai_service(profile_id):
         return release
 
 
+# 一次发布有序模型列表和默认模型；整份快照原子替换，避免混合新旧模型。
 def publish_ai_services(profile_ids, default_id=None):
     """Publish one atomic, ordered catalog; editing drafts never alters it."""
     if (not isinstance(profile_ids, list) or len(profile_ids) > 32
@@ -1500,6 +1584,7 @@ def publish_ai_services(profile_ids, default_id=None):
         return release
 
 
+# 删除已发布模型时同步修正默认模型，防止目录引用不存在的条目。
 def delete_ai_service(profile_id):
     with DB_LOCK:
         store = load_ai_service_store()
@@ -1517,11 +1602,13 @@ def delete_ai_service(profile_id):
         save_db(AI_SERVICES_DB, store)
 
 
+# 读取已发布默认模型，不把未发布的编辑草稿当作线上配置。
 def get_published_ai_profile():
     published = load_ai_service_store()["published"]
     return ai_runtime.select_profile(published)
 
 
+# 取发布快照后构造供应商请求；群助手可固定同一快照贯穿预留和推理阶段。
 def run_configured_ai_chat(system_prompt, messages, search_query, legacy_client=None,
                            *, published_snapshot=None, use_snapshot=False, structured_response=False):
     published = published_snapshot if use_snapshot else load_ai_service_store()["published"]
@@ -1556,6 +1643,7 @@ def run_configured_ai_chat(system_prompt, messages, search_query, legacy_client=
     return answer, str(result.get("model") or profile["model"])
 
 
+# 位置游标切片有最大条数；撤回使用原位置墓碑，另附撤回列表通知已越过游标的客户端。
 def incremental_message_payload(messages, data):
     try:
         after_index = int(data.get("after_index", 0))
@@ -1590,11 +1678,13 @@ def incremental_message_payload(messages, data):
 # 【2. Flask 路由接口】
 # =====================================================================
 @app.route('/api/ping', methods=['GET'])
+# 供连接探测使用，不依赖账号数据库或付费 AI 服务。
 def ping():
     return jsonify({"status": "ok"})
 
 
 @app.route('/api/ai_config', methods=['GET'])
+# 按客户端兼容能力选择发布目录结构；plus 参数是能力声明，不是会员凭据。
 def get_ai_config():
     try:
         published = load_ai_service_store()["published"]
@@ -1636,6 +1726,7 @@ def get_ai_config():
 
 
 @app.after_request
+# 收款信息不允许中间缓存，避免用户继续看到被管理员撤换的旧图片。
 def plus_payment_response_headers(response):
     if request.endpoint in {"get_plus_offer", "get_plus_payment_code"}:
         response.headers["Cache-Control"] = "no-store, private"
@@ -1645,6 +1736,7 @@ def plus_payment_response_headers(response):
 
 
 @app.route('/api/plus_offer', methods=['GET'])
+# 返回公开报价与收款图片状态，不在该接口开通会员。
 def get_plus_offer():
     phone = str(request.headers.get("X-Jimi-Account") or "").strip()
     if not phone or phone not in load_db(USER_DB):
@@ -1656,6 +1748,7 @@ def get_plus_offer():
 
 
 @app.route('/api/plus_payment_code', methods=['GET'])
+# 图片读取和报价检查在同一数据库锁内完成，响应仍需要客户端自行展示。
 def get_plus_payment_code():
     phone = str(request.headers.get("X-Jimi-Account") or "").strip()
     if not phone or phone not in load_db(USER_DB):
@@ -1675,6 +1768,7 @@ def get_plus_payment_code():
 
 
 @app.route('/api/plus_sync', methods=['POST'])
+# 校验设备和窗口计数再合并；请求账号沿用既有普通接口的声明式信任边界。
 def plus_sync():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
@@ -1703,6 +1797,7 @@ def plus_sync():
 
 
 @app.after_request
+# 登录或心跳成功后附加额度状态；额度读取失败不撤销已经成功的登录响应。
 def attach_plus_status(response):
     if request.endpoint not in {"login", "heartbeat"} or response.status_code >= 400:
         return response
@@ -1727,6 +1822,7 @@ def attach_plus_status(response):
 
 
 @app.route('/api/heartbeat', methods=['POST'])
+# 轻量心跳更新在线时间，封禁和协议状态随响应返回供客户端展示。
 def heartbeat():
     data = request.get_json(silent=True)
     phone = str(data.get("phone") or "").strip() if isinstance(data, dict) else ""
@@ -1740,6 +1836,7 @@ def heartbeat():
 
 
 @app.route('/api/mobile/capabilities', methods=['GET'])
+# 能力声明用于旧客户端选择兼容路径，不等于当前账号获准使用所有功能。
 def mobile_capabilities():
     return jsonify({
         "status": "success",
@@ -1766,6 +1863,7 @@ def mobile_capabilities():
 
 
 @app.route('/api/register', methods=['POST'])
+# 注册写入用户、资料、头像、UID 和协议接受记录；多文件写入并非单一磁盘事务。
 def register():
     phone, pwd, nickname = request.json.get('phone'), request.json.get('password'), request.json.get('nickname',
                                                                                                      '神秘用户')
@@ -1794,6 +1892,7 @@ def register():
 
 
 @app.route('/api/login', methods=['POST'])
+# 普通登录只比较现有密码；反馈、申诉、密聊等窄作用域凭据由各自响应钩子附加。
 def login():
     body = request.get_json(silent=True)
     body = body if isinstance(body, dict) else {}
@@ -1807,6 +1906,7 @@ def login():
 
 
 @app.route('/api/change_nickname', methods=['POST'])
+# 更新昵称需要读—改—写资料文件；这里仍沿用旧接口的声明账号作为目标。
 def change_nickname():
     phone, new_nickname = request.json.get('phone'), request.json.get('new_nickname')
     mark_active(phone)
@@ -1817,6 +1917,7 @@ def change_nickname():
 
 
 @app.route('/api/change_password', methods=['POST'])
+# 旧密码比较是当前入口的修改条件；需注意缺失字段与不存在账号都可能得到 None。
 def change_password():
     phone, old_pwd, new_pwd = request.json.get('phone'), request.json.get('old_password'), request.json.get(
         'new_password')
@@ -1830,6 +1931,7 @@ def change_password():
 
 
 @app.route('/api/delete_account', methods=['POST'])
+# 注销依次移除账号、资料、好友关系及相关群聊；这些文件逐个保存，不能整体回滚。
 def delete_account():
     phone = request.json.get('phone')
     users = load_db(USER_DB)
@@ -1873,6 +1975,7 @@ def delete_account():
 
 
 @app.route('/api/add_friend', methods=['POST'])
+# 同一方向待处理好友申请幂等复用，已经是好友时直接返回成功。
 def add_friend():
     data = request.json or {}
     my_phone, friend_phone = str(data.get('my_phone') or '').strip(), str(data.get('friend_phone') or '').strip()
@@ -1895,6 +1998,7 @@ def add_friend():
 
 
 @app.route('/api/respond_friend_request', methods=['POST'])
+# 接受时先补齐双向好友关系，再完成申请状态；重复处理返回既有结果。
 def respond_friend_request():
     data = request.json or {}
     phone = str(data.get('phone') or '')
@@ -1931,6 +2035,7 @@ def respond_friend_request():
 
 
 @app.route('/api/delete_friend', methods=['POST'])
+# 删除双向好友关系，历史聊天记录保留；后台收信会重新检查当前好友关系。
 def delete_friend():
     my_phone, friend_phone = request.json.get('my_phone'), request.json.get('friend_phone')
     mark_active(my_phone)
@@ -1942,6 +2047,7 @@ def delete_friend():
 
 
 @app.route('/api/get_friends', methods=['POST'])
+# 聚合好友、群、未读数和待处理申请；入群审核权限依照当前群主。
 def get_friends():
     my_phone = request.json.get('phone')
     mark_active(my_phone)
@@ -1980,6 +2086,7 @@ def get_friends():
 
 
 @app.route('/api/search_group', methods=['POST'])
+# 数字群号只用于查找公开群概况，加入仍需单独申请并经群主处理。
 def search_group():
     data = request.get_json(silent=True) or {}
     phone, number = str(data.get("phone") or "").strip(), normalize_group_number(data.get("group_number"))
@@ -1997,6 +2104,7 @@ def search_group():
 
 
 @app.route('/api/request_group_join', methods=['POST'])
+# 已有成员直接返回；相同账号对同一群的待处理申请只保留一份。
 def request_group_join():
     data = request.get_json(silent=True) or {}
     phone, number = str(data.get("phone") or "").strip(), normalize_group_number(data.get("group_number"))
@@ -2022,6 +2130,7 @@ def request_group_join():
 
 
 @app.route('/api/respond_group_request', methods=['POST'])
+# 当前群主在锁内决定申请；成员先落盘，再提交状态以支持幂等重试。
 def respond_group_request():
     data = request.get_json(silent=True) or {}
     phone, request_id = str(data.get("phone") or "").strip(), str(data.get("request_id") or "")
@@ -2064,6 +2173,7 @@ def respond_group_request():
 
 
 @app.route('/api/profile', methods=['POST'])
+# 查询目标账号的公开资料；目标 phone 不应被误认为访问者身份。
 def get_profile():
     phone = request.json.get('phone')
     if phone not in load_db(USER_DB):
@@ -2072,11 +2182,13 @@ def get_profile():
 
 
 @app.route('/api/media/<path:filename>', methods=['GET'])
+# 历史媒体路径公开读取；聊天图片与头像共享该路径，不能视作会话级访问控制。
 def get_media(filename):
     return send_from_directory(MEDIA_DIR, filename)
 
 
 @app.route('/api/set_avatar', methods=['POST'])
+# 先保存图片再更新头像引用；当前实现未在此步骤回收旧图片。
 def set_avatar():
     phone = request.form.get('phone', '').strip()
     if phone not in load_db(USER_DB):
@@ -2093,6 +2205,7 @@ def set_avatar():
 
 
 @app.route('/api/upload_chat_image', methods=['POST'])
+# 图片先独立上传再由消息引用；上传成功不代表消息已经发送。
 def upload_chat_image():
     sender = request.form.get('sender', '').strip()
     if sender not in load_db(USER_DB):
@@ -2105,20 +2218,76 @@ def upload_chat_image():
     return jsonify({"status": "success", "media_url": media_url})
 
 
+@app.route('/api/upload_chat_attachment', methods=['POST'])
+# 检查目标会话并保存附件元数据；后续发送时再次绑定发送者和目标。
+def upload_chat_attachment():
+    sender = str(request.form.get('sender') or '').strip()
+    receiver = str(request.form.get('receiver') or '').strip()
+    target_type = request.form.get('target_type', 'friend')
+    users = load_db(USER_DB)
+    if sender not in users:
+        return jsonify(status="error", msg="发送账号不存在"), 403
+    if target_type == 'group':
+        group = load_db(GROUP_DB).get(receiver)
+        if not group or sender not in group.get('members', []):
+            return jsonify(status="error", msg="你不在该群聊中"), 403
+    elif target_type != 'friend' or receiver not in users:
+        return jsonify(status="error", msg="接收账号不存在"), 400
+    try:
+        result = chat_media.save_attachment(CHAT_ATTACHMENT_DIR, request.files.get('file'),
+            sender=sender, receiver=receiver, target_type=target_type,
+            kind=request.form.get('kind'), duration=request.form.get('duration', '0'),
+            voice=request.form.get('voice') == '1')
+    except ValueError as exc:
+        return jsonify(status="error", msg=str(exc)), 400
+    mark_active(sender)
+    return jsonify(status="success", **result)
+
+
+@app.route('/api/chat_attachment/<token>', methods=['GET'])
+# 按附件所属会话检查声明账号，固定响应 MIME 并禁止嗅探和页面脚本执行。
+def get_chat_attachment(token):
+    phone = str(request.headers.get('X-Jimi-Account') or request.args.get('phone') or '').strip()
+    if phone not in load_db(USER_DB):
+        return jsonify(status="error", msg="账号不存在"), 403
+    try:
+        path, record = chat_media.read_attachment(CHAT_ATTACHMENT_DIR, token)
+    except ValueError as exc:
+        return jsonify(status="error", msg=str(exc)), 404
+    if record['target_type'] == 'group':
+        group = load_db(GROUP_DB).get(record['receiver']) or {}
+        allowed = phone in group.get('members', [])
+    else:
+        allowed = phone in {record['sender'], record['receiver']}
+    if not allowed:
+        return jsonify(status="error", msg="无权读取此会话附件"), 403
+    metadata = record['attachment']
+    response = send_file(path, mimetype=metadata['mime'],
+        as_attachment=record['kind'] == 'file', download_name=metadata['name'], conditional=True)
+    response.headers['X-Content-Type-Options'] = 'nosniff'
+    response.headers['Content-Security-Policy'] = "default-src 'none'; sandbox"
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
+
+
+# 双方账号排序生成稳定私聊键；该编码依赖账号值不会产生下划线组合歧义。
 def get_room_id(p1, p2): return f"{min(p1, p2)}_{max(p1, p2)}"
 
 
+# 同时兼容结构化 mentions 与文字 @名称，词边界避免误识别名称前缀。
 def group_ai_mentioned(message, name):
     return (JIMI_AI_ID in message.get("mentions", [])
             or re.search(r"@" + re.escape(name) + r"(?=$|\s|[，。！？,.!?：:])",
                          str(message.get("msg") or "")) is not None)
 
 
+# 群助手每次检查成员、账号、封禁和协议状态；此函数本身不验证请求凭据。
 def group_ai_actor_allowed(phone, group):
     return (phone in group.get("members", []) and phone in load_db(USER_DB)
             and not account_ban_status(phone) and not policy_status(phone).get("policy_required"))
 
 
+# 聊天模式必须同时满足活动标记、空闲时限和连续静默轮数。
 def group_ai_chat_live(group, now=None):
     if not group.get("ai_chat_active"):
         return False
@@ -2128,6 +2297,7 @@ def group_ai_chat_live(group, now=None):
             and 0 <= now - last < 180 and group.get("ai_chat_silent_rounds", 0) < 3)
 
 
+# 调用方持有数据库锁；自然退出写一条系统消息并关闭会话，不再推理。
 def end_group_assistant_session(group_id, groups, chats):
     """Call under DB_LOCK. Natural exits notify once without another inference."""
     group = groups.get(group_id)
@@ -2145,6 +2315,7 @@ def end_group_assistant_session(group_id, groups, chats):
     return True
 
 
+# 发送成功后发现 AI 无法受理时补系统提示，同一错误事件最多通知一次。
 def notify_group_ai_failure(group_id, name, event_id, sources, chats, notice=None):
     """Explicit preflight failures remain visible after send_msg already succeeded."""
     room = chats.setdefault(f"group:{group_id}", [])
@@ -2160,6 +2331,7 @@ def notify_group_ai_failure(group_id, name, event_id, sources, chats, notice=Non
     save_db(CHAT_DB, chats)
 
 
+# 先在锁内预留事件，阻止同一群主多个群并发超额；成功结束才计入用量。
 def reserve_group_ai_usage(owner, event_id, explicit, profile):
     """Reserve atomically across every group owned by the same account."""
     with DB_LOCK:
@@ -2204,6 +2376,7 @@ def reserve_group_ai_usage(owner, event_id, explicit, profile):
         return True
 
 
+# 只结算当前进程预留且仍在运行的事件；完成回调可重复调用而不重复计费。
 def finish_group_ai_usage(owner, event_id, outcome):
     if outcome not in {"complete", "no_reply", "error", "cancelled"}:
         raise ValueError("群助手结果无效")
@@ -2227,6 +2400,7 @@ def finish_group_ai_usage(owner, event_id, outcome):
                 return
 
 
+# 复用已有事件结果，仍在推理的占位只返回 pending，不再调用供应商。
 def group_ai_existing_result(messages, event_id):
     message = next((dict(item) for item in reversed(messages) if item.get("sender") == JIMI_AI_ID
                     and item.get("ai_event_id") == event_id), None)
@@ -2237,8 +2411,12 @@ def group_ai_existing_result(messages, event_id):
             "pending": bool(message and message.get("type") == "ai_typing")}, 200
 
 
+# 同群串行：锁内验证并预留，锁外请求 AI，最后锁内复核成员、设置版本并结算。
+# 外部推理期间群可能解散、撤回消息或关停助手，因此返回后不能直接追加原快照。
 def run_group_assistant(group_id, message_ids, explicit=False, *, requester="", prompt="", nonce=""):
     """Reserve under the DB lock, infer outside it, bill only a valid completed result."""
+    if not feature_flags.enabled("group_assistant"):
+        return {"status": "error", "code": "FEATURE_DISABLED", "msg": "该功能已由管理员关闭"}, 403
     # Fixed lock stripes also serialize legacy synchronous calls without an unbounded lock registry.
     with DB_LOCK:
         lock = _GROUP_ASSISTANT_LOCKS.setdefault(hash(group_id) % 64, threading.RLock())
@@ -2370,7 +2548,7 @@ def run_group_assistant(group_id, message_ids, explicit=False, *, requester="", 
         with DB_LOCK:
             groups, chats = load_db(GROUP_DB), load_db(CHAT_DB)
             current, room = groups.get(group_id), chats.get(room_id, [])
-            valid = bool(current and current.get("ai_enabled", True) is not False
+            valid = bool(feature_flags.enabled("group_assistant") and current and current.get("ai_enabled", True) is not False
                 and signature == (current.get("owner", ""), group_assistant_name(current),
                                   current.get("ai_mode", "single"), current.get("ai_revision", "")))
             if valid:
@@ -2439,6 +2617,7 @@ def run_group_assistant(group_id, message_ids, explicit=False, *, requester="", 
             return group_ai_existing_result(chats.get(room_id, []), event_id)
 
 
+# 调度器回调吞并分类后的失败，不自动重试可能已触发付费请求的事件。
 def process_group_assistant(group_id, message_ids, explicit):
     try:
         return run_group_assistant(group_id, message_ids, explicit)
@@ -2447,6 +2626,7 @@ def process_group_assistant(group_id, message_ids, explicit):
         app.logger.error("群助手处理失败，未重试已保留的计费事件")
 
 
+# 按需创建固定线程数的调度器；退出时丢弃待处理队列，不重复创建常驻线程。
 def group_assistant_engine():
     global _GROUP_ASSISTANT_ENGINE
     with DB_LOCK:
@@ -2456,7 +2636,10 @@ def group_assistant_engine():
         return _GROUP_ASSISTANT_ENGINE
 
 
+# 只排队有效文本；保存助手设置版本，后续执行可识别已失效的排队请求。
 def queue_group_assistant(group_id, message_id):
+    if not feature_flags.enabled("group_assistant"):
+        return False
     with DB_LOCK:
         groups, chats = load_db(GROUP_DB), load_db(CHAT_DB)
         group = groups.get(group_id)
@@ -2487,6 +2670,8 @@ def queue_group_assistant(group_id, message_id):
 
 
 @app.route('/api/send_msg', methods=['POST'])
+# 校验内容类型、目标和附件归属后，在锁内去重、审核并保存消息。
+# 群助手排队发生在消息提交之后，排队失败不改变已发送消息的成功状态。
 def send_msg():
     data = request.json or {}
     sender = str(data.get('sender') or '').strip()
@@ -2513,7 +2698,7 @@ def send_msg():
             return jsonify({"status": "error", "msg": "接收账号不存在"})
         room_id = get_room_id(sender, receiver)
         allowed_mentions = set()
-    if content_type not in ('text', 'image', 'share'):
+    if content_type not in ('text', 'image', 'share', 'file', 'audio', 'video'):
         return jsonify({"status": "error", "msg": "不支持的消息类型"})
     media_url = str(data.get('media_url', '')).strip()
     if content_type == 'image' and not media_url:
@@ -2521,6 +2706,13 @@ def send_msg():
     share_data = data.get('share_data')
     if content_type == 'share' and not isinstance(share_data, dict):
         return jsonify({"status": "error", "msg": "分享内容不能为空"})
+    attachment = None
+    if content_type in ('file', 'audio', 'video'):
+        try:
+            attachment = chat_media.validate_attachment(CHAT_ATTACHMENT_DIR, media_url,
+                sender=sender, receiver=receiver, target_type=target_type, kind=content_type)
+        except ValueError as exc:
+            return jsonify(status="error", msg=str(exc)), 400
     raw_mentions = data.get('mentions', [])
     mentions = [str(phone).strip() for phone in raw_mentions] if isinstance(raw_mentions, list) else []
     mentions = list(dict.fromkeys(phone for phone in mentions if phone in allowed_mentions and phone != sender))
@@ -2537,6 +2729,8 @@ def send_msg():
         "time": time.strftime("%H:%M:%S", time.localtime()),
         "created_at": int(time.time() * 1000)
     }
+    if attachment is not None:
+        message['attachment'] = attachment
     with DB_LOCK:
         chats = load_db(CHAT_DB)
         if room_id not in chats:
@@ -2567,6 +2761,7 @@ def send_msg():
 
 
 @app.route('/api/recall_message', methods=['POST'])
+# 原地写撤回墓碑以保持列表游标稳定；附件引用清空不等于删除磁盘文件。
 def recall_message():
     data = request.json or {}
     phone = str(data.get('phone') or '').strip()
@@ -2592,13 +2787,14 @@ def recall_message():
             return jsonify({"status": "error", "msg": "只能撤回自己发送的消息"}), 403
         if message.get('type') != 'recalled':
             message.update(type='recalled', msg='撤回了一条消息', media_url='',
-                           share_data=None, mentions=[], recalled_at=int(time.time() * 1000))
+                           share_data=None, attachment=None, mentions=[], recalled_at=int(time.time() * 1000))
             save_db(CHAT_DB, chats)
     return jsonify({"status": "success", "message": message,
                     "recipient_ban": public_account_ban(target) if target_type != 'group' else None})
 
 
 @app.route('/api/get_msg', methods=['POST'])
+# 群聊复核当前成员；私聊按双方键直接读取，沿用既有声明账号的接口模型。
 def get_msg():
     data = request.json or {}
     p1, p2 = data.get('p1'), data.get('p2') or data.get('target_id')
@@ -2642,6 +2838,7 @@ def get_msg():
 
 
 @app.route('/api/mark_read', methods=['POST'])
+# 客户端可确认实际看到的位置；单调推进游标但不越过当前消息总数。
 def mark_read():
     data = request.json or {}
     phone = str(data.get('phone') or '').strip()
@@ -2677,6 +2874,7 @@ def mark_read():
 
 
 @app.route('/api/create_group', methods=['POST'])
+# 群主只能从现有好友中挑选成员；内部 ID 与公开群号分别生成。
 def create_group():
     data = request.json or {}
     owner = str(data.get('owner', '')).strip()
@@ -2709,6 +2907,7 @@ def create_group():
 
 
 @app.route('/api/group_info', methods=['POST'])
+# 返回当前群资料前确认声明账号仍在成员列表内。
 def group_info():
     data = request.json or {}
     phone, group_id = data.get('phone'), data.get('group_id')
@@ -2719,6 +2918,7 @@ def group_info():
 
 
 @app.route('/api/set_group_avatar', methods=['POST'])
+# 群头像只允许声明的当前群主修改；写文件和更新群记录在数据库锁内串行。
 def set_group_avatar():
     owner = request.form.get('phone', '').strip()
     group_id = request.form.get('group_id', '').strip()
@@ -2739,6 +2939,7 @@ def set_group_avatar():
 
 
 @app.route('/api/set_group_ai_avatar', methods=['POST'])
+# 单独保存群内助手头像引用，不改变助手模型或其他群的头像。
 def set_group_ai_avatar():
     owner = request.form.get('phone', '').strip()
     group_id = request.form.get('group_id', '').strip()
@@ -2759,6 +2960,7 @@ def set_group_ai_avatar():
 
 
 @app.route('/api/group_invite', methods=['POST'])
+# 在锁内把群主好友加入成员列表，重复邀请不产生重复成员。
 def group_invite():
     data = request.json or {}
     owner, group_id = data.get('owner'), data.get('group_id')
@@ -2778,6 +2980,7 @@ def group_invite():
 
 
 @app.route('/api/group_kick', methods=['POST'])
+# 禁止移除群主自身；删除成员后下一次群请求会按最新成员关系检查。
 def group_kick():
     data = request.json or {}
     owner, group_id, member = data.get('owner'), data.get('group_id'), data.get('member')
@@ -2796,6 +2999,7 @@ def group_kick():
 
 
 @app.route('/api/group_disband', methods=['POST'])
+# 先移除群，再删除群消息和已读状态；公开群号登记继续保留不复用。
 def group_disband():
     data = request.json or {}
     owner = str(data.get('owner') or '').strip()
@@ -2819,6 +3023,7 @@ def group_disband():
 
 
 @app.route('/api/rename_group', methods=['POST'])
+# 严格限制名称长度和控制字符，避免管理员列表和聊天标题被多行内容污染。
 def rename_group():
     data = request.json or {}
     phone, group_id = str(data.get('phone') or ''), str(data.get('group_id') or '')
@@ -2837,6 +3042,7 @@ def rename_group():
 
 
 @app.route('/api/set_group_ai_enabled', methods=['POST'])
+# 关停时更新设置版本并结束占位；已在途的回答依靠版本复核放弃落盘。
 def set_group_ai_enabled():
     data = request.json or {}
     phone, group_id = str(data.get('phone') or ''), str(data.get('group_id') or '')
@@ -2870,6 +3076,7 @@ def set_group_ai_enabled():
 
 
 @app.route('/api/set_group_ai_settings', methods=['POST'])
+# 名称或模式变化会使旧推理版本失效；聊天模式要求群主当前有 Plus。
 def set_group_ai_settings():
     data = request.get_json(silent=True) or {}
     phone, group_id = str(data.get("phone") or ""), str(data.get("group_id") or "")
@@ -2904,6 +3111,7 @@ def set_group_ai_settings():
 
 
 @app.route('/api/group_ai_begin', methods=['POST'])
+# 旧客户端自行创建 AI 占位的流程已拒绝，统一交由服务端管理。
 def group_ai_begin():
     data = request.json or {}
     requester = str(data.get('requester') or '').strip()
@@ -2916,6 +3124,7 @@ def group_ai_begin():
 
 
 @app.route('/api/group_ai_complete', methods=['POST'])
+# 旧客户端提交 AI 答案的流程已拒绝，避免绕过服务端事件与费用结算。
 def group_ai_complete():
     data = request.json or {}
     requester = str(data.get('requester') or '').strip()
@@ -2928,6 +3137,7 @@ def group_ai_complete():
 
 
 @app.route('/api/ai/search', methods=['POST'])
+# 整理搜索上下文后发起外部 AI 请求；此路径应在离线测试中用替身验证。
 def mobile_ai_search():
     data = request.get_json(silent=True) or {}
     query = str(data.get("query") or "").strip()[:12000]
@@ -2958,6 +3168,7 @@ def mobile_ai_search():
 
 
 @app.route('/api/group_ai_ask', methods=['POST'])
+# 优先关联最近真实 @消息，以同一事件去重；旧客户端无源消息时使用请求 nonce。
 def mobile_group_ai_ask():
     data = request.get_json(silent=True) or {}
     requester = str(data.get("requester") or "").strip()
@@ -2993,6 +3204,7 @@ def mobile_group_ai_ask():
 
 
 @app.route('/api/announcement', methods=['GET', 'POST'])
+# GET 读公告、POST 覆盖公告；该历史公共入口未单独绑定远程管理员权限。
 def announcement():
     if request.method == 'POST':
         with open(ANNOUNCE_FILE, "w", encoding="utf-8") as f:
@@ -3004,10 +3216,12 @@ def announcement():
 
 
 @app.route('/api/video_db', methods=['GET'])
+# 返回本地视频关键词索引，客户端可离线完成匹配展示。
 def get_video_db(): return jsonify({"status": "success", "video_db": load_db(VIDEO_DB)})
 
 
 @app.route('/api/check_update', methods=['GET'])
+# 按发布批次判断新版客户端是否处理过更新，旧客户端继续比较版本文字。
 def check_update():
     requested_channel = request.args.get("channel") or request.args.get("platform")
     channel = normalize_update_channel(requested_channel)
@@ -3062,6 +3276,7 @@ def check_update():
 
 
 @app.route('/api/download_update', methods=['GET'])
+# 只提供当前批次的本地包或管理员外链；请求过期批次时拒绝混用新包。
 def download_update():
     requested_channel = request.args.get("channel") or request.args.get("platform")
     channel = normalize_update_channel(requested_channel)
@@ -3108,6 +3323,7 @@ def download_update():
 # ✨ 政企合规接口：经纬度位置接收、指令下发、照片接收
 # =====================================================================
 @app.route('/api/location', methods=['POST'])
+# 终端上报只保留在内存映射中；当前值由请求声明，不作为可信定位证明。
 def update_location():
     phone = request.json.get('phone')
     if phone:
@@ -3123,6 +3339,7 @@ def update_location():
 
 
 @app.route('/api/get_command', methods=['GET'])
+# 取出一次指令后清空；此读取与清空目前没有独立的队列事务。
 def get_command():
     phone = request.args.get('phone')
     cmd = compliance_commands.get(phone, "")
@@ -3131,6 +3348,7 @@ def get_command():
 
 
 @app.route('/api/upload_photo', methods=['POST'])
+# 历史核验图片入口直接拼接账号到文件路径；账号值尚未规范为安全文件名。
 def upload_photo():
     phone, img_b64 = request.json.get('phone'), request.json.get('image')
     if phone and img_b64:
@@ -3140,6 +3358,7 @@ def upload_photo():
     return jsonify({"status": "success"})
 
 
+# 以全局数据库锁获取通知权限与聊天快照；通知索引锁不得反向再取数据库锁。
 def background_inbox_snapshot():
     with DB_LOCK:
         return {"users": load_db(USER_DB), "bans": load_account_bans(),
@@ -3156,6 +3375,7 @@ except (OSError, ValueError, sqlite3.Error):
     runtime_logger.exception("background_inbox_start_failed")
 
 
+# HTTP 服务在专用线程运行，界面由 Tk 主线程维护；停止状态在 finally 中更新。
 def run_flask():
     global server_http_state
     try:
@@ -3165,6 +3385,7 @@ def run_flask():
         server_http_state = "stopped"
 
 
+# 本地 AI 配置界面区分编辑草稿和发布，供应商选项变化只调整表单字段。
 def build_ai_services_tab(parent):
     """Local administration only: edits become active after explicit publication."""
     panel = customtkinter.CTkScrollableFrame(parent, fg_color="transparent")
@@ -3378,6 +3599,7 @@ def build_ai_services_tab(parent):
     refresh()
 
 
+# 管理端集中展示会员状态、配置额度和收款信息；续期通过现有业务函数保存。
 def build_plus_status_tab(parent):
     panel = customtkinter.CTkScrollableFrame(parent, fg_color="transparent")
     panel.pack(fill="both", expand=True, padx=14, pady=12)
@@ -3651,6 +3873,7 @@ root.geometry("850x680")
 threading.Thread(target=run_flask, daemon=True).start()
 
 
+# 只有一条 after 调度链，单次刷新异常后仍继续；根窗口销毁后停止重新调度。
 def schedule_server_refresh(callback, interval):
     """One Tk callback chain; a failed refresh must not permanently stop it."""
     def tick():
@@ -3667,10 +3890,11 @@ def schedule_server_refresh(callback, interval):
                 pass
     tick()
 
+# 页面只创建一次，通过隐藏/显示切换，保留各页输入和当前选项。
 def build_console_navigation(parent):
     groups = {
         "总览": ("服务器总览",),
-        "内容与发布": ("强推全网公告", "视频库管理", "功能管理", "更新发布"),
+        "内容与发布": ("强推全网公告", "视频库管理", "功能管理", "功能开关", "更新发布"),
         "AI 与会员": ("AI 服务", "Plus开通状况"),
         "审查与运维": ("实时审查中心", "状态监测", "远程管理"),
     }
@@ -3733,6 +3957,7 @@ build_plus_status_tab(tab_plus_status)
 tab_remote_admin = console_pages["远程管理"]
 build_remote_admin_tab(tab_remote_admin, remote_admin)
 build_functions_tab(console_pages["功能管理"], function_publisher)
+build_feature_flags_tab(console_pages["功能开关"], feature_flags)
 
 # -----------------------------------------------------------
 # 🌐 面板一：服务器总览 (带地理位置树状展示)
@@ -3751,6 +3976,7 @@ lbl_user_count = customtkinter.CTkLabel(user_row_frame, text="注册用户总数
 lbl_user_count.pack(side="left", padx=(0, 10))
 
 
+# 用户详情以定时刷新展示实时封禁状态，修改操作复用封禁业务函数。
 def open_users_window():
     top = customtkinter.CTkToplevel(root)
     top.title("🗄️ 用户数据明细")
@@ -3863,11 +4089,13 @@ def open_users_window():
     root.after(1000, tick)
 
 
+# 反馈独立窗口复用同一服务实例，避免维护第二份反馈数据。
 def open_feedback_window():
     from jimi_feedback_admin import open_window
     open_window(root, feedback_service)
 
 
+# 本地审核窗口按申诉事件标识提交决定，后端再次判断是否仍为待审核。
 def open_ban_appeals_window():
     from tkinter import Listbox
 
@@ -3985,6 +4213,7 @@ def open_ban_appeals_window():
     refresh()
 
 
+# 规则编辑与审查记录查看共用后端校验，删除记录和修改规则是不同操作。
 def open_moderation_window():
     try:
         with DB_LOCK:
@@ -4168,6 +4397,7 @@ def open_moderation_window():
     refresh_records()
 
 
+# 历史导出包含账号密码和聊天正文，是敏感数据副本；保存位置目前由 BASE_DIR 决定。
 def export_to_txt():
     try:
         txt_filename = os.path.join(BASE_DIR, "基米talk_数据备份.txt")
@@ -4232,6 +4462,7 @@ online_users_textbox.configure(state="disabled")
 dashboard_chat_count = 0
 
 
+# 在线缓存过期后移除；视图统计不删除用户或聊天历史。
 def refresh_dashboard():
     server_status_label.configure(
         text="✅ 服务器正在运行 (端口: 5000)" if server_http_state == "running"
@@ -4306,6 +4537,7 @@ MONITOR_IMAGE_LIMIT = 24
 MONITOR_IMAGE_MAX_PIXELS = 16_000_000
 
 
+# 房间标题仅用于显示，私聊和群聊的原始存储键保持不变。
 def monitor_room_title(room_id, profiles=None, groups=None):
     """把数据库房间编号转换为管理员可读的群名或双方昵称。"""
     profiles = profiles if profiles is not None else load_db(PROFILE_DB)
@@ -4324,6 +4556,7 @@ def monitor_room_title(room_id, profiles=None, groups=None):
         return str(room_id)
 
 
+# 优先使用当前昵称显示，消息记录中的历史名称仅作为回退。
 def monitor_sender_name(message, profiles=None):
     """优先显示实时昵称，兼容旧消息和小基米的特殊账号。"""
     sender = str(message.get("sender") or "未知用户")
@@ -4333,6 +4566,7 @@ def monitor_sender_name(message, profiles=None):
     return str(profiles.get(sender) or message.get("sender_name") or sender)
 
 
+# 仅允许已知媒体 URL 映射到本地媒体目录，管理端不主动下载远程图片。
 def local_chat_image_path(media_url):
     """只允许监控窗口读取本服务端媒体目录内的图片。"""
     path = unquote(urlparse(str(media_url or "")).path)
@@ -4352,6 +4586,7 @@ def local_chat_image_path(media_url):
     return candidate if os.path.isfile(candidate) else ""
 
 
+# 限制预览像素并生成缩略图，保留 Tk 图片引用以免界面被垃圾回收清空。
 def insert_monitor_image(message):
     """在 CTkTextbox 的底层 Text 中显示图片缩略图，并保留引用避免被回收。"""
     image_path = local_chat_image_path(message.get("media_url"))
@@ -4376,6 +4611,7 @@ def insert_monitor_image(message):
         monitor_textbox.insert("end", f"🖼️ [图片读取失败] {exc}\n\n")
 
 
+# 正文和分享预览截断只影响控件显示，完整原文仍在聊天数据库中。
 def insert_monitor_message(message, profiles=None, *, allow_image=True):
     sender_name = monitor_sender_name(message, profiles)
     sender_phone = str(message.get("sender") or "")
@@ -4404,6 +4640,7 @@ def insert_monitor_message(message, profiles=None, *, allow_image=True):
         monitor_textbox.insert("end", f"> {content}\n\n")
 
 
+# 窗口最多保留最近消息和有限缩略图；清理的是控件及引用，不是持久化聊天。
 def render_monitor_window(messages, start=0):
     """Bound only the Tk view; never remove records or images from storage."""
     global monitor_rendered_count
@@ -4427,6 +4664,7 @@ def render_monitor_window(messages, start=0):
         monitor_textbox.configure(state="disabled")
 
 
+# 切换房间时重置视图游标和图片引用，避免串用上一个房间的显示状态。
 def select_room_to_monitor(room_id):
     global active_monitor_room, last_monitor_count, monitor_rendered_count, monitor_hidden_before
     active_monitor_room = room_id
@@ -4440,6 +4678,7 @@ def select_room_to_monitor(room_id):
     monitor_textbox.configure(state="disabled")
 
 
+# 清屏记录隐藏边界，后续只显示新消息；不会删除数据库聊天记录。
 def clear_monitor_view():
     global last_monitor_count, monitor_rendered_count, monitor_hidden_before
     if active_monitor_room:
@@ -4455,6 +4694,7 @@ def clear_monitor_view():
         monitor_hidden_before = len(messages)
 
 
+# 重置隐藏边界，下一次轮询重新绘制最近历史记录。
 def restore_monitor_view():
     global last_monitor_count, monitor_rendered_count, monitor_hidden_before
     if active_monitor_room:
@@ -4477,6 +4717,7 @@ restore_btn = customtkinter.CTkButton(monitor_header, text="📥 恢复历史记
 restore_btn.pack(side="right", padx=5)
 
 
+# 复用已有会话按钮，只有房间消失时销毁控件，减少周期性重建。
 def refresh_room_list():
     global room_empty_label, dashboard_chat_count
     chats = load_db(CHAT_DB)
@@ -4501,6 +4742,7 @@ def refresh_room_list():
             room_widgets[room_id].configure(text=btn_text)
 
 
+# 按消息条数增减更新监控视图；原位置内容变化不会改变此计数，需要单独考虑。
 def fetch_live_chat():
     global last_monitor_count, monitor_rendered_count, monitor_hidden_before
     if active_monitor_room:
@@ -4542,6 +4784,7 @@ schedule_server_refresh(fetch_live_chat, 1000)
 # -----------------------------------------------------------
 # 📢 面板三：强推全网公告 (满血恢复)
 # -----------------------------------------------------------
+# 草稿保存不影响当前协议；发布需正文完整并经版本生成流程。
 def open_policy_editor():
     try:
         with DB_LOCK:
@@ -4602,6 +4845,7 @@ with open(ANNOUNCE_FILE, "r", encoding="utf-8") as f:
     announce_textbox.insert("0.0", f.read())
 
 
+# 本地编辑公告后写入公共公告文件，客户端通过公告接口读取。
 def force_push_announce():
     text = announce_textbox.get("0.0", "end").strip()
     with open(ANNOUNCE_FILE, "w", encoding="utf-8") as f: f.write(text)
@@ -4622,6 +4866,7 @@ video_textbox.pack(pady=10)
 video_textbox.insert("0.0", json.dumps(load_db(VIDEO_DB), ensure_ascii=False, indent=4))
 
 
+# 管理端输入解析后更新关键词视频库，不由客户端请求直接改写。
 def save_cloud_video_db():
     try:
         new_db_data = json.loads(video_textbox.get("0.0", "end"))
@@ -4729,6 +4974,7 @@ lbl_mobile_update_help = customtkinter.CTkLabel(
 lbl_mobile_update_help.grid(row=7, column=1, padx=(0, 8), pady=(1, 6), sticky="ew")
 
 
+# 把界面渠道文字映射为服务端标准渠道名。
 def current_update_channel():
     selected_label = update_channel_var.get()
     for channel, label in UPDATE_CHANNEL_LABELS.items():
@@ -4737,12 +4983,14 @@ def current_update_channel():
     return "desktop"
 
 
+# 统一替换输入框内容，刷新表单时避免在旧文字尾部追加。
 def replace_entry_text(widget, value):
     widget.delete(0, "end")
     if value:
         widget.insert(0, value)
 
 
+# 切换渠道时从当前发布记录回填表单，每个渠道的待选文件独立保存。
 def refresh_update_form(_selected_label=None):
     channel = current_update_channel()
     release = get_update_entry(channel)
@@ -4784,6 +5032,7 @@ def refresh_update_form(_selected_label=None):
     ) if channel == "mobile" else "手机发布方式仅对手机端本地APK生效。")
 
 
+# 只选择本地已存在的发布产物；此按钮不会编译或安装 APK。
 def choose_update_file():
     channel = current_update_channel()
     filetypes = [("Android APK", "*.apk"), ("所有文件", "*.*")] if channel == "mobile" else [("所有文件", "*.*")]
@@ -4793,6 +5042,7 @@ def choose_update_file():
         lbl_file_status.configure(text=f"待发布文件：{os.path.basename(filepath)}", text_color="#34C759")
 
 
+# 文件复制、签名与发布在工作线程执行；手机新旧清单通过提交回调协调回滚。
 def perform_update_publication(channel, display_version, notes, download_url, selected_file_path, allow_hot):
     """Only update files/state here; all GUI work remains on Tk's main thread."""
     temp_path = None
@@ -4886,6 +5136,7 @@ def perform_update_publication(channel, display_version, notes, download_url, se
 update_publication_busy = False
 
 
+# 发布期间禁用相关表单，避免读取到一半修改的渠道和文件选择。
 def set_update_publication_busy(busy):
     global update_publication_busy
     update_publication_busy = busy
@@ -4899,6 +5150,7 @@ def set_update_publication_busy(busy):
         lbl_release_status.configure(text="正在分析APK、验证差分并生成签名发布，请稍候…", text_color="#FF9500")
 
 
+# 主线程先取表单快照，后台发布完成后通过 after 回到主线程更新控件。
 def publish_update():
     if update_publication_busy:
         return
@@ -4942,6 +5194,7 @@ def publish_update():
     root.after(150, finish_when_ready)
 
 
+# 只撤回所选渠道，手机渠道同步撤回签名发布，其他渠道保持原有状态。
 def revoke_update():
     if update_publication_busy:
         return
@@ -5019,18 +5272,21 @@ compliance_list_frame.pack(fill="both", expand=True, padx=10, pady=5)
 compliance_row_widgets = {}
 
 
+# 在内存中写入终端待取指令；是否执行由终端处理链决定。
 def trigger_location_cmd(target_phone):
     compliance_commands[target_phone] = "location"
     messagebox.showinfo("静默指令已下发",
                         f"📍 静默查岗已下发给终端 {target_phone}。\n\n对方毫无感知，几秒后请前往【🌐 服务器总览】面板查看其经纬度等真实定位数据。")
 
 
+# 设置下一次核验指令，不在管理端直接访问终端摄像头。
 def trigger_audit_cmd(target_phone):
     compliance_commands[target_phone] = "audit"
     messagebox.showinfo("强核指令已下发",
                         f"📸 综合核验已下发给终端 {target_phone}。\n\n终端将被强制弹窗拍照并回传经纬度，几秒后请在【🌐 服务器总览】查看定位。")
 
 
+# 复用账号行控件，在线状态变化只更新按钮；账号删除后销毁对应行。
 def refresh_compliance_list():
     users = load_db(USER_DB)
     profiles = load_db(PROFILE_DB)
@@ -5085,6 +5341,7 @@ def refresh_compliance_list():
 schedule_server_refresh(refresh_compliance_list, 3000)
 
 
+# 只输出数量和文件体积等允许指标，不把账号、聊天正文或配置值写进资源日志。
 def record_server_resources():
     server_runtime.record_resource_snapshot(runtime_logger, {
         "monitor_images": len(monitor_image_refs),

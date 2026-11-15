@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 玻璃折射片元着色器，按圆角几何和镜片厚度将当前位置映射到背景采样点。
+// uniform 布局是与 Dart 的二进制约定；越界坐标、缩放和像素密度处理影响拖动时是否错位。
+
 // Copyright 2025 Kyant. Licensed under Apache-2.0; see LICENSE.
 // Modified for JIMI: AGSL -> Flutter GLSL, current GPU backdrop input,
 // physical global geometry, saturation, edge highlight and pointer lighting.
@@ -51,6 +55,7 @@ float circleMap(float x) {
 }
 
 vec4 sampleBackdrop(vec2 coord) {
+  // 输入为物理像素坐标，转 UV 后按后端翻转 Y；钳制边缘避免采到纹理范围以外。
   vec2 uv = coord / u_size;
 #ifdef IMPELLER_TARGET_OPENGLES
   uv.y = 1.0 - uv.y;
@@ -60,6 +65,7 @@ vec4 sampleBackdrop(vec2 coord) {
 
 vec4 refractedColor(vec2 coord, vec2 centeredCoord, vec2 halfSize,
                     float radius, float sd) {
+  // 离圆角边缘足够远时原样取背景；只在镜片厚度内偏折，开启色散才做多色带采样。
   if (u_lensHeight <= 0.0 || -sd >= u_lensHeight) {
     return sampleBackdrop(coord);
   }
@@ -93,6 +99,7 @@ vec4 refractedColor(vec2 coord, vec2 centeredCoord, vec2 halfSize,
 }
 
 void main() {
+  // 宿主在提交前拒绝近零行列式；先逆变换回镜片局部几何，再将折射向量变回背景坐标。
   vec2 coord = FlutterFragCoord().xy;
   vec2 halfSize = u_rect.zw * 0.5;
   float determinant = u_basis.x * u_basis.w - u_basis.y * u_basis.z;

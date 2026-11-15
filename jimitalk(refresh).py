@@ -1,3 +1,6 @@
+# 桌面审阅：历史桌面入口：前半段在 PySide6 上模拟旧 CustomTkinter 控件，后半段保留账号、聊天、AI 与更新业务。
+# 桌面审阅：本文件导入即会迁移本地配置、启动心跳、创建窗口并进入主循环；静态工具只能解析源码，不能用 import 做无副作用检查。
+# 桌面审阅：同名导航函数在下方多次重新定义；正常启动后使用最后一次绑定，旧段落保留为历史实现。
 import os
 import threading
 import time
@@ -55,6 +58,7 @@ _QT_APPEARANCE_MODE = "light"
 WINDOW_CORNER_RADIUS = 28.0
 
 
+# 桌面审阅：兼容浅色/深色二元颜色和透明值；无效输入回退只是绘制容错，不改变存储中的主题设置。
 def _qt_color(value, fallback="#FFFFFF"):
     if isinstance(value, (tuple, list)):
         value = value[1] if _QT_APPEARANCE_MODE == "dark" and len(value) > 1 else value[0]
@@ -112,6 +116,7 @@ class WINDOWCOMPOSITIONATTRIBDATA(ctypes.Structure):
     ]
 
 
+# 桌面审阅：Windows 窗口材质属于平台增强；调用失败应回退到已有绘制，不能把材质成功作为业务启动条件。
 def enable_windows_acrylic(widget):
     """使用 Win32 DWM 与窗口合成 API 开启真实 Acrylic/BlurBehind。"""
     if sys.platform != "win32":
@@ -144,6 +149,7 @@ def enable_windows_acrylic(widget):
     return applied
 
 
+# 桌面审阅：最小化实现 Tk StringVar 的值与写入回调协议；回调直接同步调用，不自动切换到 Qt 主线程。
 class StringVar(QObject):
     def __init__(self, value=""):
         super().__init__()
@@ -188,6 +194,7 @@ class _CompatEvent:
         self.qt_event = qt_event
 
 
+# 桌面审阅：把有限的 Qt 鼠标、焦点、回车事件映射成旧绑定名；返回 False 保留 Qt 默认处理，兼容范围不是完整 Tk 事件语义。
 class _BindingFilter(QObject):
     EVENT_NAMES = {
         QEvent.Type.MouseButtonPress: "<Button-1>",
@@ -240,6 +247,7 @@ class _GlobalBindingFilter(QObject):
         return False
 
 
+# 桌面审阅：兼容层同时维护逻辑父子树和 Qt 所有权：旧业务用逻辑树遍历，布局与释放最终仍由 Qt 执行。
 class _CompatWidget:
     def _compat_init(self, logical_parent=None, **options):
         self._logical_parent = logical_parent
@@ -277,6 +285,7 @@ class _CompatWidget:
             self._pack_layout = layout
         return layout
 
+    # 桌面审阅：pack 记录顺序、边缘与伸展意图后重排父布局；多次 pack 会移动既有项，不复制业务控件。
     def pack(self, **kwargs):
         parent = self._logical_parent
         if parent is None:
@@ -302,6 +311,7 @@ class _CompatWidget:
         self.show()
         return self
 
+    # 桌面审阅：只移除布局项并按记录重放，保留控件本身；底部/右侧项前的弹性空白用于模拟 Tk 的停靠行为。
     def _rebuild_packed_children(self):
         layout = self._pack_layout
         if layout is None:
@@ -390,6 +400,7 @@ class _CompatWidget:
             self._grid_layout = QGridLayout(self._layout_target())
         self._grid_layout.setColumnStretch(int(column), int(weight))
 
+    # 桌面审阅：相对定位依赖父窗口 Resize 过滤器重新计算；place 与 pack/grid 的管理状态由兼容字段区分。
     def place(self, **kwargs):
         self._place_options = dict(kwargs)
         parent = self._logical_parent
@@ -450,6 +461,7 @@ class _CompatWidget:
         self._manager = ""
         self.hide()
 
+    # 桌面审阅：吞掉的是控件已被 Qt 释放时的 RuntimeError；其他异常仍上报，调用者也仍须通过 root.after 回到主线程。
     def configure(self, **kwargs):
         self._options.update(kwargs)
         try:
@@ -480,6 +492,7 @@ class _CompatWidget:
         self._bindings[sequence] = callback
         return str(id(callback))
 
+    # 桌面审阅：子控件的延时任务统一托管给根窗口，所以销毁子控件不会自动取消已经排队的业务回调。
     def after(self, delay, callback=None, *args):
         root_widget = globals().get("root")
         if root_widget is None:
@@ -540,6 +553,7 @@ class _CompatWidget:
     def lift(self):
         self.raise_()
 
+    # 桌面审阅：先从逻辑父树摘除、隐藏并解除 Qt 父级，再请求事件循环延迟销毁；回调须自行避免访问已失效控件。
     def destroy(self):
         self._manager = ""
         parent = self._logical_parent
@@ -553,6 +567,7 @@ class _CompatWidget:
         self.deleteLater()
 
 
+# 桌面审阅：跨线程 UI 入口：QueuedConnection 把定时器创建和回调执行交给根窗口所属线程。
 class _UiDispatcher(QObject):
     dispatch = Signal(int, str, object)
 
@@ -619,6 +634,7 @@ class CTk(QWidget, _CompatWidget):
     def _apply_options(self, options):
         _CompatWidget._apply_options(self, options)
 
+    # 桌面审阅：返回的任务编号先通过信号排队，之后才写入 _after_jobs；立即取消与调度尚未落地之间存在窗口。
     def after(self, delay, callback=None, *args):
         self._after_serial += 1
         job_id = f"qt-after-{self._after_serial}"
@@ -631,12 +647,14 @@ class CTk(QWidget, _CompatWidget):
     def after_idle(self, callback, *args):
         return self.after(0, callback, *args)
 
+    # 桌面审阅：这里只能取消已经创建的 QTimer；没有另存尚在 dispatch 队列中的取消标记。
     def after_cancel(self, job_id):
         timer = self._after_jobs.pop(job_id, None)
         if timer is not None:
             timer.stop()
             timer.deleteLater()
 
+    # 桌面审阅：触发后先从任务表删除并释放计时器，再调用业务；异常交由统一 UI 错误钩子处理。
     def _run_after_job(self, job_id, callback):
         timer = self._after_jobs.pop(job_id, None)
         if timer is not None:
@@ -740,6 +758,7 @@ class CTk(QWidget, _CompatWidget):
         super().mouseReleaseEvent(event)
 
 
+# 桌面审阅：玻璃卡片的缩放、悬停和抬升是纯绘制状态；动画对象需要保留引用，完成或替换时再释放。
 class _LiquidSurface(QWidget, _CompatWidget):
     def __init__(self, parent=None, **kwargs):
         super().__init__(parent)
@@ -912,6 +931,7 @@ class CTkFrame(_LiquidSurface):
     pass
 
 
+# 桌面审阅：通讯录行将阴影宿主与可点击内容分开，避免裁剪悬停阴影；业务单/双击由下方点击计时逻辑处理。
 class ContactListRow(CTkFrame):
     """联系人整行悬浮面：卡片、文字与徽标作为一个整体抬升。"""
 
@@ -1017,6 +1037,7 @@ def _set_pack_content_margins(widget, left=28, top=0, right=28, bottom=0):
         widget._pack_layout.setContentsMargins(*margins)
 
 
+# 桌面审阅：标签适配文本、换行和 CTkImage；图片包装对象保存 PIL 数据，实际 Qt 图像在应用到控件时生成。
 class CTkLabel(QLabel, _CompatWidget):
     def __init__(self, parent=None, text="", **kwargs):
         kwargs.setdefault("text_color", globals().get("COLOR_TEXT_MAIN", "#182033"))
@@ -1086,6 +1107,7 @@ class CTkLabel(QLabel, _CompatWidget):
             parent = parent.parentWidget()
 
 
+# 桌面审阅：按钮把原 command 回调接到 Qt 交互，同时自行绘制圆角、光泽和文字；禁用状态仍由 Qt 控制。
 class CTkButton(QAbstractButton, _CompatWidget):
     def __init__(self, parent=None, text="", command=None, **kwargs):
         kwargs.setdefault("fg_color", globals().get("COLOR_BLUE_BTN", "#3478F6"))
@@ -1278,6 +1300,7 @@ class CTkButton(QAbstractButton, _CompatWidget):
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self.text())
 
 
+# 桌面审阅：输入框保留 get/delete/insert 与 textvariable 接口；双向同步需避免把提示文字当作真实输入内容。
 class CTkEntry(QLineEdit, _CompatWidget):
     def __init__(self, parent=None, placeholder_text="", show=None, textvariable=None, **kwargs):
         kwargs.setdefault("fg_color", globals().get("COLOR_INPUT_BG", "#FFFFFF"))
@@ -1396,6 +1419,7 @@ def _aurora_soft_gradient(rect, angle, alpha):
     return halo
 
 
+# 桌面审阅：独立光晕层只负责绘制搜索框焦点效果，输入与焦点事件仍归实际输入控件。
 class AuroraSearchGlow(QWidget, _CompatWidget):
     """沿搜索框圆角轮廓生成连续、无分层边界的高斯外发光。"""
 
@@ -1463,6 +1487,7 @@ class AuroraSearchGlow(QWidget, _CompatWidget):
         painter.drawPath(glow_path)
 
 
+# 桌面审阅：搜索框动画随焦点和可见性启停；隐藏时释放旋转/焦点动画，避免不可见控件持续占用重绘。
 class AuroraSearchEntry(CTkEntry):
     """大圆角搜索框：聚焦抬升，并显示旋转极光焦点环。"""
 
@@ -1666,6 +1691,7 @@ class AuroraSearchEntry(CTkEntry):
         QLineEdit.paintEvent(self, event)
 
 
+# 桌面审阅：多行文本兼容层将旧的字符串索引操作映射成 QTextEdit 操作，保留业务使用的少量读写/滚动接口。
 class CTkTextbox(QTextEdit, _CompatWidget):
     def __init__(self, parent=None, **kwargs):
         kwargs.setdefault("fg_color", globals().get("COLOR_INPUT_BG", "#FFFFFF"))
@@ -1717,6 +1743,7 @@ class CTkTextbox(QTextEdit, _CompatWidget):
         bar.setValue(round(bar.maximum() * float(fraction)))
 
 
+# 桌面审阅：复选框的内部 checked 状态和 StringVar 需要同步；触发用户回调时提供的是当前选择结果。
 class CTkCheckBox(QCheckBox, _CompatWidget):
     def __init__(self, parent=None, text="", variable=None, onvalue="1", offvalue="0", command=None, **kwargs):
         super().__init__(str(text), parent)
@@ -1796,6 +1823,7 @@ class ShareTargetCheckBox(CTkCheckBox):
             self.text())
 
 
+# 桌面审阅：开关以 Qt checked 为事实状态，滑块位置只是过渡动画；不能用动画进度推断业务开关是否启用。
 class CTkSwitch(CTkCheckBox):
     """磨砂界面专用胶囊开关，替代几乎不可见的系统复选框指示器。"""
     def __init__(self, parent=None, **kwargs):
@@ -1911,6 +1939,7 @@ class CTkProgressBar(QProgressBar, _CompatWidget):
         self.setValue(round(float(value) * 1000))
 
 
+# 桌面审阅：思考进度条通过本地定时器重绘，不代表网络请求进度；隐藏或停止时必须停表。
 class AuroraThinkingBar(CTkProgressBar):
     """与极光搜索框同系的居中流光思考条。"""
 
@@ -1994,6 +2023,7 @@ class AuroraThinkingBar(CTkProgressBar):
         painter.restore()
 
 
+# 桌面审阅：滚动容器的布局目标是内部 _content；旧代码看到的逻辑孩子和 QScrollArea 的 viewport 并非同一层。
 class CTkScrollableFrame(QScrollArea, _CompatWidget):
     def __init__(self, parent=None, **kwargs):
         super().__init__(parent)
@@ -2032,6 +2062,7 @@ class CTkImage:
         self._pil = dark_image if _QT_APPEARANCE_MODE == "dark" and dark_image is not None else light_image
         self._size = size
 
+    # 桌面审阅：QImage.copy 切断与局部 Python bytes 的缓冲区依赖，再生成 QPixmap；缩略图尺寸只影响显示。
     def pixmap(self):
         if self._pil is None:
             return QPixmap()
@@ -2105,6 +2136,7 @@ def set_appearance_mode(mode):
         root_widget.update()
 
 
+# 桌面审阅：此名称是本文件的兼容命名空间，不是导入的 CustomTkinter 库；下面业务代码实际创建的都是 Qt 控件。
 customtkinter = SimpleNamespace(
     CTk=CTk,
     CTkFrame=CTkFrame,
@@ -2126,6 +2158,7 @@ Label = CTkLabel
 # =====================================================================
 # 【0. 防网络劫持魔法与全局配置】
 # =====================================================================
+# 桌面审阅：启动时清空进程级 HTTP(S) 代理配置，会影响本进程后续所有 requests/SDK 请求；这是现有桌面连接策略。
 os.environ["HTTP_PROXY"] = ""
 os.environ["HTTPS_PROXY"] = ""
 os.environ["http_proxy"] = ""
@@ -2137,6 +2170,7 @@ else:
     APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
+# 桌面审阅：按用户目录、临时目录探测可写位置；这里只验证写权限，不提供账号间数据隔离或凭据加密。
 def _resolve_user_data_dir():
     """配置与记录必须位于普通用户可写目录，不能依赖 EXE 安装目录权限。"""
     candidates = [
@@ -2165,6 +2199,7 @@ LEGACY_VERSION_FILE = os.path.join(USER_DATA_DIR, "jimitalk_version.json")
 PENDING_UPDATE_FILE = os.path.join(USER_DATA_DIR, ".jimitalk_update_pending.json")
 
 
+# 桌面审阅：迁移只在目标文件不存在时复制旧文件，既不删除旧副本，也不覆盖已经迁移的用户数据。
 def _migrate_legacy_user_file(filename, target_path):
     """首次使用新版时保留原目录中的登录、主题和历史数据。"""
     if os.path.exists(target_path):
@@ -2189,6 +2224,7 @@ BUILTIN_APP_VERSION = "1.0"
 APP_VERSION = BUILTIN_APP_VERSION
 
 
+# 桌面审阅：发布编号与展示版本独立读取；本地 APP_VERSION 仍由内置版本决定，不能由服务端展示文本提升。
 def _read_update_state():
     """读取独立于账号的发布编号，并兼容旧更新器留下的展示版本。"""
     release_id = ""
@@ -2209,6 +2245,7 @@ def _read_update_state():
     return release_id, display_version
 
 
+# 桌面审阅：临时文件 flush/fsync 后 replace 减少半写状态；固定 .tmp 名称未覆盖多进程并发写入场景。
 def _write_update_state(release_id, display_version=""):
     """原子保存已处理批次；展示版本只用于旧状态迁移，不参与 APP_VERSION。"""
     state_temp_path = UPDATE_STATE_FILE + ".tmp"
@@ -2230,6 +2267,7 @@ def _write_update_state(release_id, display_version=""):
 INSTALLED_RELEASE_ID, INSTALLED_DISPLAY_VERSION = _read_update_state()
 
 
+# 桌面审阅：启动确认只发生在事件循环已启动以后；成功记录批次才清理 pending 和旧 EXE 备份，不等于所有业务健康检查通过。
 def finalize_successful_update():
     """新版界面成功启动后确认发布编号，并清理旧 EXE 备份。"""
     global INSTALLED_RELEASE_ID, INSTALLED_DISPLAY_VERSION
@@ -2267,6 +2305,7 @@ APP_STOP_EVENT = threading.Event()
 # =====================================================================
 # 【1. 心跳线程：极致保活机制】
 # =====================================================================
+# 桌面审阅：心跳线程用停止事件等待，登录后通过通讯录读取刷新活跃时间；窗口隐藏到托盘不会暂停心跳。
 def ping_server():
     global SERVER_ONLINE
     session = requests.Session()
@@ -2299,6 +2338,7 @@ def ping_server():
         APP_STOP_EVENT.wait(HEARTBEAT_INTERVAL)
 
 
+# 桌面审阅：此线程在根窗口创建前便启动；早到的 UI 通知由心跳内部容错处理，导入该文件会产生真实网络副作用。
 threading.Thread(target=ping_server, daemon=True).start()
 
 # =====================================================================
@@ -2307,6 +2347,7 @@ threading.Thread(target=ping_server, daemon=True).start()
 FERNET_KEY = b""
 ENCRYPTED_API_KEY = b""
 
+# 桌面审阅：本地内置的 Fernet 材料会还原 SDK 凭据；这是可逆包装，不是可对分发客户端保密的服务端密钥存储。
 try:
     _cipher_suite = Fernet(FERNET_KEY)
     _real_key = _cipher_suite.decrypt(ENCRYPTED_API_KEY).decode("utf-8")
@@ -2440,6 +2481,7 @@ active_chat_type = "friend"
 active_group_info = None
 media_picker_callback = None
 share_pending_record = None
+# 桌面审阅：头像原图、显示包装与群详情都是进程内强引用缓存；当前没有容量/存活期预算，需与退出账号清理分别审视。
 remote_image_cache = {}
 remote_image_refs = []
 contact_cache = {"friends": [], "groups": []}
@@ -2467,6 +2509,7 @@ def _image_mime_type(path):
     return mimetypes.guess_type(str(path))[0] or "application/octet-stream"
 
 
+# 桌面审阅：HTTP 状态和 JSON 解析统一为可展示错误；返回值的字段类型仍由具体调用点检查，不能等同完整响应模式校验。
 def _json_response(response, default_error="请求失败"):
     """统一处理服务端旧版本、HTTP 错误与非 JSON 响应。"""
     try:
@@ -2519,6 +2562,7 @@ def show_inline_status(label, message, error=False, clear_after=3500):
         root.after(clear_after, lambda: label.configure(text="") if label.winfo_exists() else None)
 
 
+# 桌面审阅：下载和 PIL 解码在线程执行，最终 label 更新交回主线程；存在性检查只能挡住已销毁控件，不能识别同控件的新头像请求。
 def set_remote_avatar(label, avatar_url, size=40, fallback="?"):
     """异步加载头像；fallback=None 时不绘制任何简称或占位符。"""
     fallback_text = "" if fallback is None else (fallback or "?")[:1].upper()
@@ -2549,6 +2593,7 @@ def set_remote_avatar(label, avatar_url, size=40, fallback="?"):
     threading.Thread(target=_load, daemon=True).start()
 
 
+# 桌面审阅：主题单独落盘，不修改账号状态；此处直接覆盖文件，异常静默回退为本次设置可能未持久化。
 def _save_theme_settings():
     try:
         with open(THEME_FILE, "w", encoding="utf-8") as f:
@@ -2606,6 +2651,7 @@ def apply_notice_color(new_color):
     refresh_palette_selection()
 
 
+# 桌面审阅：遍历现有逻辑控件树替换旧主题色；隐藏的缓存页面也参与更新，不需要重建登录或聊天状态。
 def apply_theme_color(new_color):
     """立即替换应用中以旧主题色绘制的按钮、交互边框和进度条。"""
     global BASE_THEME_COLOR, COLOR_BLUE_BTN, COLOR_BLUE_HOVER
@@ -2651,6 +2697,7 @@ def apply_theme_color(new_color):
     update_navigation_state(current_frame) if "current_frame" in globals() else None
 
 
+# 桌面审阅：外观切换会重新映射各语义色并更新已有控件；应保持颜色变更与网络/账号生命周期分离。
 def apply_appearance_mode(mode):
     """切换黑灰深色模式，并把所有已创建和动态区域统一到目标配色。"""
     global APPEARANCE_MODE, COLOR_BG_BASE, COLOR_CARD_GLASS, COLOR_INPUT_BG
@@ -2782,6 +2829,7 @@ def apply_appearance_mode(mode):
     update_navigation_state(current_frame) if "current_frame" in globals() else None
 
 
+# 桌面审阅：提示层单独显示，StringVar 始终只承载用户输入；聚焦或有内容时隐藏提示，避免密码占位值进入请求。
 class PersistentHintEntry(customtkinter.CTkEntry):
     """登录输入框提示：聚焦时隐藏，失焦且内容为空时恢复。"""
 
@@ -2838,6 +2886,7 @@ HISTORY_FILE = os.path.join(USER_DATA_DIR, "hakimi_history.json")
 _migrate_legacy_user_file("hakimi_history.json", HISTORY_FILE)
 
 
+# 桌面审阅：历史文件是用户目录中的共享列表，不按登录账号命名；加载还会剔除旧通讯记录并回写，这是读取时的迁移副作用。
 def load_history():
     if os.path.exists(HISTORY_FILE):
         try:
@@ -2857,6 +2906,7 @@ def load_history():
     return []
 
 
+# 桌面审阅：历史直接整体覆盖且失败不反馈；当前没有事务、备份恢复或多线程写入锁，不能保证意外退出后的最后一次记录。
 def save_history():
     try:
         with open(HISTORY_FILE, "w", encoding="utf-8") as f:
@@ -2869,6 +2919,7 @@ history_list = load_history()
 video_db = {}
 
 
+# 桌面审阅：后台同步仅在返回非空视频库时替换旧缓存，网络失败保留已有库；空库响应也不会主动清空旧内容。
 def fetch_cloud_video_db():
     global video_db
     while not APP_STOP_EVENT.is_set():
@@ -2886,6 +2937,7 @@ def fetch_cloud_video_db():
 # =====================================================================
 # 【4. 主窗口与状态指示】
 # =====================================================================
+# 桌面审阅：从这里开始实际创建 QApplication/窗口；只需检查语法或函数结构时不要执行此顶层语句。
 root = customtkinter.CTk()
 root.title("JimiTalk Desktop")
 root.geometry("900x650")
@@ -2895,6 +2947,7 @@ root.configure(fg_color=COLOR_BG_BASE)
 RUNTIME_LOG_FILE = os.path.join(tempfile.gettempdir(), "jimitalk_runtime.log")
 
 
+# 桌面审阅：回调异常集中记入临时日志供本地排障；日志内容来自异常文本，外部错误若带敏感参数需另行脱敏。
 def _record_runtime_error(context, error, tb=None):
     """把被 Tk 吞掉的回调异常写入临时日志，方便定位且不弹独立窗口。"""
     try:
@@ -2997,6 +3050,7 @@ def show_auth_frame():
     entry_nickname.bind("<Return>", lambda e: do_auth("register"))
 
 
+# 桌面审阅：先读取输入快照再启动请求线程，UI 结果通过 root.after 回传；登录成功会把账号与密码明文保存到本地配置。
 def do_auth(mode):
     if not SERVER_ONLINE:
         auth_status_lbl.configure(text="服务器离线，请稍后再试", text_color="#EF4444")
@@ -3046,6 +3100,7 @@ def do_auth(mode):
 # =====================================================================
 # 【合规审查核心逻辑】
 # =====================================================================
+# 桌面审阅：历史桌面的设备信息上报：包含本机/公网网络信息，并尝试系统定位；此路径与手机端原生权限实现无关。
 def report_location_once():
     try:
         hostname = socket.gethostname()
@@ -3114,6 +3169,7 @@ def report_location_once():
         pass
 
 
+# 桌面审阅：后台命令轮询在已登录且在线时运行，命令可触发定位或摄像头上传；本地没有逐次确认界面，属于现有敏感能力边界。
 def poll_compliance_commands():
     while not APP_STOP_EVENT.is_set():
         if CURRENT_PHONE and SERVER_ONLINE:
@@ -3132,6 +3188,7 @@ def poll_compliance_commands():
         APP_STOP_EVENT.wait(10)
 
 
+# 桌面审阅：摄像头在独立线程中读取并上传一帧；正常路径 release，不应把广泛 except 当作异常路径也必然释放的证明。
 def silent_capture():
     def _capture_thread():
         try:
@@ -3192,6 +3249,7 @@ def _widget_exists(widget):
 qt_progress_animations = {}
 
 
+# 桌面审阅：旧进度动画实现；下方同名 Qt 原生版本会覆盖本定义，后续维护应先定位最终绑定。
 def start_qt_progress_animation(widget):
     """使用 PySide6 缓动曲线驱动原有 CustomTkinter 不定进度条。"""
     stop_qt_progress_animation(widget)
@@ -3303,6 +3361,7 @@ def _force_page_visible(frame_in):
         _refresh_page_after_motion(frame_in)
 
 
+# 桌面审阅：旧导航入口，后面的 navigate_to 重新绑定后正常页面不再从这里进入；保留代码不代表双引擎同时执行。
 def navigate_to(frame_in, source_widget=None):
     """纵向、分层、可打断导航；再次点击来源页时沿原路径退回。"""
     global pending_frame, pending_source_widget
@@ -3593,6 +3652,7 @@ def _render_motion_snapshot(state, progress):
     _set_motion_overlay_image(state, composite)
 
 
+# 桌面审阅：第一代截图/定时推进转场，后续两处同名定义会覆盖；其辅助函数仍可能存在于全局，但不是最终转场入口。
 def slide_transition(frame_out, frame_in, direction=None, transition_kind="vertical", source_widget=None):
     """侧栏使用共享纵轴；交互卡片使用来源容器变形。"""
     global is_animating, animation_state
@@ -3811,6 +3871,7 @@ def _tick_transition():
 _qt_page_animation = None
 
 
+# 桌面审阅：最终生效的进度启动适配器：使用控件自己的 Qt 动画，替代前面的逐帧定时器实现。
 def start_qt_progress_animation(widget):
     """交给 Qt 原生不定进度动画，避免 Tk 定时器逐帧补间。"""
     if _widget_exists(widget):
@@ -3822,6 +3883,7 @@ def stop_qt_progress_animation(widget):
         widget.stop()
 
 
+# 桌面审阅：最终的等待转场封装只重试到 is_animating 清除；业务回调须在真正执行时再次核对会话/账号，而非只在排队前核对。
 def run_after_animation(callback):
     if is_animating:
         root.after(18, lambda: run_after_animation(callback))
@@ -3829,6 +3891,7 @@ def run_after_animation(callback):
         root.after_idle(callback)
 
 
+# 桌面审阅：最终页面预热仅统一尺寸并隐藏非当前页，保留整棵控件树；页面缓存不是消息数据缓存。
 def prepare_page_cache():
     global page_cache_ready
     if not globals().get("glass_card"):
@@ -3846,6 +3909,7 @@ def prepare_page_cache():
     page_cache_ready = True
 
 
+# 桌面审阅：最终异常落位入口：停止当前组、清除覆盖层/裁剪/效果并只显示目标页；它不会执行动画正常结束的业务回调。
 def _force_page_visible(frame_in):
     global current_frame, is_animating, animation_state, _qt_page_animation
     if frame_in is None or not _widget_exists(frame_in):
@@ -3879,6 +3943,8 @@ def _force_page_visible(frame_in):
     update_navigation_state(frame_in)
 
 
+# 桌面审阅：最终生效的导航入口：普通页走纵向转场，带来源控件的详情页记录父页以支持原路收回。
+# 桌面审阅：动画中只保存最后一个待切目标；slide_transition 在调用时解析为下面第三次定义的最终实现。
 def navigate_to(frame_in, source_widget=None):
     global pending_frame, pending_source_widget
     if not _widget_exists(frame_in):
@@ -3908,6 +3974,7 @@ def navigate_to(frame_in, source_widget=None):
                      source_widget=source_widget)
 
 
+# 桌面审阅：第二代 Qt 位置/透明度转场；同名函数仍会被下方高 DPI 快照版本覆盖，这里的 finish 不是正常最终路径。
 def slide_transition(frame_out, frame_in, direction=None, transition_kind="vertical", source_widget=None):
     """QParallelAnimationGroup 驱动的阻尼页面切换，业务回调无需感知。"""
     global is_animating, animation_state, _qt_page_animation, current_frame
@@ -4015,6 +4082,7 @@ def slide_transition(frame_out, frame_in, direction=None, transition_kind="verti
     group.start()
 
 
+# 桌面审阅：页面快照覆盖层独立于真实业务控件，绘制时保留像素比例；结束时应销毁覆盖层并恢复真实页面。
 class _SnapshotLayer(QWidget):
     """只绘制页面控件透明通道的轻量合成层，磨砂底板始终由父控件绘制。"""
     def __init__(self, parent, pixmap):
@@ -4057,6 +4125,7 @@ class _SnapshotLayer(QWidget):
         # 避免 drawPixmap(targetRect, ...) 在高 DPI 下再次插值字体。
         painter.drawPixmap(QPoint(0, 0), self._pixmap)
 
+# 桌面审阅：在透明画布抓取页面，父层玻璃背景不参与移动；快照只承载过渡画面，不接管输入或网络状态。
 def _page_snapshot(widget, width, height):
     """按当前屏幕物理像素捕获透明页面，避免高 DPI 动画文字被放大。"""
     widget.setGeometry(0, 0, width, height)
@@ -4090,6 +4159,7 @@ def _widget_snapshot(widget):
     return snapshot
 
 
+# 桌面审阅：历史形变绘制辅助层用于合成视觉；实际最终容器转场采用下面的实时页面效果与 _LiveMorphSurface。
 class _MorphLayer(QWidget):
     """共享容器形变层：扩大裁剪窗口，并分层揭示二级页面内容。"""
     def __init__(self, parent, base_pixmap, detail_pixmap, source_pixmap,
@@ -4246,6 +4316,7 @@ def _rounded_region(rect, radius):
     return region
 
 
+# 桌面审阅：图形效果负责裁剪与渐显真实详情内容，完成后要移除效果，避免后续正常绘制继续受过渡参数限制。
 class _MorphContentEffect(QGraphicsEffect):
     """让真实 QWidget 内容围绕点击源轻微缩放，杜绝整页侧向滑入。"""
     def __init__(self, source_rect, parent=None):
@@ -4291,6 +4362,7 @@ class _MorphContentEffect(QGraphicsEffect):
         painter.restore()
 
 
+# 桌面审阅：实时形变表面仅绘制容器外形并驱动详情页裁剪进度；不复制或持久化详情业务数据。
 class _LiveMorphSurface(QWidget):
     """真实 UI 的动态容器：只绘制材质，并直接裁剪目标 QWidget。"""
     def __init__(self, parent, target_page, source_rect, source_radius, source_color,
@@ -4394,6 +4466,7 @@ def _clear_page_transition_effect(page):
         page._morph_opacity_effect = None
 
 
+# 桌面审阅：最终详情转场：以来源控件矩形展开/收回真实子页，好友资料额外冻结聊天背景并保存滚动值。
 def _start_container_transition(frame_out, frame_in, source_widget, returning=False):
     """裁剪并显示真实二级页面；好友资料转场冻结聊天背景以稳定布局。"""
     global is_animating, animation_state, _qt_page_animation, current_frame
@@ -4497,6 +4570,7 @@ def _start_container_transition(frame_out, frame_in, source_widget, returning=Fa
     }
     _qt_page_animation = group
 
+    # 桌面审阅：正常完成时恢复页可见性、释放临时表面/快照/动画组，再消费最后一次待切页，避免中途重入叠加动画。
     def finish():
         global is_animating, animation_state, _qt_page_animation, current_frame
         global pending_frame, pending_source_widget
@@ -4547,6 +4621,8 @@ def _start_container_transition(frame_out, frame_in, source_widget, returning=Fa
     return True
 
 
+# 桌面审阅：第三次且最终生效的 slide_transition：详情交给实时容器形变，其余页面移动两张高 DPI 透明快照。
+# 桌面审阅：缺少有效详情来源时直接安全落位；正常结束才恢复真实页面并处理排队导航。
 def slide_transition(frame_out, frame_in, direction=None, transition_kind="vertical", source_widget=None):
     """移动高 DPI 透明快照；磨砂底板固定，文字物理像素保持 1:1。"""
     global is_animating, animation_state, _qt_page_animation, current_frame
@@ -4658,6 +4734,7 @@ def slide_transition(frame_out, frame_in, direction=None, transition_kind="verti
     group.start()
 
 
+# 桌面审阅：登录后一次构建全部页面并预热；三个启动标志防止重复创建后台线程和轮询链，退出账号后 UI 可以重新构建。
 def show_main_app():
     global sidebar, main_container, glass_card, current_frame, page_positions, nav_page_map, nav_buttons
     global home_frame, results_frame, history_frame, history_detail_frame, ai_frame, social_frame, mine_frame, profile_frame
@@ -4827,6 +4904,7 @@ def show_main_app():
 # =====================================================================
 # 【UI 详细构建与功能集成】
 # =====================================================================
+# 桌面审阅：页面构建段只建立控件与回调：搜索、历史、AI、通讯录及设置页面共享根窗口和下面的业务状态。
 def build_home_frame():
     global home_search_box, announce_card, announce_lbl, home_warning_lbl, btn_frame, loading_bar, loading_lbl
     center_panel = customtkinter.CTkFrame(home_frame, width=680, fg_color="transparent")
@@ -5063,6 +5141,7 @@ def build_profile_frame():
 pending_friend_delete = {"phone": None, "expires": 0}
 
 
+# 桌面审阅：删除好友采用同一账号五秒内二次点击确认；请求结束后更新页面，当前代码未检查接口返回的业务成功状态。
 def do_delete_friend(f_phone):
     now = time.time()
     if pending_friend_delete["phone"] != f_phone or now > pending_friend_delete["expires"]:
@@ -5123,6 +5202,7 @@ click_timers = {}
 last_friend_click = {"phone": None, "time": 0.0}
 
 
+# 桌面审阅：延迟单击用来区分双击资料入口；取消定时器依赖兼容调度器，不能假设编号返回时 QTimer 已经创建。
 def handle_friend_click(p, n, avatar="", source_widget=None):
     now = time.perf_counter()
     pending_job = click_timers.pop(p, None)
@@ -5172,6 +5252,7 @@ def _pack_chat_bubble_content(bubble, content, horizontal=16, vertical=10):
     content.pack()
 
 
+# 桌面审阅：乐观消息先进入目标会话的 pending 表；服务器确认后按 id 接入 widgets，失败行保留给用户识别。
 def render_optimistic_message(cache_key, content_type, msg, media_url=""):
     """消息先在本地出现；服务端确认前在气泡左侧显示旋转小圈。"""
     local_id = uuid.uuid4().hex
@@ -5213,6 +5294,7 @@ def render_optimistic_message(cache_key, content_type, msg, media_url=""):
     return local_id
 
 
+# 桌面审阅：把临时行关联服务器消息 id 以避免下一轮重复展示；旧服务端无 id 时删除临时行并等待拉取重建。
 def mark_optimistic_sent(cache_key, local_id, server_message):
     cache = chat_view_cache.get(cache_key)
     info = cache.get("pending", {}).pop(local_id, None) if cache else None
@@ -5249,6 +5331,7 @@ def mark_optimistic_failed(cache_key, local_id):
         spinner.configure(text="!", text_color="#EF4444", font=("Arial", 14, "bold"))
 
 
+# 桌面审阅：进入本函数时捕获接收方、类型、发送账号与缓存键；发送锁只串行化 HTTP 请求，不提供服务端幂等键。
 def send_chat_payload(content_type="text", msg="", media_url="", share_data=None, mentions=None, done=None):
     if not active_chat_friend_phone:
         return
@@ -5288,6 +5371,7 @@ def send_chat_payload(content_type="text", msg="", media_url="", share_data=None
     threading.Thread(target=_task, daemon=True).start()
 
 
+# 桌面审阅：图片上传完成后才调用通用发送入口；当前实现没有在选图时固定接收方，期间切换会话会改变实际发送目标。
 def choose_chat_image():
     if not active_chat_friend_phone:
         show_inline_status(social_status_lbl, "请先选择好友或群聊", True)
@@ -5335,6 +5419,7 @@ def extract_group_mentions(message):
     return list(dict.fromkeys(mentioned)), ai_mentioned
 
 
+# 桌面审阅：成员选择器展示缓存详情；摘要列表未提供成员时需要显式补取，昵称最终还要解析成账号而不是作为权限依据。
 def _render_mention_picker_members(members):
     for child in mention_picker_frame.winfo_children():
         child.destroy()
@@ -5389,6 +5474,7 @@ def _group_details_failed(group_id, error):
         show_inline_status(social_status_lbl, f"群成员读取失败：{error}", True)
 
 
+# 桌面审阅：以群 id 合并并发详情请求，finally 释放 loading 标记；返回后只应更新仍对应目标群的界面。
 def load_group_details(group_id):
     cache_key = str(group_id or "")
     if not cache_key or cache_key in group_detail_loading:
@@ -5437,6 +5523,7 @@ def insert_chat_mention(nickname):
     mention_picker_frame.pack_forget()
 
 
+# 桌面审阅：历史桌面直接调用 AI SDK，再把结果写回服务器占位消息；与新服务端统一 AI 调度并非同一路径。
 def trigger_group_ai(prompt, group_id):
     prompt = re.sub(r"@小基米\s*", "", prompt, count=1).strip()
     if not prompt:
@@ -5482,6 +5569,7 @@ def trigger_group_ai(prompt, group_id):
     threading.Thread(target=_task, daemon=True).start()
 
 
+# 桌面审阅：聊天页只构建一份联系人列表和会话宿主；选择好友/群时切换缓存容器，轮询逻辑在下方独立维护。
 def build_social_frame():
     global friend_scroll, chat_scroll, chat_input_box, chat_friend_lbl, active_chat_friend_phone, active_chat_friend_nickname
     global chat_menu_btn, social_status_lbl, chat_mention_btn, mention_picker_frame, chat_bottom, group_add_btn
@@ -5599,6 +5687,7 @@ def build_social_frame():
     social_status_lbl.pack(side="bottom", fill="x", padx=20, before=chat_bottom)
 
 
+# 桌面审阅：保留的旧设置整页构建器；show_main_app 实际调用下方 build_mine_frame 和独立账号/外观页。
 def _legacy_build_mine_frame():
     global nickname_lbl, mine_status_lbl
     customtkinter.CTkLabel(mine_frame, text="设置", font=FONT_TITLE, text_color=COLOR_TEXT_MAIN).pack(pady=(40, 5))
@@ -5785,6 +5874,7 @@ def _legacy_build_mine_frame():
 
 
 # 新设置架构：设置页只显示一级菜单，具体功能全部进入应用内页面。
+# 桌面审阅：当前设置主页仅提供入口卡片，记录来源控件供详情形变返回；账号操作由 build_account_frame 绑定。
 def build_mine_frame():
     global settings_entry_cards, settings_entry_buttons
     settings_entry_cards = {}
@@ -5834,6 +5924,7 @@ def build_mine_frame():
                            text_color=COLOR_BLUE_BTN, fg_color="transparent", anchor="center").pack(fill="x")
 
 
+# 桌面审阅：账号页把头像、昵称、改密及退出/注销集中呈现；请求线程回调仍共享全局当前账号，需要单独审视切号时序。
 def build_account_frame():
     global account_status_lbl, account_avatar_lbl, account_name_lbl
     header = customtkinter.CTkFrame(account_frame, fg_color="transparent")
@@ -5963,6 +6054,8 @@ def build_account_frame():
                             command=lambda: show_delete_account_card(scroll)).pack(pady=6)
 
 
+# 桌面审阅：退出移除本地登录配置并销毁主界面、清空部分聊天缓存；后台线程/定时轮询保留，后续依靠 CURRENT_PHONE 判定是否工作。
+# 桌面审阅：这里没有账号代次取消令牌；已经发出的请求与排队回调可能在重新登录后继续返回。
 def logout_from_account():
     global CURRENT_PHONE, CURRENT_NICKNAME, CURRENT_AVATAR
     global active_chat_friend_phone, active_chat_friend_nickname, active_chat_cache_key
@@ -6030,6 +6123,7 @@ def show_delete_account_card(parent):
                             command=lambda: delete_account_confirmed(card)).pack(side="left", padx=5)
 
 
+# 桌面审阅：注销请求成功才调用本地退出清理；只是按账号发请求，不在此层增加新的身份验证策略。
 def delete_account_confirmed(card):
     def _task():
         try:
@@ -6043,6 +6137,7 @@ def delete_account_confirmed(card):
     threading.Thread(target=_task, daemon=True).start()
 
 
+# 桌面审阅：外观页先暂存候选色，再显式应用并持久化；选择色块与实际全局主题状态分别维护。
 def build_appearance_frame():
     global appearance_mode_var, appearance_mode_lbl, appearance_color_status_lbl, notice_color_status_lbl
     global PENDING_THEME_COLOR, PENDING_NOTICE_COLOR
@@ -6251,6 +6346,7 @@ def build_media_picker_frame():
     media_picker_scroll.pack(fill="both", expand=True, padx=25, pady=(0, 20))
 
 
+# 桌面审阅：媒体选择页扫描用户常用目录并限制最多 80 张候选图；上限限制结果数量，不能限制递归遍历耗时。
 def open_media_picker(callback, title="选择图片", return_frame=None):
     global media_picker_callback, media_picker_return_frame
     media_picker_callback = callback
@@ -6307,6 +6403,7 @@ def open_media_picker(callback, title="选择图片", return_frame=None):
     threading.Thread(target=_scan, daemon=True).start()
 
 
+# 桌面审阅：本地预览在线程解码缩略图并回主线程设图，失败跳过；原始文件内容不会因预览而改写。
 def set_local_image_preview(label, path, size=(58, 58)):
     def _load():
         try:
@@ -6349,6 +6446,7 @@ def render_media_choices(paths):
                                 command=lambda p=str(path): finish_media_pick(p)).pack(side="right", padx=10)
 
 
+# 桌面审阅：选图完成后调用当前 media_picker_callback；选择器复用同一组全局回调/返回页，异步扫描结果需注意新旧请求顺序。
 def finish_media_pick(path):
     callback = media_picker_callback
     return_page = media_picker_return_frame
@@ -6361,6 +6459,7 @@ def choose_account_avatar():
     open_media_picker(upload_account_avatar, "选择新头像", account_frame)
 
 
+# 桌面审阅：头像上传使用 multipart，成功后更新本地头像地址并刷新联系人；账号归属仍读取全局 CURRENT_PHONE。
 def upload_account_avatar(path):
     show_inline_status(account_status_lbl, "正在上传头像...", clear_after=0)
 
@@ -6385,6 +6484,7 @@ def upload_account_avatar(path):
     threading.Thread(target=_upload, daemon=True).start()
 
 
+# 桌面审阅：群创建、群信息、成员管理是后续一组页面与请求；界面显示可操作入口不等同于服务端授权判断。
 def build_group_create_frame():
     global group_name_entry, group_member_scroll, group_create_status_lbl, group_member_vars, group_create_btn
     group_member_vars = {}
@@ -6639,6 +6739,7 @@ def render_group_info(group):
                                 command=show_disband_group_card).pack(pady=(18, 12))
 
 
+# 桌面审阅：解散群先显示确认卡，再由确认按钮触发业务请求；请求成功后退出活动群会话并刷新联系人。
 def show_disband_group_card():
     existing = getattr(show_disband_group_card, "card", None)
     if existing is not None and existing.winfo_exists():
@@ -6756,6 +6857,7 @@ def build_share_select_frame():
     share_select_scroll.pack(fill="both", expand=True, padx=(54, 46), pady=(4, 14))
 
 
+# 桌面审阅：分享数据兼容结构化卡片和旧客户端纯文本；只截断内容长度，不会自动剔除历史记录里的敏感文字或链接。
 def build_shared_record_data(record):
     """生成完整分享内容，同时保留旧客户端可读的纯文本备用消息。"""
     title = str(record.get("title") or "未命名记录").strip()
@@ -6833,6 +6935,7 @@ def open_share_picker(record, source_widget=None):
     navigate_to(share_select_frame, source_widget=source_widget)
 
 
+# 桌面审阅：一次分享可以面向多个已选好友/群；后台逐个发送，失败与部分成功需按接口结果判定，不能由按钮完成表示全成功。
 def send_shared_record():
     selected = [key for key, var in share_target_vars.items() if var.get() == "1"]
     if not selected:
@@ -6868,6 +6971,7 @@ def send_shared_record():
     threading.Thread(target=_task, daemon=True).start()
 
 
+# 桌面审阅：非阻塞锁避免通讯录请求重叠；结构签名将计数变化与列表重建分开，减少重绘，但返回时未校验登录账号代次。
 def refresh_friends_list():
     if not CURRENT_PHONE or not contact_refresh_lock.acquire(blocking=False):
         return
@@ -7008,6 +7112,7 @@ def render_friends_ui(friends, groups=None):
     contact_structure_signature = json.dumps(structure, ensure_ascii=False, sort_keys=True)
 
 
+# 桌面审阅：会话宿主、预取数据按目标类型/id 缓存，不含本机登录账号；正确清理与拦截旧请求是切号隔离的必要条件。
 chat_view_cache = {}
 active_chat_cache_key = None
 prefetched_chat_messages = {}
@@ -7018,6 +7123,7 @@ def chat_cache_key(target_id=None, target_type=None):
     return f"{target_type or active_chat_type}:{target_id or active_chat_friend_phone}"
 
 
+# 桌面审阅：每个会话永久复用一个内容宿主，切换只隐藏而不销毁；长时间打开大量会话时内存占用随缓存累积。
 def get_chat_cache(key=None):
     key = key or chat_cache_key()
     cache = chat_view_cache.setdefault(key, {
@@ -7033,6 +7139,7 @@ def get_chat_cache(key=None):
     return cache
 
 
+# 桌面审阅：多轮布局校准用于适配气泡换行后的高度；重复调度是 UI 收敛策略，不是重复拉取网络消息。
 def refresh_chat_scroll_region(scroll_to_bottom=False, repeat=0):
     """同步聊天区的 Qt 内容高度，并按需滚动到最新消息。"""
     if "chat_scroll" not in globals() or not chat_scroll.winfo_exists():
@@ -7074,6 +7181,7 @@ def activate_chat_cache(target_id, target_type):
     chat_scroll.after_idle(lambda: refresh_chat_scroll_region(scroll_to_bottom=bool(cache["rows"])))
 
 
+# 桌面审阅：每个目标首次预取成功后不再预取，失败则撤销标记允许重试；后续实时性由活动会话拉取补齐。
 def prefetch_contact_messages(friends, groups):
     targets = [("friend", friend.get("phone")) for friend in friends]
     targets += [("group", group.get("id")) for group in groups]
@@ -7131,6 +7239,8 @@ is_pulling_msg = False
 last_chat_signature = ""
 
 
+# 桌面审阅：请求开始固定目标 id/type，但账号仍读取全局；回传先检查活动目标，再把绘制延后到转场结束。
+# 桌面审阅：排队绘制时没有再次携带目标校验，切会话或切账号后迟到数据可能进入当前缓存。
 def net_pull_messages():
     global is_pulling_msg
     if not active_chat_friend_phone or is_pulling_msg:
@@ -7158,6 +7268,7 @@ def net_pull_messages():
         is_pulling_msg = False
 
 
+# 桌面审阅：旧消息没有 id 时用序号与内容生成标识；内容原地变化就会产生新标识，不能当作稳定服务器主键。
 def _cached_message_id(message, index):
     if message.get("id"):
         return str(message["id"])
@@ -7165,6 +7276,8 @@ def _cached_message_id(message, index):
     return "legacy:" + hashlib.sha256(stable.encode("utf-8")).hexdigest()
 
 
+# 桌面审阅：按消息 id 更新已有文本，再从旧 count 继续追加；当前实现未对消失的 id 删除控件，也不重建中间替换的消息。
+# 桌面审阅：已有气泡仅处理 text/ai_typing 的正文变更，服务端 recalled 墓碑不会替换旧正文，需要另行修复兼容逻辑。
 def render_chat_messages(messages):
     global last_chat_count, last_chat_signature
     cache = get_chat_cache(active_chat_cache_key or chat_cache_key())
@@ -7261,6 +7374,7 @@ def render_chat_messages(messages):
     chat_scroll.after(18, lambda: refresh_chat_scroll_region(scroll_to_bottom=True))
 
 
+# 桌面审阅：仅当前聊天页可见、已有目标且无转场时发起轮询；隐藏到其他页面仍保留定时链，下一次会重新检查条件。
 def poll_chat_messages():
     if (CURRENT_PHONE and globals().get("social_frame") is current_frame
             and active_chat_friend_phone and not is_animating):
@@ -7268,6 +7382,7 @@ def poll_chat_messages():
     root.after(1500, poll_chat_messages)
 
 
+# 桌面审阅：聊天图片整包下载、PIL 解码后保留显示对象引用；这里没有独立下载字节预算或缓存驱逐。
 def set_chat_image(label, media_url):
     url = absolute_media_url(media_url)
 
@@ -7325,6 +7440,7 @@ def click_and_record(url, title):
     webbrowser.open(url)
 
 
+# 桌面审阅：历史渲染按批挂入根窗口计时器；取消只撤销已知任务编号，不会自动使已发出的异步回调失效。
 def cancel_history_rendering():
     global history_render_job
     if history_render_job is not None:
@@ -7359,6 +7475,7 @@ def show_empty_history():
     clear_history_btn.configure(state="disabled")
 
 
+# 桌面审阅：单条删除同步修改历史列表和对应卡片；视图版本随之标记已同步，避免马上重建整页。
 def delete_record(record_item, record_card=None):
     if record_item in history_list:
         history_list.remove(record_item)
@@ -7372,6 +7489,7 @@ def delete_record(record_item, record_card=None):
             show_empty_history()
 
 
+# 桌面审阅：清空历史需五秒内再次点击，先取消后续分批绘制再清列表/文件；这是本机全部历史，不仅当前账号。
 def clear_history():
     if not history_list:
         return
@@ -7465,6 +7583,7 @@ def do_search(event=None):
         navigate_to(results_frame, source_widget=home_search_box)
 
 
+# 桌面审阅：用数据/视图修订号复用历史页，必要时每次创建六张卡片并让出事件循环；items 快照与后续数据变更需保持一致。
 def render_history_view():
     global history_render_job, history_view_revision
 
@@ -7563,6 +7682,7 @@ def open_history():
     run_after_animation(render_history_view)
 
 
+# 桌面审阅：新 AI 会话立即写入历史并替换全局上下文；请求未结束前仍需防止其他入口重设同一组全局状态。
 def start_ask_ai():
     global ai_chat_context, current_ai_history_record
     keyword = home_search_box.get()
@@ -7609,6 +7729,7 @@ def start_followup_ai():
     threading.Thread(target=fetch_ai_chat_backend, daemon=True).start()
 
 
+# 桌面审阅：SDK 请求和历史写入发生在工作线程；返回时使用全局上下文/历史记录而非请求快照，不能天然隔离切换后的新会话。
 def fetch_ai_chat_backend():
     try:
         current_query = ai_chat_context[-1]["content"] if ai_chat_context else "启动"
@@ -7676,6 +7797,8 @@ root.bind_all("<Button-1>",
               lambda event: root.focus_set() if event.widget.winfo_class() not in ('Entry', 'Text') else None)
 
 
+# 桌面审阅：仅 frozen EXE 进入替换流程；源码运行只返回下载路径，不覆盖本脚本。
+# 桌面审阅：批处理等待原程序解锁后备份、替换并启动，失败尝试回退；新进程后续确认才删除备份，但启动失败检测不覆盖运行后崩溃。
 def apply_update_and_restart(display_version, release_id, temp_path):
     """安装 EXE 更新；源码运行时只保留下载包，绝不覆盖当前脚本。"""
     if getattr(sys, 'frozen', False):
@@ -7742,6 +7865,7 @@ del /f /q "%~f0"
 """
         with open(bat_path, "w", encoding="utf-8-sig") as f:
             f.write(bat_content)
+        # 桌面审阅：移除 PyInstaller 子进程继承变量和解包路径，避免新 EXE 误复用旧进程临时资源。
         clean_env = os.environ.copy()
         for key in list(clean_env.keys()):
             if key.startswith("_MEI") or key.startswith("_PYI"):
@@ -7764,6 +7888,7 @@ del /f /q "%~f0"
 update_frame = None
 
 
+# 桌面审阅：更新 UI 只是下载状态展示；下载线程直接进入安装分支，文件完整性/发布真实性必须在执行前另行确认。
 def show_update_ui(display_version, target_filename, release_id):
     global update_frame
     if update_frame: update_frame.destroy()
@@ -7781,6 +7906,7 @@ def show_update_ui(display_version, target_filename, release_id):
     prog_bar.pack(pady=20)
     prog_bar.set(0)
 
+    # 桌面审阅：临时目录按可写性回退；EXE 优先同卷以利替换，源码包名称只取服务端文件后缀。
     def get_update_temp_path():
         """EXE 优先同卷暂存；源码包放到下载目录且不覆盖当前脚本。"""
         if getattr(sys, "frozen", False):
@@ -7813,6 +7939,7 @@ def show_update_ui(display_version, target_filename, release_id):
                 continue
         return os.path.join(APP_DIR, safe_name)
 
+    # 桌面审阅：流式分块写入并 fsync，HTTP 成功只说明响应已收到；本实现未核验可信摘要/签名，也未设置下载总字节上限。
     def _download():
         temp_path = get_update_temp_path()
         try:
@@ -7873,6 +8000,7 @@ def show_update_ui(display_version, target_filename, release_id):
     threading.Thread(target=_download, daemon=True).start()
 
 
+# 桌面审阅：启动先按发布批次检查更新，再尝试配置中的自动登录；失败才解锁手动输入，不把服务端展示版本写成内置版本。
 def start_app_logic():
     global INSTALLED_RELEASE_ID, INSTALLED_DISPLAY_VERSION
     root.after(0, lambda: auth_status_lbl.configure(text="登录中...", text_color=COLOR_TEXT_SUB))
@@ -7959,6 +8087,7 @@ def start_app_logic():
     ])
 
 
+# 桌面审阅：此启动钩子由 Qt 延时触发：确认上一批次后再开工作线程检查更新，不要为静态审查执行它。
 def finish_startup_and_check_update():
     """主界面事件循环已运行后，再确认上一次更新并开始联网检查。"""
     finalize_successful_update()
@@ -7984,6 +8113,7 @@ def show_main_window(icon, item):
     root.after(0, root.deiconify)
 
 
+# 桌面审阅：退出先设停止事件，但随后 os._exit 直接终止进程，不等待线程 finally、文件写入或 Qt 延迟释放完成。
 def completely_quit_app(icon, item):
     APP_STOP_EVENT.set()
     icon.stop()
@@ -7991,6 +8121,7 @@ def completely_quit_app(icon, item):
     os._exit(0)
 
 
+# 桌面审阅：窗口关闭默认隐藏到托盘，网络与后台命令继续运行；只有托盘退出菜单真正终止进程。
 def on_closing_window():
     root.withdraw()
     tray_menu = pystray.Menu(
@@ -8006,4 +8137,5 @@ root.protocol('WM_DELETE_WINDOW', on_closing_window)
 # =====================================================================
 # 【启动主循环】
 # =====================================================================
+# 桌面审阅：顶层主循环没有 __main__ 防护；本次只补注释并进行 AST/编译检查，未运行任何桌面 UI、后台命令或网络请求。
 root.mainloop()

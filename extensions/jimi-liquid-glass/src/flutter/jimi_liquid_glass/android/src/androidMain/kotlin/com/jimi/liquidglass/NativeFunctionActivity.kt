@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 离线功能包运行容器：通过受控虚拟 HTTPS 源把包内文件交给 WebView。
+// 禁用包外网络、文件访问、持久网页存储与敏感权限；功能包不能直接读取 JIMI 的账号或聊天数据。
+// 进入后台会停止并退出当前功能，销毁时解除视图树并释放 WebView；临时输入不保证跨打开保留。
+
 package com.jimi.liquidglass
 
 import android.app.Activity
@@ -33,6 +38,7 @@ internal class FunctionFiles(context: Context, rootPath: String, val origin: Str
         require(Regex("(?:.*/)?function_library/[0-9a-f]{64}/packages/[0-9a-f]{64}").matches(relative))
     }
 
+    // 输入路径来自网页，逐段拒绝隐藏/父目录并重新 canonicalize；返回文件必须仍在已验证包目录内。
     fun resolve(path: String): File? {
         if (path.isEmpty() || path.startsWith("/") || path.contains('\\') || path.contains('\u0000') ||
             path.split('/').any { it.startsWith(".") }) return null
@@ -45,6 +51,7 @@ internal class FunctionFiles(context: Context, rootPath: String, val origin: Str
     fun allows(uri: Uri): Boolean = uri.scheme == "https" && uri.host == origin &&
         uri.port == -1 && uri.userInfo == null
 
+    // 虚拟 HTTPS 源只映射当前功能包；所有其他请求也返回拒绝响应，不回退到真实网络加载。
     fun response(uri: Uri): WebResourceResponse {
         val headers = mapOf(
             "Cache-Control" to "no-store",
@@ -89,6 +96,7 @@ internal class FunctionFiles(context: Context, rootPath: String, val origin: Str
 class NativeFunctionActivity : Activity() {
     private var web: WebView? = null
 
+    // 每次窗口分配随机虚拟来源，并在创建 WebView 前验证根目录与 HTML 入口。
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val root = intent.getStringExtra("root") ?: return finish()
@@ -121,6 +129,7 @@ class NativeFunctionActivity : Activity() {
         layout.addView(header)
         val viewer = WebView(this)
         web = viewer
+        // 网页可运行包内 JavaScript，但文件/content 访问、存储、多窗口、网络和敏感权限均独立禁用。
         viewer.settings.apply {
             javaScriptEnabled = true
             allowFileAccess = false
@@ -156,12 +165,14 @@ class NativeFunctionActivity : Activity() {
         viewer.loadUrl("https://" + files.origin + "/" + entry.split('/').joinToString("/") { Uri.encode(it) })
     }
 
+    // 离开窗口停止脚本/加载并清空页面；非旋转重建情况下直接结束此临时功能实例。
     override fun onStop() {
         super.onStop()
         web?.apply { stopLoading(); loadUrl("about:blank") }
         if (!isChangingConfigurations) finish()
     }
 
+    // 先从父视图解除 WebView 再 destroy，释放页面、脚本及渲染资源。
     override fun onDestroy() {
         web?.apply {
             stopLoading()

@@ -25,6 +25,7 @@ class UpdatePublicationError(ValueError):
     """A safe, administrator-facing publication/configuration error."""
 
 
+# 发布目录只暴露 state 登记且清单签名授权的文件；服务端私钥位于下载根目录之外。
 _LOCKS = {}
 _LOCKS_GUARD = threading.Lock()
 _RELEASE_ID = re.compile(r"[0-9a-f]{32}\Z")
@@ -33,6 +34,7 @@ _MAX_BASES = 8  # Also understood by the original schema-1 phone validator.
 
 
 def _next_sequence(previous):
+    # 序号为旧客户端及发布历史保留；当前客户端主要以带挑战的当前批次确认撤回/替换。
     # Phones remember the highest signed sequence even after moving to a new
     # server. Epoch milliseconds also advance on a fresh/restored data folder.
     # The persisted floor covers simultaneous publications and clock rollback.
@@ -168,6 +170,7 @@ class HybridPublisher:
                 os.remove(temporary)
 
     def _load_signing_key(self, path):
+        # 每次加载都确认私钥位置及公私钥匹配；配置缺失时失败关闭，绝不自动轮换手机信任根。
         path = path.resolve()
         try:
             path.relative_to(self.root)
@@ -202,6 +205,7 @@ class HybridPublisher:
 
     @contextlib.contextmanager
     def _publication_lock(self):
+        # 同目录先用线程锁，再用系统文件锁串行化发布/撤回，防止两进程同时推进 current 指针。
         self.directory.mkdir(parents=True, exist_ok=True)
         with self._lock, (self.directory / ".publish.lock").open("a+b") as lock_file:
             if os.name == "nt":
@@ -265,6 +269,7 @@ class HybridPublisher:
         return envelope
 
     def _base_releases(self, state, newest=None):
+        # 热更新不改变 Android 中的 APK：除近期版本，还保留原生谱系的早期基包以提高差分命中。
         """Recent APKs plus the installed anchor of each recent native lineage.
 
         A hot update changes Python files, not Android's installed APK. Keeping
@@ -326,6 +331,7 @@ class HybridPublisher:
             return self._read_release(state["current"])
 
     def current_manifest_with_proof(self, nonce):
+        # 挑战签名把此次请求与当前清单绑定；只按私钥文件身份缓存密钥，文件改变后重新验证。
         with self._lock:
             envelope = self.latest_manifest()
             payload = current_proof_payload(nonce, envelope)
@@ -339,6 +345,7 @@ class HybridPublisher:
             return {"manifest": envelope, "proof": self._sign(payload, self._proof_key[1])}
 
     def artifact_path(self, release_id, filename):
+        # 用户传入的路径只作索引，必须同时通过格式、发布状态、签名清单和实际文件归属检查。
         """Resolve only an immutable file explicitly listed by a signed manifest."""
         if (not isinstance(filename, str) or not _FILENAME.fullmatch(filename)
                 or ".." in filename or not _RELEASE_ID.fullmatch(str(release_id))):
@@ -384,6 +391,7 @@ class HybridPublisher:
         return self._sign(payload, self._signing_key(retain_portable=False))
 
     def withdraw(self, commit_callback=None, *, legacy_fallback=False):
+        # 撤回也是一条签名发布；先准备目录，再同步旧渠道记录，最后原子切换状态，异常尝试回滚。
         """Publish a signed cancellation or authorize an explicit external update."""
         with self._publication_lock():
             state = self._state()
@@ -436,6 +444,8 @@ class HybridPublisher:
                 commit_callback(None, None)
 
     def publish(self, apk_path, display_version, notes="", allow_hot=True, commit_callback=None):
+        # 在隔离暂存目录分析 APK、生成完整快照/差分并签名；只有最终 state 提交后才可对外下载。
+        # display_version 仅供展示，兼容性由 native_id 和物理 APK 哈希决定，不按版本文字猜测。
         if not str(display_version).strip():
             raise UpdatePublicationError("展示版本不能为空。")
         private_key = self._signing_key()
@@ -560,6 +570,7 @@ class HybridPublisher:
 
 
 def install_update_routes(app, publisher):
+    # GET 清单禁止缓存；文件下载使用条件请求支持断点，签名故障返回 503 而非伪装成无更新。
     """Register isolated Flask routes without importing the admin GUI or databases."""
     from flask import Response, abort, jsonify, request, send_file
 

@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 解析 Flet 的玻璃控件属性并构建材质层，负责尺寸、裁剪、前景和背景输入的映射。
+// 背景采样和内容布局是两个职责；不要对正文重复叠加模糊，也不要改动传来的业务控件。
+
 import 'package:flet/flet.dart';
 // Delegating the pinned Flet Container renderer retains its complete styling,
 // ink, padding, alignment, content and event behavior without changing Flet.
@@ -69,6 +73,7 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
     );
   }
 
+  // 按压资格取自控件是否可交互和实际事件；纯装饰玻璃不消耗手势或刷新预算。
   bool get _acceptsPress {
     final control = widget.control;
     return (control.getBool('glass_enabled', true)! || _advanced) &&
@@ -89,6 +94,7 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
     _budget.setActive(false);
   }
 
+  // Listener 会先看到指针，在滚动容器内移动超出阈值后撤销按压，避免卡片黏在按下状态。
   bool _cancelScrolledPress(PointerMoveEvent event) {
     if (_pressedPointer != event.pointer ||
         Scrollable.maybeOf(context) == null ||
@@ -111,6 +117,7 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
   }
 
   @override
+  // 高级材质退到后台时重置按压并释放动画预算，恢复时不重放过期手势。
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (_advanced && state != AppLifecycleState.resumed) _resetPress();
   }
@@ -240,6 +247,7 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
   /// Only the lens compresses; text, icons and their hit areas stay undistorted.
   /// One retained foreground subtree and paint-time optics avoid rebuilding a
   /// Flet form on each native pointer frame. Springs take over current velocity.
+  // 高级材质把背景光学层与前景内容分开；可见文字不随玻璃外壳的弹性变形缩放。
   Widget _advancedSurface(
     Control control,
     Control projection,
@@ -292,6 +300,7 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
     return _advancedInteraction(visual, acceptsPress);
   }
 
+  // 原容器继续拥有业务点击；这里仅跟踪视觉反馈并处理取消，不另发重复动作。
   Widget _advancedInteraction(Widget visual, bool acceptsPress) {
     if (!acceptsPress) return visual;
     return Listener(
@@ -338,6 +347,7 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
   double _advancedPressTarget = 0;
 }
 
+// 复制控件属性后仅剥离由外层接管的几何/材质字段；保留 ID、backend、父级和原业务事件。
 Control _containerProjection(Control original, {bool nativeGlass = true}) {
   final properties = Map<String, dynamic>.from(original.properties);
   // The original LayoutControl remains outermost. Keep width/height/margin

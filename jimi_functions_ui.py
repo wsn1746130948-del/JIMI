@@ -1,3 +1,6 @@
+# 功能库在手机端的网格、管理页和下载进度协调。
+# 签名/解包由 FunctionLibrary 完成；UI 保持账号范围的库实例，工作线程进度通过事件循环回填。
+
 """Download manager and native launch actions for the user's selected functions."""
 from __future__ import annotations
 
@@ -7,6 +10,7 @@ import time
 import weakref
 
 import flet as ft
+from jimi_feature_flags_ui import allowed
 
 from jimi_functions_client import FunctionLibrary
 import jimi_compose_ui as compose
@@ -27,6 +31,7 @@ class Functions:
         self.grid_revision = 0
 
     def library(self):
+        # 按当前 scope 缓存库对象；账号与服务器变化后使用新的私有安装目录。
         scope = self.ui._cache_scope()
         if scope != self._scope:
             import jimi_update_boot
@@ -51,14 +56,12 @@ class Functions:
 
     def panel(self, *, padding=16, radius=18):
         ui = self.ui
-        if compose.enabled(ui):
+        if not allowed(ui, "functions") or compose.enabled(ui):
             return ft.Container(visible=False)
         body = ft.Container()
         body.content = self._grid()
         panel = ui.card(ft.Column(tight=True, spacing=12, controls=[
-            ft.Row(controls=[ft.Text("功能", size=15, weight=ft.FontWeight.W_600, color=ui.palette.text),
-                ft.Container(expand=True),
-                ft.TextButton("管理", on_click=lambda _: self.open_management())]),
+            ft.Text("功能", size=15, weight=ft.FontWeight.W_600, color=ui.palette.text),
             body]), padding=padding, radius=radius)
         self._panels[id(body)] = body
         return panel
@@ -85,10 +88,21 @@ class Functions:
                     self.refresh()
             return FunctionsGrid(items=rows, dark=ui.dark, accent=ui.palette.accent, on_action=action)
         if not rows:
-            return ft.Text("在功能管理中添加需要的功能", size=13, color=ui.palette.subtext)
-        return ft.Row(wrap=True, spacing=12, controls=[
-            ft.TextButton(row["name"], on_click=lambda _, identifier=row["id"]:
-                          ui.page.run_task(self.open_function, identifier)) for row in rows])
+            return ft.Text("在“我的”页面的功能管理中添加功能", size=13, color=ui.palette.subtext)
+        tiles = []
+        for row in rows:
+            fallback = ft.Icon(ft.Icons.EXTENSION_ROUNDED, size=28, color=ui.palette.accent)
+            tiles.append(ft.Container(width=68, on_click=lambda _, identifier=row["id"]:
+                ui.page.run_task(self.open_function, identifier),
+                content=ft.Column(tight=True, spacing=7, horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[ft.Container(width=50, height=50, border_radius=15,
+                        bgcolor=ui.palette.active, alignment=ft.Alignment.CENTER,
+                        clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                        content=ft.Image(src=row["icon"], width=50, height=50, fit=ft.BoxFit.COVER,
+                            cache_width=144, cache_height=144, error_content=fallback) if row["icon"] else fallback),
+                        ft.Text(row["name"], size=12, color=ui.palette.text, max_lines=1,
+                            overflow=ft.TextOverflow.ELLIPSIS, text_align=ft.TextAlign.CENTER)])))
+        return ft.Row(wrap=True, spacing=12, run_spacing=14, controls=tiles)
 
     def refresh(self, *, reset_grid=False):
         ui = self.ui
@@ -128,6 +142,9 @@ class Functions:
             self.ui.show_snack(str(exc), True)
 
     async def open_function(self, identifier):
+        # 在工作线程完成离线包校验；返回后核对页面、账号、协议与封禁状态，再交给原生打开。
+        if not allowed(self.ui, "functions"):
+            return
         ui = self.ui
         if (not isinstance(identifier, str) or identifier in self._busy or ui._policy_pending()
                 or ui._full_account_ban or not ui.phone):
@@ -154,6 +171,9 @@ class Functions:
             self._busy.discard(identifier)
 
     def open_management(self):
+        # 管理页冻结库与 scope；下载期间保持项目忙碌标记，进度节流后切回 UI 线程。
+        if not allowed(self.ui, "functions"):
+            return
         ui, library = self.ui, self.library()
         if ui._full_account_ban or ui._policy_pending():
             return
@@ -207,9 +227,21 @@ class Functions:
                                                   self.remove(identifier, uninstall=True) if current() else None,
                                                  disabled=self._downloading))
                 tag = "可更新" if update else ("已安装" if saved else "可下载")
+                cover = library.cover_source(row)
+                placeholder = ft.Icon(ft.Icons.EXTENSION_ROUNDED, size=28, color=ui.palette.accent)
+                thumbnail = ft.Container(width=56, height=56, border_radius=14,
+                    bgcolor=ui.palette.active, alignment=ft.Alignment.CENTER,
+                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                    content=ft.Image(src=cover, width=56, height=56, fit=ft.BoxFit.COVER,
+                        cache_width=168, cache_height=168, error_content=placeholder,
+                        semantics_label=f'{row["name"]}封面') if cover else placeholder)
                 controls.append(ui.card(ft.Column(tight=True, spacing=6, controls=[
-                    ft.Text(row["name"], weight=ft.FontWeight.W_600, color=ui.palette.text),
-                    ft.Text(row.get("description") or "", size=12, color=ui.palette.subtext),
+                    ft.Row(spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[
+                        thumbnail, ft.Column(expand=True, tight=True, spacing=5, controls=[
+                            ft.Text(row["name"], weight=ft.FontWeight.W_600, color=ui.palette.text),
+                            ft.Text(row.get("description") or "", size=12, color=ui.palette.subtext),
+                        ]),
+                    ]),
                     ft.Row(wrap=True, controls=[ft.Text(f'{row["version"]} · {row["size"] / 1024:.1f} KB · {tag}',
                         size=12, color=ui.palette.subtext), *buttons])]), padding=14))
             listing.controls = controls or [ft.Text("暂无可下载的功能", color=ui.palette.subtext)]
@@ -281,4 +313,5 @@ class Functions:
         ui.page.run_task(refresh)
 
     def closed(self):
+        # 解除管理页回调引用，页面关闭后后台下载可收尾，但不得再刷新旧控件。
         self._management = None

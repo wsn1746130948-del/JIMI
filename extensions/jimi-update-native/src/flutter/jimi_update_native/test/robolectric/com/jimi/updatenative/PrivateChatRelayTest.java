@@ -1,6 +1,12 @@
+// 测试阅读说明：本文件覆盖“Private Chat Relay”的回归场景。
+// 这里使用替身／模拟宿主隔离外部依赖；通过测试不代表真实设备、生产网络或后台系统调度已验收。
+// 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
+
 package com.jimi.updatenative;
 
 import static org.junit.Assert.*;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -22,14 +28,17 @@ import org.robolectric.annotation.Config;
 @Config(sdk = 33)
 public class PrivateChatRelayTest {
     static final String SECRET = "only on the two test phones";
+    static final String PHOTO_MARKER = "private-photo-fixture-not-visible-at-relay";
     static class Events implements PrivateChatRelay.Listener {
         final BlockingQueue<String> phases = new LinkedBlockingQueue<>(), messages = new LinkedBlockingQueue<>();
+        final BlockingQueue<byte[]> photos = new LinkedBlockingQueue<>();
         volatile String comparison;
         public void onState(String phase, String peer, String code) {
             if ("verify".equals(phase)) comparison = code;
             phases.add(phase);
         }
         public void onMessage(String text) { messages.add(text); }
+        public void onPhoto(byte[] jpeg) { photos.add(jpeg); }
         public void onError(String message) { /* pre-verification send is deliberately rejected */ }
         void await(String phase) throws InterruptedException {
             long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
@@ -53,12 +62,33 @@ public class PrivateChatRelayTest {
             first.start(); second.start(); first.invite("bob"); a.await("outgoing");
             b.await("incoming"); second.accept();
             a.await("verify"); b.await("verify"); assertEquals(a.comparison,b.comparison);
+            // Binary frame fixture crosses several TLS records / HTTP segments.
+            // Bitmap decode and metadata stripping are tested at the Android UI boundary.
+            byte[] photo = new byte[65_000];
+            Arrays.fill(photo, (byte) 0x6b);
+            photo[0] = photo[photo.length-2] = (byte) 0xff;
+            photo[1] = (byte) 0xd8; photo[photo.length-1] = (byte) 0xd9;
+            byte[] marker = PHOTO_MARKER.getBytes(StandardCharsets.US_ASCII);
+            System.arraycopy(marker,0, photo,12, marker.length);
+            assertFalse(first.supportsPhotos());
+            assertFalse(first.sendPhoto(photo));
             first.verify(); first.send("premature");
             assertNull(b.messages.poll(300,TimeUnit.MILLISECONDS));
             second.verify(); a.await("ready"); b.await("ready");
+            assertTrue(first.supportsPhotos()); assertTrue(second.supportsPhotos());
+            assertFalse(first.sendPhoto(new byte[]{1,2,3,4}));
+            assertFalse(first.sendPhoto(new byte[PrivateChatWire.MAX_PHOTO + 1]));
+            byte[] expected = photo.clone();
+            assertTrue(first.sendPhoto(photo));
+            Arrays.fill(photo, (byte) 0); // sender owns its input independently of writer
+            byte[] received = b.photos.poll(15, TimeUnit.SECONDS);
+            assertArrayEquals(expected, received);
+            Arrays.fill(received, (byte) 0);
+            Arrays.fill(expected, (byte) 0);
             first.send(SECRET); assertEquals(SECRET,b.messages.poll(10,TimeUnit.SECONDS));
             second.send("收到"); assertEquals("收到",a.messages.poll(10,TimeUnit.SECONDS));
-            first.leave(); a.await("idle"); b.await("idle");
+            first.leave(); assertFalse(first.supportsPhotos());
+            a.await("idle"); b.await("idle");
         }
     }
 
@@ -69,6 +99,26 @@ public class PrivateChatRelayTest {
             assertTrue(bridge.bytes > 0);
             assertFalse(bridge.disclosed);
         }
+    }
+
+    @Test public void stoppingImmediatelyScrubsOwnedTextPartialPhotoAndCallbackBuffers() {
+        PrivateChatRelay.Session s = new PrivateChatRelay.Session("test-room", "peer", true);
+        byte[] caller = {7, 8, 9};
+        byte[] queuedText = s.buffer(caller.length, caller);
+        byte[] partialPhoto = s.buffer(4096, null);
+        Arrays.fill(partialPhoto, (byte) 42);
+        byte[] delivered = s.buffer(caller.length, caller);
+        assertTrue(s.transfer(delivered)); // the room UI owns and clears this one
+        s.stop();
+        assertArrayEquals(new byte[3], queuedText);
+        assertArrayEquals(new byte[4096], partialPhoto);
+        assertArrayEquals(caller, delivered);
+        assertEquals(0, s.allocated);
+        assertTrue(s.buffers.isEmpty());
+        assertEquals("", s.peer);
+        assertNull(s.buffer(1, null));
+        assertFalse(s.transfer(partialPhoto));
+        Arrays.fill(delivered, (byte)0);
     }
 
     @Test public void closingAnIdleReceiverDoesNotRejectAnUnansweredInvitation() throws Exception {
@@ -117,7 +167,9 @@ public class PrivateChatRelayTest {
                     if ("write".equals(op)) {
                         String encoded=data.getString("data"); chunks.put(who + ":" + i, encoded);
                         ByteString wire=ByteString.decodeBase64(encoded);
-                        bytes+=wire.size(); disclosed |= wire.utf8().contains(SECRET) || wire.utf8().contains("premature");
+                        bytes += wire.size();
+                        disclosed |= wire.utf8().contains(SECRET) || wire.utf8().contains("premature")
+                                || wire.utf8().contains(PHOTO_MARKER);
                         res.put("next",i+1);
                     } else {
                         String key=(who.equals(caller) ? receiver : caller) + ":" + i;

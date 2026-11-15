@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 独立原生浏览器页面，管理 JIMI 搜索输入栏、WebView、返回导航和视频沉浸状态。
+// 会话参数取自 NativeBrowserSessions；Activity 恢复时不能绕过上层的账号和封禁检查。
+// 结束时需要通知会话注册表并销毁浏览资源；暂停与永久关闭是不同的生命周期动作。
+
 package com.jimi.liquidglass
 
 import android.animation.Animator
@@ -80,6 +85,7 @@ class NativeBrowserActivity : Activity() {
     private val backCallback = if (Build.VERSION.SDK_INT >= 33) OnBackInvokedCallback { navigateBack() } else null
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Intent 只有会话 ID，敏感启动参数来自进程内已授权注册表；孤立恢复窗口直接结束。
         super.onCreate(savedInstanceState)
         sessionId = intent.getStringExtra(NativeBrowserSessions.EXTRA_SESSION).orEmpty()
         val args = NativeBrowserSessions.attach(sessionId, this) ?: run { finish(); return }
@@ -217,6 +223,7 @@ class NativeBrowserActivity : Activity() {
     }
 
     private fun onBrowserState(state: JSONObject) {
+        // 进度仅更新变化的控件属性，网页地址不覆盖用户查询输入，也不通过状态事件重新导航。
         if (destroyed || isFinishing) return
         val value = (state.optDouble("progress", 0.0) * 100).toInt().coerceIn(0, 100)
         val error = state.optString("error")
@@ -248,6 +255,7 @@ class NativeBrowserActivity : Activity() {
     }
 
     private fun setToolbarHidden(hidden: Boolean, animate: Boolean = true) {
+        // 过渡期只改平移/透明度，动画代次拦截旧结束回调；停止后才提交 WebView 的真实顶部边距。
         if (destroyed || !::toolbar.isInitialized) return
         if (hidden == toolbarHidden && animate) return
         toolbarHidden = hidden
@@ -320,6 +328,7 @@ class NativeBrowserActivity : Activity() {
     }
 
     private fun showVideoFullscreen(view: View) {
+        // 视频覆盖层借用提供方 View；BrowserSession 独占 CustomViewCallback 的释放责任。
         if (destroyed || isFinishing || videoOverlay != null || view.parent != null) {
             // BrowserSession owns provider callbacks, including rejection.
             throw IllegalStateException("Video surface cannot be attached")
@@ -373,6 +382,7 @@ class NativeBrowserActivity : Activity() {
     }
 
     private fun navigateBack() {
+        // 返回顺序是退出全屏视频、结束输入、网页历史、关闭会话，不能直接销毁仍有可返回历史的页。
         if (browser?.exitFullscreen() == true) return
         if (input.hasFocus()) { leaveInput(); return }
         operation { if (browser?.goBackPage() != true) finish() }
@@ -411,6 +421,7 @@ class NativeBrowserActivity : Activity() {
         browser?.setPageActive(false); super.onPause()
     }
     override fun onDestroy() {
+        // 配置重建只脱离当前 Activity；永久关闭才撤销注册项，旧窗口销毁不能结束新窗口的同会话。
         destroyed = true
         if (::refreshButton.isInitialized) refreshButton.setMotionActive(false)
         if (::toolbar.isInitialized) toolbar.animate().cancel()
@@ -483,6 +494,7 @@ class NativeBrowserActivity : Activity() {
         }
 
         private fun updateMotion() {
+            // 只有前台且附着的刷新小图标转动；退出/完成时收尾并取消 Animator，不给整页增加帧循环。
             if (!refresh) return
             if (!motionActive || !isAttachedToWindow) {
                 cancelRotation(); rotation = 0f

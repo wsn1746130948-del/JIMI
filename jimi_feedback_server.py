@@ -21,6 +21,7 @@ class FeedbackError(ValueError):
         self.code, self.status = code, status
 
 
+# 限制字数、空字符及 UTF-8 编码，保证可安全存库并在跨端显示。
 def _text(value, maximum, label):
     if not isinstance(value, str) or not 1 <= len(value.strip()) <= maximum or "\x00" in value:
         raise FeedbackError(f"{label}请填写 1 至 {maximum} 个字。")
@@ -31,6 +32,7 @@ def _text(value, maximum, label):
     return value.strip()
 
 
+# 统一 UUID 表示形式，用参数化查询定位记录，避免不同格式产生多个逻辑标识。
 def _id(value):
     try:
         if not isinstance(value, str) or len(value) not in (32, 36):
@@ -40,6 +42,7 @@ def _id(value):
         raise FeedbackError("反馈编号无效。") from exc
 
 
+# 最多三张有大小和像素边界的静态图片；验证后完整解码再接收入库。
 def _images(items):
     if not isinstance(items, list) or len(items) > 3:
         raise FeedbackError("最多可附三张照片。")
@@ -76,6 +79,7 @@ class FeedbackService:
         self._schema_ready = False
 
     @contextmanager
+    # 每次操作独立连接，首次建表由 schema 锁串行；事务退出后始终关闭连接。
     def _connection(self):
         db = sqlite3.connect(self.path, timeout=5)
         db.row_factory = sqlite3.Row
@@ -90,6 +94,7 @@ class FeedbackService:
             db.close()
 
     @staticmethod
+    # 所有者由 UID 与账号共同标识；请求 ID 的唯一约束用于网络重试幂等。
     def _create_schema(db):
         db.executescript("""
                 CREATE TABLE IF NOT EXISTS feedback (
@@ -104,6 +109,7 @@ class FeedbackService:
                     feedback_id TEXT NOT NULL, position INTEGER NOT NULL, bytes BLOB NOT NULL,
                     PRIMARY KEY(feedback_id,position));
             """)
+    # 窄作用域凭据校验后，再检查完全封禁和协议；管理员访问走独立管理入口。
     def _owner(self, data):
         with self.proof.lock:
             phone, uid, token = self.proof.authenticate(data)
@@ -115,6 +121,7 @@ class FeedbackService:
             return phone, uid, token
 
     @staticmethod
+    # 普通用户查询带 owner 条件；管理端才允许读取诊断内容或诊断存在标记。
     def _detail(db, identifier, *, owner=None, private=False, photos=True):
         query = """SELECT id,phone,request_id,category,content,status,created_at,resolution,
                    (SELECT count(*) FROM photos WHERE feedback_id=feedback.id) AS image_count"""
@@ -135,6 +142,7 @@ class FeedbackService:
         return result
 
     @staticmethod
+    # 在账号锁外解码照片并计算内容摘要，减少大图片处理阻塞其他账号请求。
     def _prepare_submission(data):
         request_id = _id(data.get("request_id"))
         category = data.get("category")
@@ -155,6 +163,7 @@ class FeedbackService:
         digest = hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
         return request_id, digest, category, content, images, diagnostics
 
+    # BEGIN IMMEDIATE 串行判重与插入；同一请求 ID 内容不同返回冲突而非覆盖旧反馈。
     def _submit(self, db, phone, uid, prepared):
         request_id, digest, category, content, images, diagnostics = prepared
         db.execute("BEGIN IMMEDIATE")
@@ -172,6 +181,7 @@ class FeedbackService:
                        ((identifier, index, raw) for index, raw in enumerate(images)))
         return identifier
 
+    # 提交前再次检查当前 UID 和账号限制，避免图片解码期间注销或封禁产生过期写入。
     def _handle(self, operation, data):
         if not isinstance(data, dict):
             raise FeedbackError("请求格式无效。")
@@ -200,6 +210,7 @@ class FeedbackService:
                 result.update(items=[dict(row) for row in rows[:10]], has_more=len(rows) > 10)
         return result
 
+    # 列表只查询摘要字段并分页，图片与长诊断记录在详情中按需加载。
     def admin_list(self, status, offset=0, limit=50, *, query=""):
         if status not in ("new", "pending", "resolved") or not 1 <= limit <= 100 or offset < 0:
             raise FeedbackError("反馈列表选项无效。")
@@ -209,6 +220,7 @@ class FeedbackService:
                               "ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?", (status, query, query, limit, offset))
             return [dict(row) for row in rows]
 
+    # 仅聚合新反馈与待处理数量，不读取附件 BLOB。
     def admin_counts(self):
         with self._connection() as db:
             counts = dict(db.execute("SELECT status,COUNT(*) FROM feedback "
@@ -220,10 +232,12 @@ class FeedbackService:
             row = db.execute("SELECT phone,category FROM feedback WHERE id=?", (identifier,)).fetchone()
         return dict(row) if row else {}
 
+    # 管理视图可选择不携带照片，降低远程列表或详情加载的传输量。
     def admin_detail(self, identifier, *, photos=True):
         with self._connection() as db:
             return self._detail(db, identifier, private=True, photos=photos)
 
+    # 通过反馈 ID 与位置取单张附件；调用者必须先完成管理权限检查。
     def admin_image(self, identifier, position):
         with self._connection() as db:
             row = db.execute("SELECT bytes FROM photos WHERE feedback_id=? AND position=?",
@@ -232,6 +246,7 @@ class FeedbackService:
                 raise FeedbackError("图片不存在。", "FEEDBACK_NOT_FOUND", 404)
             return base64.b64encode(row[0]).decode("ascii")
 
+    # 只允许 bug 分类获取诊断日志，普通反馈不会因该入口额外暴露内容。
     def admin_log(self, identifier):
         with self._connection() as db:
             row = db.execute("SELECT diagnostics FROM feedback WHERE id=? AND category='bug'",
@@ -240,6 +255,7 @@ class FeedbackService:
                 raise FeedbackError("没有此诊断记录。", "FEEDBACK_NOT_FOUND", 404)
             return row[0]
 
+    # 用 SQL 的预期状态条件做并发比较更新；旧窗口不能覆盖另一管理员的新决定。
     def _transition(self, identifier, expected, target, resolution=""):
         with self._connection() as db:
             changed = db.execute("UPDATE feedback SET status=?,resolution=? WHERE id=? AND status=?",
@@ -253,6 +269,7 @@ class FeedbackService:
     def resolve(self, identifier, resolution):
         self._transition(identifier, "pending", "resolved", _text(resolution, 5000, "处理说明"))
 
+    # 用户路由按所有者授权并禁止缓存；异常只返回稳定提示，不泄露数据库细节。
     def install(self, app):
         def handler(operation):
             def respond():

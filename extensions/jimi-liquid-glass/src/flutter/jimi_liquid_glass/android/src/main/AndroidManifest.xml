@@ -1,3 +1,8 @@
+<!--
+  独立浏览器和离线功能页面的原生入口；只允许应用内部打开。
+  窗口主题、键盘尺寸策略和配置变更由 Activity 配合处理，不能只改清单解决所有页面闪烁。
+-->
+
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application>
         <activity android:name="com.jimi.liquidglass.NativeFunctionActivity"

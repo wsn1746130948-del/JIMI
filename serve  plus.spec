@@ -1,6 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
+# 历史服务端打包配置（文件名含两个空格），入口为 123.py；保留以便旧打包流程可复现。
+# 收集 customtkinter 与智谱 SDK 动态依赖，并不表示构建时可以调用实际 AI 服务。
+
 datas = []
 binaries = []
 hiddenimports = []
@@ -24,6 +27,8 @@ a = Analysis(
     optimize=0,
 )
 pyz = PYZ(a.pure)
+
+# datas/binaries 仅来自依赖钩子；发布前另核查外置配置，不能将运行数据库或私钥嵌入 EXE。
 
 exe = EXE(
     pyz,

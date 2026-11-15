@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 
+# 独立管理端使用最小白名单，和聊天手机端分开打包，避免把服务端数据或签名私钥复制进去。
 ROOT = Path(__file__).resolve().parent
 PROJECT = ROOT / "build" / "remote-control-source"
 OUTPUT = ROOT / "build" / "remote-control-apk"
@@ -42,6 +43,7 @@ jni = "1.1.0"
 
 
 def prepare_project(source: Path = ROOT, destination: Path = PROJECT) -> Path:
+    # 拒绝覆盖源码根目录/其祖先；已有构建目录出现非白名单文件时先报错，绝不顺手删除用户文件。
     from jimi_update_protocol import key_id
     destination = destination.resolve()
     source = source.resolve()
@@ -64,6 +66,7 @@ def prepare_project(source: Path = ROOT, destination: Path = PROJECT) -> Path:
 
 
 def main(argv=None) -> int:
+    # prepare-only 只准备源码，只有明确版本/构建号才能继续构建；Python 与 Gradle 共用代理端口。
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version")
     parser.add_argument("--build-number", type=int)

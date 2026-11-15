@@ -1,4 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  浏览器刷新按钮的矢量轮廓，颜色和旋转加载状态由宿主按钮决定。
+  保持原作者及许可证说明；pathData 是图形坐标，不包含浏览器行为。
+-->
 <!-- Google Material Icons: refresh (24px), Apache-2.0.
      https://github.com/google/material-design-icons/blob/master/src/navigation/refresh/materialicons/24px.svg
      License: extensions/jimi-liquid-glass/LICENSE. -->

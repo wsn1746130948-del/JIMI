@@ -13,6 +13,7 @@ import sys
 import jimi_update_client as update_client
 import jimi_update_protocol  # Pin both immutable modules before changing sys.path.
 
+# 启动器及验签模块固定来自 APK；热更新只在下次启动切换白名单 UI 代码，不覆盖启动信任根。
 _BUNDLE_ROOT = Path(__file__).resolve().parent
 _DISPATCHING = False
 _ENGINE = None
@@ -41,6 +42,7 @@ def asset_path(relative):
 
 
 def _current_runtime(state):
+    # 缓存的 APK 清单必须仍对应 Android 当前安装路径及文件戳，桌面预览不激活手机热更新槽。
     runtime = state.get("runtime", {})
     path = Path(runtime.get("source_path", ""))
     try:
@@ -66,6 +68,8 @@ def _current_runtime(state):
 
 
 def select_slot(engine, runtime):
+    # pending -> launched/active -> confirm_started；未确认即退出时，下次选择回滚并记住失败批次。
+    # 状态转换在共享锁内原子保存，实际代码导入前必须逐文件验签清单与哈希。
     """Pure selection plus an atomic launch transaction; exposed for offline tests."""
     with engine.lock:
         state = engine.state()
@@ -129,6 +133,7 @@ def select_slot(engine, runtime):
 
 
 def dispatch_if_active(base_entry):
+    # 此阶段只读取私有本地更新目录；验证失败退回 APK 入口，不在启动路径联网补救。
     global _DISPATCHING, _ENGINE, _ACTIVE_ASSETS
     if _DISPATCHING:
         return False
@@ -185,6 +190,7 @@ def dispatch_if_active(base_entry):
 
 
 def confirm_started(storage=None):
+    # 只有真实界面挂载后才能清掉 launched；下载完毕或模块成功导入都不足以证明新 UI 可用。
     """Call only after the real UI mounted, not when bytes were downloaded."""
     global _ENGINE
     root = Path(storage) if storage is not None else storage_root()

@@ -13,6 +13,7 @@ FlutterWindow::FlutterWindow(const flutter::DartProject& project)
 FlutterWindow::~FlutterWindow() {}
 
 bool FlutterWindow::OnCreate() {
+  // 原生窗口已创建才建立唯一的 Flutter 控制器，插件与子窗口都依附这个引擎。
   if (!Win32Window::OnCreate()) {
     return false;
   }
@@ -31,6 +32,7 @@ bool FlutterWindow::OnCreate() {
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   const bool hide_window_on_start =
+      // 配置或环境变量均可要求延迟显示；首帧回调避免用户先看到未绘制的窗口。
       {{ "true" if hide_window_on_start else "false" }} ||
       HasEnvironmentVariable(L"FLET_HIDE_WINDOW_ON_START");
   flutter_controller_->engine()->SetNextFrameCallback([this,
@@ -49,6 +51,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  // 先释放引擎/视图，再继续 Win32 外壳清理；空指针让重复销毁调用保持可重入。
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -60,6 +63,7 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // 插件优先处理原生消息；未接管的 DPI、尺寸、焦点等仍交给 Win32Window。
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

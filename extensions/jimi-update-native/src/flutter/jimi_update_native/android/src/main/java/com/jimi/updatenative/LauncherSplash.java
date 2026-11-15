@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 把用户当前选择的应用图标投影到原生开屏资源，避免桌面已变但开屏仍显示旧图标。
+// 资源名必须与打包模板保持一致；此处不负责页面主题或账号登录状态。
+
 package com.jimi.updatenative;
 
 import android.app.Activity;

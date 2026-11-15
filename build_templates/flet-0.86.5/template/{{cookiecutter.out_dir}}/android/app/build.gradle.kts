@@ -1,3 +1,6 @@
+// Android 应用构建模板：统一 Java/Kotlin 目标、原生库打包策略、ABI 和签名配置。
+// 版本从构建参数读入；发布签名只读取环境变量，不应把密码或证书路径硬编码进仓库。
+
 import java.util.Properties
 
 plugins {

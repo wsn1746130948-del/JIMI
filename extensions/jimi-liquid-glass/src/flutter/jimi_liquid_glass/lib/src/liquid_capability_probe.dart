@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 能力探测的集中实现，区分系统不支持、插件未注册和渲染资源尚未就绪。
+// 探测结果必须与当前客户端对应；异步探测结束前不能向不支持的渲染器发送未知控件。
+
 import 'dart:async';
 
 const nativeMotionCapabilities = <String, dynamic>{
@@ -24,6 +28,7 @@ Future<Map<String, dynamic>> probeMotionCapabilities({
   Future<bool> Function()? browser,
   Future<bool> Function()? nativeBrowser,
 }) async {
+  // 可选浏览器发现并行且各限 500ms，不得拖住主页面运动能力的一秒桥接预算。
   Future<bool> optionalBrowser(Future<bool> Function()? probe) async {
     try {
       return probe == null
@@ -56,6 +61,7 @@ class RecoverableCapabilityWarmup {
   Future<Map<String, dynamic>> call() => _pending ??= _run();
 
   Future<Map<String, dynamic>> _run() async {
+    // 只缓存成功能力；首次异步错误释放共享 Future，下一次用户重试可以重新探测。
     // Enter another microtask so _pending has been assigned even when the
     // injected/native warm-up fails synchronously.
     await Future<void>.value();
@@ -82,6 +88,7 @@ Future<Map<String, dynamic>> probeLiquidCapabilities({
   Duration shaderTimeout = const Duration(seconds: 8),
   Duration optionalTimeout = const Duration(seconds: 2),
 }) async {
+  // shader 是光学能力的主要门槛；Compose/浏览器是独立可选项，超时失败各自返回原因不互相污染。
   Future<Map<String, dynamic>> shaderResult() async {
     try {
       return await shader().timeout(shaderTimeout);

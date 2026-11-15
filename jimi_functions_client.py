@@ -1,3 +1,6 @@
+# 账号隔离的签名 HTML 功能库，负责目录验证、下载、安装回滚和离线打开校验。
+# 功能包是静态网页资源；下载与解包在工作线程完成，调用者负责把进度切回 UI 线程。
+
 """Account-scoped, signed HTML functions. No downloaded Python/native code."""
 from __future__ import annotations
 
@@ -18,6 +21,7 @@ from jimi_update_protocol import verify_envelope
 
 class FunctionLibrary:
     def __init__(self, storage, scope, server, public_key, *, opener=None):
+        # 根目录绑定 scope；重入锁允许 installed、remove 等接口在同一事务中调用内部查询。
         if not re.fullmatch(r"[a-f0-9]{64}", scope):
             raise ValueError("功能库账号标识无效")
         self.root = Path(storage).resolve() / "function_library" / scope
@@ -44,6 +48,7 @@ class FunctionLibrary:
                 self.envelope = None
 
     def verify_catalog(self, envelope):
+        # 目录必须通过发布公钥验签和协议校验；本地缓存或安装收据也走同一条信任链。
         if self.public_key is None:
             raise ValueError("本机缺少功能签名公钥，请更新 JIMI")
         return validate_catalog(verify_envelope(envelope, self.public_key))["items"]
@@ -55,6 +60,7 @@ class FunctionLibrary:
             self.envelope, self.catalog = envelope, rows
 
     def _installed(self):
+        # 用每个包的签名收据重建可见安装索引；缓存仅在安装映射改变后失效，排序不触发重复验签。
         if self._validated_installed is not None:
             return self._validated_installed
         result = {}
@@ -86,6 +92,20 @@ class FunctionLibrary:
             raise ValueError("功能目录无效")
         return path
 
+    def cover_source(self, row):
+        """Prefer the signed, installed image; catalog-only covers use the publisher."""
+        if not row.get("icon"):
+            return ""
+        directory = self._package(row["sha256"])
+        with self.lock:
+            installed = self._installed().get(row["id"])
+            if installed and installed["sha256"] == row["sha256"] and installed.get("icon"):
+                image = directory / installed["icon"]
+                if (image.is_file() and not image.is_symlink()
+                        and image.resolve().is_relative_to(directory.resolve())):
+                    return str(image)
+        return f'{self.server}/api/functions/cover/{row["sha256"]}'
+
     def _save(self, state):
         atomic_json(self.root / "state.json", state)
         if state["installed"] is not self.state["installed"]:
@@ -93,6 +113,7 @@ class FunctionLibrary:
         self.state = state
 
     def reorder(self, order):
+        # 只接受当前可见功能集合的完整排列，避免旧拖动事件丢失新下载项目。
         with self.lock:
             current = {row["id"] for row in self.installed()}
             if (not isinstance(order, list) or any(not isinstance(x, str) for x in order)
@@ -108,6 +129,7 @@ class FunctionLibrary:
                         "hidden": [x for x in self.state["hidden"] if x != identifier]})
 
     def remove(self, identifier, *, uninstall=False):
+        # 隐藏与卸载分别更新持久化状态；只有显式卸载才删除包目录。
         with self.lock:
             records = dict(self.state["installed"])
             saved = records.get(identifier)
@@ -128,6 +150,7 @@ class FunctionLibrary:
 
     def install(self, identifier, progress=lambda done, total: None):
         # Keep one complete catalog proof for offline verification and opening.
+        # 下载冻结目录快照，严格核对字节数、摘要与清单；发布变化时放弃安装，替换失败时恢复旧目录。
         with self.lock:
             envelope = self.envelope
             if envelope is None:
@@ -189,6 +212,7 @@ class FunctionLibrary:
         progress(row["size"], row["size"])
 
     def opening(self, identifier):
+        # 离线运行前重新验证归档摘要、解包文件内容和路径边界；未知文件或符号链接会阻止原生 WebView 打开。
         with self.lock:
             row = self._installed().get(identifier)
             if row is None:

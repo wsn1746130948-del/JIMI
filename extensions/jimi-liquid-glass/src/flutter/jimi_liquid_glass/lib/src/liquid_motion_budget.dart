@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 协调运动期间的材质工作量；参数改变只影响渲染安排，不负责页面导航和网络状态。
+// 修改预算时验证静止、拖动、页面切换三种状态，避免运动结束后的材质不能恢复。
+
 import 'dart:ui' as ui;
 import 'package:flutter/scheduler.dart';
 
@@ -7,6 +11,7 @@ class LiquidMotionBudget {
   PerformanceModeRequestHandle? _handle;
 
   void setActive(bool active) {
+    // 租约仅影响 Dart 调度优先级，不自行创建 ticker；停止动画后必须释放，避免长期偏向交互工作。
     if (active) {
       _handle ??= SchedulerBinding.instance.requestPerformanceMode(
         ui.DartPerformanceMode.latency,

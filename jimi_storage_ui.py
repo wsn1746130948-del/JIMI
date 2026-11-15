@@ -1,3 +1,7 @@
+# 存储清理的前台进度、后台指示器与原生缓存桥。
+# 耗时枚举/删除在工作线程运行；回调仅存最新进度，由 UI 协程节流刷新。
+# 清理启动时冻结账号和活动附件引用，页面退出只解除显示，不擅自中断已开始的磁盘事务。
+
 """Small, retained cleanup UI; file work never runs on the Flet event loop."""
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ def protected_media_scopes(ui: Any) -> tuple[str, ...]:
 
 
 def protected_media_paths(ui: Any) -> tuple[Path, ...]:
+    # 遍历活动聊天、待发与延迟落盘快照，收集本地路径及 URL 对应缓存；先去重并限制递归。
     """Snapshot in-memory references without downloading or probing the disk.
 
     The cleaner also reads persisted records, including other accounts. These
@@ -203,6 +208,7 @@ class StorageCleanupUI:
     def start(self) -> None:
         # Claim before scheduling, including concurrent Flet callback threads.
         # Opening, cancelling or revisiting the dialog never starts disk work.
+        # 单次清理只允许一个作业；把用户是否清理聊天图片及发起账号固定在本轮状态中。
         with self._start_lock:
             if (self.running or self.detached or getattr(self.ui, "_stopped", False)
                     or self.dialog is None or not self.dialog.open
@@ -366,6 +372,7 @@ class StorageCleanupUI:
     def _receive(self, progress: Any) -> None:
         # Called on the worker thread. No Flet controls, event-loop callbacks or
         # unbounded per-file queue: only replace a single progress snapshot.
+        # 工作线程只写共享进度槽，不能直接调用 Flet 控件更新。
         with self._mailbox_lock:
             self._mailbox = progress
 
@@ -399,6 +406,7 @@ class StorageCleanupUI:
             self._paint(self.dialog)
 
     async def _run(self) -> None:
+        # 把清理 worker 与进度刷新分离；shield 保持磁盘工作收尾，页面取消不能假装它已停止。
         started = asyncio.get_running_loop().time()
         try:
             from jimi_storage_cleanup import StorageCleaner
@@ -417,7 +425,8 @@ class StorageCleanupUI:
                 native_installing=bool(getattr(self.ui, "_installing_mobile_update", False)),
                 clear_downloaded_chat_media=self._remove_downloaded_media,
                 downloaded_media_scope=self._downloaded_media_scope,
-                picker_busy=bool(getattr(self.ui, "_chat_image_picker_busy", False)),
+                picker_busy=bool(getattr(self.ui, "_chat_image_picker_busy", False)
+                    or getattr(getattr(self.ui, "_chat_media", None), "_picking", False)),
             )
             if native_cache_roots:
                 options["cache_roots"] = tuple(dict.fromkeys((
@@ -463,6 +472,7 @@ class StorageCleanupUI:
             self._finish_dialog()
 
     async def _read_app_cache_info(self) -> tuple[str, ...]:
+        # 原生返回的缓存根也视为外部输入；只接受绝对路径，且不得包含应用持久数据目录。
         """Native Android roots only; metadata totals never inflate freed bytes."""
         self.remaining_cache_bytes = None
         self.cache_scan_failed_files = 0
@@ -500,6 +510,7 @@ class StorageCleanupUI:
     async def _clear_browser_cache(self) -> None:
         # Android owns the cache. Never remove provider/profile directories or
         # invoke this optional native operation from automatic maintenance.
+        # 浏览器缓存由原生层管理；只请求其公开清理能力，不由 Python 猜测 WebView 私有路径。
         if "android" not in str(self.ui.page.platform or "").lower():
             self.browser_cache_status = "not_applicable"
             return
@@ -519,6 +530,7 @@ class StorageCleanupUI:
             pass
 
     async def automatic_once(self) -> None:
+        # 静默维护先延迟到启动稳定，并使用与手动清理一致的活动媒体保护集合。
         """Allow the first screen to render; daily maintenance stays silent."""
         await asyncio.sleep(2)
         if (self.running or self.detached or getattr(self.ui, "_stopped", False)
@@ -533,7 +545,8 @@ class StorageCleanupUI:
             update_client=getattr(self.ui, "_hybrid_updater", None),
             server_url=self.ui.api.base_url,
             native_installing=bool(getattr(self.ui, "_installing_mobile_update", False)),
-            picker_busy=bool(getattr(self.ui, "_chat_image_picker_busy", False)),
+            picker_busy=bool(getattr(self.ui, "_chat_image_picker_busy", False)
+                or getattr(getattr(self.ui, "_chat_media", None), "_picking", False)),
         ))
         try:
             await self._maintenance_worker
@@ -561,6 +574,7 @@ class StorageCleanupUI:
             self._paint(self.dialog)
 
     def detach(self) -> None:
+        # 只停止当前页面的进度展示；正在执行的清理继续持有其作业状态，恢复时可重新挂载。
         """Stop painting a disconnected client, not an in-flight safe disk pass."""
         self.detached = True
         self.indicator.visible = False

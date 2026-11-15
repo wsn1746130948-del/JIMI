@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 保存后台收信配置、权限和运行状态，并管理通知渠道及服务启动／停止。
+// 收信 token 使用 Android Keystore 的 AES-GCM 保护，账号与服务地址参与绑定，防止配置串用。
+// 设置持久化与当前进程运行状态不同；不能仅凭 enabled 就告诉用户网络连接已经建立。
+
 package com.jimi.updatenative;
 
 import android.Manifest;
@@ -108,6 +113,7 @@ final class BackgroundMessages {
         return ((KeyStore.SecretKeyEntry) store.getEntry(KEY, null)).getSecretKey();
     }
 
+    // 审阅说明：Keystore AES-GCM 保护落盘令牌，附加认证数据绑定服务器和账号，复制密文不能换绑。
     static String encrypt(String token, String base, String phone) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.ENCRYPT_MODE, key());
@@ -130,6 +136,7 @@ final class BackgroundMessages {
         return new String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)), java.nio.charset.StandardCharsets.UTF_8);
     }
 
+    // 审阅说明：锁内提交凭据和账号配置，成功持久化后才递增代次并通知服务重配。
     static Map<String, Object> configure(Context app, Map<?, ?> args) throws Exception {
         synchronized (LOCK) {
             if (!(args.get("enabled") instanceof Boolean)) throw new IllegalArgumentException("invalid_enabled");
@@ -152,6 +159,7 @@ final class BackgroundMessages {
             boolean changed = clear || !same || tokenChanged || (enabled && paused(p));
             if (!same || clear) cancelMessages(app);
             SharedPreferences.Editor edit = p.edit();
+            // 审阅说明：账号/服务器改变时清除旧游标与点击事件，避免跨账号打开旧会话。
             if (!same || clear) edit.clear();
             edit.putString("base_url", server).putString("phone", phone).putBoolean("enabled", enabled && !clear);
             if (changed || !enabled || !p.getBoolean("enabled", false)) edit.putString("reason", "");
@@ -185,6 +193,7 @@ final class BackgroundMessages {
         }
     }
 
+    // 审阅说明：显式停收可保留令牌供用户恢复；账号失效路径同时清除令牌与旧通知点击上下文。
     static void stop(Context app, boolean clearToken, String reason) {
         synchronized (LOCK) {
             ++generation;
@@ -199,6 +208,7 @@ final class BackgroundMessages {
         }
     }
 
+    // 审阅说明：通知点击信息由前台按当前账号读取消费；不将通知载荷直接当作已验证聊天记录。
     static Map<String, Object> pending(Context app) {
         synchronized (LOCK) {
             SharedPreferences p = prefs(app);
@@ -263,6 +273,6 @@ final class BackgroundMessages {
 
     static boolean paused(SharedPreferences prefs) {
         String reason = prefs.getString("reason", "");
-        return "policy_required".equals(reason) || "full_ban".equals(reason);
+        return "policy_required".equals(reason) || "full_ban".equals(reason) || "feature_disabled".equals(reason);
     }
 }

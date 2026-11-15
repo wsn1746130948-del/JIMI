@@ -1,3 +1,6 @@
+# Flutter 依赖与插件资源清单；Python 控件类型需要和注册的扩展入口一一对应。
+# SDK 版本与 Flet 固定版本共同约束可用接口；增加着色器、原生插件或资源时要同步更新清单。
+
 name: '{{ cookiecutter.project_name }}'
 description: '{{ cookiecutter.project_description }}'
 publish_to: none

@@ -34,6 +34,7 @@ _BUSY_RESPONSE = (
 )
 
 
+# 只保留异常类别和栈位置，故意排除异常值、局部变量和请求内容。
 def _exception_frames(info: tuple | None) -> str:
     if not info or not info[0]:
         return ""
@@ -46,6 +47,7 @@ def _exception_frames(info: tuple | None) -> str:
 class _SafeFormatter(logging.Formatter):
     """Do not serialize request text, exception values, args or local variables."""
 
+    # 日志事件与计数均使用白名单；外部库的 message/args 不直接序列化。
     def format(self, record: logging.LogRecord) -> str:
         event = getattr(record, "jimi_event", "server_log")
         # Only our fixed event names are emitted. Other libraries' messages may
@@ -69,6 +71,7 @@ class _SafeFormatter(logging.Formatter):
         return result
 
 
+# 同目录日志采用固定轮转上限；重配时关闭旧句柄，避免每次初始化泄漏文件。
 def configure_runtime_logging(base_dir: str | Path, *, app: Any = None) -> logging.Logger:
     """Use logs/server.log, limited to 2 MiB plus three rotated files.
 
@@ -98,6 +101,7 @@ def configure_runtime_logging(base_dir: str | Path, *, app: Any = None) -> loggi
     return logger
 
 
+# 交给 logging 前先脱敏栈，避免调用方另有控制台 handler 时打印异常敏感值。
 def _report(logger: logging.Logger, event: str, info: tuple) -> None:
     frames = _exception_frames(info)
     # Sanitize before handing the event to logging, so even a caller's existing
@@ -107,6 +111,7 @@ def _report(logger: logging.Logger, event: str, info: tuple) -> None:
 
 
 @lru_cache(maxsize=1)
+# 缓存 Windows DLL 与结构定义，周期采样不重复创建这些运行时对象。
 def _windows_memory_api():
     """Load DLL handles and the structure type once, not once per sample."""
     if sys.platform != "win32":
@@ -132,6 +137,7 @@ def _windows_memory_api():
         return None
 
 
+# 读当前进程资源计数；平台不支持时省略指标，不影响服务器功能。
 def _process_memory() -> dict[str, int]:
     """Windows process counters without psutil; unavailable platforms omit them."""
     try:
@@ -149,6 +155,7 @@ def _process_memory() -> dict[str, int]:
     return {}
 
 
+# 调用者决定采样频率，模块不再创建监控线程；只接受固定名称非负整数。
 def record_resource_snapshot(logger: logging.Logger, counts: dict[str, int] | None = None) -> None:
     """One caller-scheduled sample; log only approved counter names and integers."""
     safe = {name: value for name, value in (counts or {}).items()
@@ -162,6 +169,7 @@ def record_resource_snapshot(logger: logging.Logger, counts: dict[str, int] | No
                 extra={"jimi_event": "resource_snapshot", "jimi_counts": safe})
 
 
+# 统一覆盖进程、线程及 Tk 未捕获异常出口，只记录安全诊断信息。
 def install_exception_hooks(logger: logging.Logger, *, root: Any = None) -> None:
     """Capture uncaught process/thread/Tk errors without exception messages."""
     def process_error(kind, value, trace):
@@ -217,6 +225,7 @@ class BoundedThreadedWSGIServer(ThreadedWSGIServer):
             self._active_workers -= 1
         self._worker_slots.release()
 
+    # 先取得有限线程槽才创建 HTTP 工作线程；满载直接返回 503 并关闭连接。
     def process_request(self, request, client_address) -> None:
         try:
             request.settimeout(self.socket_timeout)
@@ -244,16 +253,19 @@ class BoundedThreadedWSGIServer(ThreadedWSGIServer):
             self.shutdown_request(request)
             raise
 
+    # 工作线程无论正常或异常退出都释放槽位，避免容量永久下降。
     def process_request_thread(self, request, client_address) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
             self._release_worker()
 
+    # 请求失败只记录安全栈，不打印请求 URL、账号信息或传入正文。
     def handle_error(self, request, client_address) -> None:
         _report(self.runtime_logger, "http_request_exception", sys.exc_info())
 
 
+# 单进程有界线程服务，不启用调试重载；启动失败留日志并向启动线程传播。
 def serve(app: Any, *, host: str = "0.0.0.0", port: int = 5000,
           max_workers: int = 16, socket_timeout: float = 30,
           logger: logging.Logger | None = None) -> None:

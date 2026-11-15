@@ -87,6 +87,7 @@ class WindowClassRegistrar {
 WindowClassRegistrar* WindowClassRegistrar::instance_ = nullptr;
 
 const wchar_t* WindowClassRegistrar::GetWindowClass() {
+  // 同一进程的所有窗口复用一个类注册，最后一个窗口释放时才注销。
   if (!class_registered_) {
     WNDCLASS window_class{};
     window_class.hCursor = LoadCursor(nullptr, IDC_ARROW);
@@ -123,6 +124,7 @@ Win32Window::~Win32Window() {
 bool Win32Window::Create(const std::wstring& title,
                          const Point& origin,
                          const Size& size) {
+  // 先清理旧句柄再创建；输入尺寸为逻辑像素，按目标显示器 DPI 转成 Win32 物理像素。
   Destroy();
 
   const wchar_t* window_class =
@@ -159,6 +161,7 @@ LRESULT CALLBACK Win32Window::WndProc(HWND const window,
                                       WPARAM const wparam,
                                       LPARAM const lparam) noexcept {
   if (message == WM_NCCREATE) {
+    // 创建早期把 C++ 实例绑定到 HWND，后续静态窗口过程才能分派至对象的虚方法。
     auto window_struct = reinterpret_cast<CREATESTRUCT*>(lparam);
     SetWindowLongPtr(window, GWLP_USERDATA,
                      reinterpret_cast<LONG_PTR>(window_struct->lpCreateParams));
@@ -180,6 +183,7 @@ Win32Window::MessageHandler(HWND hwnd,
                             LPARAM const lparam) noexcept {
   switch (message) {
     case WM_DESTROY:
+      // 先清空句柄防止 Destroy 再次 DestroyWindow；是否退出消息循环由窗口策略决定。
       window_handle_ = nullptr;
       Destroy();
       if (quit_on_close_) {
@@ -188,6 +192,7 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
 
     case WM_DPICHANGED: {
+      // 采用系统建议矩形，跨屏缩放后子 Flutter 窗口再由 WM_SIZE 跟随客户区。
       auto newRectSize = reinterpret_cast<RECT*>(lparam);
       LONG newWidth = newRectSize->right - newRectSize->left;
       LONG newHeight = newRectSize->bottom - newRectSize->top;
@@ -222,6 +227,7 @@ Win32Window::MessageHandler(HWND hwnd,
 }
 
 void Win32Window::Destroy() {
+  // 派生类先释放渲染资源，随后释放 HWND；全局计数归零才注销共享窗口类。
   OnDestroy();
 
   if (window_handle_) {
@@ -239,6 +245,7 @@ Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
 }
 
 void Win32Window::SetChildContent(HWND content) {
+  // 这里只挂接 HWND 并同步尺寸/焦点；子内容对象的所有权仍归 Flutter 控制器。
   child_content_ = content;
   SetParent(content, window_handle_);
   RECT frame = GetClientArea();
@@ -273,6 +280,7 @@ void Win32Window::OnDestroy() {
 }
 
 void Win32Window::UpdateTheme(HWND const window) {
+  // 仅读取系统明暗偏好并更新非客户区边框，不写注册表或改变 Flutter 主题状态。
   DWORD light_mode;
   DWORD light_mode_size = sizeof(light_mode);
   LSTATUS result = RegGetValue(HKEY_CURRENT_USER, kGetPreferredBrightnessRegKey,

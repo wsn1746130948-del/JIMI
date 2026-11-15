@@ -1,3 +1,7 @@
+# AI 服务配置、发布内容校验与手机直连推理的公共实现。
+# 输入是管理员发布的配置和对话快照；输出为标准响应或带错误码的 AIError。
+# 本模块同时管理本地额度高水位；预约、提交与释放需保持成对，网络失败不能计为成功。
+
 """Portable AI configuration and direct inference, without provider SDKs.
 
 The client deliberately holds a provider credential for offline-from-JIMI use.
@@ -54,6 +58,7 @@ def _text(record: dict[str, Any], field: str, label: str, limit: int) -> str:
 
 
 def validate_profile(profile: Any) -> dict[str, Any]:
+    # 把配置限制为支持的服务、地址、模型与布尔开关；返回新对象，避免调用方原地修改已发布配置。
     if not isinstance(profile, dict):
         raise ValueError("AI 服务配置必须是对象")
     provider = profile.get("provider")
@@ -93,6 +98,7 @@ def validate_profile(profile: Any) -> dict[str, Any]:
 
 
 def validate_plus_status(raw: Any) -> dict[str, Any]:
+    # 服务端权益属于外部输入：逐项校验时间、额度及设备用量，不用真值转换接纳伪布尔值。
     """Validate the account's cached membership and quota-window baseline."""
     required = {"schema", "phone", "policy_id", "enabled", "free_question_limit",
                 "reset_seconds", "reset_anchor", "server_time", "used", "device_used"}
@@ -165,6 +171,7 @@ def is_plus_active(status: dict[str, Any], now: float) -> bool:
 
 
 def quota_window(status: dict[str, Any], now: float, *, plus: bool = False) -> tuple[str, float | None]:
+    # 从服务端规则和校正后的时间计算计费桶；桶标识参与本地计数，跨周期不能复用旧用量。
     status = validate_plus_status(status)
     if type(now) not in (int, float) or not math.isfinite(now) or now < 0:
         raise ValueError("当前时间无效")
@@ -180,6 +187,7 @@ def quota_window(status: dict[str, Any], now: float, *, plus: bool = False) -> t
 
 
 def validate_release(document: Any) -> dict[str, Any]:
+    # 一次校验整个发布快照，保证默认模型引用与模型清单匹配后才交给缓存。
     if (not isinstance(document, dict) or type(document.get("schema")) is not int
             or document["schema"] not in (1, 2)):
         raise ValueError("AI 配置版本不受支持")
@@ -217,6 +225,7 @@ def release_profiles(document: Any) -> list[dict[str, Any]]:
 
 
 def select_profile(document: Any, selected_id: str = "") -> dict[str, Any] | None:
+    # 在同一份发布快照内解析用户选择；调用者后续需冻结返回配置，避免模型与密钥串配。
     """Resolve a saved choice, falling back to the published default model."""
     if document is None:
         return None
@@ -243,6 +252,7 @@ def _stream(key: bytes, nonce: bytes, count: int) -> bytes:
 
 
 def seal_document(document: dict[str, Any], key: bytes) -> dict[str, Any]:
+    # 为本地 JSON 生成完整性封装；这属于客户端缓存保护，密钥随客户端分发时不能视为服务端授权边界。
     key = _key(key)
     if not isinstance(document, dict):
         raise ValueError("本地 AI 配置必须为对象")
@@ -260,6 +270,7 @@ def seal_document(document: dict[str, Any], key: bytes) -> dict[str, Any]:
 
 
 def unseal_document(envelope: Any, key: bytes) -> dict[str, Any]:
+    # 先验证封装完整性再恢复文档；损坏缓存须交给上层回退，不应部分读取。
     key = _key(key)
     if (not isinstance(envelope, dict) or type(envelope.get("version")) is not int
             or envelope["version"] != 1 or not isinstance(envelope.get("sealed"), str)
@@ -364,6 +375,7 @@ class QuestionCounter:
 
     def reserve(self, scope: str, limit: int, window_id: str = "lifetime", *,
                 server_used: int = 0, server_device_used: int = 0) -> object:
+        # 进程锁覆盖磁盘读取与内存预约；并发未完成请求也占可用名额，但不先写入已消费次数。
         """Hold one slot without publishing a debit; commit only a usable answer."""
         path, identifier = self._path(scope), self._window(window_id)
         identity = os.path.normcase(str(path))
@@ -385,6 +397,7 @@ class QuestionCounter:
             return token
 
     def commit(self, token: object) -> dict[str, int] | None:
+        # 把成功回答写回最初预约的账号/周期；写入成功后才移除预约，避免额度状态早于持久化。
         """Persist exactly one completed answer in its originally reserved bucket."""
         with _QUESTION_LOCK:
             item = _QUESTION_RESERVATIONS.get(token)
@@ -404,6 +417,7 @@ class QuestionCounter:
             return self._usage(local, item["limit"], item["server_used"], item["server_device_used"])
 
     def release(self, token: object) -> None:
+        # 仅释放当前计数器拥有的未提交预约；已同步的单调计数不做减法。
         """Cancel an uncommitted request; never decrement a synced high-water mark."""
         with _QUESTION_LOCK:
             item = _QUESTION_RESERVATIONS.get(token)
@@ -464,6 +478,7 @@ def _read_json(response: Any) -> dict[str, Any]:
 
 def _post_json(url: str, payload: dict[str, Any], token: str, *, key: str,
                user_agent: str, timeout: float) -> dict[str, Any]:
+    # 一次执行有界 JSON 请求；认证使用不随重定向复制的头，服务端错误文本需脱敏后展示。
     request = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                                      method="POST", headers={"Accept": "application/json",
                                      "Content-Type": "application/json; charset=utf-8",
@@ -575,6 +590,7 @@ def profile_for_publication(profile: Any) -> dict[str, Any]:
 
 def request_completion(profile: dict[str, Any], payload: dict[str, Any], *,
                        user_agent: str, timeout: float = 90) -> dict[str, Any]:
+    # 复制配置与请求体，统一关闭流式输出；联网检索与推理共享总截止时间，付费请求不自动重放。
     """One immutable profile per inference; no replay of paid POST requests."""
     profile = validate_profile(copy.deepcopy(profile))
     body = copy.deepcopy(payload)

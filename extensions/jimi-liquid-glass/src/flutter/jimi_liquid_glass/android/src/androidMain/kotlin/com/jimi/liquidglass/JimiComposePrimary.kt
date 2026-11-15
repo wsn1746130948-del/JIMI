@@ -1,3 +1,8 @@
+// 维护说明（职责与约束）
+// 液态玻璃主页面的 Compose 视图树：组装聊天、搜索、我的及底部导航与材质。
+// 列表内容来自宿主模型，手势和动画在原生帧时钟下运行；业务动作通过明确的回调交给宿主。
+// 背景采样层与卡片前景必须分离，否则折射可能采到自身而产生灰边、反馈或重复模糊。
+
 package com.jimi.liquidglass
 
 import android.content.res.Configuration
@@ -77,6 +82,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 @Composable
+// 以数组对象为缓存键，把外部 JSON 投影成当前展示列表，避免无内容变化时重复拆装。
 private fun JSONObject.rememberRows(name: String): List<JSONObject> {
     val array = optJSONArray(name)
     return remember(array) {
@@ -93,6 +99,7 @@ internal val PrimaryCardShadow = Shadow(radius = 8.dp,
     color = Color.Black.copy(alpha = .08f))
 
 /** LayoutCoordinates tracks scroll and layer translations; resolve its root bounds only on demand. */
+// 只保存 LayoutCoordinates，点击时才解析当前位置，以包含滚动和图层位移。
 private class ActionAnchor : () -> Rect? {
     private var coordinates: LayoutCoordinates? = null
     fun placed(value: LayoutCoordinates) { coordinates = value }
@@ -143,26 +150,34 @@ internal fun JimiComposePrimary(model: JSONObject,
     MaterialTheme(colorScheme = colors) {
         key(generation) {
             // Navigation acknowledgements must not rebuild every list/card mid-spring.
+            // 内容版本与导航确认分开缓存，更新 tab 壳层不能让全部联系人/搜索结果重新构建。
             val contentModel = remember(model.optLong("content_revision")) { model }
             var selected by rememberSaveable { mutableIntStateOf(model.optInt("tab")) }
             var functionsEditing by remember { mutableStateOf(false) }
+            LaunchedEffect(contentModel.featureEnabled("functions"), contentModel.featureEnabled("search")) {
+                if (!contentModel.featureEnabled("functions") || !contentModel.featureEnabled("search"))
+                    functionsEditing = false
+            }
             val functionPageScale = animateFloatAsState(if (functionsEditing) .97f else 1f,
                 spring(dampingRatio = .9f, stiffness = 500f), label = "functions page depth")
             var serial by remember { mutableLongStateOf(0L) }
             val focus = LocalFocusManager.current
             val currentSend by rememberUpdatedState(send)
+            // 每个动作携带当前 generation，Python 端可据此拒绝旧原生视图的迟到事件。
             val dispatch: (String, JSONObject?) -> Unit = remember(generation) {
                 { name, payload ->
                     currentSend(JSONObject().put("generation", generation).put("name", name)
                         .put("payload", payload ?: JSONObject()))
                 }
             }
+            // 只有不早于本地导航序号的宿主确认才可改选中页，避免慢回包把新手势拉回旧 tab。
             LaunchedEffect(model.optLong("nav_ack"), model.optInt("tab")) {
                 if (model.optLong("nav_ack") >= serial) selected = model.optInt("tab").coerceIn(0, 2)
             }
             LaunchedEffect(model.optLong("dismiss_focus")) { focus.clearFocus() }
             val source = rememberLayerBackdrop()
             val wallpaper = rememberLayerBackdrop()
+            // 壁纸、包含页面的导航采样层与卡片预处理输入分别保存，阻断材质自采样反馈。
             val cardMaterial = rememberLiveGlassBackdrop(wallpaper)
             val choose: (Int) -> Unit = { index ->
                 if (index != selected) {
@@ -191,7 +206,7 @@ internal fun JimiComposePrimary(model: JSONObject,
                         preparationKey = "$dark|$accent|${model.optString("wallpaper")}|" +
                             "${originalConfiguration.screenWidthDp}x${originalConfiguration.screenHeightDp}",
                         preparationActive = preparationActive, canPrepare = canPrepare) { tab ->
-                        when (tab) {
+                        if (contentModel.featureEnabled(listOf("chat", "search", "mine")[tab])) when (tab) {
                             0 -> Contacts(contentModel, wallpaper, cardMaterial.prepared, scrollTail, safeTop, avatarHandoff, dispatch)
                             1 -> Search(contentModel, wallpaper, cardMaterial.prepared, scrollTail, safeTop, selected == 1,
                                 { functionsEditing = it }, dispatch)
@@ -217,6 +232,9 @@ internal fun JimiComposePrimary(model: JSONObject,
     }
     }
 }
+
+private fun JSONObject.featureEnabled(name: String): Boolean =
+    optJSONObject("features")?.optBoolean(name, true) ?: true
 
 @Composable
 private fun Wallpaper(model: JSONObject, dark: Boolean) {
@@ -281,6 +299,7 @@ internal fun Header(title: String, busy: Boolean = false, status: String = "",
 }
 
 @Composable
+// 好友/群聊 Pager 保留两页内容，只在 settledPage 确认后向宿主回传最终分段。
 private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                      scrollTail: Dp, safeTop: Dp, avatarHandoff: ChatAvatarHandoff?, dispatch: (String, JSONObject?) -> Unit) {
     val pager = rememberPagerState(initialPage = model.optInt("contact_tab")) { 2 }
@@ -291,11 +310,11 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdr
         Header("聊天", busy = model.optBoolean("contacts_loading"),
             status = if (model.optBoolean("contacts_loading")) "" else model.optString("contacts_error"),
             topPadding = 10.dp) {
-            BadgedBox(badge = { val count = model.optInt("requests"); if (count > 0) Badge { Text(if (count > 99) "99+" else "$count") } }) {
+            if (model.featureEnabled("add_friend")) BadgedBox(badge = { val count = model.optInt("requests"); if (count > 0) Badge { Text(if (count > 99) "99+" else "$count") } }) {
                 ContactActionButton(headerBackdrop, group = false,
                     onClick = { dispatch("add_friend", null) })
             }
-            ContactActionButton(headerBackdrop, group = true,
+            if (model.featureEnabled("create_group")) ContactActionButton(headerBackdrop, group = true,
                 onClick = { dispatch("create_group", null) })
         }
     }, toolbar = { headerBackdrop ->
@@ -307,6 +326,7 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdr
       }
     }) { headerHeight ->
         HorizontalPager(state = pager, modifier = Modifier.fillMaxSize(), beyondViewportPageCount = 1) { page ->
+            if (!model.featureEnabled(if (page == 0) "friends" else "groups")) return@HorizontalPager
             val rows = model.rememberRows(if (page == 0) "friends" else "groups")
             OpticalScrollContent { elastic ->
             LazyColumn(contentPadding = PaddingValues(18.dp, headerHeight + 12.dp, 18.dp, scrollTail + 12.dp),
@@ -321,6 +341,7 @@ private fun Contacts(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdr
                     val payload = { JSONObject().put("id", row.optString("id")).put("group", page == 1)
                         .put("flight_id", flightId)
                         .withBounds(anchor, density) }
+                    // 头像锚点注册与 composition 生命周期成对；列表条目离开时释放相应位置回调。
                     DisposableEffect(avatarHandoff, flightId) {
                         avatarHandoff?.attach(flightId, portrait)
                         onDispose { avatarHandoff?.detach(flightId, portrait) }
@@ -410,6 +431,7 @@ private fun Avatar(name: String, url: String, diameter: Dp = 48.dp) {
 }
 
 @Composable
+// 原生图片请求禁用第二份磁盘缓存，持久媒体归属继续由 Python 账号缓存管理。
 private fun imageRequest(path: String): ImageRequest {
     val context = LocalContext.current
     // The existing account-scoped Python cache remains the single disk owner.
@@ -426,6 +448,7 @@ private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, s
     val focusAmount = animateFloatAsState(if (focused && active) 1f else 0f, spring(dampingRatio = 1f, stiffness = 400f), label = "focus")
     var phase by rememberSaveable { mutableFloatStateOf(0f) }
     val ring = remember { SearchRingRenderer() }
+    // 只有搜索页可见且输入获得焦点才推进光环帧时钟，失焦或离页取消协程。
     LaunchedEffect(focused, active) {
         if (focused && active) {
             var previous = withFrameNanos { it }
@@ -441,16 +464,18 @@ private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, s
         // A retained search page must still accept history/restored-query updates.
         if (!focused) query = model.optString("query")
     }
+    // 提交读取当前输入并再次按功能键检查；事件传递查询，不在 Compose 层调用 AI 或服务端。
     val submit: (String) -> Unit = { name ->
         focus.clearFocus()
-        dispatch(name, JSONObject().put("query", query))
+        if (model.featureEnabled(if (name == "ai") "ai_search" else "local_search"))
+            dispatch(name, JSONObject().put("query", query))
     }
     // The scene/dock remain full-height behind the IME. Only search content
     // avoids it, preserving a usable result viewport without recropping glass.
     PrimaryHeaderViewport(wallpaper, Modifier.fillMaxSize().imePadding().pointerInput(Unit) {
         detectTapGestures { focus.clearFocus() }
     }, safeTop = safeTop, header = { Header("搜索") }, toolbar = { Column {
-        Glass(backdrop, Modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
+        if (model.featureEnabled("local_search") || model.featureEnabled("ai_search")) Glass(backdrop, Modifier.fillMaxWidth().padding(horizontal = 18.dp)) {
             Box(Modifier.fillMaxWidth().graphicsLayer { translationY = -3.dp.toPx() * focusAmount.value }) {
             if (!model.optBoolean("advanced")) Canvas(Modifier.matchParentSize()
                 .blur(10.dp, BlurredEdgeTreatment.Unbounded).graphicsLayer { alpha = focusAmount.value }) {
@@ -465,50 +490,52 @@ private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, s
                 placeholder = { Text("搜索内容，或让小基米联网思考", fontSize = 14.sp) }, singleLine = true,
                 readOnly = !active,
                 shape = RoundedCornerShape(18.dp), keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { submit("search") }))
+                keyboardActions = KeyboardActions(onSearch = { submit(if (model.featureEnabled("local_search")) "search" else "ai") }))
             }
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = { submit("search") }, modifier = Modifier.weight(1f)) { Text("搜索") }
-                Button(onClick = { submit("ai") }, modifier = Modifier.weight(1f)) { Text("基米思考") }
+                if (model.featureEnabled("local_search")) Button(onClick = { submit("search") }, modifier = Modifier.weight(1f)) { Text("搜索") }
+                if (model.featureEnabled("ai_search")) Button(onClick = { submit("ai") }, modifier = Modifier.weight(1f)) { Text("基米思考") }
             }
         }
-        if (model.optBoolean("search_loading")) LinearProgressIndicator(Modifier.fillMaxWidth().padding(18.dp))
+        if (model.featureEnabled("local_search") && model.optBoolean("search_loading")) LinearProgressIndicator(Modifier.fillMaxWidth().padding(18.dp))
     } }) { headerHeight ->
-      val results = model.rememberRows("results")
+      val results = if (model.featureEnabled("local_search")) model.rememberRows("results") else emptyList()
       OpticalScrollContent { elastic ->
         LazyColumn(Modifier.fillMaxSize().then(elastic), state = searchList, contentPadding = PaddingValues(18.dp, headerHeight + 16.dp, 18.dp, scrollTail + 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            val searched = model.optBoolean("searched")
+            val searched = model.featureEnabled("local_search") && model.optBoolean("searched")
             val error = model.optString("search_error")
-            if (!searched) item { Glass(backdrop, Modifier.fillMaxWidth()) { Text("公告", fontWeight = FontWeight.Bold); Spacer(Modifier.height(10.dp)); Text(model.optString("announcement")) } }
-            else if (error.isNotBlank()) item { Text(error, color = MaterialTheme.colorScheme.error) }
-            else if (results.isEmpty() && !model.optBoolean("search_loading")) item {
+            if (!searched && model.featureEnabled("announcement")) item { Glass(backdrop, Modifier.fillMaxWidth()) { Text("公告", fontWeight = FontWeight.Bold); Spacer(Modifier.height(10.dp)); Text(model.optString("announcement")) } }
+            if (searched && error.isNotBlank()) item { Text(error, color = MaterialTheme.colorScheme.error) }
+            else if (searched && results.isEmpty() && !model.optBoolean("search_loading")) item {
                 Text("暂未找到相关内容，可以试试联网搜索。", modifier = Modifier.padding(20.dp))
             }
-            if (!searched) item(key = "functions") {
+            if (!searched && model.featureEnabled("functions")) item(key = "functions") {
                 val functions = model.rememberRows("functions")
-                Glass(backdrop, Modifier.fillMaxWidth()) {
+                Glass(backdrop, Modifier.fillMaxWidth()
+                    .padding(top = if (model.featureEnabled("announcement")) 4.dp else 0.dp)) {
                     key(model.optLong("functions_revision")) {
                         FunctionsGrid(functions, searchList, active, editingChanged, dispatch)
                     }
                 }
             }
             itemsIndexed(results) { index, row ->
+                // 结果动作附带结果代次，宿主不能仅凭旧索引操作后来刷新出的另一条记录。
                 val data = JSONObject().put("index", index).put("result_generation", model.optLong("result_generation"))
                 Glass(backdrop, Modifier.fillMaxWidth()) {
                     Text(row.optString("title"), fontWeight = FontWeight.SemiBold)
                     Text(row.optString("domain"), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = { dispatch("result_open", data) }) { Text("打开") }
-                        TextButton(onClick = { dispatch("result_share", data) }) { Text("分享") }
-                        TextButton(onClick = { dispatch("result_favorite", data) }) { Text(if (row.optBoolean("favorite")) "★" else "☆", fontSize = 24.sp) }
+                        if (model.featureEnabled("chat")) TextButton(onClick = { dispatch("result_share", data) }) { Text("分享") }
+                        if (model.featureEnabled("favorites")) TextButton(onClick = { dispatch("result_favorite", data) }) { Text(if (row.optBoolean("favorite")) "★" else "☆", fontSize = 24.sp) }
                     }
                 }
             }
             // Use the completed search, never the text the user may be editing now.
             val resultQuery = model.optString("result_query")
-            if (searched && !model.optBoolean("search_loading") && resultQuery.isNotBlank()) item {
+            if (model.featureEnabled("web_search") && searched && !model.optBoolean("search_loading") && resultQuery.isNotBlank()) item {
                 val anchor = remember { ActionAnchor() }
                 val density = LocalDensity.current.density
                 Button(onClick = {
@@ -530,6 +557,7 @@ private fun Search(model: JSONObject, wallpaper: Backdrop, backdrop: Backdrop, s
 }
 
 /** The halo is draw-phase-only: no gradient/paint/matrix allocation at 120 Hz. */
+// 复用 Paint/Matrix/渐变，只有尺寸变化重建 shader；逐帧只改旋转和透明度。
 private class SearchRingRenderer {
     private val colors = intArrayOf(0xffff63a7.toInt(), 0xffbe83ff.toInt(), 0xff66b5ff.toInt(),
         0xff67dfce.toInt(), 0xffffd38c.toInt(), 0xffff63a7.toInt())
@@ -557,6 +585,7 @@ private class SearchRingRenderer {
 }
 
 @Composable
+// 账号资料、菜单与权益都是宿主展示快照；原生只发送动作，不拥有登录或订阅状态。
 private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                  scrollTail: Dp, safeTop: Dp, dispatch: (String, JSONObject?) -> Unit) {
     MinePageLayout(backdrop, safeTop = safeTop, header = { Header("我的") }) { headerHeight ->
@@ -564,7 +593,7 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
         LazyColumn(modifier = Modifier.fillMaxSize().then(elastic),
             contentPadding = PaddingValues(18.dp, headerHeight + 4.dp, 18.dp, scrollTail + 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            item {
+            if (model.featureEnabled("account")) item {
                 val anchor = remember { ActionAnchor() }
                 val density = LocalDensity.current.density
                 Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned(anchor::placed), onClick = {
@@ -590,7 +619,9 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                     }
                 }
             }
-            itemsIndexed(listOf("账号" to "account", "外观" to "appearance", "搜索偏好" to "search_preferences", "功能管理" to "functions", "搜索记录" to "history", "收藏" to "favorites", "存储清理" to "cleanup", "软件更新" to "update")) { _, (label, action) ->
+            itemsIndexed(listOf("账号" to "account", "外观" to "appearance", "搜索偏好" to "search_preferences", "功能管理" to "functions", "搜索记录" to "history", "收藏" to "favorites", "存储清理" to "cleanup", "软件更新" to "update").filter { (_, action) ->
+                model.featureEnabled(when (action) { "cleanup" -> "storage_cleanup"; "update" -> "updates"; else -> action })
+            }) { _, (label, action) ->
                 val anchor = remember { ActionAnchor() }
                 val density = LocalDensity.current.density
                 Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned(anchor::placed), onClick = {
@@ -613,7 +644,7 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                     }
                 }
             }
-            item {
+            if (model.featureEnabled("plus")) item {
                 val anchor = remember { ActionAnchor() }
                 val density = LocalDensity.current.density
                 Glass(cardBackdrop, Modifier.fillMaxWidth().onGloballyPositioned(anchor::placed), onClick = {
@@ -630,8 +661,8 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                 Column(Modifier.fillMaxWidth().padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Text("JIMI", fontSize = 12.sp)
                     Text(model.optString("version"), fontSize = 11.sp)
-                    TextButton(onClick = { dispatch("policies", null) }) { Text("用户协议与隐私政策", fontSize = 11.sp, color = Color(0xff2878cd)) }
-                    TextButton(onClick = { dispatch("feedback", null) }) { Text("意见与反馈", fontSize = 11.sp, color = Color(0xff2878cd)) }
+                    if (model.featureEnabled("policies")) TextButton(onClick = { dispatch("policies", null) }) { Text("用户协议与隐私政策", fontSize = 11.sp, color = Color(0xff2878cd)) }
+                    if (model.featureEnabled("feedback")) TextButton(onClick = { dispatch("feedback", null) }) { Text("意见与反馈", fontSize = 11.sp, color = Color(0xff2878cd)) }
                 }
             }
         }

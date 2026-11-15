@@ -1,3 +1,7 @@
+// 维护说明（职责与约束）
+// 读取应用缓存根目录的大小与文件数量，为存储清理提供估算。
+// 遍历必须拒绝符号链接并遵守边界／数量预算，不能跟随链接扫到外部私人目录。
+
 package com.jimi.updatenative;
 
 import java.io.File;
@@ -51,10 +55,12 @@ public final class CacheStorageInfo {
         ArrayDeque<Entry> pending = new ArrayDeque<>();
         for (File root : roots) pending.add(new Entry(root, root));
         int processed = 0;
+        // 审阅说明：只遍历元数据，受条目数、时钟预算及线程中断三重约束；不打开文件内容。
         while (!pending.isEmpty()) {
             if (Thread.currentThread().isInterrupted()) {
                 throw new InterruptedIOException("cache_scan_cancelled");
             }
+            // 审阅说明：预算耗尽增加失败计数表示不完整快照，不能把未扫描部分解释为零占用。
             if (processed >= maxEntries || clock.getAsLong() - started >= budgetNanos) {
                 counts[1]++; // Partial snapshot; never present it as a complete zero.
                 break;
@@ -65,6 +71,7 @@ public final class CacheStorageInfo {
             try {
                 // Context roots were canonicalized once to accept Android's
                 // /data/user/0 alias. Never follow links below those roots.
+                // 审阅说明：允许 Android 缓存根目录别名规范化，根目录以下仍严格拒绝跟随符号链接。
                 if (links.isLink(file)) continue;
                 File canonical = file.getCanonicalFile();
                 if (!canonical.equals(file.getAbsoluteFile()) ||

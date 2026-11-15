@@ -1,11 +1,26 @@
+<!--
+  系统功能声明：安装、录音、附件、通知和后台收信所需组件在此注册。
+  原生私密页面、通知回调和服务均不对外导出；权限声明不等于用户授权，调用前仍需运行时检查。
+-->
+
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <application android:usesCleartextTraffic="true">
+        <provider android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.jimi.chatattachments"
+            android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/chat_attachment_paths" />
+        </provider>
         <activity android:name="com.jimi.updatenative.PrivateChatActivity"
             android:exported="false" android:excludeFromRecents="true"
             android:noHistory="true" android:allowTaskReparenting="false"

@@ -1,3 +1,6 @@
+// Android 构建入口：解析 Flutter SDK 位置并注册构建插件和应用模块。
+// 此处的插件版本与应用、扩展构建脚本协同，不能只替换其中一处。
+
 pluginManagement {
     val flutterSdkPath =
         run {

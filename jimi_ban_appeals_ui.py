@@ -1,3 +1,6 @@
+# 封禁申诉表单、收据状态与申诉结果提示。
+# 凭据只留在当前账号内存，持久化只记账号范围的申诉标识；表单有独立页面生命周期。
+
 """Account-scoped appeal form, available even above the full-ban gate."""
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ class BanAppeals:
             pass  # The server retains the authoritative appeal.
 
     async def check_result(self) -> None:
+        # 心跳后的轻量结果检查；只为当前账号已记录申诉更新状态，决定已提示后保存标记。
         ui = self.ui
         if not ui._background_messages.visible:
             return
@@ -101,6 +105,7 @@ class BanAppeals:
                 self.ui.page.update()
 
     def reset(self) -> None:
+        # 退出账号时关闭申诉页面并清理内存凭据，避免后续账户复用。
         self.close(update=False)
         self._token = self._token_scope = self.chat_scope = ""
 
@@ -112,6 +117,7 @@ class BanAppeals:
         return True  # Ignore a delayed pop from an already-closed appeal.
 
     def open(self, _: Any = None) -> None:
+        # 创建带 scope 保护的表单；状态刷新与提交共享忙碌锁，返回结果必须仍属于当前表单。
         ui = self.ui
         if self.view is not None or not ui.phone:
             return

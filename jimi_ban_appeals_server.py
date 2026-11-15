@@ -17,6 +17,7 @@ class AppealError(ValueError):
         self.code, self.status = code, status
 
 
+# 申诉和审核理由共用长度校验，数据库只接收去掉首尾空白后的文字。
 def _reason(value):
     if not isinstance(value, str) or not 1 <= len(value.strip()) <= 1000:
         raise AppealError("理由请填写 1 至 1000 个字。")
@@ -32,6 +33,7 @@ class AccountProof:
         self._secret = secrets.token_bytes(32)
         self._tokens = URLSafeTimedSerializer(self._secret, salt="jimi-" + scope + "-session")
 
+    # 作用域令牌同时绑定账号、UID 和当前密码摘要；改密、重新注册或服务重启会使旧令牌失效。
     def authenticate(self, data):
         def invalid():
             supplied = data.get("password")
@@ -87,6 +89,7 @@ class BanAppeals:
                                   error_code="APPEAL_AUTH_REQUIRED", error_type=AppealError)
 
     @staticmethod
+    # 封禁事件与账号 UID 联合生成申诉批次，避免旧账号申诉影响同号码的新注册账号。
     def _episode(record, uid):
         # Accounts registered again with the same number get a new UID. Even
         # if an old ban is retained, a pending appeal cannot cross that boundary.
@@ -94,10 +97,12 @@ class BanAppeals:
             record.get("started_at"), record.get("until"), record.get("mode", "chat")))
         return hashlib.sha256(f"{uid}\0{sanction}".encode()).hexdigest()
 
+    # 以注入时钟判断当前限制是否有效，便于完全离线复现到期边界。
     def _active(self, record):
         return bool(record and not record.get("revoked_at")
                     and float(record.get("until", 0)) > self.now())
 
+    # 对外隐藏归属 UID 和回执摘要；已经失效的待审记录只显示为过期。
     def _view(self, appeal, record, uid):
         result = {key: value for key, value in appeal.items() if key not in ("owner_uid", "receipt_hash")}
         if result["status"] == "pending" and (
@@ -107,6 +112,7 @@ class BanAppeals:
             result["status"] = "expired"
         return result
 
+    # 只汇总当前账号和当前封禁批次，待审时不允许重复占用一次申诉机会。
     def _state(self, phone, uid, record, token):
         ban = None
         if self._active(record):
@@ -121,11 +127,13 @@ class BanAppeals:
                 "appeal": self._view(latest, record, uid) if latest else None}
 
     @staticmethod
+    # 回执限制为固定十六进制长度，存库只存摘要，防止直接泄露可查询凭据。
     def _receipt_hash(value):
         if not isinstance(value, str) or len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
             raise AppealError("申诉回执无效，请重新验证账号。", "APPEAL_RECEIPT_INVALID", 403)
         return hashlib.sha256(value.encode("ascii")).hexdigest()
 
+    # 持久回执只能读取单条决定，不能提交申诉或换取账号会话令牌。
     def _receipt_status(self, data):
         # A receipt may be kept across restarts. It can read only this one
         # decision, never authenticate a submission or return an account grant.
@@ -140,6 +148,7 @@ class BanAppeals:
                     return {"status": "success", "decision": {k: view[k] for k in ("id", "status", "decision_reason")}}
         raise AppealError("申诉回执无效，请重新验证账号。", "APPEAL_RECEIPT_INVALID", 403)
 
+    # 同一把锁内验证归属、批次和上次驳回 ID，防止并发重试耗尽申诉次数。
     def handle(self, data, *, submit):
         if not isinstance(data, dict):
             raise AppealError("请求格式无效。")
@@ -178,6 +187,7 @@ class BanAppeals:
             self.save_bans(bans)
             return self._state(phone, uid, record, token)
 
+    # 统计时再次排除已经注销、重新注册或封禁失效的旧待审记录。
     def pending_count(self):
         with self.lock:
             users, uids = self.users(), self.uids()
@@ -186,6 +196,7 @@ class BanAppeals:
                        for phone, record in self.bans().items() if phone in users
                        for item in record.get("appeals", []))
 
+    # 管理端展示可保留历史记录，状态由当前账号与封禁状态动态投影。
     def list_appeals(self):
         with self.lock:
             users, uids = self.users(), self.uids()
@@ -193,6 +204,7 @@ class BanAppeals:
                      for phone, record in self.bans().items() for item in record.get("appeals", [])]
         return sorted(items, key=lambda item: item["submitted_at"], reverse=True)
 
+    # 审核结果与解封一起写入同一封禁文件，避免出现已同意却未解除限制的中间状态。
     def review(self, appeal_id, decision, reason):
         if decision not in ("approved", "rejected"):
             raise AppealError("请选择同意或不同意。")
