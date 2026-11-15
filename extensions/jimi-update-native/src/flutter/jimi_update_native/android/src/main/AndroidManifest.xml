@@ -15,7 +15,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <application android:usesCleartextTraffic="true">
-        <provider android:name="androidx.core.content.FileProvider"
+        <provider android:name="com.jimi.updatenative.ChatAttachmentProvider"
             android:authorities="${applicationId}.jimi.chatattachments"
             android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS"

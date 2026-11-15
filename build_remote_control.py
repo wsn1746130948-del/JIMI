@@ -34,6 +34,11 @@ exclude = ["build", ".flet", "__pycache__", ".git", ".venv"]
 [tool.flet.android]
 target_arch = ["arm64-v8a"]
 
+[tool.flet.android.gradle_properties]
+# Pub cache and project can be on different Windows drives. Avoid Kotlin's
+# cross-drive incremental-cache failure without disabling Gradle caching.
+"kotlin.incremental" = "false"
+
 # Current Android plugins generate bindings for JNI 1.1. The Flet 0.86.5
 # template pins 1.0.0, which cannot compile those bindings. This override is
 # confined to the standalone controller; JIMI's native renderer is separate.

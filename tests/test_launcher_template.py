@@ -162,6 +162,28 @@ class LauncherTemplateTests(unittest.TestCase):
         self.assertEqual(metadata["jimi.test.flag"], "value")
         self.assertEqual(metadata["flutterEmbedding"], "2")
 
+    def test_chat_attachment_provider_does_not_merge_with_general_file_sharing(self):
+        shell = self.render("attachment-provider")
+        host = ET.parse(shell / "android/app/src/main/AndroidManifest.xml").getroot()
+        native = ROOT / "extensions/jimi-update-native/src/flutter/jimi_update_native/android"
+        plugin = ET.parse(native / "src/main/AndroidManifest.xml").getroot()
+        general = host.find("application/provider")
+        attachment = plugin.find("application/provider")
+        # Manifest merger matches providers by android:name, not authority.
+        # Distinct names must retain both URI contracts without tools:replace.
+        self.assertNotEqual(general.get(ANDROID + "name"), attachment.get(ANDROID + "name"))
+        self.assertEqual(general.get(ANDROID + "authorities"), "${applicationId}.provider")
+        self.assertEqual(attachment.get(ANDROID + "authorities"), "${applicationId}.jimi.chatattachments")
+        self.assertEqual(attachment.get(ANDROID + "exported"), "false")
+        self.assertEqual(attachment.get(ANDROID + "grantUriPermissions"), "true")
+        self.assertEqual(attachment.find("meta-data").get(ANDROID + "resource"), "@xml/chat_attachment_paths")
+        self.assertIsNone(attachment.get(TOOLS + "replace"))
+        source = native / "src/main/java" / (attachment.get(ANDROID + "name").replace(".", "/") + ".java")
+        self.assertTrue(source.is_file(), "The separately named provider must be shipped in the extension")
+        paths = ET.parse(native / "src/main/res/xml/chat_attachment_paths.xml").getroot()
+        self.assertEqual([(p.tag, p.get("path")) for p in paths],
+                         [("cache-path", "jimi_chat_attachments/")])
+
     def test_icon_generator_cannot_overwrite_alternate_alias(self):
         shell = self.render("icon-rewrite")
         manifest = (shell / "android/app/src/main/AndroidManifest.xml").read_text("utf-8")

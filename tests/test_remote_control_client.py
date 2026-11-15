@@ -360,6 +360,7 @@ class RemoteAndroidPackagingTests(unittest.TestCase):
             self.assertEqual(config["project"]["dependencies"], ["flet==0.86.5", "jimi-device-key==0.1.0"])
             self.assertEqual(Path(config["tool"]["flet"]["dev_packages"]["jimi-device-key"]), native)
             self.assertEqual(config["tool"]["flet"]["flutter"]["pubspec"]["dependency_overrides"]["jni"], "1.1.0")
+            self.assertEqual(config["tool"]["flet"]["android"]["gradle_properties"]["kotlin.incremental"], "false")
             self.assertEqual((prepared / "jimi_remote_control.py").read_text(encoding="utf-8"), "fixture source")
             trust.write_text('{"private": "fixture secret"}', encoding="utf-8")
             with self.assertRaises(ValueError):

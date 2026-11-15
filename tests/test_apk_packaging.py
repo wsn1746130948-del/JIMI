@@ -107,6 +107,19 @@ class PackagingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "jimi_update_protocol.py"):
             build_apk.packaging_exclusions(self.root)
 
+    def test_android_template_disables_only_cross_drive_kotlin_incremental_cache(self):
+        from jinja2 import Environment, StrictUndefined
+        project = Path(__file__).resolve().parents[1]
+        config = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))
+        properties = config["tool"]["flet"]["android"]["gradle_properties"]
+        template = project / "build_templates/flet-0.86.5/template/{{cookiecutter.out_dir}}/android/gradle.properties"
+        rendered = Environment(undefined=StrictUndefined).from_string(template.read_text("utf-8")).render(
+            cookiecutter={"options": {"android_gradle_properties": properties}})
+        lines = [line.strip() for line in rendered.splitlines() if line.strip() and not line.startswith("#")]
+        self.assertIn("kotlin.incremental=false", lines)
+        self.assertNotIn("org.gradle.caching=false", lines)
+        self.assertNotIn("org.gradle.daemon=false", lines)
+
     def test_duplicate_launcher_originals_stay_out_of_phone_assets(self):
         originals = "assets/app_icons"
         self.assertIn(originals, build_apk.packaging_exclusions(self.root))

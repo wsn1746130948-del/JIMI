@@ -75,8 +75,9 @@ public class ChatAttachmentsTest {
         android.content.pm.ProviderInfo provider = activity.getPackageManager().resolveContentProvider(authority,
                 android.content.pm.PackageManager.GET_META_DATA);
         assertNotNull(provider);
+        assertEquals(ChatAttachmentProvider.class.getName(), provider.name);
         assertFalse(provider.exported); assertTrue(provider.grantUriPermissions);
-        assertNotEquals(0, provider.metaData.getInt("android.support.FILE_PROVIDER_PATHS"));
+        assertEquals(R.xml.chat_attachment_paths, provider.metaData.getInt("android.support.FILE_PROVIDER_PATHS"));
         // FileProvider itself assumes Android '/' paths and cannot resolve Windows host temp paths.
         // Exercise our real grant constructor using the provider's registered content authority.
         Intent view = ChatAttachments.viewIntent(android.net.Uri.parse("content://" + authority + "/chat_attachments/fixture.mp4"),
