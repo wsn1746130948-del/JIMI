@@ -55,6 +55,23 @@ python '123.py'
 
 本地历史包 `JIMI0.5.9.apk` → `JIMI0.6.0.apk` 实测：完整包 157,450,405 字节，兼容差分 25,742,207 字节，二进制残差差分 21,606,147 字节，后者减少约 86.3% 下载量。两种恢复结果均与目标 APK 的 SHA-256 完全相同；这些只是指定两份历史包的离线结果，不能保证所有版本都只有几 MB。全新依赖、大型图片、加密/重压缩数据或缺失旧基准仍可能需要较大下载。原生改动仍需 Android 系统确认安装。
 
+### 量一次更新到底需要下载多少
+
+不要凭完整包大小猜下载量，直接拿"手机上实际安装的旧 APK"和新 APK 跑一次离线对比：
+
+```powershell
+python apk_delta_report.py 'D:\path\旧安装包.apk' 'build\apk\JIMI.apk'
+```
+
+它会打印兼容差分/残差差分各自的字节数，并按 APK 成员列出"没能复用、需要下载"的字节来源。常见结论：
+
+- `lib/arm64-v8a/libapp.so`（Dart AOT，十几 MB）只要改了 Dart 代码就会重新编译，残差差分能压缩一部分，但不会降到零。
+- `classes.dex` 随 Kotlin 改动变化。
+- `assets/app.zip` 含 Python 源码与开屏视频；若它整份对不上，单次更新就可能多出十几到二十几 MB —— 这是最值得优化的成员（本仓库已禁止把本地模型下载目录打进它）。
+- `libflutter.so`、`stdlib.zip`、`sitepackages.zip` 以及 `assets/flutter_assets` 下的大资源在依赖不变时通常可以整段复用，不产生下载。
+
+想让更新更小，按优先级：纯 Python 改动走热更新而不是发 APK；减少 `app.zip` 里的大型素材（开屏视频目前约 20 MB）；确认服务端保留了用户实际安装 APK 对应的差分基准（最多 8 个基准）。
+
 ## 打包注意（本次没有执行打包）
 
 入口仍是 `jimitalk_phone.py`，原 `--module-name jimitalk_phone.py` 不需要换。`pyproject.toml` 已加入本地 `jimi-update-native` 扩展；**必须保留三个 `jimi_update_{boot,client,protocol}.py` 和 `jimi_update_trust.json`**。不需要给手机安装 `cryptography`，它只用于服务端签名。

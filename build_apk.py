@@ -157,7 +157,7 @@ def packaging_exclusions(root: Path) -> list[str]:
     excluded = set(config["tool"]["flet"]["app"].get("exclude", []))
     # CLI --exclude overrides the TOML list. Merge first and expand patterns
     # ourselves; serious_python compares each argument to a literal path.
-    excluded.update({"extensions", "previews", "build", "build_apk.py", "assets/app_icons",
+    excluded.update({"extensions", "previews", "build", "build_apk.py", "apk_delta_report.py", "assets/app_icons",
                      "jimi_feature_flags_server.py", "jimi_chat_media_server.py", "mobile_features.json",
                      "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin",
                      "jimi_group_assistant.py", "jimi_server_runtime.py", "jimi_remote_admin.py",
