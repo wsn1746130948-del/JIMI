@@ -458,8 +458,9 @@ def new_search_box(ui: Any) -> ft.Container:
         animate=ft.Animation(180, ft.AnimationCurve.EASE_OUT_CUBIC),
         offset=ft.Offset(0, 0), animate_offset=ft.Animation(180, ft.AnimationCurve.EASE_OUT_CUBIC),
         padding=ft.Padding(16, 0, 2, 0),
-        content=ft.Row(spacing=10, controls=[line_icon(ft.Icons.SEARCH_ROUNDED, 21, p.subtext),
-                                          search_composer(ui, ui.aurora_input)]),
+        content=ft.Row(spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                       controls=[line_icon(ft.Icons.SEARCH_ROUNDED, 21, p.subtext),
+                                 search_composer(ui, ui.aurora_input)]),
     )
     return ft.Container(
         padding=ft.Padding(20, 0, 20, 14),

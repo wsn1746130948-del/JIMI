@@ -849,6 +849,9 @@ class _ChatComposerState extends State<ChatComposer>
   @override
   Widget build(BuildContext context) {
     final dictation = _mode == _VoiceMode.dictation;
+    // 搜索框是固定高度的单行输入：麦克风必须与左侧搜索图标、文字在同一条中线上。
+    // 聊天与 AI 追问可多行增高，按钮贴在底部，避免随行数上下跳动。
+    final singleLine = _search;
     final label = dictation
         ? '停止转文字'
         : _canSend
@@ -894,7 +897,8 @@ class _ChatComposerState extends State<ChatComposer>
             ),
           ),
         Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
+          crossAxisAlignment:
+              singleLine ? CrossAxisAlignment.center : CrossAxisAlignment.end,
           children: [
             if (!_search)
               CompositedTransformTarget(
@@ -934,7 +938,7 @@ class _ChatComposerState extends State<ChatComposer>
               child: KeyedSubtree(key: _fieldKey, child: widget.input),
             ),
             Padding(
-              padding: const EdgeInsets.only(left: 2, bottom: 2),
+              padding: EdgeInsets.only(left: 2, bottom: singleLine ? 0 : 2),
               child: Semantics(
                 button: true,
                 label: label,
