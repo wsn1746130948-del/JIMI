@@ -52,6 +52,8 @@ exclude = [
     "代码回滚说明.md", "旧会话恢复记录.md", "jimitalk(refresh).py",
     "jimitalk(refresh).before-frosted-optimization.py", "jimitalk(refresh).before-pyside.py",
     "jimitalk(refresh).spec", "serve  plus.spec", "serve plus.spec", "server plus.spec",
+    # 打包机本地的语音模型下载目录；模型本体应从 assets/voice_models 进包，不能重复打这两个约 25 MB 的文件。
+    "sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01",
 ]
 
 # Flet's app compiler embeds a random temporary path in every code object.
@@ -76,7 +78,7 @@ app_files = [
     "feedback-diagnostics.sqlite3", "feedback-diagnostics.sqlite3-*",
     "jimi_background_inbox.py", "background_messages.sqlite3", "background_messages.sqlite3-*",
     "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.*",
-    "requirements-server.txt", "jimitalk?refresh?*", "*.md", "*.spec", "*before*",
+    "requirements-server.txt", "jimitalk?refresh?*", "sherpa-onnx-*", "*.md", "*.spec", "*before*",
     "*.log", "*.pem", "*.key", "*.jks", "*.keystore", ".env*", "*_db.json",
 ]
 

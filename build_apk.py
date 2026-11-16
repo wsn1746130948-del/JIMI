@@ -43,8 +43,11 @@ EXCLUDE_PATTERNS = (
     "*.db", "*.sqlite", "*.sqlite3", "*_db.json", "*credentials*",
     "*token*.json", "*cache*.json", "*settings*.json", "*history*.json",
     "*profiles*.json", "*uids*.json", "*.apk", "*.aab", "*.exe", "plus_payment_code.*",
+    # 打包机本地的语音模型下载目录：只作为 assets 的来源，绝不能进 app.zip（重复约 50 MB）。
+    "sherpa-onnx-*",
 )
-REQUIRED_APP_FILES = (    "jimitalk_phone.py", "jimi_liquid_ui.py", "jimi_millennium_ui.py",
+REQUIRED_APP_FILES = (
+    "jimitalk_phone.py", "jimi_liquid_ui.py", "jimi_millennium_ui.py",
     "jimi_modern_ui.py", "jimi_ui_picker.py", "jimi_update_boot.py",
     "jimi_update_client.py", "jimi_update_protocol.py",
     "jimi_functions_ui.py", "jimi_functions_client.py", "jimi_functions_protocol.py",

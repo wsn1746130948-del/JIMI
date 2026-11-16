@@ -50,6 +50,8 @@ New-Item -ItemType Directory -Force -Path 'D:\JIMI备份' | Out-Null
 
 离线语音模型（`model.int8.onnx` 约 25 MB 与 `tokens.txt`）**不在 Git 里**，只在打包机本地：必须按 [CHAT_VOICE.md](../CHAT_VOICE.md) 复制到 `extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/`。缺失时检查与打包都会报错停下，只有加 `--allow-missing-voice-model` 才继续（那种包首次用语音会在线下载）。`--check-only` 通过时会打印 `Bundled offline voice model: …`，据此确认模型真的会被打包。
 
+模型下载目录 `sherpa-onnx-*` 只是 assets 的来源，**必须排除**在 `app.zip` 之外：`build_apk.py` 的 `EXCLUDE_PATTERNS`、`pyproject.toml` 的 `app.exclude` 与 `cleanup.app_files` 三处都已登记。漏掉时 Flet 会把整个下载目录（含内层重复副本，约 50 MB 未压缩）打进 `app.zip`，成品 APK 会从约 110 MB 涨到 160 MB 以上。模型本体在 APK 里以 deflate 存放，实际占用约 20 MB。
+
 管理端没有 `--check-only`。`--prepare-only` 会将白名单文件写入 `build/remote-control-source`，因此不是纯只读检查：它校验公钥、准备独立 `pyproject.toml`，不调用 Flet、不产生 APK。已有目录包含未知文件时会拒绝继续；白名单内的暂存副本会被覆盖。不要为绕过检查直接清空目录，先查明文件来源。
 
 ```powershell

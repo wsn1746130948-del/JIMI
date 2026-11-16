@@ -330,6 +330,14 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(env["PIP_TRUSTED_HOST"], "pypi.tuna.tsinghua.edu.cn")
             self.assertEqual(env["NO_PROXY"], "*")
 
+    def test_local_model_download_folder_never_enters_the_app_zip(self):
+        # 模型下载目录只是 assets 的来源；打进去会重复约 50 MB（原包 + 内层副本）。
+        folder = self.root / "sherpa-onnx-fixture"
+        folder.mkdir()
+        (folder / "model.int8.onnx").write_bytes(b"model")
+        excluded = build_apk.packaging_exclusions(self.root)
+        self.assertIn("sherpa-onnx-fixture", excluded)
+
     def test_native_offline_plan_requires_a_previous_cached_build(self):
         plan = build_apk.native_offline_plan(self.root)
         self.assertFalse(plan["ok"])
