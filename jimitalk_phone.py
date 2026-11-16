@@ -1448,6 +1448,7 @@ class MobileUI:
         self.aurora_input: ft.TextField | None = None
         self.search_focus_sink: ft.TextButton | None = None
         self.search_result_host: ft.Container | None = None
+        self._search_home_list: ft.ListView | None = None
         self.search_thinking: ft.Container | None = None
         self.followup_input: ft.TextField | None = None
         self._thinking_animation_generation = 0
@@ -5078,6 +5079,9 @@ class MobileUI:
             self._liquid_primary_target = tab
             return
         if tab == self.active_tab:
+            # 再点当前标签：搜索页从结果回到公告与小功能首页。
+            if tab == "search":
+                self.restore_search_home()
             return
         if self.active_tab == "search" and self.aurora_active:
             # Hide cursor/glow immediately; a native keyboard acknowledgement
@@ -5085,8 +5089,28 @@ class MobileUI:
             await self.dismiss_search_input(wait_for_focus=False)
         if request != self._primary_request or self._stopped or self._secondary_stack:
             return
+        if self.active_tab == "search":
+            # 离开搜索页时还原首页，回来时仍能看到公告与小功能，而不是停在旧结果。
+            self.restore_search_home()
         self._last_press_source = None
         self.show_primary(tab, animate=True)
+
+    def restore_search_home(self) -> bool:
+        """把搜索结果覆盖层换回公告与小功能首页；没有可还原的页面时返回 False。"""
+        host = self.search_result_host
+        home = self._search_home_list
+        if host is None or home is None or host.content is home:
+            return False
+        self._retained_search_result = None
+        self._normal_search_generation += 1
+        host.content = home
+        try:
+            host.update()
+        except (RuntimeError, AssertionError):
+            pass
+        compose_design.search_home(self)
+        self._functions.refresh()
+        return True
 
     def _primary_view(self, tab: str) -> ft.Control:
         if tab == "search":
@@ -5531,6 +5555,10 @@ class MobileUI:
                 self.page.run_task(self._animate_advanced_secondary_out, entry, generation)
             else:
                 self.page.run_task(self._animate_secondary_out, entry)
+            return
+        if not self._secondary_stack and self.active_tab == "search" and self.restore_search_home():
+            # 搜索结果层不是二级页面，但返回键应当先回到公告与小功能首页。
+            return
 
     async def _animate_advanced_secondary_out(self, entry: dict[str, Any], generation: int) -> None:
         """A queued return cannot override a newer open of the same route."""
@@ -10669,6 +10697,8 @@ class MobileUI:
                 controls=[announcement, self._functions.panel()],
             ),
         )
+        # 保留公告与小功能首页本身：搜索结果只是覆盖层，离开或返回时可以还原它。
+        self._search_home_list = self.search_result_host.content
         search_box = self.build_aurora_search_box()
         normal_button = self.primary_button(
             "搜索",
@@ -12186,6 +12216,7 @@ class MobileUI:
         self.aurora_input = None
         self.search_focus_sink = None
         self.search_result_host = None
+        self._search_home_list = None
         self.search_thinking = None
         self._thinking_animation_generation += 1
         self.followup_input = None

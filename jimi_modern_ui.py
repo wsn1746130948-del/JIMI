@@ -501,11 +501,12 @@ def new_search_page(ui: Any) -> ft.Control:
         ft.SelectionArea(content=ui.announcement_text),
     ]), padding=18, radius=20)
     announcement.visible = allowed(ui, "announcement")
+    ui._search_home_list = ft.ListView(expand=True, spacing=12,
+                                       padding=ft.Padding(20, 4, 20, ui._primary_navigation_clearance() + 18),
+                                       controls=[announcement, ui._functions.panel(padding=18, radius=20)])
     ui.search_result_host = ft.Container(
         expand=True, alignment=ft.Alignment.TOP_CENTER,
-        content=ft.ListView(expand=True, spacing=12,
-                            padding=ft.Padding(20, 4, 20, ui._primary_navigation_clearance() + 18),
-                            controls=[announcement, ui._functions.panel(padding=18, radius=20)]),
+        content=ui._search_home_list,
     )
     view = ft.Container(
         expand=True, bgcolor=p.bg,

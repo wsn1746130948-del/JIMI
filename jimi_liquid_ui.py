@@ -148,6 +148,16 @@ def _content_fill(ui: Any, color: Any) -> Any:
     return color or ui.palette.card
 
 
+# 长列表里的消息与联系人逐行实时折射会随行数线性增加着色器成本：
+# 这两类表面固定使用内容填充，玻璃只保留在外壳、卡片、按钮和操作区。
+_LIST_ROLES = {"message", "contact"}
+
+
+def liquid_glass_allowed(role: str, advanced: bool) -> bool:
+    """玻璃只给少数固定表面；列表行在任何材质档位下都不做实时折射。"""
+    return role not in _LIST_ROLES and not (advanced and role == "card")
+
+
 def liquid_surface(ui: Any, content: ft.Control | None = None,
                    *, role: str = "card", **kwargs: Any) -> ft.Container:
     # 统一创建原生表面并记住普通绘制参数；高级材质只用于固定操作区域，长列表避免逐行实时折射。
@@ -162,13 +172,10 @@ def liquid_surface(ui: Any, content: ft.Control | None = None,
     regular_paint = (options.get("bgcolor"), options.get("border"))
     advanced = bool(getattr(ui, "advanced_material_active", False))
     options["advanced_material"] = advanced
-    if advanced:
-        # Optical layers belong to controls, not every row/message in a long
-        # scrolling document. Keep the same control identity and callbacks.
-        options["glass_enabled"] = role not in {"card", "message", "contact"}
+    options["glass_enabled"] = liquid_glass_allowed(role, advanced)
+    if advanced and not options["glass_enabled"]:
         options["border"] = None
-        if not options["glass_enabled"]:
-            options["bgcolor"] = _content_fill(ui, options["bgcolor"])
+        options["bgcolor"] = _content_fill(ui, options["bgcolor"])
     surface = glass(content=content, **options)
     surface._liquid_role = role
     surface._liquid_regular_paint = regular_paint
@@ -650,7 +657,7 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
             advanced = bool(getattr(ui, "advanced_material_active", False))
             control.advanced_material = advanced
             role = getattr(control, "_liquid_role", "card")
-            control.glass_enabled = not advanced or role not in {"card", "message", "contact"}
+            control.glass_enabled = liquid_glass_allowed(role, advanced)
             if advanced and not control.glass_enabled:
                 if not hasattr(control, "_liquid_regular_paint"):
                     control._liquid_regular_paint = (control.bgcolor, control.border)

@@ -80,6 +80,19 @@ def search_results(ui: Any, query: str, results: list[dict]) -> bool:
     return True
 
 
+def search_home(ui: Any) -> None:
+    """回到公告与小功能首页：清掉本次搜索的覆盖层状态，但保留输入框里的文字。"""
+    ui._compose_last_search = None
+    controller = current(ui)
+    if controller is None:
+        return
+    controller.results = []
+    controller.result_query = ""
+    controller.searched = False
+    controller.error = ""
+    controller.sync()
+
+
 def search_error(ui: Any, message: str) -> None:
     ui._compose_last_search = (ui._cache_scope(), ui.search_draft, [], message)
     controller = current(ui)

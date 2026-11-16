@@ -124,6 +124,21 @@ class FunctionManagementTests(unittest.TestCase):
                 mine = ui.build_mine_page()
                 self.assertEqual(mobile.labels(mine).count("功能管理"), 1)
 
+    def test_leaving_search_results_restores_announcement_and_functions_home(self):
+        import flet as ft
+        ui = self.make_ui("liquid")
+        ui._functions_grid_ready = True
+        ui.show_primary("search", animate=False)
+        home = ui._search_home_list
+        self.assertIsNotNone(home)
+        self.assertIs(ui.search_result_host.content, home)
+        self.assertIn(ui.announcement_text, list(mobile.walk(home)))
+        # 模拟搜索结果覆盖首页：必须能还原，而不是要重启应用。
+        ui.search_result_host.content = ft.Container()
+        self.assertTrue(ui.restore_search_home())
+        self.assertIs(ui.search_result_host.content, home)
+        self.assertFalse(ui.restore_search_home())
+
     def test_entry_and_catalog_error_work_offline(self):
         ui = self.make_ui("new")
         ui._functions_grid_ready = True

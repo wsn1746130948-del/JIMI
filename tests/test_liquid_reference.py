@@ -291,7 +291,8 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         paint = function_body(self.surface, "paint")
         # Normal paint uses screen coordinates (null ancestor); a cached route
         # paints its optics in the snapshot texture's local coordinate space.
-        self.assertRegex(paint, r"getTransformTo\(\s*_snapshotOrigin\?\.currentContext\?\.findRenderObject\(\),?\s*\)")
+        # 允许参数前有说明注释（源码里解释了冻结场景与实时场景的采样原点差异）。
+        self.assertRegex(paint, r"getTransformTo\(\s*(?://[^\n]*\n\s*)*_snapshotOrigin\?\.currentContext\?\.findRenderObject\(\),?\s*\)")
         self.assertRegex(paint, r"globalOrigin\s*=\s*MatrixUtils\.transformPoint\(matrix,\s*Offset\.zero\)")
         self.assertRegex(paint, r"globalOrigin\.dx\s*\*\s*_dpr")
         self.assertRegex(paint, r"globalOrigin\.dy\s*\*\s*_dpr")
@@ -751,8 +752,8 @@ class LiquidControllerIntegrationTests(unittest.TestCase):
                 self.assertIs(ui.search_result_host.content, result)
                 self.assertIs(ui.ai_messages_list, result)
                 self.assertEqual((ui.ai_context, ui.current_ai_record), (context, record))
-                self.assertTrue(all(bubble.glass_enabled is (target == "liquid")
-                                    for bubble in bubbles))
+                # 长列表里的消息气泡不再逐行实时折射：滚动与翻页成本不能随气泡数线性增长。
+                self.assertTrue(all(bubble.glass_enabled is False for bubble in bubbles))
                 if target != "liquid":
                     self.assertTrue(all(not bubble.track_transform for bubble in bubbles))
                 for value, node in message_nodes.items():
