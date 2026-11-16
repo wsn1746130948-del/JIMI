@@ -8788,6 +8788,17 @@ class MobileUI:
                 actions.append(ft.ListTile(
                     leading=ft.Icon(ft.Icons.UNDO_ROUNDED, color=self.palette.danger),
                     title=ft.Text("撤回", color=self.palette.danger), on_click=recall))
+        voice_note = (str(message.get("type") or "") == "audio"
+                      and isinstance(message.get("attachment"), dict)
+                      and bool(message["attachment"].get("voice")))
+        if voice_note:
+            async def transcribe(_: Any) -> None:
+                self.close_dialog()
+                if scope == self._cache_scope():
+                    await self._chat_media.transcribe(message)
+            actions.append(ft.ListTile(
+                leading=ft.Icon(ft.Icons.TRANSCRIBE_ROUNDED, color=self.palette.accent),
+                title=ft.Text("转文字", color=self.palette.text), on_click=transcribe))
         actions.append(ft.ListTile(
             leading=ft.Icon(ft.Icons.STAR_ROUNDED if saved else ft.Icons.STAR_BORDER_ROUNDED,
                             color="#F2B544" if saved else self.palette.accent),

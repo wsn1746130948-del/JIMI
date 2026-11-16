@@ -71,6 +71,15 @@ class ChatComposer:
                 bridge = getattr(self.ui, name, None)
                 if bridge is not None:
                     bridge.upgrade_if_ready()
+        if self.ready:
+            # 语音模型在后台提前准备：用户第一次按麦克风时不再弹出“请先下载模型”。
+            self.ui.page.run_task(self._prepare_voice_model)
+
+    async def _prepare_voice_model(self):
+        try:
+            await self.ui._app_icon_service().voice_prepare_model(True)
+        except Exception:
+            pass  # 离线或旧客户端保留按需下载路径。
 
     def build(self, field, mention=None):
         # 重建前停用旧控件，再增加挂载序号；同一个 chat_epoch 下的重建也必须拥有新 session_key。

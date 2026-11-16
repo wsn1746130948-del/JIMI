@@ -6,6 +6,8 @@ import 'package:flet/flet.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'voice_engine.dart';
+
 /// The platform guard is evaluated in the client, not on the Python host.
 class UpdateNativeBridge {
   UpdateNativeBridge({MethodChannel? channel, bool? isAndroid})
@@ -65,6 +67,10 @@ class UpdateNativeBridge {
       _invoke(method, arguments);
 
   Future<Map<String, dynamic>> chatAttachment(String method, [Map<String, dynamic>? arguments]) =>
+      _invoke(method, arguments);
+
+  /// 语音气泡的无对话框播放；状态由 Python 轮询，不在原生侧逐帧回传。
+  Future<Map<String, dynamic>> chatAudio(String method, [Map<String, dynamic>? arguments]) =>
       _invoke(method, arguments);
 
   Future<Map<String, dynamic>> setLauncherIcon(String icon) {
@@ -163,6 +169,7 @@ class UpdateNativeService extends FletService {
     : _bridge = UpdateNativeBridge();
 
   final UpdateNativeBridge _bridge;
+  final LocalVoiceTools _voiceTools = LocalVoiceTools();
 
   @override
   void init() {
@@ -268,6 +275,33 @@ class UpdateNativeService extends FletService {
           arguments['path'] as String,
           arguments['expected_sha256'] as String,
         );
+      case 'chat_audio_state':
+        return _bridge.chatAudio('chat_audio_state');
+      case 'chat_audio_open':
+        if (arguments is! Map || arguments['path'] is! String) {
+          return {'available': false, 'reason': 'invalid_arguments'};
+        }
+        return _bridge.chatAudio('chat_audio_open', {
+          'path': arguments['path'],
+        });
+      case 'chat_audio_command':
+        if (arguments is! Map ||
+            arguments['action'] is! String ||
+            (arguments.containsKey('position') && arguments['position'] is! int)) {
+          return {'available': false, 'reason': 'invalid_arguments'};
+        }
+        return _bridge.chatAudio('chat_audio_command', {
+          'action': arguments['action'],
+          'position': arguments['position'] ?? 0,
+        });
+      case 'voice_prepare_model':
+        final allowDownload = arguments is Map && arguments['allow_download'] == true;
+        return _voiceTools.prepare(allowDownload: allowDownload);
+      case 'voice_transcribe':
+        if (arguments is! Map || arguments['path'] is! String) {
+          return {'available': false, 'reason': 'invalid_arguments'};
+        }
+        return _voiceTools.transcribe(arguments['path'] as String);
       default:
         throw ArgumentError('Unknown update service method: $method');
     }

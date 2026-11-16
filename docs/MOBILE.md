@@ -119,7 +119,9 @@ Compose 当前接管的是 `chat/search/mine` 三个主页面及其导航表现�
 
 `ChatComposer.prepare` 先探测能力，旧客户端继续兼容输入路径。每次 `build` 生成新的 `chat_epoch:serial`；`handle` 检查活动控件、session key、房间和功能开关。迟到语音事件只清理临时录音，不能投递给新房间。发送动作使用原生事件携带的最终文字，光标按 UTF-16 单元计算，不要换成 Python 字符个数。
 
-聊天附件业务在 `jimi_chat_media.py`：选择、大小限制、本地待发副本、上传、下载、重试和打开；Android 的 `ChatAttachments.java` 负责本地播放/只读打开。成功发送与失败待发文件的清理规则不同，改清理逻辑同时核对 `jimi_storage_cleanup.py` 的保护机制。
+聊天附件业务在 `jimi_chat_media.py`：选择、大小限制、本地待发副本、上传、下载、重试和打开；Android 的 `ChatAttachments.java` 负责文件/视频的只读打开。语音消息不再显示文件大小，也不再弹系统播放对话框：气泡内是播放/暂停、条形动画和可拖动的进度条，原生侧由 `ChatAudioPlayer.java` 播放、Python 每 300 毫秒轮询一次位置。长按语音消息的“转文字”复用同一个离线模型（`LocalVoiceTools`），结果写回该消息并随聊天缓存保存。成功发送与失败待发文件的清理规则不同，改清理逻辑同时核对 `jimi_storage_cleanup.py` 的保护机制。
+
+离线语音模型在输入栏探测到原生能力后由 `ChatComposer.prepare` 在后台静默准备：构建时把 `model.int8.onnx` 与 `tokens.txt` 放进扩展的 `assets/voice_models/` 会直接安装，否则静默下载一次；两条路径都校验固定大小与 SHA-256，不再向用户弹下载确认框。
 
 搜索与 AI 追问使用 `SearchAIComposer`，不自动获得普通聊天发送权限。照片/文档选择只登记本地描述，真正上传发生在 AI 请求链路；保留 Plus 与模型能力双重校验、当前输入框/登录对象检查。更多交互背景见 [CHAT_VOICE.md](../CHAT_VOICE.md)，以当前 `mode` 分支为准。
 

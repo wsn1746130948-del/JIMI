@@ -451,47 +451,32 @@ class _ChatComposerState extends State<ChatComposer>
     // microphone, downloads a model, or resumes the original gesture.
   }
 
-  // 审阅说明：模型下载经明确选择后进行，完成后要求新的用户手势，避免长按早已松开仍开始录音。
+  // 审阅说明：模型在后台预热；这里只做静默下载，不再弹窗询问，也不恢复已松开的手势。
   Future<bool> _prepare(int generation) async {
-    final ready = await _engine.isModelReady();
-    if (!_valid(generation)) return false;
-    if (!ready) {
-      final route = DialogRoute<bool>(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('准备离线语音'),
-          content: const Text(
-            '首次使用需要下载约 26 MB 的中文语音识别模型。下载完成后，语音将在本机识别。是否现在下载？',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('暂不下载'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('下载'),
-            ),
-          ],
-        ),
-      );
-      _downloadDialog = route;
-      final accepted = await Navigator.of(context).push(route);
-      if (_downloadDialog == route) _downloadDialog = null;
-      if (!_valid(generation) || accepted != true) return false;
+    if (await _engine.isModelReady()) {
+      if (!_valid(generation)) return false;
+      await _engine.prepare();
+      return _valid(generation);
+    }
+    if (_valid(generation)) _emit('info', {'message': '正在准备离线语音模型…'});
+    try {
       await _engine.prepare(allowDownload: true);
-      if (_valid(generation)) {
-        _emit('info', {
-          'message': widget.mode == 'chat'
-              ? '语音已就绪，轻触转文字，长按发语音'
-              : '语音已就绪，点按麦克风即可转成文字',
-        });
-      }
-      // A download may outlive the press. Require a fresh deliberate gesture.
+    } on VoiceException catch (error) {
+      if (_valid(generation)) _emit('info', {'message': error.message});
+      return false;
+    } catch (_) {
+      if (_valid(generation))
+        _emit('info', {'message': '语音模型准备失败，请稍后重试'});
       return false;
     }
-    await _engine.prepare();
-    return _valid(generation);
+    if (!_valid(generation)) return false;
+    _emit('info', {
+      'message': widget.mode == 'chat'
+          ? '语音已就绪，轻触转文字，长按发语音'
+          : '语音已就绪，点按麦克风即可转成文字',
+    });
+    // A download may outlive the press. Require a fresh deliberate gesture.
+    return false;
   }
 
   // 审阅说明：准备和录音都检查相同代次及长按指针是否仍在，防止迟到初始化启动无主录音。

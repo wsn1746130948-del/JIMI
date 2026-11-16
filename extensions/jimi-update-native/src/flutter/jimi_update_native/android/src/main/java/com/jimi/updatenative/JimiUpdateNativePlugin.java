@@ -55,6 +55,7 @@ public final class JimiUpdateNativePlugin
     private ActivityPluginBinding activityBinding;
     private PrivateChatHost privateChat;
     private final ChatAttachments chatAttachments = new ChatAttachments();
+    private final ChatAudioPlayer chatAudio = new ChatAudioPlayer();
     private int attachmentEpoch;
     private int privateConfigEpoch;
     private final Application.ActivityLifecycleCallbacks messageLifecycle = new Application.ActivityLifecycleCallbacks() {
@@ -62,6 +63,7 @@ public final class JimiUpdateNativePlugin
             if (value == activity) {
                 attachmentEpoch++;
                 chatAttachments.stop();
+                chatAudio.stop();
                 BackgroundMessages.visible = false;
                 if (privateChat != null) privateChat.stopped(value);
             }
@@ -129,6 +131,28 @@ public final class JimiUpdateNativePlugin
                     result.success(chatAttachments.open(host, staged, (String) mime, (String) title));
                 });
             }); } catch (RejectedExecutionException detached) { result.success(unavailable("engine_detached")); }
+            return;
+        }
+        if ("chat_audio_state".equals(call.method)) {
+            result.success(chatAudio.state());
+            return;
+        }
+        if ("chat_audio_open".equals(call.method)) {
+            Object path = call.argument("path");
+            if (!(path instanceof String)) { result.success(unavailable("invalid_arguments")); return; }
+            // 网页与语音播放共用同一附件代次：切 Activity 或停止后迟到调用不得再起播放。
+            final int audioEpoch = attachmentEpoch;
+            result.success(chatAudio.open(app, (String) path));
+            if (attachmentEpoch != audioEpoch) chatAudio.stop();
+            return;
+        }
+        if ("chat_audio_command".equals(call.method)) {
+            Object action = call.argument("action"), position = call.argument("position");
+            if (!(action instanceof String)
+                    || (position != null && !(position instanceof Integer))) {
+                result.success(unavailable("invalid_arguments")); return;
+            }
+            result.success(chatAudio.command((String) action, position instanceof Integer ? (Integer) position : 0));
             return;
         }
         if (call.method.equals("private_chat_configure") || call.method.equals("private_chat_invite")) {
@@ -581,6 +605,7 @@ public final class JimiUpdateNativePlugin
     @Override public void onDetachedFromActivityForConfigChanges() {
         attachmentEpoch++;
         chatAttachments.stop();
+        chatAudio.stop();
         if (privateChat != null) privateChat.detach();
         if (activityBinding != null) activityBinding.removeOnNewIntentListener(this);
         activityBinding = null;
@@ -594,6 +619,7 @@ public final class JimiUpdateNativePlugin
     @Override public void onDetachedFromActivity() {
         attachmentEpoch++;
         chatAttachments.stop();
+        chatAudio.stop();
         if (privateChat != null) privateChat.detach();
         if (activityBinding != null) activityBinding.removeOnNewIntentListener(this);
         activityBinding = null;
@@ -606,6 +632,7 @@ public final class JimiUpdateNativePlugin
     @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
         attachmentEpoch++;
         chatAttachments.stop();
+        chatAudio.stop();
         if (privateChat != null) privateChat.dispose();
         privateChat = null;
         if (context instanceof Application) ((Application) context).unregisterActivityLifecycleCallbacks(messageLifecycle);

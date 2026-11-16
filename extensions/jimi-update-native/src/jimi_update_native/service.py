@@ -49,6 +49,42 @@ class UpdateNative(ft.Service):
             pass
         return {"available": False}
 
+    # 语音气泡的无对话框播放：Python 只发命令并轮询状态，不接收音频帧或进度回调。
+    async def chat_audio_open(self, path: str) -> dict:
+        result = await self._audio("chat_audio_open", {"path": path}, timeout=5)
+        return result
+
+    async def chat_audio_command(self, action: str, position: int = 0) -> dict:
+        if action not in {"play", "pause", "seek", "stop"}:
+            raise ValueError("不支持的语音播放操作")
+        return await self._audio("chat_audio_command", {"action": action, "position": int(position)}, timeout=5)
+
+    async def chat_audio_state(self) -> dict:
+        return await self._audio("chat_audio_state", timeout=3)
+
+    async def _audio(self, method: str, arguments: dict | None = None, *, timeout: float = 3) -> dict:
+        try:
+            result = await self._invoke_method(method, arguments, timeout=timeout)
+        except Exception:
+            return {"available": False, "reason": "audio_unavailable"}
+        return result if isinstance(result, dict) else {"available": False, "reason": "invalid_native_result"}
+
+    # 离线语音模型预热与整段转文字；与录音会话无关，不打断正在进行的语音输入。
+    async def voice_prepare_model(self, allow_download: bool = True) -> dict:
+        try:
+            result = await self._invoke_method(
+                "voice_prepare_model", {"allow_download": bool(allow_download)}, timeout=120)
+        except Exception:
+            return {"available": False, "ready": False, "reason": "model_unavailable"}
+        return result if isinstance(result, dict) else {"available": False, "ready": False}
+
+    async def voice_transcribe(self, path: str, timeout: float = 90) -> dict:
+        try:
+            result = await self._invoke_method("voice_transcribe", {"path": path}, timeout=timeout)
+        except Exception:
+            return {"available": False, "reason": "transcribe_failed"}
+        return result if isinstance(result, dict) else {"available": False, "reason": "invalid_native_result"}
+
     async def private_chat_configure(self, *, server_url: str, account: str, nickname: str,
                                      friends: dict[str, str], credential: str = "") -> dict:
         return await self._private_chat("private_chat_configure", {

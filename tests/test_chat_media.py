@@ -224,6 +224,52 @@ class ClientMediaTests(unittest.IsolatedAsyncioTestCase):
             await controller.pick("file")
             queue.assert_not_awaited()
 
+    async def test_voice_bubble_hides_size_and_offers_play_pause_and_seek(self):
+        import flet as ft
+        from test_ui_versions import walk
+        ui = SimpleNamespace(palette=SimpleNamespace(text="#111111", on_accent="#ffffff"))
+        controller = ChatMedia(ui)
+        message = {"type": "audio", "id": "voice-1",
+                   "attachment": {"voice": True, "duration": 3, "size": 48213}}
+        body = controller.render(message, True)
+        texts = [str(c.value) for c in walk(body) if isinstance(c, ft.Text)]
+        self.assertFalse([t for t in texts if "KB" in t or "MB" in t])
+        self.assertTrue(any(isinstance(c, ft.Slider) for c in walk(body)))
+        # 条形动画在气泡内部，播放/暂停由同一个 IconButton 切换。
+        self.assertTrue(any(isinstance(c, ft.IconButton) and c.icon == ft.Icons.PLAY_ARROW_ROUNDED
+                            for c in walk(body)))
+
+    async def test_transcribe_writes_text_back_to_the_voice_message(self):
+        message = {"type": "audio", "id": "voice-1", "attachment": {"voice": True, "duration": 2}}
+        service = SimpleNamespace(voice_transcribe=AsyncMock(
+            return_value={"available": True, "text": "你好世界"}))
+        ui = SimpleNamespace(palette=SimpleNamespace(text="#111111", on_accent="#ffffff"),
+            chat_epoch=1, phone="a", _cache_scope=lambda: "scope", chat_messages=[message],
+            _app_icon_service=lambda: service, _save_current_chat=Mock(),
+            render_chat_messages=Mock(), show_snack=Mock(), show_chat_error=Mock(),
+            _message_cache_id=lambda item: str(item.get("id")))
+        controller = ChatMedia(ui)
+        controller._download = Mock(return_value=ROOT / "build" / "test-temp" / "voice.wav")
+        await controller.transcribe(message)
+        self.assertEqual(message["_transcript"], "你好世界")
+        ui.render_chat_messages.assert_called_once()
+        ui.show_chat_error.assert_not_called()
+
+    async def test_transcribe_reports_missing_model_without_writing_text(self):
+        message = {"type": "audio", "id": "voice-2", "attachment": {"voice": True, "duration": 2}}
+        service = SimpleNamespace(voice_transcribe=AsyncMock(
+            return_value={"available": False, "reason": "model_required"}))
+        ui = SimpleNamespace(palette=SimpleNamespace(text="#111111", on_accent="#ffffff"),
+            chat_epoch=1, phone="a", _cache_scope=lambda: "scope", chat_messages=[message],
+            _app_icon_service=lambda: service, _save_current_chat=Mock(),
+            render_chat_messages=Mock(), show_snack=Mock(), show_chat_error=Mock(),
+            _message_cache_id=lambda item: str(item.get("id")))
+        controller = ChatMedia(ui)
+        controller._download = Mock(return_value=ROOT / "build" / "test-temp" / "voice.wav")
+        await controller.transcribe(message)
+        self.assertNotIn("_transcript", message)
+        self.assertIn("语音模型", str(ui.show_chat_error.call_args.args[0]))
+
 
 if __name__ == "__main__":
     unittest.main()

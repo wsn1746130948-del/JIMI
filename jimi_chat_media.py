@@ -31,6 +31,15 @@ def size_label(size):
     return f"{size / (1024 * 1024):.1f} MB" if size >= 1024 * 1024 else f"{max(1, round(size / 1024))} KB"
 
 
+def message_key(ui, message):
+    """本地待发与已确认消息都要落到同一个气泡身份上。"""
+    resolver = getattr(ui, "_message_cache_id", None)
+    if callable(resolver):
+        return resolver(message)
+    identifier = str(message.get("id") or "")
+    return identifier or f"local:{message.get('client_message_id') or ''}"
+
+
 def read_bounded(path):
     # 最多读取上限加一个字节，既识别超限，也避免用户选择的大文件一次占满内存。
     with Path(path).open("rb") as stream:
@@ -43,11 +52,16 @@ def read_bounded(path):
 
 
 class ChatMedia:
+    # 语音气泡的条形动画只用 5 个固定高度循环；不向 Python 回传每一帧的播放位置。
+    VOICE_BARS = (9, 17, 12, 20, 14)
+
     def __init__(self, ui):
         self.ui = ui
         self._picking = False
         self._opening = False
         self._native_open = False
+        self._voice = None
+        self._voice_busy = False
 
     async def pick(self, kind):
         # 选择器期间可能切换账号或房间；选择完成后先校验原 scope/epoch，再创建待发记录。
@@ -196,11 +210,13 @@ class ChatMedia:
                 duration = 0
         except (TypeError, ValueError):
             duration = 0
+        if voice:
+            return self._voice_bubble(message, mine, duration)
         try:
             size = size_label(metadata.get("size"))
         except (TypeError, ValueError, OverflowError):
             size = "附件"
-        title = f"语音消息 · {max(1, round(duration))}秒" if voice else str(metadata.get("name") or "附件")
+        title = str(metadata.get("name") or "附件")
         subtitle = "点击播放" if kind in {"audio", "video"} else "点击打开或保存"
         color = self.ui.palette.on_accent if mine else self.ui.palette.text
         async def open_attachment(_):
@@ -210,6 +226,207 @@ class ChatMedia:
                 ft.Column(tight=True, spacing=3, expand=True, controls=[
                     ft.Text(title, size=14, color=color, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
                     ft.Text(f"{size} · {subtitle}", size=11, color=color)])]))
+
+    # ------------------------------------------------------------------ 语音气泡
+
+    @staticmethod
+    def _voice_clock(milliseconds):
+        seconds = max(0, int(milliseconds)) // 1000
+        return f"{seconds // 60}:{seconds % 60:02d}"
+
+    def _voice_bubble(self, message, mine, duration):
+        """QQ 式语音气泡：播放/暂停、条形动画、可拖动进度条，不显示文件大小。"""
+        ui = self.ui
+        key = message_key(ui, message)
+        color = ui.palette.on_accent if mine else ui.palette.text
+        total = max(1000, int(round(duration * 1000)))
+        playing = self._voice is not None and self._voice["key"] == key and self._voice["playing"]
+        play = ft.IconButton(
+            icon=ft.Icons.PAUSE_ROUNDED if playing else ft.Icons.PLAY_ARROW_ROUNDED,
+            icon_color=color, icon_size=26, width=38, height=38, tooltip="播放" if not playing else "暂停")
+        bars = [ft.Container(width=3.5, height=height, border_radius=2, bgcolor=color,
+                             animate=ft.Animation(260, ft.AnimationCurve.EASE_IN_OUT))
+                for height in self.VOICE_BARS]
+        slider = ft.Slider(min=0, max=total, value=0, active_color=color,
+                           inactive_color=color, thumb_color=color, expand=True)
+        clock = ft.Text(self._voice_clock(total), size=11, color=color)
+        refs = {"message": message, "key": key, "path": "", "playing": False,
+                "duration": total, "play": play, "bars": bars, "slider": slider,
+                "clock": clock, "phase": 0, "task": None}
+        # 拖动过程中只更新时间文字，松手后才向后端提交一次 seek。
+        def scrubbing(event):
+            refs["clock"].value = self._voice_clock(float(event.control.value or 0))
+            try:
+                clock.update()
+            except (RuntimeError, AssertionError):
+                pass
+        async def seek_end(event):
+            if self._voice is refs:
+                value = max(0, int(float(event.control.value or 0)))
+                try:
+                    await ui._app_icon_service().chat_audio_command("seek", value)
+                except Exception:
+                    pass
+        async def toggle(_):
+            await self.toggle_voice(refs)
+        play.on_click = toggle
+        slider.on_change = scrubbing
+        slider.on_change_end = seek_end
+        controls = [ft.Row(spacing=8, tight=True, controls=[
+            play,
+            ft.Column(tight=True, spacing=2, expand=True, controls=[
+                ft.Row(spacing=3, tight=True, controls=bars), slider])])]
+        transcript = str(message.get("_transcript") or "").strip()
+        controls.append(ft.Row(
+            spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[clock] + ([ft.Text(transcript, size=11.5, color=color, selectable=True,
+                                         expand=True, max_lines=4)] if transcript else [])))
+        return ft.Container(width=min(232, max(150, int(112 + duration * 2.2))),
+                            padding=ft.Padding(2, 4, 10, 4),
+                            content=ft.Column(tight=True, spacing=2, controls=controls))
+
+    async def toggle_voice(self, refs):
+        """同一条语音再次点击只暂停/继续；换一条时先关掉上一条再打开新文件。"""
+        ui = self.ui
+        current = self._voice
+        if current is not None and current is refs and refs["path"]:
+            service = ui._app_icon_service()
+            if refs["playing"]:
+                state = await service.chat_audio_command("pause")
+                refs["playing"] = False
+                self._voice_task_stop(refs)
+            else:
+                state = await service.chat_audio_command("play")
+                refs["playing"] = bool(state.get("available") and state.get("ready"))
+                if refs["playing"]:
+                    self._voice_task_start(refs)
+            self._voice_icon(refs)
+            return
+        if self._voice_busy:
+            return
+        self._voice_busy = True
+        scope, epoch, account = ui._cache_scope(), ui.chat_epoch, ui.phone
+        try:
+            if self._voice is not None:
+                await self._voice_stop()
+            path = await asyncio.to_thread(self._download, refs["message"], scope, account)
+            if scope != ui._cache_scope() or epoch != ui.chat_epoch:
+                return
+            service = ui._app_icon_service()
+            state = await service.chat_audio_open(str(path))
+            if not state.get("available"):
+                raise ValueError("这条语音暂时无法播放")
+            refs.update(path=str(path), playing=True)
+            self._voice = refs
+            self._voice_icon(refs)
+            self._voice_task_start(refs)
+        except Exception as exc:
+            if scope == ui._cache_scope() and epoch == ui.chat_epoch:
+                ui.show_chat_error(exc)
+        finally:
+            self._voice_busy = False
+
+    def _voice_icon(self, refs):
+        refs["play"].icon = ft.Icons.PAUSE_ROUNDED if refs["playing"] else ft.Icons.PLAY_ARROW_ROUNDED
+        refs["play"].tooltip = "暂停" if refs["playing"] else "播放"
+        if not refs["playing"]:
+            for bar, height in zip(refs["bars"], self.VOICE_BARS):
+                bar.height = height
+        self._voice_paint(refs)
+
+    def _voice_paint(self, refs):
+        for control in (*refs["bars"], refs["play"], refs["slider"], refs["clock"]):
+            try:
+                control.update()
+            except (RuntimeError, AssertionError):
+                return  # 页面或列表已重建，旧控件不再接收更新。
+
+    def _voice_task_start(self, refs):
+        self._voice_task_stop(refs)
+        refs["task"] = self.ui.page.run_task(self._voice_poll, refs)
+
+    def _voice_task_stop(self, refs):
+        task = refs.get("task")
+        refs["task"] = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _voice_stop(self):
+        refs, self._voice = self._voice, None
+        if refs is None:
+            return
+        self._voice_task_stop(refs)
+        refs["playing"] = False
+        self._voice_icon(refs)
+        try:
+            await self.ui._app_icon_service().chat_audio_command("stop")
+        except Exception:
+            pass
+
+    async def _voice_poll(self, refs):
+        """播放期间每 300ms 取一次位置；条形动画由控件自身补间，不逐帧回传。"""
+        service = self.ui._app_icon_service()
+        try:
+            while self._voice is refs:
+                state = await service.chat_audio_state()
+                if self._voice is not refs:
+                    return
+                if not state.get("available"):
+                    break
+                ready = bool(state.get("ready"))
+                if ready:
+                    total = max(1000, int(state.get("duration") or refs["duration"]))
+                    position = max(0, int(state.get("position") or 0))
+                    refs["slider"].max = total
+                    refs["slider"].value = min(position, total)
+                    refs["clock"].value = self._voice_clock(position)
+                    refs["playing"] = bool(state.get("playing"))
+                # 异步 prepare 期间保持“正在播放”的外观，避免第一帧就退回播放图标。
+                if refs["playing"]:
+                    refs["phase"] = (refs["phase"] + 1) % len(self.VOICE_BARS)
+                    for index, bar in enumerate(refs["bars"]):
+                        bar.height = self.VOICE_BARS[(index + refs["phase"]) % len(self.VOICE_BARS)]
+                self._voice_icon(refs)
+                if not refs["playing"]:
+                    return
+                await asyncio.sleep(.3)
+        except (OSError, RuntimeError, TimeoutError):
+            pass
+        finally:
+            if self._voice is refs and not refs["playing"]:
+                self._voice = None
+
+    async def transcribe(self, message):
+        """长按菜单的“转文字”：复用离线语音模型，结果写回该消息并重新绘制气泡。"""
+        ui = self.ui
+        scope, epoch, account = ui._cache_scope(), ui.chat_epoch, ui.phone
+        key = message_key(ui, message)
+        try:
+            path = await asyncio.to_thread(self._download, message, scope, account)
+            if scope != ui._cache_scope() or epoch != ui.chat_epoch:
+                return
+            result = await ui._app_icon_service().voice_transcribe(str(path))
+            if scope != ui._cache_scope() or epoch != ui.chat_epoch:
+                return
+            if not result.get("available"):
+                raise ValueError({
+                    "model_required": "语音模型还没准备好，请联网后再试一次",
+                    "unsupported_format": "这条语音的格式暂不支持转文字",
+                    "empty_audio": "这条语音里没有可识别的声音",
+                    "android_only": "当前版本不支持转文字",
+                }.get(str(result.get("reason")), "暂时无法转文字，请稍后重试"))
+            text = str(result.get("text") or "").strip()
+            if not text:
+                raise ValueError("没有识别出文字，可能环境太吵")
+            for item in ui.chat_messages:
+                if message_key(ui, item) == key:
+                    item["_transcript"] = text
+            ui._save_current_chat()
+            ui.render_chat_messages()
+            ui.show_snack("已转成文字")
+        except Exception as exc:
+            if scope == ui._cache_scope() and epoch == ui.chat_epoch:
+                ui.show_chat_error(exc)
 
     def _download(self, message, scope, account):
         # 只接受服务端附件路径；下载经临时文件及大小校验后原子替换，下载期间拒绝重定向。
@@ -296,6 +513,8 @@ class ChatMedia:
             self._opening = False
 
     async def stop(self):
+        # 语音气泡与外部播放器共用原生停止入口；离开房间时先停气泡，再走原有附件收尾。
+        await self._voice_stop()
         # 该标志只表示本控制器曾启动原生打开；关闭失败不能阻止页面退出。
         if not self._native_open:
             return

@@ -38,7 +38,7 @@ final class ChatAttachments {
     private Runnable progress;
 
     // 审阅说明：先解析真实路径，再限制私有根目录和聊天缓存子目录；复制结果专供 FileProvider 授权。
-    static File stage(Context context, String sourcePath, String title) throws IOException {
+    static File privateMedia(Context context, String sourcePath) throws IOException {
         File source = new File(sourcePath).getCanonicalFile();
         String path = source.getPath();
         boolean privateRoot = path.startsWith(context.getFilesDir().getCanonicalPath() + File.separator)
@@ -48,6 +48,11 @@ final class ChatAttachments {
                 || path.contains(File.separator + "chat_media" + File.separator);
         if (!privateRoot || !attachment || !source.isFile() || source.length() < 1 || source.length() > MAX_BYTES)
             throw new IOException("invalid_attachment");
+        return source;
+    }
+
+    static File stage(Context context, String sourcePath, String title) throws IOException {
+        File source = privateMedia(context, sourcePath);
         File directory = new File(context.getCacheDir(), "jimi_chat_attachments");
         if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("cache_unavailable");
         String name = title.replaceAll("[\\\\/<>:\"|?*\\p{Cntrl}]", "_");

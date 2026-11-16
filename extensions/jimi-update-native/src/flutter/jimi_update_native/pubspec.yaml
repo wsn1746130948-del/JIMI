@@ -21,6 +21,10 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
 flutter:
+  # 离线中文语音模型可按原文件名放在 assets/voice_models/，构建时会打进 APK，
+  # 首次使用语音时直接安装、不再提示下载。目录里没有模型文件时自动回退到下载。
+  assets:
+    - assets/voice_models/
   plugin:
     platforms:
       android:

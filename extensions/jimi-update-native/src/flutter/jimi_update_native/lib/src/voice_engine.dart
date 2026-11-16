@@ -12,6 +12,7 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
@@ -144,8 +145,7 @@ class VoiceModelStore {
   Future<void> prepare({
     required bool allowDownload,
     void Function(double)? onProgress,
-  }) {
-    // 审阅说明：并发准备请求共享一次下载；无论成功失败，完成后都释放单航班标记。
+  }) {    // 审阅说明：并发准备请求共享一次下载；无论成功失败，完成后都释放单航班标记。
     return _preparing ??= _prepare(
       allowDownload,
       onProgress,
@@ -163,12 +163,47 @@ class VoiceModelStore {
       throw const VoiceException('cancelled', '已取消');
   }
 
+  /// 优先使用随 APK 打包的模型：字节数与摘要都必须与固定版本一致。
+  /// 没有打包、字节数不符或摘要不符时返回 false，调用方回退到在线下载。
+  Future<bool> installBundled() async {
+    final staged = <String, Uint8List>{};
+    for (final spec in files) {
+      try {
+        final data = await rootBundle.load(
+          'packages/jimi_update_native/assets/voice_models/${spec.name}',
+        );
+        staged[spec.name] = data.buffer.asUint8List(
+          data.offsetInBytes,
+          data.lengthInBytes,
+        );
+      } catch (_) {
+        return false;
+      }
+    }
+    for (final spec in files) {
+      final bytes = staged[spec.name]!;
+      if (bytes.length != spec.size) return false;
+      if (sha256.convert(bytes).toString() != spec.sha256Hex) return false;
+    }
+    await directory.create(recursive: true);
+    for (final spec in files) {
+      final target = File('${directory.path}/${spec.name}');
+      final temporary = File('${target.path}.bundled');
+      await temporary.writeAsBytes(staged[spec.name]!, flush: true);
+      await temporary.rename(target.path);
+    }
+    _verified.clear();
+    return true;
+  }
+
   Future<void> _prepare(
     bool allowDownload,
     void Function(double)? progress,
   ) async {
     final generation = _generation;
     if (await isReady()) return;
+    _check(generation);
+    if (await installBundled()) return;
     _check(generation);
     if (!allowDownload)
       throw const VoiceException('modelRequired', '请先下载约 25 MB 的中文离线语音模型');
@@ -930,4 +965,150 @@ Future<void> _recognitionMain(List<dynamic> args) async {
     recognizer?.free();
     commands.close();
   }
+}
+
+/// 录音会话之外的独立入口：模型预热与整段语音转文字。
+/// 不共享 LocalVoiceEngine 的状态，因此转文字不会打断正在进行的语音输入或录音。
+class LocalVoiceTools {
+  LocalVoiceTools({VoiceModelStore? modelStore, bool? supported})
+    : _store = modelStore,
+      _supported = supported ?? Platform.isAndroid;
+
+  static const maxVoiceBytes = 32 * 1024 * 1024;
+  final bool _supported;
+  VoiceModelStore? _store;
+  Future<void> _serial = Future.value();
+
+  Future<VoiceModelStore> _modelStore() async {
+    if (_store != null) return _store!;
+    final support = await getApplicationSupportDirectory();
+    return _store ??= VoiceModelStore(
+      Directory('${support.path}/voice_models/${VoiceModelStore.modelId}'),
+    );
+  }
+
+  /// 提前准备模型；允许下载时由调用方在后台执行，不阻塞聊天界面。
+  Future<Map<String, dynamic>> prepare({bool allowDownload = true}) async {
+    if (!_supported) {
+      return {'available': false, 'ready': false, 'reason': 'android_only'};
+    }
+    try {
+      await (await _modelStore()).prepare(allowDownload: allowDownload);
+      return {'available': true, 'ready': true};
+    } on VoiceException catch (error) {
+      return {'available': false, 'ready': false, 'reason': error.code};
+    } catch (_) {
+      return {'available': false, 'ready': false, 'reason': 'model_unavailable'};
+    }
+  }
+
+  /// 把 JIMI 录制的 16 kHz 单声道 WAV 转成文字；其他容器格式明确返回不支持。
+  Future<Map<String, dynamic>> transcribe(String path) async {
+    if (!_supported) return {'available': false, 'reason': 'android_only'};
+    final file = File(path);
+    try {
+      final length = await file.length();
+      if (length < 44 || length > maxVoiceBytes) {
+        return {'available': false, 'reason': 'invalid_audio'};
+      }
+      final store = await _modelStore();
+      if (!await store.isReady()) {
+        return {'available': false, 'reason': 'model_required'};
+      }
+      final samples = decodeVoiceWav(await file.readAsBytes());
+      if (samples == null) {
+        return {'available': false, 'reason': 'unsupported_format'};
+      }
+      if (samples.isEmpty) return {'available': false, 'reason': 'empty_audio'};
+      return {
+        'available': true,
+        'text': await _recognize(samples, store.directory.path),
+      };
+    } on FileSystemException {
+      return {'available': false, 'reason': 'audio_unavailable'};
+    } catch (_) {
+      return {'available': false, 'reason': 'transcribe_failed'};
+    }
+  }
+
+  // 识别整段样本会占用原生推理内存，按顺序排队，避免多条语音同时解码。
+  Future<String> _recognize(Float32List samples, String directory) {
+    final next = _serial.then((_) => _recognizeSamples(samples, directory));
+    _serial = next.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stack) {},
+    );
+    return next;
+  }
+
+  static Future<String> _recognizeSamples(
+    Float32List samples,
+    String directory,
+  ) => Isolate.run(() async {
+    sherpa.initBindings();
+    final recognizer = sherpa.OnlineRecognizer(
+      sherpa.OnlineRecognizerConfig(
+        model: sherpa.OnlineModelConfig(
+          zipformer2Ctc: sherpa.OnlineZipformer2CtcModelConfig(
+            model: '$directory/model.int8.onnx',
+          ),
+          tokens: '$directory/tokens.txt',
+          numThreads: 2,
+          debug: false,
+        ),
+        enableEndpoint: false,
+      ),
+    );
+    final stream = recognizer.createStream();
+    try {
+      stream.acceptWaveform(samples: samples, sampleRate: 16000);
+      // Trailing context is required to decode the final streaming chunk.
+      stream.acceptWaveform(samples: Float32List(4800), sampleRate: 16000);
+      stream.inputFinished();
+      while (recognizer.isReady(stream)) {
+        recognizer.decode(stream);
+      }
+      return recognizer.getResult(stream).text;
+    } finally {
+      stream.free();
+      recognizer.free();
+    }
+  });
+}
+
+/// 读取 16 kHz 单声道 16 位 PCM 的 WAV；其他格式返回 null 由调用方判定不支持。
+Float32List? decodeVoiceWav(Uint8List bytes) {
+  if (bytes.length < 44) return null;
+  final data = ByteData.sublistView(bytes);
+  if (String.fromCharCodes(bytes.sublist(0, 4)) != 'RIFF' ||
+      String.fromCharCodes(bytes.sublist(8, 12)) != 'WAVE') {
+    return null;
+  }
+  var offset = 12;
+  int? rate;
+  int? channels;
+  while (offset + 8 <= bytes.length) {
+    final id = String.fromCharCodes(bytes.sublist(offset, offset + 4));
+    final size = data.getUint32(offset + 4, Endian.little);
+    final start = offset + 8;
+    if (start + size > bytes.length) return null;
+    if (id == 'fmt ') {
+      if (size < 16) return null;
+      final format = data.getUint16(start, Endian.little);
+      channels = data.getUint16(start + 2, Endian.little);
+      rate = data.getUint32(start + 4, Endian.little);
+      final bits = data.getUint16(start + 14, Endian.little);
+      if (format != 1 || bits != 16) return null;
+    } else if (id == 'data') {
+      if (rate != 16000 || channels != 1) return null;
+      final count = size ~/ 2;
+      final samples = Float32List(count);
+      for (var i = 0; i < count; i++) {
+        samples[i] = data.getInt16(start + i * 2, Endian.little) / 32768.0;
+      }
+      return samples;
+    }
+    offset = start + size + (size.isOdd ? 1 : 0);
+  }
+  return null;
 }
