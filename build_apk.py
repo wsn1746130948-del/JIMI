@@ -66,6 +66,86 @@ def missing_voice_model(root: Path) -> list[str]:
     return [name for name in VOICE_MODEL_FILES if not (root / VOICE_MODEL_DIR / name).is_file()]
 
 
+# serious_python_android 每次构建都会向 GitHub Releases 发带 ETag 的 GET，即使文件已缓存；
+# 没有代理时这一步会超时。--offline-native 直接使用 ~/.flet 缓存并跳过这些下载任务。
+OFFLINE_NATIVE_ENV = "JIMI_OFFLINE_NATIVE"
+OFFLINE_NATIVE_INIT = (
+    "// JIMI 离线打包开关：仅在 JIMI_OFFLINE_NATIVE=1 时生效。\n"
+    "// 它跳过 serious_python_android 对 GitHub Releases 归档的 ETag 校验/下载，\n"
+    "// 直接使用 ~/.flet/cache 里已缓存的 Python 发行包与 libdart_bridge。\n"
+    "// 删除本文件或取消该环境变量即可恢复默认行为。\n"
+    "gradle.taskGraph.whenReady { graph ->\n"
+    "    if (System.getenv('" + OFFLINE_NATIVE_ENV + "') != '1') {\n"
+    "        return\n"
+    "    }\n"
+    "    graph.allTasks.each { task ->\n"
+    "        def name = task.name\n"
+    "        if (name.startsWith('downloadDistArchive_') || name.startsWith('downloadDartBridge_')) {\n"
+    "            task.enabled = false\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+)
+
+
+def _pub_cache_root() -> Path:
+    local = os.environ.get("LOCALAPPDATA")
+    return ((Path(local) / "Pub" / "Cache" / "hosted" / "pub.dev") if local
+            else Path.home() / ".pub-cache" / "hosted" / "pub.dev")
+
+
+def _serious_python_version(root: Path) -> str | None:
+    try:
+        text = (root / "build" / "flutter" / "pubspec.lock").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    match = re.search(r"^  serious_python_android:\n(?:.*\n)*?    version: \"([^\"]+)\"", text, re.M)
+    return match.group(1) if match else None
+
+
+def native_offline_plan(root: Path) -> dict:
+    """离线原生构建需要哪些已缓存的归档；返回缺失清单而不是猜测。"""
+    cache = Path(os.environ.get("FLET_CACHE_DIR") or (Path.home() / ".flet" / "cache"))
+    version = _serious_python_version(root)
+    if version is None:
+        return {"ok": False, "cache": cache,
+                "missing": ["build/flutter/pubspec.lock 里没有 serious_python_android 版本"]}
+    properties = _pub_cache_root() / f"serious_python_android-{version}" / "android" / "python_versions.properties"
+    try:
+        text = properties.read_text(encoding="utf-8")
+    except OSError:
+        return {"ok": False, "cache": cache, "missing": [f"缺少插件版本信息：{properties}"]}
+    values = {}
+    for line in text.splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip()
+    python_version = values.get("default_python_version", "")
+    full = values.get(f"{python_version}.full_version", "")
+    bridge = values.get("dart_bridge_version", "")
+    abis = [item for item in values.get(f"{python_version}.android_abis", "").split(",") if item]
+    if not (python_version and full and bridge and abis):
+        return {"ok": False, "cache": cache, "missing": [f"无法解析 {properties}"]}
+    missing = []
+    for abi in abis:
+        archive = cache / "python-build" / f"v{full}" / f"python-android-dart-{full}-{abi}.tar.gz"
+        bridge_file = cache / "dart-bridge" / f"v{bridge}" / f"libdart_bridge-android-{abi}-py{python_version}.so"
+        for path in (archive, bridge_file):
+            if not path.is_file():
+                missing.append(str(path))
+    return {"ok": not missing, "cache": cache, "missing": missing,
+            "python": full, "bridge": bridge, "abis": abis, "plugin": version}
+
+
+def install_offline_native_init() -> Path:
+    # 幂等写入用户级 Gradle init 脚本；内容不变时不重写，避免每次构建都改动系统目录。
+    target = Path.home() / ".gradle" / "init.d" / "jimi-offline-native.gradle"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.is_file() or target.read_text(encoding="utf-8") != OFFLINE_NATIVE_INIT:
+        target.write_text(OFFLINE_NATIVE_INIT, encoding="utf-8")
+    return target
+
+
 def packaging_exclusions(root: Path) -> list[str]:
     # 先合并项目排除项再展开根目录通配符，保留必需手机模块，并阻断私钥/账号库/构建产物打包。
     # root.iterdir 只处理顶层名称：新 docs/ 等目录须在 TOML 中显式排除，不能指望 *.md 递归匹配。
@@ -260,6 +340,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Build without a local proxy: clear inherited proxy variables and skip the 127.0.0.1 default")
     parser.add_argument("--pip-index-url", metavar="URL",
                         help="PyPI mirror for Flet's pip step, e.g. https://pypi.tuna.tsinghua.edu.cn/simple")
+    parser.add_argument("--offline-native", action="store_true",
+                        help="Reuse cached serious_python archives and skip its GitHub download tasks")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--allow-missing-voice-model", action="store_true",
                         help="Continue without the bundled offline voice model; the client will download it once")
@@ -292,6 +374,15 @@ def main(argv: list[str] | None = None) -> int:
             print("Warning:", detail, flush=True)
         else:
             print("Bundled offline voice model:", ", ".join(VOICE_MODEL_FILES), flush=True)
+        native_plan = None
+        if args.offline_native:
+            native_plan = native_offline_plan(ROOT)
+            if not native_plan["ok"]:
+                raise ValueError(
+                    "离线原生构建缺少缓存：" + "；".join(native_plan["missing"])
+                    + "。先联网（或开代理）成功构建一次以生成缓存，再使用 --offline-native。")
+            print("Native offline plan:", f"python {native_plan['python']} · dart-bridge "
+                  f"{native_plan['bridge']} · {', '.join(native_plan['abis'])}", flush=True)
         architectures = target_architectures(
             ROOT, list(ANDROID_ARCHITECTURES) if args.universal else args.arch
         )
@@ -329,6 +420,11 @@ def main(argv: list[str] | None = None) -> int:
             env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
             env["PIP_NO_INPUT"] = "1"
             print(f"PyPI mirror: {args.pip_index_url}", flush=True)
+        if args.offline_native:
+            # Gradle 通过用户级 init.d 脚本跳过 GitHub 下载；环境变量只在本次构建生效。
+            init_script = install_offline_native_init()
+            env[OFFLINE_NATIVE_ENV] = "1"
+            print(f"Native downloads: skipped via {init_script}", flush=True)
         command = build_command(args.version, args.build_number, excluded, architectures)
         print(subprocess.list2cmdline(command), flush=True)
         completed = subprocess.run(command, cwd=ROOT, env=env, check=False)

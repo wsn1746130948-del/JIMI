@@ -83,6 +83,8 @@ $BuildNumber = '<本次确认的正整数>'
 
 没有本地代理（未开 VPN）时：加 `--no-proxy`，脚本会清掉继承来的代理变量并设 `NO_PROXY=*`，避免 pip/Gradle 一直等待没人监听的 7897。此时如果 PyPI 直连不可用，再加 `--pip-index-url https://pypi.tuna.tsinghua.edu.cn/simple`（或 aliyun 镜像），镜像地址只写入构建子进程的环境变量，不改全局 pip 配置。Gradle 依赖在缓存齐全时可离线解析：先用 `--offline` 跑一次 `:jimi_update_native:compileReleaseJavaWithJavac` 即可确认。
 
+`serious_python_android` 每次构建都会向 GitHub Releases 发带 ETag 的 GET（Python 发行包和 `libdart_bridge`），即使文件已在 `~/.flet/cache` 里；没有代理时这些任务会超时。加 `--offline-native` 可跳过它们：脚本会按 `build/flutter/pubspec.lock` 的插件版本读取 `python_versions.properties`，核对缓存文件是否存在，缺任何一项直接报错；随后幂等写入用户级 `~/.gradle/init.d/jimi-offline-native.gradle`（只在 `JIMI_OFFLINE_NATIVE=1` 时禁用那两个下载任务），并给子进程设置该环境变量。要用它，必须先有一次联网（或开代理）成功构建生成缓存；删除该 init 脚本或取消环境变量即可恢复默认行为。
+
 默认输出为 `build/apk/JIMI.apk`。只有 Flet 返回成功，脚本才调用 `verify_apk`：检查 `assets/app.zip` 的必需文件/禁止文件/大小、编译后的 `NativeBrowserActivity` 声明、各 ABI 的 `libflutter.so`，最后调用 `jimi_update_protocol.apk_inventory` 做更新清单验证。通过检查不会自动安装或发布。
 
 排除规则有两层，维护新文件时都要考虑：

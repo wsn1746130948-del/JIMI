@@ -330,6 +330,29 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(env["PIP_TRUSTED_HOST"], "pypi.tuna.tsinghua.edu.cn")
             self.assertEqual(env["NO_PROXY"], "*")
 
+    def test_native_offline_plan_requires_a_previous_cached_build(self):
+        plan = build_apk.native_offline_plan(self.root)
+        self.assertFalse(plan["ok"])
+        self.assertTrue(plan["missing"])
+
+    def test_offline_native_stops_before_build_when_cache_is_missing(self):
+        with mock.patch.object(build_apk, "ROOT", self.root), \
+             mock.patch.object(build_apk, "native_offline_plan",
+                               return_value={"ok": False, "missing": ["cache-file"], "cache": Path("cache")}), \
+             mock.patch.object(build_apk.subprocess, "run") as run, \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(build_apk.main([
+                "--version", "2.0.0", "--build-number", "20000", "--offline-native"]), 1)
+            run.assert_not_called()
+
+    def test_offline_native_init_script_only_disables_the_two_download_tasks(self):
+        init = build_apk.OFFLINE_NATIVE_INIT
+        self.assertIn("downloadDistArchive_", init)
+        self.assertIn("downloadDartBridge_", init)
+        # 只改这两个任务，而且必须排在环境变量判断之后。
+        self.assertEqual(init.count("enabled = false"), 1)
+        self.assertLess(init.index("JIMI_OFFLINE_NATIVE"), init.index("enabled = false"))
+
     def test_cli_rejects_conflicting_or_unknown_targets_before_build(self):
         for args in (["--universal", "--arch", "arm64-v8a"], ["--arch", "arm64"]):
             with self.subTest(args=args), \
