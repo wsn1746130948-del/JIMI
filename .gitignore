@@ -57,3 +57,13 @@ update-signing-public.json
 *.before-*.py
 *before*.py
 旧会话恢复记录.md
+
+# 离线语音模型约 25 MB，不进仓库：打包前按 CHAT_VOICE.md 复制到扩展 assets。
+# 只保留说明文件，模型本体和原始下载目录都由打包机本地提供。
+extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/*.onnx
+extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/*.txt
+!extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/README.txt
+sherpa-onnx-*/
+
+# 该目录下只允许说明文件与模型本体，其他文件不随包分发
+extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/*.bz2

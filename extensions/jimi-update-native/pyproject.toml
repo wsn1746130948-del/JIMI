@@ -21,6 +21,8 @@ include = ["jimi_update_native", "flutter.jimi_update_native"]
 "flutter.jimi_update_native" = [
     "pubspec.yaml",
     "lib/**/*.dart",
+    # 语音模型随 Flutter 资源打包进 APK；漏登记时构建会静默退回在线下载。
+    "assets/voice_models/*",
     "android/build.gradle",
     "android/src/main/AndroidManifest.xml",
     "android/src/main/java/**/*.java",

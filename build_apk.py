@@ -5,6 +5,10 @@ python build_apk.py --version 0.5.7 --build-number 23 --universal
 python build_apk.py --check-only
 ARM64 phone builds are the default; --universal keeps older-device support.
 No APK is built in check-only mode. No signing keys are generated or changed.
+
+离线语音模型（约 25 MB）不提交到仓库：打包前必须按 CHAT_VOICE.md 把它复制到扩展的
+assets/voice_models/。缺失时默认报错停下；确实要出“需要在线下载模型”的包时加
+--allow-missing-voice-model 继续。
 """
 
 from __future__ import annotations
@@ -37,8 +41,7 @@ EXCLUDE_PATTERNS = (
     "*token*.json", "*cache*.json", "*settings*.json", "*history*.json",
     "*profiles*.json", "*uids*.json", "*.apk", "*.aab", "*.exe", "plus_payment_code.*",
 )
-REQUIRED_APP_FILES = (
-    "jimitalk_phone.py", "jimi_liquid_ui.py", "jimi_millennium_ui.py",
+REQUIRED_APP_FILES = (    "jimitalk_phone.py", "jimi_liquid_ui.py", "jimi_millennium_ui.py",
     "jimi_modern_ui.py", "jimi_ui_picker.py", "jimi_update_boot.py",
     "jimi_update_client.py", "jimi_update_protocol.py",
     "jimi_functions_ui.py", "jimi_functions_client.py", "jimi_functions_protocol.py",
@@ -50,6 +53,14 @@ REQUIRED_APP_FILES = (
     "jimi_background_messages.py", "jimi_private_chat_ui.py", "jimi_ban_appeals_ui.py", "jimi_feedback_ui.py", "jimi_feedback_log.py",
     "jimi_update_trust.json", "pyproject.toml",
 )
+# 模型本体按 .gitignore 排除在仓库外；只有说明文件是受版本控制的。
+VOICE_MODEL_DIR = Path("extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models")
+VOICE_MODEL_FILES = ("model.int8.onnx", "tokens.txt")
+
+
+def missing_voice_model(root: Path) -> list[str]:
+    # 打包机本地必须已有模型；缺文件时客户端会静默退回在线下载，不能只靠运行期兜底。
+    return [name for name in VOICE_MODEL_FILES if not (root / VOICE_MODEL_DIR / name).is_file()]
 
 
 def packaging_exclusions(root: Path) -> list[str]:
@@ -243,6 +254,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--build-number", type=int)
     parser.add_argument("--proxy-port", type=int, default=7897)
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--allow-missing-voice-model", action="store_true",
+                        help="Continue without the bundled offline voice model; the client will download it once")
     targets = parser.add_mutually_exclusive_group()
     targets.add_argument("--arch", nargs="+", choices=ANDROID_ARCHITECTURES,
                          help="Android CPU targets; default: project ARM64 phone configuration")
@@ -258,6 +271,18 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--build-number must be a positive integer")
     try:
         excluded = packaging_exclusions(ROOT)
+        missing = missing_voice_model(ROOT)
+        if missing:
+            detail = (
+                "离线语音模型未就绪：" + "、".join(missing)
+                + f"。请按 CHAT_VOICE.md 把它们复制到 {VOICE_MODEL_DIR.as_posix()}；"
+                + "确实要出需要在线下载模型的包时加 --allow-missing-voice-model。"
+            )
+            if not args.allow_missing_voice_model:
+                raise ValueError(detail)
+            print("Warning:", detail, flush=True)
+        else:
+            print("Bundled offline voice model:", ", ".join(VOICE_MODEL_FILES), flush=True)
         architectures = target_architectures(
             ROOT, list(ANDROID_ARCHITECTURES) if args.universal else args.arch
         )

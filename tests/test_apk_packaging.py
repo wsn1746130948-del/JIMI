@@ -88,10 +88,24 @@ class PackagingTests(unittest.TestCase):
             '[tool.flet.app]\nexclude = [".git", "tests"]\n', encoding="utf-8"
         )
         (self.root / "assets").mkdir()
+        # 模型本体不进仓库；夹具只验证“打包前必须存在”，内容不参与此处检查。
+        for name in build_apk.VOICE_MODEL_FILES:
+            model = self.root / build_apk.VOICE_MODEL_DIR / name
+            model.parent.mkdir(parents=True, exist_ok=True)
+            model.write_text("model-fixture", encoding="utf-8")
+
+    def test_missing_voice_model_stops_packaging_unless_explicitly_allowed(self):
+        self.assertEqual(build_apk.missing_voice_model(self.root), [])
+        for name in build_apk.VOICE_MODEL_FILES:
+            (self.root / build_apk.VOICE_MODEL_DIR / name).unlink()
+        self.assertEqual(build_apk.missing_voice_model(self.root), list(build_apk.VOICE_MODEL_FILES))
+        with mock.patch.object(build_apk, "ROOT", self.root):
+            self.assertEqual(build_apk.main(["--check-only"]), 1)
+            self.assertEqual(build_apk.main(["--check-only", "--allow-missing-voice-model"]), 0)
 
     def test_expands_patterns_and_keeps_plugin_sources_out_of_app_zip(self):
         for name in ("extensions", "previews"):
-            (self.root / name).mkdir()
+            (self.root / name).mkdir(exist_ok=True)
         for name in ("jimitalk(refresh).before-test.py", "signing.pem", "serve plus.spec", ".env.local"):
             (self.root / name).touch()
         excluded = build_apk.packaging_exclusions(self.root)

@@ -10,7 +10,28 @@
 - 按住麦克风约 220 毫秒进入录音，松开发送；上滑到取消区域后松开取消，到转文字区域后松开只填入草稿。
 - 录音最长 60 秒；文件、音频、视频单个不超过 32 MB。照片继续沿用原图选择与现有图片发送路径。
 
-首次实际使用需允许麦克风。识别模型会在输入栏探测到原生能力后在后台静默准备一次：构建时若把模型放进 `extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/` 就直接安装，否则静默下载一次并缓存。按下麦克风时不再弹“是否下载”的确认框；模型仍未就绪时界面显示“正在准备离线语音模型…”，准备完成后需要重新点按或按住，避免迟到的下载结果突然启动录音。识别在手机本地完成；只有明确发送的语音消息才上传聊天服务端。
+首次实际使用需允许麦克风。识别模型会在输入栏探测到原生能力后在后台静默准备一次：打包时若把模型放进 `extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/` 就直接安装，否则静默下载一次并缓存。按下麦克风时不再弹“是否下载”的确认框；模型仍未就绪时界面显示“正在准备离线语音模型…”，准备完成后需要重新点按或按住，避免迟到的下载结果突然启动录音。识别在手机本地完成；只有明确发送的语音消息才上传聊天服务端。
+
+## 模型文件不进仓库（打包机本地准备）
+
+模型本体约 25 MB，按 `.gitignore` 排除在 Git 之外；仓库里只有该目录的 `README.txt`。**打包前必须把两个文件复制进去**，否则 `build_apk.py` 会直接报错停下（确实要出“首次在线下载模型”的包时才加 `--allow-missing-voice-model`）。
+
+```powershell
+Set-Location -LiteralPath 'D:\ai code'
+$src = 'D:\ai code\sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01'
+$dst = 'extensions\jimi-update-native\src\flutter\jimi_update_native\assets\voice_models'
+Copy-Item "$src\model.int8.onnx","$src\tokens.txt" $dst -Force
+python -X utf8 build_apk.py --check-only
+```
+
+`--check-only` 会打印 `Bundled offline voice model: model.int8.onnx, tokens.txt`。文件缺失、字节数不符或 SHA-256 不符时，客户端忽略打包文件并回退在线下载，所以复制后建议核对：
+
+| 文件 | 字节数 | SHA-256 |
+| --- | --- | --- |
+| `model.int8.onnx` | 26342340 | `68c9c943840f7d9cf3e8a4970ba50f404feb5277f611fa82b7e72267786fa84a` |
+| `tokens.txt` | 13366 | `6fed8c6c248516f38e7faa19404b57413e8ce259f1cbc1fa4aebc86eac32fdfd` |
+
+`extensions/jimi-update-native/pyproject.toml` 必须保留 `assets/voice_models/*` 这条 `package-data`；漏登记时 pip 复制插件会跳过模型，构建成功但模型实际没进 APK。
 
 ## 语音消息气泡与转文字
 

@@ -46,7 +46,9 @@ New-Item -ItemType Directory -Force -Path 'D:\JIMI备份' | Out-Null
 & $Py build_remote_control.py --help
 ```
 
-`build_apk.py --check-only` 检查 TOML、必需文件、资源目录和 ABI，输出合并后的精确排除路径，在创建 Flet 子进程之前返回。它不校验已有 APK、不验证 Android SDK，也不生成产物。
+`build_apk.py --check-only` 检查 TOML、必需文件、资源目录、ABI 和离线语音模型，在创建 Flet 子进程之前返回。它不校验已有 APK、不验证 Android SDK，也不生成产物。
+
+离线语音模型（`model.int8.onnx` 约 25 MB 与 `tokens.txt`）**不在 Git 里**，只在打包机本地：必须按 [CHAT_VOICE.md](../CHAT_VOICE.md) 复制到 `extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/`。缺失时检查与打包都会报错停下，只有加 `--allow-missing-voice-model` 才继续（那种包首次用语音会在线下载）。`--check-only` 通过时会打印 `Bundled offline voice model: …`，据此确认模型真的会被打包。
 
 管理端没有 `--check-only`。`--prepare-only` 会将白名单文件写入 `build/remote-control-source`，因此不是纯只读检查：它校验公钥、准备独立 `pyproject.toml`，不调用 Flet、不产生 APK。已有目录包含未知文件时会拒绝继续；白名单内的暂存副本会被覆盖。不要为绕过检查直接清空目录，先查明文件来源。
 
