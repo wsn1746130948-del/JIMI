@@ -315,6 +315,11 @@ class ChatMedia:
             service = ui._app_icon_service()
             state = await service.chat_audio_open(str(path))
             if not state.get("available"):
+                # 旧 APK 没有气泡播放接口：退回原来的播放对话框，不能把热更新的 Python 变成不可播。
+                if str(state.get("reason") or "") in {
+                        "native_plugin_missing", "invalid_native_result", "android_only"}:
+                    await self.open(refs["message"])
+                    return
                 raise ValueError("这条语音暂时无法播放")
             refs.update(path=str(path), playing=True)
             self._voice = refs
@@ -414,6 +419,8 @@ class ChatMedia:
                     "unsupported_format": "这条语音的格式暂不支持转文字",
                     "empty_audio": "这条语音里没有可识别的声音",
                     "android_only": "当前版本不支持转文字",
+                    "native_plugin_missing": "当前安装包不支持转文字，请安装新版 JIMI",
+                    "invalid_native_result": "当前安装包不支持转文字，请安装新版 JIMI",
                 }.get(str(result.get("reason")), "暂时无法转文字，请稍后重试"))
             text = str(result.get("text") or "").strip()
             if not text:
