@@ -24,6 +24,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -44,6 +45,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.floor
 import kotlin.math.roundToInt
+
+// 功能入口图标框的唯一定义：Flutter 网格（functions_grid.dart）和旧版 Python 网格使用同一组 50/15。
+private val FunctionIconSize = 50.dp
+private val FunctionIconShape = RoundedCornerShape(15.dp)
 
 // 以稳定 ID 移动一个条目，非法目标和缺失条目保持原列表引用，调用方决定何时持久化。
 internal fun reorderedFunctions(ids: List<String>, dragged: String, target: Int): List<String> {
@@ -216,11 +221,12 @@ private fun FunctionsGridContent(rows: List<JSONObject>, listState: LazyListStat
                             }, onDragEnd = { finish(true) }, onDragCancel = { finish(false) })
                     }.clickable(enabled = !editing) { dispatch("function_open", JSONObject().put("id", id)) },
                     horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(Modifier.size(54.dp).clip(RoundedCornerShape(14.dp))
+                    Box(Modifier.size(FunctionIconSize).clip(FunctionIconShape)
                         .background(MaterialTheme.colorScheme.primary.copy(alpha = .1f)), contentAlignment = Alignment.Center) {
                         if (row.optString("icon").isBlank()) Text(row.optString("name").take(1), fontSize = 24.sp)
                         else AsyncImage(model = row.optString("icon"), contentDescription = row.optString("name"),
-                            modifier = Modifier.fillMaxSize().padding(5.dp))
+                            // 封面必须铺满入口框并居中裁切：不同功能封面比例不同，留白会让图标看起来大小不一。
+                            modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                         if (editing && !lifted) TextButton(onClick = {
                             dispatch("function_remove", JSONObject().put("id", id))
                         }, modifier = Modifier.align(Alignment.TopEnd).size(30.dp), contentPadding = PaddingValues(0.dp)) {

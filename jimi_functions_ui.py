@@ -345,9 +345,19 @@ class Functions:
         """仅功能窗口存在时轮询有界队列；网页从来不能提交自己的授权快照。"""
         session, service, token = active["session"], active["service"], active["id"]
         pending = deque()
+        failures = 0
         try:
             while self._active is active and not session.closed:
-                state = await service.function_events(token)
+                try:
+                    state = await service.function_events(token)
+                except (OSError, RuntimeError, TimeoutError):
+                    # 熄屏或系统挂起时原生桥可能短暂无响应；一次超时不等于用户关闭了功能页。
+                    failures += 1
+                    if failures >= 20:
+                        break
+                    await asyncio.sleep(.5)
+                    continue
+                failures = 0
                 if self._active is not active or not state.get("active"):
                     break
                 if (not allowed(self.ui, "functions") or session.scope != self.ui._cache_scope()
@@ -555,11 +565,12 @@ class Functions:
                 tag = "可更新" if update else ("已安装" if saved else "可下载")
                 cover = library.cover_source(row)
                 placeholder = ft.Icon(ft.Icons.EXTENSION_ROUNDED, size=28, color=ui.palette.accent)
-                thumbnail = ft.Container(width=56, height=56, border_radius=14,
+                # 与搜索页网格同一组图标框尺寸/圆角，封面统一铺满并居中裁切。
+                thumbnail = ft.Container(width=50, height=50, border_radius=15,
                     bgcolor=ui.palette.active, alignment=ft.Alignment.CENTER,
                     clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                    content=ft.Image(src=cover, width=56, height=56, fit=ft.BoxFit.COVER,
-                        cache_width=168, cache_height=168, error_content=placeholder,
+                    content=ft.Image(src=cover, width=50, height=50, fit=ft.BoxFit.COVER,
+                        cache_width=144, cache_height=144, error_content=placeholder,
                         semantics_label=f'{row["name"]}封面') if cover else placeholder)
                 controls.append(ui.card(ft.Column(tight=True, spacing=6, controls=[
                     ft.Row(spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[

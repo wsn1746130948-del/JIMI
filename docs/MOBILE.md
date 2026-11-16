@@ -76,6 +76,10 @@ Compose 当前接管的是 `chat/search/mine` 三个主页面及其导航表现�
 
 全屏功能窗口的可信按钮与权限弹窗在 Android `FunctionChrome.kt`，颜色和弹窗参数由 `jimi_ui_tokens.dialog_tokens` 经 `Functions.open_function` 传入，和 `MobileUI.show_dialog` 使用同一组视觉参数。它不是 HTML 页面控件；不要为功能包增加模拟授权窗口，也不要让网页接管返回/分享/权限入口。修改 SDK 方法和功能运行规范后，同时更新根 `功能开发文档.txt`。这类原生修改需新版 APK，既有 SDK v1 功能包可继续使用。
 
+功能窗口的生命周期只在返回、退出、分享、宿主撤销、账号切换或系统回收时结束。熄屏和切后台只让 `WebView` 暂停（`onStop` 调 `onPause`），不能再靠 `onStop -> closeSession()` 关会话，否则用户从锁屏回来会被退回搜索页；`_pump` 也要把桥接超时当作暂时无响应重试，而不是当成窗口已关闭。
+
+功能入口图标框只有一个标准：**50×50、圆角 15，封面居中裁切铺满**。Compose（`FunctionsGrid.kt`）、Flutter（`functions_grid.dart`）、旧版 Python 网格和功能管理页缩略图必须使用同一组值；任何一处留 padding 或用 `Fit` 缩放，都会让不同功能的图标看起来大小不一。
+
 ## 生命周期、导航和异步结果归属
 
 同一手机号重新登录、返回后重开同一房间、同一页面重建，都是不同生命周期；单看 ID 或 tab 会接受迟到结果。

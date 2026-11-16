@@ -113,8 +113,35 @@ class FunctionsTest {
             assertFalse(web.settings.databaseEnabled)
             assertTrue(web.settings.blockNetworkLoads)
             viewer.pause().stop()
-            assertTrue(viewer.get().isFinishing)
+            assertFalse(viewer.get().isFinishing)
         } finally { viewer.destroy(); root.parentFile!!.parentFile!!.deleteRecursively(); owner.pause().stop().destroy() }
+    }
+
+    @Test fun screenLockOrBackgroundKeepsTheFunctionPageAndOnlyExitFinishesIt() {
+        val owner = Robolectric.buildActivity(Activity::class.java).setup()
+        val root = pack(owner.get())
+        val call = args(root)
+        val id = call["session_id"] as String
+        NativeFunctionActivity.open(owner.get(), call)
+        val viewer = Robolectric.buildActivity(NativeFunctionActivity::class.java, shadowOf(owner.get()).nextStartedActivity)
+        try {
+            viewer.setup()
+            assertEquals(true, NativeFunctionSessions.events(id)["active"])
+            viewer.pause().stop()
+            // 熄屏或切到后台只暂停网页，用户回到 JIMI 应看到同一页面而不是被退回搜索页。
+            assertEquals(false, viewer.get().isFinishing)
+            assertEquals(true, NativeFunctionSessions.events(id)["active"])
+            viewer.restart().start().resume()
+            assertEquals(true, NativeFunctionSessions.events(id)["active"])
+            NativeFunctionSessions.close(id)
+            assertTrue(viewer.get().isFinishing)
+            assertEquals(false, NativeFunctionSessions.events(id)["active"])
+        } finally {
+            NativeFunctionSessions.closeAll()
+            viewer.pause().stop().destroy()
+            root.parentFile!!.parentFile!!.deleteRecursively()
+            owner.pause().stop().destroy()
+        }
     }
 
     @Test fun dataRequestsWaitForConsentAndRefusalDoesNotPromptAgain() = withFeature(listOf("account.read")) { activity, id ->

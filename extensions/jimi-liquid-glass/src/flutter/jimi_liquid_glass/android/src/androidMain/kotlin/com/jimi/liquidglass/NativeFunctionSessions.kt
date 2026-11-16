@@ -9,6 +9,7 @@ internal object NativeFunctionSessions {
                      val permissions: Set<String>, val name: String, val root: String, val entry: String,
                      val appearance: FunctionChromeStyle = FunctionChromeStyle(),
                      val created: Long = SystemClock.elapsedRealtime(),
+                     var released: Long = 0,
                      var owner: WeakReference<NativeFunctionActivity>? = null)
     private val leases = linkedMapOf<String, Lease>()
     private val cancelled = linkedSetOf<String>()
@@ -38,16 +39,29 @@ internal object NativeFunctionSessions {
     }
     fun attach(id: String, activity: NativeFunctionActivity): Lease? {
         val lease = leases[id] ?: return null
-        if (lease.owner?.get() != null || SystemClock.elapsedRealtime() - lease.created > 10_000) return null
+        if (activity.isFinishing || activity.isDestroyed) return null
+        val previous = lease.owner?.get()
+        // A live owner keeps the lease; a destroyed owner (rotation / configuration
+        // change) hands it over so the page is not closed just by recreating the window.
+        if (previous != null && previous !== activity && !previous.isDestroyed) return null
+        val now = SystemClock.elapsedRealtime()
+        if (previous == null && now - (if (lease.released > 0) lease.released else lease.created) > 10_000) return null
         lease.owner = WeakReference(activity)
+        lease.released = 0
         return lease
+    }
+    /** 释放已销毁的宿主但保留租约，让重建后的窗口继续显示同一页面。 */
+    fun releaseOwner(id: String, owner: NativeFunctionActivity) {
+        val lease = leases[id] ?: return
+        if (lease.owner?.get() === owner) { lease.owner = null; lease.released = SystemClock.elapsedRealtime() }
     }
     fun owns(id: String, activity: NativeFunctionActivity) = leases[id]?.owner?.get() === activity
 
     @JvmStatic fun events(id: String?): Map<String, Any> {
         val lease = leases[id] ?: return mapOf("active" to false, "events" to emptyList<Any>())
         val owner = lease.owner?.get()
-        if (owner == null && SystemClock.elapsedRealtime() - lease.created > 10_000) {
+        val unattached = if (lease.released > 0) lease.released else lease.created
+        if (owner == null && SystemClock.elapsedRealtime() - unattached > 10_000) {
             close(id)
             return mapOf("active" to false, "events" to emptyList<Any>())
         }

@@ -428,9 +428,14 @@ class NativeFunctionActivity : Activity() {
     }
     @Deprecated("System compatibility for activities without predictive-back callbacks")
     override fun onBackPressed() { closeSession() }
-    override fun onStop() { super.onStop(); closeSession() }
+    // 熄屏、切后台或被别的页面临时覆盖时只暂停网页，不结束功能窗口；用户回到这里应看到原页面。
+    // 真正的结束仍由返回、关闭按钮、runtime.close、宿主撤销或 onDestroy 触发。
+    override fun onStop() { super.onStop(); web?.onPause() }
+    override fun onResume() { super.onResume(); web?.onResume() }
     override fun onDestroy() {
-        closeSession()
+        // 旋转等配置重建把租约交给新实例（attach 接受未销毁的旧宿主失效后重新接管）；
+        // 只有真正退出、宿主关闭或系统回收才结束会话。
+        if (isChangingConfigurations) lease?.let { NativeFunctionSessions.releaseOwner(it.id, this) } else closeSession()
         web?.apply { stopLoading(); (parent as? android.view.ViewGroup)?.removeView(this); removeAllViews(); destroy() }
         web = null; lease = null
         super.onDestroy()
