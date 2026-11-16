@@ -81,6 +81,8 @@ $BuildNumber = '<本次确认的正整数>'
 
 `build_apk.py::build_command` 保留 `-v --no-rich-output --skip-flutter-doctor`，以 `jimitalk_phone.py` 为入口、`jimi` 为项目、`com.flet` 为组织、`JIMI` 为产品及产物名。`main` 为子进程设置 UTF-8、`HTTP_PROXY`/`HTTPS_PROXY` 和 Gradle 的 HTTP/HTTPS 代理，默认都指向 `127.0.0.1:7897`。这是构建下载代理，不是业务服务器地址。
 
+没有本地代理（未开 VPN）时：加 `--no-proxy`，脚本会清掉继承来的代理变量并设 `NO_PROXY=*`，避免 pip/Gradle 一直等待没人监听的 7897。此时如果 PyPI 直连不可用，再加 `--pip-index-url https://pypi.tuna.tsinghua.edu.cn/simple`（或 aliyun 镜像），镜像地址只写入构建子进程的环境变量，不改全局 pip 配置。Gradle 依赖在缓存齐全时可离线解析：先用 `--offline` 跑一次 `:jimi_update_native:compileReleaseJavaWithJavac` 即可确认。
+
 默认输出为 `build/apk/JIMI.apk`。只有 Flet 返回成功，脚本才调用 `verify_apk`：检查 `assets/app.zip` 的必需文件/禁止文件/大小、编译后的 `NativeBrowserActivity` 声明、各 ABI 的 `libflutter.so`，最后调用 `jimi_update_protocol.apk_inventory` 做更新清单验证。通过检查不会自动安装或发布。
 
 排除规则有两层，维护新文件时都要考虑：

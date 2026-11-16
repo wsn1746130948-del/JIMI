@@ -298,6 +298,38 @@ class PackagingTests(unittest.TestCase):
                 verify.assert_called_once_with(self.root / "build" / "apk" / "JIMI.apk",
                                                architectures=expected)
 
+    def test_no_proxy_clears_inherited_proxy_environment_before_build(self):
+        with mock.patch.object(build_apk, "ROOT", self.root), \
+             mock.patch.dict(build_apk.os.environ, {
+                 "HTTP_PROXY": "http://127.0.0.1:7897",
+                 "https_proxy": "http://127.0.0.1:7897",
+                 "GRADLE_OPTS": "-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=7897"}, clear=False), \
+             mock.patch.object(build_apk.subprocess, "run", return_value=mock.Mock(returncode=0)) as run, \
+             mock.patch.object(build_apk, "verify_apk", return_value={"size": 1024}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(build_apk.main(
+                ["--version", "2.0.0", "--build-number", "20000", "--no-proxy"]), 0)
+            env = run.call_args.kwargs["env"]
+            # 没有本地代理时不能让子进程继续等 7897：继承来的代理变量必须清掉。
+            self.assertNotIn("HTTP_PROXY", env)
+            self.assertNotIn("https_proxy", env)
+            self.assertEqual((env["NO_PROXY"], env["no_proxy"]), ("*", "*"))
+            self.assertNotIn("GRADLE_OPTS", env)
+            self.assertNotIn("--proxy-port", run.call_args.args[0])
+
+    def test_pip_index_url_is_forwarded_to_the_build_environment(self):
+        with mock.patch.object(build_apk, "ROOT", self.root), \
+             mock.patch.object(build_apk.subprocess, "run", return_value=mock.Mock(returncode=0)) as run, \
+             mock.patch.object(build_apk, "verify_apk", return_value={"size": 1024}), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(build_apk.main([
+                "--version", "2.0.0", "--build-number", "20000", "--no-proxy",
+                "--pip-index-url", "https://pypi.tuna.tsinghua.edu.cn/simple"]), 0)
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["PIP_INDEX_URL"], "https://pypi.tuna.tsinghua.edu.cn/simple")
+            self.assertEqual(env["PIP_TRUSTED_HOST"], "pypi.tuna.tsinghua.edu.cn")
+            self.assertEqual(env["NO_PROXY"], "*")
+
     def test_cli_rejects_conflicting_or_unknown_targets_before_build(self):
         for args in (["--universal", "--arch", "arm64-v8a"], ["--arch", "arm64"]):
             with self.subTest(args=args), \

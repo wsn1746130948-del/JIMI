@@ -9,6 +9,8 @@ No APK is built in check-only mode. No signing keys are generated or changed.
 离线语音模型（约 25 MB）不提交到仓库：打包前必须按 CHAT_VOICE.md 把它复制到扩展的
 assets/voice_models/。缺失时默认报错停下；确实要出“需要在线下载模型”的包时加
 --allow-missing-voice-model 继续。
+
+没有本地代理时用 --no-proxy；PyPI 直连不可用时配 --pip-index-url 指向国内镜像。
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from urllib.parse import urlsplit
 import zipfile
 
 from jimi_update_protocol import MAX_FILE_SIZE, android_manifest_fingerprint, apk_inventory
@@ -253,6 +256,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version")
     parser.add_argument("--build-number", type=int)
     parser.add_argument("--proxy-port", type=int, default=7897)
+    parser.add_argument("--no-proxy", action="store_true",
+                        help="Build without a local proxy: clear inherited proxy variables and skip the 127.0.0.1 default")
+    parser.add_argument("--pip-index-url", metavar="URL",
+                        help="PyPI mirror for Flet's pip step, e.g. https://pypi.tuna.tsinghua.edu.cn/simple")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--allow-missing-voice-model", action="store_true",
                         help="Continue without the bundled offline voice model; the client will download it once")
@@ -262,8 +269,10 @@ def main(argv: list[str] | None = None) -> int:
     targets.add_argument("--universal", action="store_true",
                          help="Include ARM64, 32-bit ARM and x86_64 compatibility runtimes")
     args = parser.parse_args(argv)
-    if not 1 <= args.proxy_port <= 65535:
+    if not args.no_proxy and not 1 <= args.proxy_port <= 65535:
         parser.error("--proxy-port must be between 1 and 65535")
+    if args.pip_index_url and not re.fullmatch(r"https?://[^\s/]+(?:/[^\s]*)?", args.pip_index_url):
+        parser.error("--pip-index-url must be an http(s) URL")
     if not args.check_only:
         if not args.version or not re.fullmatch(r"\d+\.\d+\.\d+(?:-[\w.-]+)?", args.version):
             parser.error("--version must be specified, for example 0.5.7")
@@ -294,12 +303,32 @@ def main(argv: list[str] | None = None) -> int:
         # 只对子进程设置 UTF-8 和代理，端口默认 7897；不会把构建代理写进手机运行时网络配置。
         env = os.environ.copy()
         env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-        proxy = f"http://127.0.0.1:{args.proxy_port}"
-        env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
-        env["GRADLE_OPTS"] = (
-            f"-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort={args.proxy_port} "
-            f"-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort={args.proxy_port}"
-        )
+        if args.no_proxy:
+            # 没有本地代理时必须清掉继承来的代理变量，否则 pip/Gradle 会一直等一个没人监听的端口。
+            for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                         "http_proxy", "https_proxy", "all_proxy"):
+                env.pop(name, None)
+            env["NO_PROXY"] = env["no_proxy"] = "*"
+            if "proxyHost" in env.get("GRADLE_OPTS", ""):
+                env.pop("GRADLE_OPTS", None)
+            print("Build proxy: disabled (--no-proxy)", flush=True)
+        else:
+            proxy = f"http://127.0.0.1:{args.proxy_port}"
+            env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
+            env["GRADLE_OPTS"] = (
+                f"-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort={args.proxy_port} "
+                f"-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort={args.proxy_port}"
+            )
+            print(f"Build proxy: {proxy}", flush=True)
+        if args.pip_index_url:
+            # 只用国内镜像装构建依赖；不写入手机运行时，也不改全局 pip 配置。
+            env["PIP_INDEX_URL"] = args.pip_index_url
+            host = urlsplit(args.pip_index_url).hostname or ""
+            if host:
+                env["PIP_TRUSTED_HOST"] = host
+            env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+            env["PIP_NO_INPUT"] = "1"
+            print(f"PyPI mirror: {args.pip_index_url}", flush=True)
         command = build_command(args.version, args.build_number, excluded, architectures)
         print(subprocess.list2cmdline(command), flush=True)
         completed = subprocess.run(command, cwd=ROOT, env=env, check=False)
