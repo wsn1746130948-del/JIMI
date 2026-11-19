@@ -67,6 +67,12 @@ final class ChatAudioPlayer {
     }
 
     Map<String, Object> command(String action, int position) {
+        // Cancellation also owns the asynchronous prepare stage. Releasing
+        // here prevents its delayed onPrepared callback from starting playback.
+        if ("stop".equals(action)) {
+            stop();
+            return state();
+        }
         MediaPlayer media = player;
         if (media == null || !prepared) return unavailable("not_ready");
         try {
@@ -76,8 +82,6 @@ final class ChatAudioPlayer {
                 if (media.isPlaying()) media.pause();
             } else if ("seek".equals(action)) {
                 media.seekTo(Math.max(0, Math.min(position, media.getDuration())));
-            } else if ("stop".equals(action)) {
-                stop();
             } else {
                 return unavailable("invalid_action");
             }

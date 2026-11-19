@@ -8490,6 +8490,8 @@ class MobileUI:
     ) -> ft.Control:
         # 根据消息类型选择文本、分享、图片或附件展示；撤回与失败状态的操作仍由共享业务入口控制。
         message_type = str(message.get("type") or "text")
+        voice_message = (message_type == "audio" and isinstance(message.get("attachment"), dict)
+                         and bool(message["attachment"].get("voice")))
         if message_type == "system":
             return ft.Container(
                 alignment=ft.Alignment.CENTER, padding=ft.Padding(16, 8, 16, 8),
@@ -8563,6 +8565,8 @@ class MobileUI:
         elif message_type in {"file", "audio", "video"}:
             bubble_width = max_bubble_width
             body = self._chat_media.render(message, own)
+            if voice_message:
+                bubble_width = min(max_bubble_width, int(body.width) + 14)
         elif message_type == "share" and isinstance(message.get("share_data"), dict):
             bubble_width = max_bubble_width
             shared = message["share_data"]
@@ -8630,7 +8634,8 @@ class MobileUI:
         bubble = ft.Container(
             data="chat-message-bubble",
             width=bubble_width,
-            padding=10 if message_type != "image" else 6,
+            padding=(ft.Padding(6, 4, 8, 4) if voice_message
+                     else 6 if message_type == "image" else 10),
             border_radius=ft.BorderRadius(
                 top_left=17 if own else 7,
                 top_right=7 if own else 17,
@@ -8653,14 +8658,14 @@ class MobileUI:
                 horizontal_alignment=ft.CrossAxisAlignment.END if own else ft.CrossAxisAlignment.START,
                 controls=[
                     body,
-                    ft.Text(
+                    *([ft.Text(
                         str(message.get("time") or ""),
                         size=9.5,
                         # The timestamp must contribute its full single-line
                         # width to the bubble, even for a one-character message.
                         no_wrap=True,
                         color=_with_opacity(0.70, text_color),
-                    ),
+                    )] if message_type == "text" else []),
                 ],
             ),
         )

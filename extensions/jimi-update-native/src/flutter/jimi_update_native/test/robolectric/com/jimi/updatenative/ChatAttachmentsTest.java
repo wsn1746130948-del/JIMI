@@ -87,4 +87,22 @@ public class ChatAttachmentsTest {
         assertNotEquals(0, view.getFlags() & Intent.FLAG_GRANT_READ_URI_PERMISSION);
         assertEquals(0, view.getFlags() & Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
     }
+
+    @Test public void bubbleStopReleasesPlayerBeforeAsyncPreparationCompletes() throws Exception {
+        ShadowMediaPlayer.setMediaInfoProvider(info -> new ShadowMediaPlayer.MediaInfo(1000, 1000));
+        ChatAudioPlayer bubble = new ChatAudioPlayer();
+        try {
+            assertEquals(true, bubble.open(activity, source.getPath()).get("available"));
+            MediaPlayer pending = ReflectionHelpers.getField(bubble, "player");
+            assertNotNull(pending);
+            assertEquals(false, bubble.state().get("ready"));
+            assertEquals(true, bubble.command("stop", 0).get("available"));
+            assertNull(ReflectionHelpers.getField(bubble, "player"));
+            assertEquals(ShadowMediaPlayer.State.END, shadowOf(pending).getState());
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(2));
+            assertEquals(false, bubble.state().get("playing"));
+            assertEquals(false, bubble.state().get("ready"));
+            bubble.command("stop", 0);
+        } finally { bubble.stop(); }
+    }
 }

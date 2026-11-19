@@ -129,6 +129,8 @@ Compose 当前接管的是 `chat/search/mine` 三个主页面及其导航表现�
 
 搜索与 AI 追问使用 `SearchAIComposer`，不自动获得普通聊天发送权限。照片/文档选择只登记本地描述，真正上传发生在 AI 请求链路；保留 Plus 与模型能力双重校验、当前输入框/登录对象检查。更多交互背景见 [CHAT_VOICE.md](../CHAT_VOICE.md)，以当前 `mode` 分支为准。
 
+语音气泡的播放按钮和波形进度位于同一个 32dp 高的内容行。波形条布局高度固定为 20dp，动画只改变 `scale`，不能恢复为每个采样周期修改 `height`，否则插值时会反复改变气泡高度。这里使用统一缩放数值，Flet 0.86.5 的单轴动画缩放会同时填写 Flutter 的 scale 与 scaleY，引发断言错误。滑动波形可以调整进度，媒体消息隐藏时间，文字消息保留时间。
+
 ### 后台收信与临时密聊
 
 `jimi_background_messages.BackgroundMessages` 将当前账号、授权、前后台可见性和当前会话交给 `UpdateNative`，原生实现从 `BackgroundMessages.java`、`BackgroundMessageService.java` 继续读。`schedule` 合并变更，revision/锁追到最新目标；通知点击由 `consume_click` 校验再进入房间。服务端 inbox 在 `jimi_background_inbox.py`，属于独立服务端边界，不能在 UI 修改中顺手改协议或通知权限策略。

@@ -62,6 +62,7 @@ class ChatMedia:
         self._native_open = False
         self._voice = None
         self._voice_busy = False
+        self._voice_generation = 0
 
     async def pick(self, kind):
         # 选择器期间可能切换账号或房间；选择完成后先校验原 scope/epoch，再创建待发记录。
@@ -229,13 +230,8 @@ class ChatMedia:
 
     # ------------------------------------------------------------------ 语音气泡
 
-    @staticmethod
-    def _voice_clock(milliseconds):
-        seconds = max(0, int(milliseconds)) // 1000
-        return f"{seconds // 60}:{seconds % 60:02d}"
-
     def _voice_bubble(self, message, mine, duration):
-        """QQ 式语音气泡：播放/暂停、条形动画、可拖动进度条，不显示文件大小。"""
+        """固定高度的单行语音条；波形同时作为拖动进度的区域。"""
         ui = self.ui
         key = message_key(ui, message)
         color = ui.palette.on_accent if mine else ui.palette.text
@@ -243,60 +239,79 @@ class ChatMedia:
         playing = self._voice is not None and self._voice["key"] == key and self._voice["playing"]
         play = ft.IconButton(
             icon=ft.Icons.PAUSE_ROUNDED if playing else ft.Icons.PLAY_ARROW_ROUNDED,
-            icon_color=color, icon_size=26, width=38, height=38, tooltip="播放" if not playing else "暂停")
-        bars = [ft.Container(width=3.5, height=height, border_radius=2, bgcolor=color,
-                             animate=ft.Animation(260, ft.AnimationCurve.EASE_IN_OUT))
-                for height in self.VOICE_BARS]
-        slider = ft.Slider(min=0, max=total, value=0, active_color=color,
-                           inactive_color=color, thumb_color=color, expand=True)
-        clock = ft.Text(self._voice_clock(total), size=11, color=color)
+            icon_color=color, icon_size=22, width=32, height=32, padding=0,
+            tooltip="播放" if not playing else "暂停")
+        bars = [ft.Container(width=3.5, height=20, border_radius=2, bgcolor=color, data="voice-waveform-bar",
+                             scale=self.VOICE_BARS[index % len(self.VOICE_BARS)] / 20,
+                             animate_scale=ft.Animation(260, ft.AnimationCurve.EASE_IN_OUT))
+                for index in range(12)]
+        for bar in bars:
+            # Decorative marks retain their ink and must not acquire an Aero
+            # card bevel whose different edge colours cannot be rounded.
+            bar._millennium_role = "waveform"
+        slider = ft.Slider(min=0, max=total, value=0, height=24, padding=0,
+                           active_color="#00000000", inactive_color="#00000000",
+                           thumb_color="#00000000", overlay_color="#00000000",
+                           tooltip="拖动调节播放进度")
         refs = {"message": message, "key": key, "path": "", "playing": False,
                 "duration": total, "play": play, "bars": bars, "slider": slider,
-                "clock": clock, "phase": 0, "task": None}
-        # 拖动过程中只更新时间文字，松手后才向后端提交一次 seek。
+                "phase": 0, "task": None, "scrubbing": False}
+        # 波形明暗表示播放进度；拖动期间不让轮询把用户选择的位置拉回。
         def scrubbing(event):
-            refs["clock"].value = self._voice_clock(float(event.control.value or 0))
-            try:
-                clock.update()
-            except (RuntimeError, AssertionError):
-                pass
+            refs["scrubbing"] = True
+            self._voice_progress(refs, float(event.control.value or 0))
+            self._voice_paint(refs)
         async def seek_end(event):
-            if self._voice is refs:
-                value = max(0, int(float(event.control.value or 0)))
-                try:
+            try:
+                if self._voice is refs:
+                    value = max(0, int(float(event.control.value or 0)))
                     await ui._app_icon_service().chat_audio_command("seek", value)
-                except Exception:
-                    pass
+            except Exception:
+                pass
+            finally:
+                refs["scrubbing"] = False
         async def toggle(_):
             await self.toggle_voice(refs)
         play.on_click = toggle
         slider.on_change = scrubbing
         slider.on_change_end = seek_end
-        controls = [ft.Row(spacing=8, tight=True, controls=[
-            play,
-            ft.Column(tight=True, spacing=2, expand=True, controls=[
-                ft.Row(spacing=3, tight=True, controls=bars), slider])])]
+        self._voice_progress(refs, 0)
+        waveform = ft.Stack(height=24, expand=True, controls=[
+            ft.Container(height=24, alignment=ft.Alignment.CENTER,
+                content=ft.Row(height=20, spacing=0, alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=bars)), slider])
+        strip = ft.Container(height=32, data="voice-message-strip", content=ft.Row(
+            spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[play, waveform]))
         transcript = str(message.get("_transcript") or "").strip()
-        controls.append(ft.Row(
-            spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            controls=[clock] + ([ft.Text(transcript, size=11.5, color=color, selectable=True,
-                                         expand=True, max_lines=4)] if transcript else [])))
-        return ft.Container(width=min(232, max(150, int(112 + duration * 2.2))),
-                            padding=ft.Padding(2, 4, 10, 4),
-                            content=ft.Column(tight=True, spacing=2, controls=controls))
+        body = ft.Column(tight=True, spacing=4, controls=[strip,
+            ft.Text(transcript, size=11.5, color=color, selectable=True, max_lines=4)]) if transcript else strip
+        return ft.Container(width=min(172, max(116, int(112 + duration))), content=body)
+
+    @staticmethod
+    def _voice_progress(refs, position):
+        fraction = max(0, min(1, position / max(1, refs["slider"].max)))
+        for index, bar in enumerate(refs["bars"]):
+            bar.opacity = 1 if index <= fraction * (len(refs["bars"]) - 1) else 0.4
 
     async def toggle_voice(self, refs):
         """同一条语音再次点击只暂停/继续；换一条时先关掉上一条再打开新文件。"""
         ui = self.ui
         current = self._voice
         if current is not None and current is refs and refs["path"]:
+            scope, epoch, generation = ui._cache_scope(), ui.chat_epoch, self._voice_generation
             service = ui._app_icon_service()
             if refs["playing"]:
                 state = await service.chat_audio_command("pause")
+                if (self._voice is not refs or generation != self._voice_generation
+                        or scope != ui._cache_scope() or epoch != ui.chat_epoch):
+                    return
                 refs["playing"] = False
                 self._voice_task_stop(refs)
             else:
                 state = await service.chat_audio_command("play")
+                if (self._voice is not refs or generation != self._voice_generation
+                        or scope != ui._cache_scope() or epoch != ui.chat_epoch):
+                    return
                 refs["playing"] = bool(state.get("available") and state.get("ready"))
                 if refs["playing"]:
                     self._voice_task_start(refs)
@@ -306,14 +321,26 @@ class ChatMedia:
             return
         self._voice_busy = True
         scope, epoch, account = ui._cache_scope(), ui.chat_epoch, ui.phone
+        generation = self._voice_generation
         try:
             if self._voice is not None:
                 await self._voice_stop()
+                generation += 1
+            if (scope != ui._cache_scope() or epoch != ui.chat_epoch
+                    or generation != self._voice_generation):
+                return
             path = await asyncio.to_thread(self._download, refs["message"], scope, account)
-            if scope != ui._cache_scope() or epoch != ui.chat_epoch:
+            if (scope != ui._cache_scope() or epoch != ui.chat_epoch
+                    or generation != self._voice_generation):
                 return
             service = ui._app_icon_service()
             state = await service.chat_audio_open(str(path))
+            if (scope != ui._cache_scope() or epoch != ui.chat_epoch
+                    or generation != self._voice_generation):
+                # _voice_busy prevents newer opens until this old open is
+                # closed, so cleanup cannot stop a new room's voice message.
+                await service.chat_audio_command("stop")
+                return
             if not state.get("available"):
                 # 旧 APK 没有气泡播放接口：退回原来的播放对话框，不能把热更新的 Python 变成不可播。
                 if str(state.get("reason") or "") in {
@@ -335,12 +362,12 @@ class ChatMedia:
         refs["play"].icon = ft.Icons.PAUSE_ROUNDED if refs["playing"] else ft.Icons.PLAY_ARROW_ROUNDED
         refs["play"].tooltip = "暂停" if refs["playing"] else "播放"
         if not refs["playing"]:
-            for bar, height in zip(refs["bars"], self.VOICE_BARS):
-                bar.height = height
+            for index, bar in enumerate(refs["bars"]):
+                bar.scale = self.VOICE_BARS[index % len(self.VOICE_BARS)] / 20
         self._voice_paint(refs)
 
     def _voice_paint(self, refs):
-        for control in (*refs["bars"], refs["play"], refs["slider"], refs["clock"]):
+        for control in (*refs["bars"], refs["play"], refs["slider"]):
             try:
                 control.update()
             except (RuntimeError, AssertionError):
@@ -357,12 +384,14 @@ class ChatMedia:
             task.cancel()
 
     async def _voice_stop(self):
+        self._voice_generation += 1
         refs, self._voice = self._voice, None
-        if refs is None:
+        if refs is not None:
+            self._voice_task_stop(refs)
+            refs["playing"] = False
+            self._voice_icon(refs)
+        elif not self._voice_busy:
             return
-        self._voice_task_stop(refs)
-        refs["playing"] = False
-        self._voice_icon(refs)
         try:
             await self.ui._app_icon_service().chat_audio_command("stop")
         except Exception:
@@ -382,15 +411,16 @@ class ChatMedia:
                 if ready:
                     total = max(1000, int(state.get("duration") or refs["duration"]))
                     position = max(0, int(state.get("position") or 0))
-                    refs["slider"].max = total
-                    refs["slider"].value = min(position, total)
-                    refs["clock"].value = self._voice_clock(position)
+                    if not refs.get("scrubbing"):
+                        refs["slider"].max = total
+                        refs["slider"].value = min(position, total)
+                        self._voice_progress(refs, position)
                     refs["playing"] = bool(state.get("playing"))
                 # 异步 prepare 期间保持“正在播放”的外观，避免第一帧就退回播放图标。
                 if refs["playing"]:
                     refs["phase"] = (refs["phase"] + 1) % len(self.VOICE_BARS)
                     for index, bar in enumerate(refs["bars"]):
-                        bar.height = self.VOICE_BARS[(index + refs["phase"]) % len(self.VOICE_BARS)]
+                        bar.scale = self.VOICE_BARS[(index + refs["phase"]) % len(self.VOICE_BARS)] / 20
                 self._voice_icon(refs)
                 if not refs["playing"]:
                     return

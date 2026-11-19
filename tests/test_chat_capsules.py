@@ -29,6 +29,30 @@ class ChatCapsuleTests(unittest.IsolatedAsyncioTestCase):
     setUp = fixtures.LiquidContactsTests.setUp
     make_ui = fixtures.LiquidContactsTests.make_ui
 
+    def test_media_hides_time_and_voice_uses_a_compact_single_line_in_all_themes(self):
+        for style in STYLES:
+            for own in (False, True):
+                for kind in ("text", "image", "audio", "video", "file"):
+                    with self.subTest(style=style, own=own, kind=kind):
+                        ui = self.make_ui(style)
+                        row = ui.build_message_bubble({
+                            "sender": ui.phone if own else ui.friends[0]["phone"],
+                            "type": kind, "id": "compact-test", "msg": "正文", "time": "12:34:56",
+                            "_local_image": "D:/offline-photo-original.jpg",
+                            "attachment": {"voice": kind == "audio", "duration": 3, "name": "notes.txt"},
+                        })
+                        times = [node for node in walk(row)
+                                 if isinstance(node, ft.Text) and node.value == "12:34:56"]
+                        self.assertEqual(len(times), 1 if kind == "text" else 0)
+                        if kind == "audio":
+                            bubble = tagged(row, "chat-message-bubble")
+                            self.assertLessEqual(bubble.width, 186)
+                            strip = tagged(bubble, "voice-message-strip")
+                            self.assertEqual(strip.height, 32)
+                            bars = [node for node in walk(bubble) if getattr(node, "data", None) == "voice-waveform-bar"]
+                            self.assertEqual(len(bars), 12)
+                            self.assertTrue(all(bar.border is None and bar.height == 20 for bar in bars))
+
     def test_contact_tap_passes_one_shared_avatar_from_row_to_header_in_each_theme(self):
         for style in STYLES:
             for group in (False, True):

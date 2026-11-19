@@ -233,11 +233,40 @@ class ClientMediaTests(unittest.IsolatedAsyncioTestCase):
                    "attachment": {"voice": True, "duration": 3, "size": 48213}}
         body = controller.render(message, True)
         texts = [str(c.value) for c in walk(body) if isinstance(c, ft.Text)]
+        self.assertEqual(texts, [])
+        self.assertLessEqual(body.width, 172)
+        self.assertEqual(body.content.height, 32)
         self.assertFalse([t for t in texts if "KB" in t or "MB" in t])
         self.assertTrue(any(isinstance(c, ft.Slider) for c in walk(body)))
         # 条形动画在气泡内部，播放/暂停由同一个 IconButton 切换。
         self.assertTrue(any(isinstance(c, ft.IconButton) and c.icon == ft.Icons.PLAY_ARROW_ROUNDED
                             for c in walk(body)))
+
+    async def test_voice_playback_scales_waveform_without_changing_layout_height(self):
+        import flet as ft
+        ui = SimpleNamespace(palette=SimpleNamespace(text="#111111", on_accent="#ffffff"))
+        controller = ChatMedia(ui)
+        message = {"type": "audio", "id": "fixed-height",
+                   "attachment": {"voice": True, "duration": 60}}
+        body = controller.render(message, False)
+        refs = None
+        def capture(value):
+            nonlocal refs
+            refs = value
+        with patch.object(controller, "toggle_voice", side_effect=capture):
+            from test_ui_versions import walk
+            button = next(c for c in walk(body) if isinstance(c, ft.IconButton))
+            await button.on_click(None)
+        original = (body.width, body.content.height, [bar.height for bar in refs["bars"]])
+        controller._voice = refs
+        refs["playing"] = True
+        states = [{"available": True, "ready": True, "duration": 60000,
+                   "position": index * 1000, "playing": index < 5} for index in range(6)]
+        ui._app_icon_service = lambda: SimpleNamespace(chat_audio_state=AsyncMock(side_effect=states))
+        with patch.object(controller, "_voice_paint"), patch("jimi_chat_media.asyncio.sleep", new=AsyncMock()):
+            await controller._voice_poll(refs)
+        self.assertEqual((body.width, body.content.height, [bar.height for bar in refs["bars"]]), original)
+        self.assertTrue(all(isinstance(bar.scale, (int, float)) for bar in refs["bars"]))
 
     async def test_transcribe_writes_text_back_to_the_voice_message(self):
         message = {"type": "audio", "id": "voice-1", "attachment": {"voice": True, "duration": 2}}
@@ -254,6 +283,73 @@ class ClientMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message["_transcript"], "你好世界")
         ui.render_chat_messages.assert_called_once()
         ui.show_chat_error.assert_not_called()
+
+    async def test_pending_voice_open_cannot_survive_room_account_or_stop_change(self):
+        for change in ("room", "account", "stop"):
+            with self.subTest(change=change):
+                ui = SimpleNamespace(chat_epoch=1, phone="a", scope="first", show_chat_error=Mock())
+                ui._cache_scope = lambda: ui.scope
+                controller = ChatMedia(ui)
+                async def opened(path):
+                    if change == "room":
+                        ui.chat_epoch += 1
+                    elif change == "account":
+                        ui.scope = "second"
+                        ui.phone = "b"
+                    await controller.stop()
+                    return {"available": True, "ready": False}
+                service = SimpleNamespace(chat_audio_open=AsyncMock(side_effect=opened),
+                                          chat_audio_command=AsyncMock())
+                ui._app_icon_service = lambda: service
+                controller._download = Mock(return_value=Path("fixture.wav"))
+                controller._voice_icon = Mock()
+                controller._voice_task_start = Mock()
+                refs = {"message": {"id": "voice"}, "path": "", "playing": False}
+                await controller.toggle_voice(refs)
+                self.assertIsNone(controller._voice)
+                controller._voice_task_start.assert_not_called()
+                self.assertTrue(service.chat_audio_command.await_count >= 1)
+                self.assertTrue(all(call.args[0] == "stop" for call in service.chat_audio_command.await_args_list))
+
+    async def test_late_resume_reply_does_not_stop_or_repaint_new_room_voice(self):
+        ui = SimpleNamespace(chat_epoch=1, phone="a", _cache_scope=lambda: "scope", show_chat_error=Mock())
+        controller = ChatMedia(ui)
+        old = {"message": {"id": "old"}, "path": "old.wav", "playing": False, "task": None}
+        new = {"message": {"id": "new"}, "path": "", "playing": False, "task": None}
+        controller._voice = old
+        controller._download = Mock(return_value=Path("new.wav"))
+        controller._voice_icon = Mock()
+        controller._voice_task_start = Mock()
+        async def command(action):
+            if action == "play":
+                ui.chat_epoch += 1
+                await controller.stop()
+                await controller.toggle_voice(new)
+            return {"available": True, "ready": True}
+        service = SimpleNamespace(chat_audio_command=AsyncMock(side_effect=command),
+                                  chat_audio_open=AsyncMock(return_value={"available": True, "ready": True}))
+        ui._app_icon_service = lambda: service
+        await controller.toggle_voice(old)
+        self.assertIs(controller._voice, new)
+        controller._voice_task_start.assert_called_once_with(new)
+        self.assertEqual([call.args[0] for call in service.chat_audio_command.await_args_list], ["play", "stop"])
+
+    async def test_stop_during_previous_voice_cleanup_cancels_next_open(self):
+        ui = SimpleNamespace(chat_epoch=1, phone="a", _cache_scope=lambda: "scope", show_chat_error=Mock())
+        controller = ChatMedia(ui)
+        controller._voice = {"playing": True, "task": None}
+        controller._voice_icon = Mock()
+        controller._download = Mock(return_value=Path("new.wav"))
+        async def command(action):
+            if service.chat_audio_command.await_count == 1:
+                await controller.stop()
+            return {"available": True}
+        service = SimpleNamespace(chat_audio_command=AsyncMock(side_effect=command), chat_audio_open=AsyncMock())
+        ui._app_icon_service = lambda: service
+        await controller.toggle_voice({"message": {"id": "new"}, "path": "", "playing": False})
+        self.assertIsNone(controller._voice)
+        controller._download.assert_not_called()
+        service.chat_audio_open.assert_not_awaited()
 
     async def test_transcribe_reports_missing_model_without_writing_text(self):
         message = {"type": "audio", "id": "voice-2", "attachment": {"voice": True, "duration": 2}}
