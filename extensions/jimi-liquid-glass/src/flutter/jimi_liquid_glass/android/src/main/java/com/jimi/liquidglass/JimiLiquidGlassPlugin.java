@@ -48,6 +48,19 @@ public final class JimiLiquidGlassPlugin
     }
 
     @Override public void onMethodCall(MethodCall call, MethodChannel.Result result) {
+        if ("animePlayerSupported".equals(call.method)) {
+            result.success(activity != null && !activity.isFinishing());
+            return;
+        }
+        if ("openAnimePlayer".equals(call.method)) {
+            try {
+                result.success(AnimePlayerActivity.open(activity, call.argument("url"),
+                        call.argument("title"), call.argument("referer")));
+            } catch (RuntimeException | LinkageError failure) {
+                result.error("anime_player_unavailable", "无法打开番剧播放器", null);
+            }
+            return;
+        }
         if ("functionEvents".equals(call.method)) {
             result.success(NativeFunctionSessions.events(call.argument("session_id")));
             return;

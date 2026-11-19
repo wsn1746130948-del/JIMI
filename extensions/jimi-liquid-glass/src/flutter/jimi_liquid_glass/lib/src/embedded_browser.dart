@@ -192,12 +192,16 @@ class _EmbeddedBrowserControlState extends State<EmbeddedBrowserControl>
       child: AndroidView(
         viewType: 'jimi/embedded_browser',
         layoutDirection: Directionality.of(context),
-        creationParams: {'bgcolor': _configuration['bgcolor']},
-        creationParamsCodec: const StandardMessageCodec(),
-        // Web pages own scrolling, text selection and pinch zoom in this region.
-        gestureRecognizers: {
-          Factory<OneSequenceGestureRecognizer>(EagerGestureRecognizer.new),
+        creationParams: {
+          'bgcolor': _configuration['bgcolor'],
+          'feedVideo': widget.control.getBool('feed_gestures', false)!,
         },
+        creationParamsCodec: const StandardMessageCodec(),
+        // Feed videos share the gesture arena with the vertical post pager.
+        // Normal browser pages retain native scrolling, selection and zoom.
+        gestureRecognizers: widget.control.getBool('feed_gestures', false)!
+            ? {Factory<OneSequenceGestureRecognizer>(TapGestureRecognizer.new)}
+            : {Factory<OneSequenceGestureRecognizer>(EagerGestureRecognizer.new)},
         onPlatformViewCreated: _created,
       ),
     );

@@ -54,6 +54,8 @@ REQUIRED_APP_FILES = (
     "jimi_function_access.py", "jimi_function_effects.py", "jimi_ai_attachments.py",
     "jimi_feature_flags.py", "jimi_feature_flags_ui.py",
     "jimi_chat_composer.py", "jimi_chat_media.py",
+    "jimi_oxygen.py", "jimi_oxygen_feed.py", "jimi_oxygen_search.py",
+    "jimi_oxygen_anime.py", "jimi_animeko.py", "jimi_animeko_web.py",
     "jimi_storage_cleanup.py", "jimi_storage_ui.py", "jimi_server_connection.py",
     "jimi_browser.py", "jimi_compose_ui.py", "jimi_ai.py", "jimi_plus_ui.py", "jimi_group_assistant_ui.py",
     "jimi_background_messages.py", "jimi_private_chat_ui.py", "jimi_ban_appeals_ui.py", "jimi_feedback_ui.py", "jimi_feedback_log.py",
@@ -158,7 +160,7 @@ def packaging_exclusions(root: Path) -> list[str]:
     # CLI --exclude overrides the TOML list. Merge first and expand patterns
     # ourselves; serious_python compares each argument to a literal path.
     excluded.update({"extensions", "previews", "build", "build_apk.py", "apk_delta_report.py", "assets/app_icons",
-                     "jimi_feature_flags_server.py", "jimi_chat_media_server.py", "mobile_features.json",
+                     "jimi_feature_flags_server.py", "jimi_chat_media_server.py", "mobile_features.json", "jimi_oxygen_server.py", "oxygen",
                      "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin",
                      "jimi_group_assistant.py", "jimi_server_runtime.py", "jimi_remote_admin.py",
                      "jimi_ban_appeals_server.py", "jimi_private_relay.py", "bans_db.json",

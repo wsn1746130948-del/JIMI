@@ -6,6 +6,7 @@ import 'package:flet/flet.dart';
 import 'package:flutter/widgets.dart';
 
 import 'chat_composer.dart';
+import 'oxygen_search.dart';
 import 'update_native.dart';
 
 class Extension extends FletExtension {
@@ -13,6 +14,8 @@ class Extension extends FletExtension {
   Widget? createWidget(Key? key, Control control) =>
       control.type == 'JimiChatComposer'
       ? ChatComposerControl(key: key, control: control)
+      : control.type == 'JimiOxygenSearch'
+      ? OxygenSearchControl(key: key, control: control)
       : null;
 
   @override

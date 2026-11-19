@@ -22,6 +22,7 @@ import 'header_viewport.dart';
 import 'chat_avatar_flight.dart';
 import 'center_tip.dart';
 import 'minimal_tabs.dart';
+import 'oxygen_dock.dart';
 import 'functions_grid.dart';
 
 class Extension extends FletExtension {
@@ -35,6 +36,8 @@ class Extension extends FletExtension {
         return FunctionsGridControl(key: key, control: control);
       case 'JimiMinimalTabs':
         return MinimalTabsControl(key: key, control: control);
+      case 'JimiOxygenDock':
+        return OxygenDockControl(key: key, control: control);
       case 'JimiCenterTip':
         return RootCenterTip(key: key, child: control.buildWidget('content')!);
       case 'JimiChatAvatarAnchor':

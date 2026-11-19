@@ -420,7 +420,7 @@ def mine_page(ui: Any, version: str = "") -> ft.Control:
         content=ft.Column(expand=True, spacing=0, controls=[header(ui, "我的"),
             ft.Container(expand=True, padding=ft.Padding(18, 4, 18, 20),
                 content=ft.ListView(expand=True, spacing=11,
-                    controls=[profile, *menus, ui.plus_menu_card(), footer, *ui._mine_footer_links()]))]))
+                    controls=[profile, *menus, *ui.edition_menu_cards(), ui.plus_menu_card(), footer, *ui._mine_footer_links()]))]))
     return (ui._float_mine_header(view, horizontal_padding=18, bottom_gap=20)
             if getattr(ui, "_header_viewport_ready", False) else view)
 
@@ -537,7 +537,7 @@ def search_page(ui: Any) -> ft.Control:
     ui.search_result_host = ft.Container(expand=True, alignment=ft.Alignment.TOP_CENTER,
         content=ft.ListView(expand=True, spacing=12, padding=ft.Padding(18, 6, 18, 18),
                             controls=[announcement, ui._functions.panel()]))
-    controls = [header(ui, "搜索"), search_box(ui),
+    controls = [ft.Container(height=0) if getattr(ui, "oxygen_active", False) and ui.feature_enabled("oxygen_assistant") and ui.feature_enabled("ai_search") else header(ui, "搜索"), search_box(ui),
         ft.Container(padding=ft.Padding(18, 0, 18, 12), content=ft.Row(spacing=12, controls=[
             primary_button(ui, "搜索", lambda _: ui.page.run_task(ui.perform_normal_search),
                             icon=ft.Icons.SEARCH_ROUNDED, expand=True),

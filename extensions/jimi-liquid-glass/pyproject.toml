@@ -22,6 +22,7 @@ include = ["jimi_liquid_glass", "flutter.jimi_liquid_glass"]
 # Ship renderer sources and shader assets, never Flutter build/test caches.
 "flutter.jimi_liquid_glass" = [
     "pubspec.yaml",
+    "LICENSE",
     "lib/**/*.dart",
     "shaders/*.frag",
     "android/build.gradle",

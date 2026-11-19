@@ -47,6 +47,7 @@ _SECTIONS = {
     "appeal.approve": "appeals", "appeal.reject": "appeals",
     "function.publish": "functions", "function.unpublish": "functions",
     "feature_flags.save": "feature_flags",
+    "oxygen.hide": "oxygen_posts", "oxygen.publish_anime": "oxygen_posts", "oxygen.edit_anime": "oxygen_posts",
 }
 _UNITS = [("小时", "小时"), ("天", "天"), ("星期", "星期"), ("月", "月")]
 _MODES = [("chat", "聊天封禁"), ("full", "完全封禁")]
@@ -119,7 +120,7 @@ class RemoteActions:
             return store.snapshot()
         if section == "functions":
             return self._function_publisher().catalog()["payload"]["items"]
-        if section in ("feedback", "appeals"):
+        if section in ("feedback", "appeals", "oxygen_posts"):
             if not target:
                 return {}
             try:
@@ -162,6 +163,23 @@ class RemoteActions:
     def _forms(self, section, target):
         # 表单是允许操作的声明，不授予权限；提交时仍重新生成并校验，密码/API key 不填回客户端。
         f = _field
+        if section == "oxygen_posts":
+            from jimi_oxygen_server import MAX_SOURCE_TEXT, SOURCE_HINT, source_lines
+            post = self._snapshot(section, target) if target else {}
+            if post.get("hidden"):
+                return []
+            forms = [_form("oxygen.hide", "下架帖子", destructive=True)] if target else []
+            if target and post["kind"] != "anime":
+                return forms
+            fields = [
+                f("subject_id", "Bangumi 条目 ID（subject/ 后的数字）", value=str(post.get("subject_id") or ""), maximum=10),
+                f("title", "片名", value=post.get("title", ""), maximum=120),
+                f("description", "简介", "textarea", post.get("text", ""), maximum=2000),
+                f("sources", "补充片源（可选）", "textarea", source_lines(post.get("anime_sources", [])),
+                  required=False, maximum=MAX_SOURCE_TEXT, placeholder=SOURCE_HINT)]
+            if target:
+                return [_form("oxygen.edit_anime", "编辑番剧和片源", fields), *forms]
+            return [_form("oxygen.publish_anime", "发布番剧卡", fields)]
         if section == "feature_flags":
             flags = self._snapshot(section, target)["flags"]
             return [_form("feature_flags.save", "手机功能开关", [
@@ -450,6 +468,8 @@ class RemoteActions:
             target = values["channel"]
         elif action == "feature_flags.save":
             target = "手机功能开关"
+        elif action == "oxygen.publish_anime":
+            target = "Bangumi 条目 " + values["subject_id"]
         elif action == "function.publish":
             target = "功能库"
         elif action == "moderation.words":
@@ -486,6 +506,16 @@ class RemoteActions:
                 del self._receipts[key]
         while len(self._receipts) >= 256:
             self._receipts.popitem(last=False)
+
+    def _do_oxygen_hide(self, target, v):
+        self.backend["oxygen_feed"].unpublish(target)
+
+    def _do_oxygen_publish_anime(self, target, v):
+        self.backend["oxygen_feed"].publish_anime(v["subject_id"], v["title"], v["description"], v["sources"])
+
+    def _do_oxygen_edit_anime(self, target, v):
+        self.backend["oxygen_feed"].publish_anime(v["subject_id"], v["title"], v["description"], v["sources"],
+                                                  post_id=target)
 
     def _do_feedback_accept(self, target, v):
         self.backend["feedback_service"].accept(target)

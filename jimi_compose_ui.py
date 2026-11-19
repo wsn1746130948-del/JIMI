@@ -45,7 +45,8 @@ def _safe_insets(ui: Any) -> dict[str, float]:
 
 
 def enabled(ui: Any) -> bool:
-    return bool(getattr(ui, "liquid_ui", False) and getattr(ui, "_compose_primary_ready", False))
+    return bool(getattr(ui, "liquid_ui", False) and getattr(ui, "_compose_primary_ready", False)
+                and not getattr(ui, "oxygen_active", False))
 
 
 def current(ui: Any) -> Any:
@@ -232,6 +233,7 @@ class Controller:
         status = getattr(ui, "_contacts_status", None)
         return {"generation": self.generation, "nav_ack": self.nav_ack,
             "features": ui._feature_flags.effective() if hasattr(ui, "_feature_flags") else {},
+            "edition_switch": ui.feature_enabled("oxygen"),
             "tab": TABS.index(ui.active_tab) if ui.active_tab in TABS else 0,
             "safe_insets": _safe_insets(ui),
             "dark": ui.dark, "accent": ui.palette.accent, "advanced": ui.advanced_material_active,
@@ -461,6 +463,9 @@ class Controller:
                         ui.open_chat(row, is_group=group, flight_id=flight_id)
                     else:
                         ui.open_chat(row, is_group=group)
+            return
+        if name == "oxygen":
+            ui.switch_edition()
             return
         actions = {"account": ui.open_account_page, "appearance": ui.open_appearance_page,
             "functions": ui.open_functions_page,

@@ -31,6 +31,10 @@ class ChatComposerControl extends StatelessWidget {
       active: control.getBool('active', true)! && !control.disabled,
       voiceIntroSeen: control.getBool('voice_intro_seen', false)!,
       allowImages: control.getBool('allow_images', true)!,
+      allowAudio: control.getBool('allow_audio', true)!,
+      allowVideo: control.getBool('allow_video', true)!,
+      allowFiles: control.getBool('allow_files', true)!,
+      allowDictation: control.getBool('allow_dictation', true)!,
       mode: control.getString('mode', 'chat')!,
       hasAttachments: control.getBool('has_attachments', false)!,
       accent: control.getColor('accent', context) ?? const Color(0xff2563eb),
@@ -61,6 +65,10 @@ class ChatComposer extends StatefulWidget {
     this.active = true,
     this.voiceIntroSeen = false,
     this.allowImages = true,
+    this.allowAudio = true,
+    this.allowVideo = true,
+    this.allowFiles = true,
+    this.allowDictation = true,
     this.mode = 'chat',
     this.hasAttachments = false,
     this.accent = const Color(0xff2563eb),
@@ -77,6 +85,7 @@ class ChatComposer extends StatefulWidget {
   final String mode;
   final bool hasAttachments;
   final bool active, allowImages, dark, voiceIntroSeen;
+  final bool allowAudio, allowVideo, allowFiles, allowDictation;
   final Color accent, onAccent, textColor, subtext, surfaceColor;
   final ValueChanged<Map<String, dynamic>> onAction;
   final VoiceEngine? voiceEngine;
@@ -106,6 +115,8 @@ class _ChatComposerState extends State<ChatComposer>
   int _generation = 0, _seconds = 0;
   bool _holdTriggered = false, _menuOpen = false;
   bool _writingRecognition = false;
+  bool _holdKeyboard = false;
+  int? _dictationPointer;
   bool _preparingDictation = false;
   late bool _voiceIntroSeen;
   double _level = 0, _progress = 0;
@@ -120,7 +131,11 @@ class _ChatComposerState extends State<ChatComposer>
       _mode == _VoiceMode.preparing || _mode == _VoiceMode.finishing;
   bool get _hasText => _text.trim().isNotEmpty;
   bool get _search => widget.mode == 'search';
-  bool get _ai => widget.mode == 'ai';
+  bool get _oxygen => widget.mode == 'oxygen';
+  bool get _ai => widget.mode == 'ai' || _oxygen;
+  bool get _canRecordVoice => widget.mode == 'chat' && widget.allowAudio;
+  bool get _canAttach => !_search && (widget.allowImages || widget.allowFiles ||
+      (!_ai && (widget.allowAudio || widget.allowVideo)));
   bool get _canSend => !_search && (_hasText || widget.hasAttachments);
 
   @override
@@ -227,13 +242,22 @@ class _ChatComposerState extends State<ChatComposer>
   @override
   void didUpdateWidget(ChatComposer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.sessionKey != widget.sessionKey ||
+        !widget.allowDictation || !widget.active) {
+      _dictationPointer = null;
+      _holdKeyboard = false;
+    }
     // A stale Python patch must not undo a local acknowledgement while its
     // persistence event is still travelling back to the controller.
     _voiceIntroSeen = _voiceIntroSeen || widget.voiceIntroSeen;
     if (oldWidget.sessionKey != widget.sessionKey ||
-        (!widget.active && oldWidget.active)) {
+        (!widget.active && oldWidget.active) ||
+        (oldWidget.allowDictation && !widget.allowDictation && _preparingDictation) ||
+        (oldWidget.allowAudio && !widget.allowAudio &&
+            (_mode == _VoiceMode.holding || (_busy && !_preparingDictation)))) {
       _abort();
     }
+    if (!_canAttach && _menuOpen) _closeMenu(immediate: true);
     if (_fieldController == null) _text = widget.textValue;
     _scheduleFieldDiscovery();
     _menu?.markNeedsBuild();
@@ -326,9 +350,10 @@ class _ChatComposerState extends State<ChatComposer>
     final items = <(String, String, IconData)>[
       if (widget.allowImages)
         ('image', _ai ? '照片' : '图片', Icons.image_outlined),
-      ('file', _ai ? '文档' : '文件', Icons.insert_drive_file_outlined),
-      if (!_ai) ('audio', '音频', Icons.audio_file_outlined),
-      if (!_ai) ('video', '视频', Icons.videocam_outlined),
+      if (widget.allowFiles)
+        ('file', _ai ? '文档' : '文件', Icons.insert_drive_file_outlined),
+      if (!_ai && widget.allowAudio) ('audio', '音频', Icons.audio_file_outlined),
+      if (!_ai && widget.allowVideo) ('video', '视频', Icons.videocam_outlined),
     ];
     return Stack(
       children: [
@@ -438,7 +463,9 @@ class _ChatComposerState extends State<ChatComposer>
       builder: (context) => AlertDialog(
         title: const Text('语音使用说明'),
         content: Text(
-          widget.mode == 'chat'
+          _oxygen
+              ? '按住中间的“按住说话”即可转文字，松开结束。点击键盘图标可以恢复文字输入。'
+              : _canRecordVoice
               ? '点按：语音输入，自动转成文字。\n\n长按：录制并发送语音。'
               : '点按麦克风开始语音输入，再点一次结束。识别结果会填入输入框，不会自动发送。',
         ),
@@ -491,7 +518,7 @@ class _ChatComposerState extends State<ChatComposer>
     }
     if (!_valid(generation)) return false;
     _emit('info', {
-      'message': widget.mode == 'chat'
+      'message': _canRecordVoice
           ? '语音已就绪，轻触转文字，长按发语音'
           : '语音已就绪，点按麦克风即可转成文字',
     });
@@ -500,7 +527,7 @@ class _ChatComposerState extends State<ChatComposer>
   }
 
   // 审阅说明：准备和录音都检查相同代次及长按指针是否仍在，防止迟到初始化启动无主录音。
-  Future<void> _start({required bool holding}) async {
+  Future<void> _start({required bool holding, bool untilRelease = false}) async {
     if (!widget.active || _mode != _VoiceMode.idle) return;
     if (!_voiceIntroSeen) {
       await _showVoiceIntro();
@@ -524,12 +551,14 @@ class _ChatComposerState extends State<ChatComposer>
         if (_valid(generation)) setState(() => _mode = _VoiceMode.idle);
         return;
       }
-      if (!_valid(generation) || (holding && _pointerId == null)) {
+      if (!_valid(generation) || (holding && _pointerId == null) ||
+          (untilRelease && _dictationPointer == null)) {
         if (_valid(generation)) setState(() => _mode = _VoiceMode.idle);
         return;
       }
       await _engine.start(dictation: !holding);
-      if (!_valid(generation) || (holding && _pointerId == null)) {
+      if (!_valid(generation) || (holding && _pointerId == null) ||
+          (untilRelease && _dictationPointer == null)) {
         await _engine.cancel();
         if (_valid(generation)) setState(() => _mode = _VoiceMode.idle);
         return;
@@ -575,7 +604,7 @@ class _ChatComposerState extends State<ChatComposer>
     if (widget.mode == 'chat' && _mode == _VoiceMode.idle && !_hasText) {
       _holdTimer = Timer(const Duration(milliseconds: 220), () {
         _holdTriggered = true;
-        unawaited(_start(holding: true));
+        if (_canRecordVoice) unawaited(_start(holding: true));
       });
     }
   }
@@ -628,12 +657,17 @@ class _ChatComposerState extends State<ChatComposer>
 
   void _activate() {
     if (!widget.active || _busy || _voiceIntroDialog != null) return;
-    if (_mode == _VoiceMode.dictation) {
+    if (_oxygen && _holdKeyboard && !_listening) {
+      setState(() => _holdKeyboard = false);
+    } else if (_mode == _VoiceMode.dictation) {
       unawaited(_finish());
     } else if (_canSend) {
       _closeMenu();
       _emit('send', {'text': _fieldController?.text ?? _text});
-    } else {
+    } else if (_oxygen && widget.allowDictation) {
+      FocusScope.of(context).unfocus();
+      setState(() => _holdKeyboard = true);
+    } else if (widget.allowDictation) {
       unawaited(_start(holding: false));
     }
   }
@@ -874,11 +908,11 @@ class _ChatComposerState extends State<ChatComposer>
     // 搜索框是固定高度的单行输入：麦克风必须与左侧搜索图标、文字在同一条中线上。
     // 聊天与 AI 追问可多行增高，按钮贴在底部，避免随行数上下跳动。
     final singleLine = _search;
-    final label = dictation
+    final label = _oxygen && _holdKeyboard ? '切换到键盘' : dictation
         ? '停止转文字'
         : _canSend
         ? '发送'
-        : widget.mode == 'chat'
+        : _canRecordVoice
         ? '轻触转文字，长按发语音'
         : '语音输入';
     return Column(
@@ -909,7 +943,7 @@ class _ChatComposerState extends State<ChatComposer>
                         ? '正在处理语音…'
                         : _partial.isNotEmpty
                         ? _partial
-                        : '正在听… 轻触右侧结束转文字',
+                        : _oxygen ? '正在听… 松开结束' : '正在听… 轻触右侧结束转文字',
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(color: widget.subtext, fontSize: 12),
@@ -922,7 +956,7 @@ class _ChatComposerState extends State<ChatComposer>
           crossAxisAlignment:
               singleLine ? CrossAxisAlignment.center : CrossAxisAlignment.end,
           children: [
-            if (!_search)
+            if (_canAttach)
               CompositedTransformTarget(
                 link: _plusLink,
                 child: SizedBox(
@@ -957,7 +991,34 @@ class _ChatComposerState extends State<ChatComposer>
               ),
             if (widget.mention != null) widget.mention!,
             Expanded(
-              child: KeyedSubtree(key: _fieldKey, child: widget.input),
+              child: !_oxygen ? KeyedSubtree(key: _fieldKey, child: widget.input) :
+              Stack(alignment: Alignment.center, children: [
+                Offstage(offstage: _holdKeyboard, child: KeyedSubtree(key: _fieldKey, child: widget.input)),
+                if (_holdKeyboard)
+                  Listener(
+                    behavior: HitTestBehavior.opaque,
+                    onPointerDown: (event) {
+                      if (_dictationPointer != null || _busy || _listening) return;
+                      _dictationPointer = event.pointer;
+                      unawaited(_start(holding: false, untilRelease: true));
+                    },
+                    onPointerUp: (event) {
+                      if (event.pointer != _dictationPointer) return;
+                      _dictationPointer = null;
+                      if (_listening) {
+                        setState(() => _holdKeyboard = false);
+                        unawaited(_finish());
+                      }
+                    },
+                    onPointerCancel: (_) {
+                      _dictationPointer = null;
+                      if (_downloadDialog == null && _voiceIntroDialog == null) _abort();
+                    },
+                    child: SizedBox(height: 46, width: double.infinity,
+                        child: Center(child: Text(_listening ? '松开结束' : '按住说话',
+                            style: TextStyle(color: widget.textColor, fontWeight: FontWeight.w600)))),
+                  ),
+              ]),
             ),
             Padding(
               padding: EdgeInsets.only(left: 2, bottom: singleLine ? 0 : 2),
@@ -1006,7 +1067,8 @@ class _ChatComposerState extends State<ChatComposer>
                                 height: 24,
                               )
                             : Icon(
-                                _canSend
+                                _holdKeyboard ? Icons.keyboard_alt_outlined :
+                                _canSend || !widget.allowDictation
                                     ? Icons.send_rounded
                                     : Icons.mic_none_rounded,
                                 color: _search

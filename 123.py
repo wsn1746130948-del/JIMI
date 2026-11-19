@@ -31,6 +31,7 @@ from jimi_feedback_server import FeedbackService
 from jimi_private_relay import PrivateRelay, RelayDirectory
 from jimi_functions_server import FunctionPublisher, install_function_routes, build_functions_tab
 from jimi_feature_flags_server import FeatureFlagStore, install_feature_flag_routes, build_feature_flags_tab
+from jimi_oxygen_server import OxygenError, OxygenFeed, build_oxygen_admin
 import jimi_chat_media_server as chat_media
 import jimi_server_runtime as server_runtime
 import jimi_ai as ai_runtime
@@ -858,7 +859,7 @@ def enforce_account_ban():
         # or unauthenticated frame bodies in the normal chat moderation hooks.
         return None
     # Remote administration has its own credential, independent of app accounts.
-    if request.blueprint == "jimi_remote_admin":
+    if request.blueprint in {"jimi_remote_admin", "oxygen"}:
         return None
     if request.endpoint in PUBLIC_BOOTSTRAP_ENDPOINTS:
         return None
@@ -954,6 +955,14 @@ feedback_service = FeedbackService(os.path.join(BASE_DIR, "feedback.sqlite3"), l
                                    account_ban=account_ban_status, policy=policy_status)
 feedback_service.install(app)
 
+oxygen_feed = OxygenFeed(BASE_DIR, lock=DB_LOCK, users=lambda: load_db(USER_DB),
+                         uids=lambda: load_db(UID_DB).get("accounts", {}),
+                         nickname=lambda phone: str(load_db(PROFILE_DB).get(phone) or "").strip() or "JIMI 用户",
+                         ban=account_ban_status, policy=policy_status,
+                         plus=lambda phone: plus_status_for(phone)["enabled"], flags=feature_flags,
+                         moderate=moderate_chat_message)
+oxygen_feed.install(app)
+
 private_directory = RelayDirectory(users=USER_DB, uids=UID_DB, friends=FRIEND_DB, bans=BAN_DB, policies=POLICY_DB)
 private_relay = PrivateRelay(db_lock=DB_LOCK, users=private_directory.users, uids=private_directory.uids,
                              friends=private_directory.friends, allowed=private_directory.allowed)
@@ -993,7 +1002,7 @@ def accept_policies():
 def enforce_policy_acceptance():
     if request.endpoint == "private_chat_relay":
         return None  # The relay checks both accounts' current policies inside the operation.
-    if request.blueprint == "jimi_remote_admin":
+    if request.blueprint in {"jimi_remote_admin", "oxygen"}:
         return None
     if request.endpoint in PUBLIC_BOOTSTRAP_ENDPOINTS:
         return None
@@ -2712,6 +2721,14 @@ def send_msg():
     share_data = data.get('share_data')
     if content_type == 'share' and not isinstance(share_data, dict):
         return jsonify({"status": "error", "msg": "分享内容不能为空"})
+    if content_type == 'share' and share_data.get("kind") == "oxygen_post":
+        try:
+            share_data = oxygen_feed.share_card(sender, share_data.get("post_id"), data.get("oxygen_token"))
+        except OxygenError as exc:
+            return jsonify(status="error", msg=str(exc), code=exc.code), exc.status
+        if target_type not in ("friend", "group") or (
+            target_type == "friend" and receiver not in load_db(FRIEND_DB).get(sender, [])):
+            return jsonify(status="error", msg="请选择好友或已加入的群聊"), 403
     attachment = None
     if content_type in ('file', 'audio', 'video'):
         try:
@@ -2719,6 +2736,15 @@ def send_msg():
                 sender=sender, receiver=receiver, target_type=target_type, kind=content_type)
         except ValueError as exc:
             return jsonify(status="error", msg=str(exc)), 400
+        if content_type == 'file':
+            from flask import g
+            from jimi_feature_flags import chat_upload_flags, effective_enabled
+            # Recheck stored metadata; the client may be retrying an earlier upload.
+            flags = getattr(g, "mobile_feature_flags", {})
+            for key in chat_upload_flags("file", attachment["name"], attachment.get("source_mime")):
+                if not effective_enabled(flags, key):
+                    return jsonify(status="error", code="FEATURE_DISABLED", feature=key,
+                                   msg="该功能已由管理员关闭"), 403
     raw_mentions = data.get('mentions', [])
     mentions = [str(phone).strip() for phone in raw_mentions] if isinstance(raw_mentions, list) else []
     mentions = list(dict.fromkeys(phone for phone in mentions if phone in allowed_mentions and phone != sender))
@@ -3903,7 +3929,7 @@ def schedule_server_refresh(callback, interval):
 def build_console_navigation(parent):
     groups = {
         "总览": ("服务器总览",),
-        "内容与发布": ("强推全网公告", "视频库管理", "功能管理", "功能开关", "更新发布"),
+        "内容与发布": ("强推全网公告", "视频库管理", "Oxygen 帖子", "功能管理", "功能开关", "更新发布"),
         "AI 与会员": ("AI 服务", "Plus开通状况"),
         "审查与运维": ("实时审查中心", "状态监测", "远程管理"),
     }
@@ -3967,6 +3993,7 @@ tab_remote_admin = console_pages["远程管理"]
 build_remote_admin_tab(tab_remote_admin, remote_admin)
 build_functions_tab(console_pages["功能管理"], function_publisher)
 build_feature_flags_tab(console_pages["功能开关"], feature_flags)
+build_oxygen_admin(console_pages["Oxygen 帖子"], oxygen_feed)
 
 # -----------------------------------------------------------
 # 🌐 面板一：服务器总览 (带地理位置树状展示)

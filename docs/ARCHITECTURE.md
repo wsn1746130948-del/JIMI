@@ -125,6 +125,8 @@ flowchart TD
 
 ### 普通聊天和页面
 
+Hydrogen 和 Oxygen 共用账号、主题、聊天与搜索数据。Oxygen 的五栏及收藏切换在 `jimi_oxygen.py`，首页和普通视频在 `jimi_oxygen_feed.py`，番剧选集与播放入口在 `jimi_oxygen_anime.py`，小基米分页与语音入口在 `jimi_oxygen_search.py`。手机上的 `jimi_animeko.py` 和 `jimi_animeko_web.py` 负责读目录与找线路。直连视频交给 Android 的 `AnimePlayerActivity`。服务端入口与远控共用 `jimi_oxygen_server.py` 的帖子库和管理操作。导航形变和搜索标题的逐帧绘制分别在 `oxygen_dock.dart` 和 `oxygen_search.dart`。
+
 `MobileUI.open_chat()` → 构造/挂载聊天页 → 本地缓存与消息加载 → `ApiClient` → 服务端路由。异步回填必须仍属于原账号、原会话、原控件。输入栏事件由 `ChatComposer` 与原生输入器协作。
 
 四种主题的用户名称与内部值分别是：经典 `legacy`、简约 `new`、千禧年 `millennium`、液态玻璃 `liquid`。它们共享业务状态，不应切主题就退出账号。新增按钮既要核对 Python 控件，也要核对 Compose 投影是否另有语义事件入口。

@@ -129,7 +129,31 @@ Compose 当前接管的是 `chat/search/mine` 三个主页面及其导航表现�
 
 搜索与 AI 追问使用 `SearchAIComposer`，不自动获得普通聊天发送权限。照片/文档选择只登记本地描述，真正上传发生在 AI 请求链路；保留 Plus 与模型能力双重校验、当前输入框/登录对象检查。更多交互背景见 [CHAT_VOICE.md](../CHAT_VOICE.md)，以当前 `mode` 分支为准。
 
+普通聊天的独立附件开关为 `chat_audio`（包括语音消息）、`chat_video` 和 `chat_files`。通用文件选择器选中视听文件时同时检查对应的两项权限。原生输入栏按照允许类型显示按钮，Python 在选择、上传、重试和提交时再次检查。语音转文字生成的是文字草稿，始终与发送录音的权限分开。
+
+Oxygen 的搜索页通过 `OxygenSearch.build(search_body)` 嵌入原主题的搜索内容。`JimiOxygenSearch` 在 Flutter 中联动分页位置和叠字标题。能力探测沿用 `chat_composer_capabilities` revision 1，并读取可选的 `oxygen` 字段。旧壳使用 Flet 分页入口。按住转文字复用 `ChatComposer` 的本地引擎，松开后用户可编辑、发送。最近对话复用当前账号的 AI 搜索记录。`begin_share` 检查权限，`open_shared` 只放置待提问内容，用户点击发送后由 `_run_ai` 统一处理模型、Plus 和额度。动漫只引用片名，视频引用帖子简介，图片经 Plus 与模型检查后临时读取，完成后删除临时副本。转发会话对支持联网的模型打开本次联网请求。
+
 语音气泡的播放按钮和波形进度位于同一个 32dp 高的内容行。波形条布局高度固定为 20dp，动画只改变 `scale`，不能恢复为每个采样周期修改 `height`，否则插值时会反复改变气泡高度。这里使用统一缩放数值，Flet 0.86.5 的单轴动画缩放会同时填写 Flutter 的 scale 与 scaleY，引发断言错误。滑动波形可以调整进度，媒体消息隐藏时间，文字消息保留时间。
+
+### Hydrogen 与 Oxygen
+
+在“我的”的常规设置和 JIMI Plus 之间切换版本。设备偏好 `edition` 缺省为 Hydrogen，主题仍由 `ui_version` 单独控制。Oxygen 的五栏顺序固定为生活、搜索、首页、聊天、我的。服务端关闭固定栏目时，保留导航位置并清空栏目内容。关闭 Oxygen 总开关时回到 Hydrogen，收到新的开关快照后重新判断。
+
+`jimi_oxygen.py` 负责两种导航之间的切换和 Oxygen 收藏分类。Flutter 的 `OxygenDockView` 负责贴底与悬浮之间的动画，并在 220 毫秒的形变期间锁住底栏。三个 Hydrogen 导航索引不能用于此页面。普通聊天查看长图使用按宽度布局的纵向列表，密聊中的 `PrivatePhotoView` 只变换原生安全窗口中已有的图像。
+
+`jimi_oxygen_feed.py` 维护当前账号的一页展示和有限的帖子缓存。离开首页时释放播放器和控件，切换账号或退出 Oxygen 时清理内存。图片、视频、番剧选集与帖子转发各有独立显示路径。服务端的发布、身份校验与分页接口见 [服务端和远控文档](SERVER_REMOTE.md)。Android 的 `oxygen_grant` 桥通过 Keystore 加密 Oxygen 凭证，按服务端、账号和本次登录隔离。过期时重新验证，设置文件仅存登录作用域的随机标识。
+
+主壳切换页签时 `leave_home` 保留最多 60 帖与当前页位置，`dispose` 失效账号内进行中的请求。发往聊天的卡片仅持有帖子 ID；Oxygen 凭证随请求单独发送，不进入待发送队列。仅 Plus 允许转发图片帖，发给小基米时使用受校验的相对媒体地址；番剧只传片名。
+
+首页左上角的搜索按标题、正文或作者分批查询本站帖子，复用 `/api/oxygen/feed` 的 `q` 参数和游标。独立开关为 `oxygen_feed_search`，底栏搜索继续打开原有综合搜索。切换查询、返回或切换账号后，旧请求不会打开详情或覆盖新结果。
+
+普通视频从当前 JIMI 服务端的 `/api/oxygen/watch/<id>` 同源播放页加载。原生控件 `EmbeddedBrowser.feed_gestures` 仅用于首页当前可见的视频，将纵向拖动交给外层分页。
+
+番剧从 `jimi_oxygen_anime.py` 打开选集。先向 JIMI 读取推荐卡，再由手机按 Bangumi 条目 ID 分页获取剧集。服务端提供的直连线路按 Bangumi 剧集 ID 精确匹配。即使 Bangumi 暂时无法连接，已配置直链的剧集也能打开。旧推荐缺少条目 ID 时，管理员可在原卡上补录。
+
+选集后，`jimi_animeko.py` 根据 Animeko 订阅的声明式 `json-api` 规则查找播放地址。片源订阅按钮可更换公开 HTTPS 订阅，留空恢复默认。当直连查询无结果或失败，或用户点「查找网页线路」时，`jimi_animeko_web.py` 会解析支持的静态 `web-selector` 规则。线路列表标明使用 JIMI 内置播放器或片源网页播放器。打开某条线路需要用户点选。元数据和播放请求均由手机发出，JIMI 的账号凭证只发往自己的服务端。
+
+安卓壳通过 `LiquidCapability.motion_capabilities()["anime_player"]` 声明原生播放能力，`open_anime_player(url, title, referer)` 启动应用内的 `AnimePlayerActivity`。该 Activity 使用 OpenAni MediaMP 的 Android ExoPlayer 后端处理直链，停止时释放解码器并保留当前播放位置。新增原生能力需要更新安卓安装包。此接入支持上述订阅格式与 HTTPS 流；Animeko 的 BT、弹幕及 Bangumi 账号进度同步不属于此播放模块。[Animeko](https://github.com/open-ani/animeko) · [MediaMP](https://github.com/open-ani/mediamp)
 
 ### 开屏等待内容
 
@@ -140,6 +164,8 @@ Android 在 Python 就绪前由受控壳的 `lib/jimi_boot_screen.dart` 显示�
 `jimi_background_messages.BackgroundMessages` 将当前账号、授权、前后台可见性和当前会话交给 `UpdateNative`，原生实现从 `BackgroundMessages.java`、`BackgroundMessageService.java` 继续读。`schedule` 合并变更，revision/锁追到最新目标；通知点击由 `consume_click` 校验再进入房间。服务端 inbox 在 `jimi_background_inbox.py`，属于独立服务端边界，不能在 UI 修改中顺手改协议或通知权限策略。
 
 `jimi_private_chat_ui.PrivateChat` 只同步已检查的账号、好友和授权，打开 Android 临时密聊。原生入口是 `PrivateChatHost.java` / `PrivateChatActivity.java`，中继端在 `jimi_private_relay.py`。密聊内容、会话密钥和验证信息不经普通 Python 聊天桥，也不写普通聊天历史；不要为了复用消息列表而合并两条通路。离线 UI 测试不能代替密聊协议或真机验证。
+
+密聊缩略图在原 Activity 内打开 `PrivatePhotoView`，复用当条消息解码的内存位图；双击将图像宽度对齐到可视区域，单指拖动可阅读长图。查看层沿用活动的防截屏标志和水印，退出预览或会话时解除引用。
 
 密聊打开时先显示共享弹窗的准备状态，允许在原生邀请交接前取消；取消只撤销本次意图，不清除登录授权。同步目标后直接等待同一配置任务，不再额外排队一次 `sync`。交接前关闭本请求的等待弹窗，之后退出由受 `FLAG_SECURE` 保护的原生窗口接管。原生首帧和等待阶段显示小加载环与真实连接步骤，轻量入场动画不会延后发送门禁；重复状态先完成安全校验，再决定是否需要重建画面。
 

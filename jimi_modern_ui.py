@@ -422,7 +422,7 @@ def new_mine_page(ui: Any, version: str = "") -> ft.Control:
                 content=ft.ListView(expand=True, spacing=18,
                     padding=ft.Padding(20, 4, 20, ui._primary_navigation_clearance() + 20),
                     controls=[
-                        profile, _group(ui, menus), ui.plus_menu_card(),
+                        profile, _group(ui, menus), *ui.edition_menu_cards(), ui.plus_menu_card(),
                         ft.Container(alignment=ft.Alignment.CENTER, padding=ft.Padding(0, 8, 0, 0),
                             content=ft.Text(f"JIMI · {version}" if version else "JIMI", size=11,
                                             color=p.subtext, text_align=ft.TextAlign.CENTER)),
@@ -512,7 +512,7 @@ def new_search_page(ui: Any) -> ft.Control:
     view = ft.Container(
         expand=True, bgcolor=p.bg,
         content=ft.Column(expand=True, spacing=0, controls=[
-            ui_header(ui, "搜索"), new_search_box(ui),
+            ft.Container(height=0) if getattr(ui, "oxygen_active", False) and allowed(ui, "oxygen_assistant") and allowed(ui, "ai_search") else ui_header(ui, "搜索"), new_search_box(ui),
             ft.Container(padding=ft.Padding(20, 0, 20, 20), content=ft.Row(spacing=10, controls=[
                 ui_primary_button(ui, "搜索", lambda _: ui.page.run_task(ui.perform_normal_search),
                                   icon=ft.Icons.SEARCH_ROUNDED, expand=True) if allowed(ui, "local_search") else ft.Container(visible=False),

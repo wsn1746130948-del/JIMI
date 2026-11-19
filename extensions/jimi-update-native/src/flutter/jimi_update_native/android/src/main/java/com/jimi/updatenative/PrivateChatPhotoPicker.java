@@ -241,7 +241,7 @@ final class PrivateChatPhotoPicker implements AutoCloseable {
                 work.cancel.throwIfCanceled();
                 int source = newer ? size - 1 - i : i;
                 Bitmap thumb;
-                try { thumb = decode(resolver, ids[source], rotations[source], 192, work.cancel); }
+                try { thumb = decode(resolver, ids[source], rotations[source], 192, 192 * 192, work.cancel); }
                 catch (IOException | RuntimeException unreadable) { thumb = null; }
                 synchronized (work) {
                     if (work.cancel.isCanceled()) { erase(thumb); return; }
@@ -294,7 +294,7 @@ final class PrivateChatPhotoPicker implements AutoCloseable {
         worker.execute(() -> {
             Bitmap bitmap = null;
             try {
-                bitmap = decode(activity.getContentResolver(), id, rotation, PHOTO_EDGE, work.cancel);
+                bitmap = decode(activity.getContentResolver(), id, rotation, 4096, PHOTO_EDGE * PHOTO_EDGE, work.cancel);
                 byte[] jpeg = encode(bitmap, work.cancel);
                 synchronized (work) {
                     if (work.cancel.isCanceled()) { Arrays.fill(jpeg, (byte) 0); return; }
@@ -322,12 +322,15 @@ final class PrivateChatPhotoPicker implements AutoCloseable {
     }
 
     // 审阅说明：尺寸检测先于像素分配；按二次幂下采样，使原图大小不直接决定显示内存。
-    static int sample(int width, int height, int edge) throws IOException {
-        if (edge <= 0 || width <= 0 || height <= 0 || Math.max(width, height) > 32768 ||
+    static int sample(int width, int height, int maxEdge, int maxPixels) throws IOException {
+        if (maxEdge <= 0 || maxPixels <= 0 || width <= 0 || height <= 0 || Math.max(width, height) > 32768 ||
                 (long) width * height > 160_000_000L) throw new IOException();
         int scale = 1;
-        while ((Math.max(width, height) + scale - 1) / scale > edge) scale *= 2;
-        return scale;
+        while (true) {
+            int w = (width + scale - 1) / scale, h = (height + scale - 1) / scale;
+            if (Math.max(w, h) <= maxEdge && (long) w * h <= maxPixels) return scale;
+            scale *= 2;
+        }
     }
 
     private static AssetFileDescriptor source(ContentResolver resolver, Uri uri,
@@ -340,7 +343,7 @@ final class PrivateChatPhotoPicker implements AutoCloseable {
         return file;
     }
 
-    private static Bitmap decode(ContentResolver resolver, long id, int rotation, int edge,
+    private static Bitmap decode(ContentResolver resolver, long id, int rotation, int maxEdge, int maxPixels,
                                  CancellationSignal cancel) throws IOException {
         Uri uri = ContentUris.withAppendedId(IMAGES, id);
         BitmapFactory.Options options = new BitmapFactory.Options();
@@ -351,7 +354,7 @@ final class PrivateChatPhotoPicker implements AutoCloseable {
         try (AssetFileDescriptor file = source(resolver, uri, cancel)) {
             if (file.getStartOffset() != 0) throw new IOException();
             BitmapFactory.decodeFileDescriptor(file.getFileDescriptor(), null, options);
-            options.inSampleSize = sample(options.outWidth, options.outHeight, edge);
+            options.inSampleSize = sample(options.outWidth, options.outHeight, maxEdge, maxPixels);
             cancel.throwIfCanceled();
             options.inJustDecodeBounds = false;
             options.inMutable = true;
@@ -360,7 +363,8 @@ final class PrivateChatPhotoPicker implements AutoCloseable {
             bitmap = BitmapFactory.decodeFileDescriptor(file.getFileDescriptor(), null, options);
         }
         if (bitmap == null) throw new IOException();
-        if (bitmap.getWidth() > edge || bitmap.getHeight() > edge || cancel.isCanceled()) {
+        if (Math.max(bitmap.getWidth(), bitmap.getHeight()) > maxEdge ||
+                (long)bitmap.getWidth() * bitmap.getHeight() > maxPixels || cancel.isCanceled()) {
             erase(bitmap);
             throw new IOException();
         }

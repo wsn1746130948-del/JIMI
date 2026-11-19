@@ -8,6 +8,7 @@ const nativeMotionCapabilities = <String, dynamic>{
   'native_page_motion': true,
   'scene_snapshot_motion': true,
   'minimal_tabs': true,
+  'oxygen_dock': true,
   'function_grid': true,
   'function_viewer': true,
   'function_sdk': 1,
@@ -28,6 +29,7 @@ const nativeMotionCapabilities = <String, dynamic>{
 Future<Map<String, dynamic>> probeMotionCapabilities({
   Future<bool> Function()? browser,
   Future<bool> Function()? nativeBrowser,
+  Future<bool> Function()? animePlayer,
 }) async {
   // 可选浏览器发现并行且各限 500ms，不得拖住主页面运动能力的一秒桥接预算。
   Future<bool> optionalBrowser(Future<bool> Function()? probe) async {
@@ -43,11 +45,13 @@ Future<Map<String, dynamic>> probeMotionCapabilities({
   final readiness = await Future.wait([
     optionalBrowser(browser),
     optionalBrowser(nativeBrowser),
+    optionalBrowser(animePlayer),
   ]);
   return {
     ...nativeMotionCapabilities,
     'embedded_browser': readiness[0],
     'native_browser': readiness[1],
+    'anime_player': readiness[2],
   };
 }
 

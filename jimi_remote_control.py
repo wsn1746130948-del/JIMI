@@ -29,6 +29,19 @@ REVIEW_FILTERS = {"feedback": {"new": "新反馈", "pending": "待处理反馈",
 FEEDBACK_TYPES = {"ui": "软件UI相关", "performance": "软件流畅度相关", "bug": "软件bug相关"}
 APPEAL_STATES = {"pending": "待处理", "approved": "已同意", "rejected": "未同意", "expired": "已失效"}
 
+# 仅补充远控端的展示说明，不新增协议字段。旧服务端返回哪个总开关，
+# 才显示它覆盖的新功能；保存时仍只提交原表单字段，不要求服务端升级。
+FEATURE_SWITCH_COVERAGE = {
+    "send_messages": "同时控制：聊天语音输入、语音消息、文件、音频和视频发送。",
+    "chat_audio": "控制录制的语音消息和音频附件。本地语音转文字仍可使用。",
+    "chat_video": "控制视频附件，也适用于从文件入口选择的视频。",
+    "chat_files": "控制文件附件。独立的音频、视频入口按各自开关执行。",
+    "search": "包含搜索框的语音输入；关闭后搜索页内容隐藏，底部入口保留。",
+    "ai_search": "同时控制：AI 语音输入、照片分析和文档分析。附件分析仍须满足 Plus 会员和模型支持条件。",
+    "functions": "同时控制：下载的小功能、功能管理、运行与分享入口。",
+    "private_chat": "同时控制：临时加密聊天中的文字和照片发送。",
+}
+
 
 class RemoteError(Exception):
     """An error that is safe to display without a credential-bearing URL."""
@@ -279,9 +292,9 @@ class RemoteControlApp:
               "ai": "AI 服务", "plus": "Plus", "moderation": "封禁与违规",
               "feedback": "意见与反馈", "appeals": "封禁申述",
               "videos": "视频与信息库", "audit": "管理记录", "functions": "功能管理",
-              "feature_flags": "功能开关"}
+              "feature_flags": "功能开关", "oxygen_posts": "Oxygen 帖子"}
     MORE = ("groups", "announcements", "policies", "updates", "ai", "plus",
-            "moderation", "appeals", "feedback", "videos", "functions", "feature_flags", "audit")
+            "moderation", "appeals", "feedback", "videos", "oxygen_posts", "functions", "feature_flags", "audit")
 
     def __init__(self, page, ft=None):
         if ft is None:
@@ -498,7 +511,7 @@ class RemoteControlApp:
                 self._counted((ft.FilledButton if self.review_filters[self.current_view] == state else ft.OutlinedButton)(
                     label, on_click=self._review_filter_handler(state)), f"{self.current_view}.{state}")
                 for state, label in REVIEW_FILTERS[self.current_view].items()], wrap=True))
-        if self.current_view in {"users", "rooms", "groups"}:
+        if self.current_view in {"users", "rooms", "groups", "oxygen_posts"}:
             controls.append(self.query_input)
         for item in self.directory.items:
             if self.current_view == "users":
@@ -510,6 +523,9 @@ class RemoteControlApp:
             elif self.current_view in REVIEW_FILTERS:
                 title = self._review_title(item)
                 sub = f"账号 {item.get('phone') or '未知'} · " + time_label(item.get("submitted_at") or item.get("created_at"))
+            elif self.current_view == "oxygen_posts":
+                title = item.get("title") or item.get("text") or "媒体帖子"
+                sub = ("已下架" if item.get("hidden") else "已发布") + " · " + str(item.get("author_name") or "JIMI")
             elif self.current_view == "audit":
                 controls.append(self._card([self._text(item.get("message") or item.get("action_label") or "管理记录", bold=True),
                                             self._text("对象 · " + (item.get("target_label") or item.get("target") or "服务器")),
@@ -517,7 +533,7 @@ class RemoteControlApp:
                 continue
             else:
                 title, sub = item.get("title") or item.get("name") or "", ""
-            if self.current_view in {"users", "rooms", "groups", "policies", *REVIEW_FILTERS}:
+            if self.current_view in {"users", "rooms", "groups", "policies", "oxygen_posts", *REVIEW_FILTERS}:
                 controls.append(self._card([ft.ListTile(
                     title=ft.Text(str(title), weight=ft.FontWeight.W_600),
                     subtitle=ft.Text(sub) if sub else None,
@@ -542,6 +558,15 @@ class RemoteControlApp:
         key = self.current_view
         if key in REVIEW_FILTERS:
             return self._review_controls()
+        if key == "oxygen_posts":
+            item = self.detail_data
+            if not item:
+                return [self._text("正在读取帖子…" if self.detail_busy else "请刷新帖子详情。")]
+            controls = [self._text(item.get("title") or "帖子详情", size=21, bold=True),
+                        self._text(f"{item['author_name']} · {time_label(item['created_at'])}"),
+                        self._text(item.get("text") or "媒体帖子"),
+                        self._text("已下架" if item["hidden"] else "已发布")]
+            return controls
         title = (self.selected or {}).get("nickname") or (self.selected or {}).get("title") or (self.selected or {}).get("name") or ""
         controls = [self._text(title, size=21, bold=True)]
         if key == "users":
@@ -679,6 +704,9 @@ class RemoteControlApp:
     def _can_manage(self):
         if not self.connected or self.current_view in {"overview", "more", "audit"}:
             return False
+        if self.current_view == "oxygen_posts":
+            return self.level in {"directory", "manage", "form"} or (
+                self.level == "detail" and bool(self.detail_data) and not self.detail_data.get("hidden"))
         if self.current_view in REVIEW_FILTERS:
             return self.level in {"manage", "form"} or (
                 self.level == "detail" and self.detail_data.get("status") in
@@ -784,6 +812,9 @@ class RemoteControlApp:
         form = self.form or {}
         fields = [self._text(form.get("title") or "管理操作", size=21, bold=True),
                   self._text(self._target_description())]
+        feature_switches = form.get("id") == "feature_flags.save"
+        if feature_switches:
+            fields.append(self._text("下列功能随对应总开关一起启停。提交后，用户下次进入程序并成功同步时生效。", size=13))
         group = None
         for field in form.get("fields", []):
             if field.get("group") and field["group"] != group:
@@ -804,6 +835,8 @@ class RemoteControlApp:
                 control = self.form_inputs[name]
                 control.disabled = self.write_busy
                 fields.append(control)
+                if feature_switches and field.get("type") == "boolean" and name in FEATURE_SWITCH_COVERAGE:
+                    fields.append(ft.Text(FEATURE_SWITCH_COVERAGE[name], size=13, color="#657285"))
         if self.upload_progress is not None:
             sent, total = self.upload_progress
             fields.extend([ft.ProgressBar(value=sent / total if total else None),
@@ -1558,7 +1591,7 @@ class RemoteControlApp:
         item_id = quote(str(self.selected["id"]), safe="")
         if key == "users":
             action = lambda: client.get("users/" + item_id)
-        elif key in REVIEW_FILTERS:
+        elif key in REVIEW_FILTERS or key == "oxygen_posts":
             action = lambda: client.get("sections/" + key + "/" + item_id)
         elif key == "rooms":
             action = lambda: client.get("rooms/" + item_id + "/messages", before=cursor)
@@ -1567,7 +1600,7 @@ class RemoteControlApp:
         def done():
             self.detail_busy = False
         def ready(payload):
-            if key in REVIEW_FILTERS:
+            if key in REVIEW_FILTERS or key == "oxygen_posts":
                 item = payload.get("item")
                 if not isinstance(item, dict) or str(item.get("id")) != str(self.selected["id"]):
                     raise RemoteError("服务端没有返回所选记录。")

@@ -210,6 +210,8 @@ class EmbeddedBrowser(ft.LayoutControl):
     url: str = ""
     dark: bool = False
     bgcolor: str = "#FFFFFF"
+    # An inline feed player gives vertical drags to its enclosing pager.
+    feed_gestures: bool = False
     on_state: Optional[ft.EventHandler[BrowserStateEvent]] = None
 
     async def go_back(self) -> bool:
@@ -272,6 +274,12 @@ class LiquidCapability(ft.Service):
     async def motion_capabilities(self, timeout: float = 1.0) -> dict[str, Any]:
         result = await self._invoke_method("motion_capabilities", timeout=timeout)
         return result if isinstance(result, dict) else {}
+
+    async def open_anime_player(self, url: str, title: str, referer: str = "",
+                                timeout: float = 3.5) -> bool:
+        """Play an episode with MediaMP in an Activity owned by JIMI."""
+        args = {"url": url, "title": title, "referer": referer}
+        return await self._invoke_method("open_anime_player", args, timeout=timeout) is True
 
     async def open_function(self, *, root: str, entry: str, name: str,
                             session_id: Optional[str] = None, function_id: Optional[str] = None,

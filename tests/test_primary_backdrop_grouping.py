@@ -15,14 +15,14 @@ class PrimaryBackdropGroupingTests(unittest.TestCase):
     def setUpClass(cls):
         cls.glass, _, _ = design.native_controls()
 
-    def test_profile_and_all_eight_spaced_mine_entries_opt_in(self):
+    def test_profile_and_all_spaced_mine_entries_opt_in(self):
         for dark in (False, True):
             with self.subTest(dark=dark):
                 ui = PresentationUI(dark=dark)
                 page = design.mine_page(ui, "offline")
                 surfaces = [node for node in walk(page)
                             if isinstance(node, self.glass)]
-                self.assertEqual(len(surfaces), 9)
+                self.assertEqual(len(surfaces), 11)  # Profile, eight functions, edition switch and Plus.
                 self.assertTrue(all(node.backdrop_grouped for node in surfaces))
                 self.assertTrue(ui._mine_profile_card.backdrop_grouped)
                 lists = [node for node in walk(page) if isinstance(node, ft.ListView)]

@@ -45,6 +45,13 @@ def walk(root):
 
 class PresentationUI:
     _mine_footer_links = MobileUI._mine_footer_links
+    edition_menu_cards = MobileUI.edition_menu_cards
+    feature_enabled = MobileUI.feature_enabled
+    liquid_ui = True
+    oxygen_active = False
+
+    def switch_edition(self, _=None):
+        self.events.append("edition")
 
     def open_feedback_page(self, _=None):
         self.events.append("feedback")
@@ -192,6 +199,7 @@ class LiquidPresentationTests(unittest.TestCase):
             control.on_click(SimpleNamespace(control=control))
         self.assertIn("account", ui.events)
         self.assertIn("appearance", ui.events)
+        self.assertIn("edition", ui.events)
         self.assertIn("functions", ui.events)
         self.assertIn("history", ui.events)
         self.assertIn("favorites", ui.events)

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 from pathlib import Path
 import tempfile
@@ -126,6 +127,24 @@ class RemoteControlsUITests(unittest.IsolatedAsyncioTestCase):
         value = action(*args, **kwargs)
         return await value if inspect.isawaitable(value) else value
 
+    async def test_oxygen_directory_and_selected_post_management(self):
+        app = self.app("oxygen_posts")
+        app.selected, app.level = None, "directory"
+        item = {"id": "7", "title": "", "text": "正文", "author_name": "测试用户",
+                "created_at": 1700000000, "hidden": False}
+        app.client.get.return_value = {"items": [item], "has_more": False, "next_cursor": None}
+        await app.load_directory()
+        app.client.get.assert_called_once_with("sections/oxygen_posts", cursor=0, q="")
+        self.assertTrue(app._can_manage())
+        self.assertTrue(app._screen())
+        app.client.get.return_value = {"item": item}
+        await app.select_item(item)
+        app.client.get.assert_called_with("sections/oxygen_posts/7")
+        self.assertTrue(app._can_manage())
+        self.assertTrue(app._detail_controls())
+        app.detail_data["hidden"] = True
+        self.assertFalse(app._can_manage())
+
     def schema(self, destructive=False):
         return {"id": "user.ban", "title": "封禁用户", "destructive": destructive,
                 "fields": [{"name": "reason", "label": "理由", "type": "textarea", "required": True},
@@ -177,6 +196,37 @@ class RemoteControlsUITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.forms, [])
         self.assertEqual(app.form_inputs, {})
         self.assertIsNone(app.manage_origin)
+
+    async def test_feature_coverage_keeps_old_server_schema_and_submission_unchanged(self):
+        import flet as ft
+        # Model old server versions with different sets of supported fields.
+        # New UI descriptions must never invent unsupported wire keys/switches.
+        for names in (("send_messages", "ai_search", "functions", "private_chat", "search"),
+                      ("send_messages",), ("chat", "future_feature")):
+            with self.subTest(server_fields=names):
+                app = self.app("feature_flags")
+                schema = {"id": "feature_flags.save", "title": "手机功能开关", "destructive": False,
+                    "fields": [{"name": name, "label": name, "type": "boolean", "value": True,
+                                "group": "功能"} for name in names]}
+                original = copy.deepcopy(schema)
+                app.client.get.return_value = {"forms": [schema], "revision": "old-server-revision"}
+                await app.show_category("feature_flags")
+                controls = app._form_screen()[0].content.controls
+                self.assertEqual(sum(isinstance(c, ft.Switch) for c in controls), len(names))
+                descriptions = [c.value for c in controls if isinstance(c, ft.Text)]
+                for key, description in remote.FEATURE_SWITCH_COVERAGE.items():
+                    self.assertEqual(description in descriptions, key in names)
+                self.assertEqual(schema, original)
+                for control in app.form_inputs.values():
+                    control.value = False
+                app.client.post.return_value = {"status": "success", "msg": "已发布"}
+                app.load_directory = AsyncMock()
+                await app.submit_form()
+                app.client.post.assert_called_once()
+                path, body = app.client.post.call_args.args
+                self.assertEqual(path, "actions/feature_flags.save")
+                self.assertEqual(body["revision"], "old-server-revision")
+                self.assertEqual(body["values"], {name: False for name in names})
 
     async def test_required_and_json_validation_stop_before_any_post(self):
         app = self.app()

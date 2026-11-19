@@ -105,6 +105,34 @@ public final class JimiUpdateNativePlugin
         boolean cacheCall = "cache_storage_info".equals(call.method);
         final Context app = context;
         final int requestGeneration = generation;
+        if ("oxygen_grant".equals(call.method)) {
+            Object scope = call.argument("scope"), action = call.argument("action"), token = call.argument("token");
+            if (app == null || worker == null || !(scope instanceof String) || !((String) scope).matches("[0-9a-f]{64}")
+                    || !(token instanceof String) || ((String) token).length() > 2048
+                    || !("load".equals(action) || "clear".equals(action) || "save".equals(action))) {
+                result.success(unavailable("invalid_arguments")); return;
+            }
+            try { worker.execute(() -> {
+                android.content.SharedPreferences prefs = app.getSharedPreferences("jimi_oxygen_access", Context.MODE_PRIVATE);
+                String grant = "";
+                try {
+                    if ("save".equals(action) && !((String) token).isEmpty()) {
+                        String wrapped = BackgroundMessages.encrypt((String) token, "jimi-oxygen", (String) scope);
+                        prefs.edit().clear().putString((String) scope, wrapped).commit();
+                    } else if ("clear".equals(action)) {
+                        prefs.edit().remove((String) scope).commit();
+                    } else if (prefs.contains((String) scope)) {
+                        grant = BackgroundMessages.decrypt(prefs.getString((String) scope, ""), "jimi-oxygen", (String) scope);
+                    }
+                } catch (Exception unavailable) {
+                    prefs.edit().remove((String) scope).commit();
+                }
+                Map<String, Object> answer = new HashMap<>();
+                answer.put("token", grant);
+                main.post(() -> result.success(generation == requestGeneration ? answer : unavailable("engine_detached")));
+            }); } catch (RejectedExecutionException detached) { result.success(unavailable("engine_detached")); }
+            return;
+        }
         if ("chat_attachment_stop".equals(call.method)) {
             attachmentEpoch++;
             chatAttachments.stop();

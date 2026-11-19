@@ -21,6 +21,14 @@ class UpdateNative(ft.Service):
 
     on_message_click: ft.EventHandler[ft.Event["UpdateNative"]] | None = None
 
+    async def oxygen_grant(self, scope: str, action: str, token: str = "") -> str:
+        try:
+            result = await self._invoke_method("oxygen_grant", {
+                "scope": scope, "action": action, "token": token}, timeout=3)
+        except Exception:
+            return ""
+        return result["token"] if isinstance(result, dict) and isinstance(result.get("token"), str) else ""
+
     async def chat_composer_capabilities(self) -> dict:
         try:
             result = await self._invoke_method("chat_composer_capabilities", timeout=1)

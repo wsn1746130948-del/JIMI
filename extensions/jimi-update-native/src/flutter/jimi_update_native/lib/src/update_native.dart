@@ -181,9 +181,15 @@ class UpdateNativeService extends FletService {
   Future<dynamic> _invoke(String method, dynamic arguments) async {
     switch (method) {
       case 'chat_composer_capabilities':
-        return {'available': true, 'revision': 1, 'search_ai': true};
+        return {'available': true, 'revision': 1, 'search_ai': true, 'oxygen': true};
       case 'chat_attachment_stop':
         return _bridge.chatAttachment(method);
+      case 'oxygen_grant':
+        if (arguments is! Map || arguments['scope'] is! String ||
+            arguments['action'] is! String || arguments['token'] is! String) {
+          return {'available': false};
+        }
+        return _bridge._invoke(method, Map<String, dynamic>.from(arguments));
       case 'chat_attachment_open':
         if (arguments is! Map || arguments['path'] is! String ||
             arguments['mime'] is! String || arguments['title'] is! String) {

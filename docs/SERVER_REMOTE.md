@@ -164,3 +164,27 @@ python -m unittest discover -s tests -p 'test_remote_actions.py'
 ```
 
 这些用例使用合成数据，不能替代真实安卓设备、生产部署容量、管理员操作流程和断电恢复验收。遇到当前工作树中已有失败，应保留失败证据并区分原有问题与此次改动；不要为交接文档顺手修业务、更新数据格式或改动绑定产品规则。
+
+## Oxygen 首页与附件开关
+
+服务端在程序目录的 `oxygen/` 保存帖子、点赞和收藏的 SQLite 库及用户上传的媒体。停服后将整个目录随现有服务端数据一起迁移。Windows 的「内容与发布 → Oxygen 帖子」和手机远控的「更多 → Oxygen 帖子」可以发布番剧卡、每页浏览十条帖子、打开详情、编辑番剧或下架。下架后，信息流、收藏、旧分享详情及原媒体地址会同时失效。
+
+发布番剧时填写 Bangumi 条目 ID、片名和简介。可选的补充片源每行一条，格式为 `剧集 ID | 片源名称 | HTTPS 视频直链`。条目 ID 对应 Bangumi 的 `/subject/<id>`，剧集 ID 对应 `/ep/<id>`。同一集可以配置多条线路。请使用适合公开分享的来源，所有用户均能看到片源地址。服务端仅保存这些字段，手机直接从片源读取视频。
+
+首次升级会保留旧帖的编号、隐藏状态、点赞和收藏。只有原内置《罗小黑战记》的旧条目有明确对应关系，自动绑定到 Bangumi 13603。其他旧推荐由管理员在详情中用「编辑番剧和片源」补填对应条目。服务端自带 Blender Foundation 的《大雄兔》作为公开播放示例，条目 49696、剧集 912433，使用 W3C 托管的正片。[原作与 CC BY 3.0 许可](https://peach.blender.org/about/) · [Bangumi 条目](https://bangumi.tv/subject/49696) · [W3C 正片](https://media.w3.org/2010/05/bunny/movie.mp4)
+
+手机登录成功取得独立的 `oxygen_token`。凭证绑定账号、UID、密码和服务端进程，最长有效期为一天。请求用 `X-JIMI-Oxygen-Token` 发送。过期后可调用 `POST /api/oxygen/auth` 用当前账号密码重新验证。严禁将密码和令牌写入日志。实际传输安全取决于部署入口的 HTTPS 配置。
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/oxygen/feed?phone=…` | 仅返回可见帖子，最多十条。下一页传上次的 `next_cursor`。加 `saved=1` 只返回本人收藏。可传 `q` 按片名、正文、作者昵称搜索，最多 100 字；搜索分页继续传同一搜索词。 |
+| `GET /api/oxygen/posts/<id>?phone=…` | 分享卡或收藏按当前可见状态重新读取。番剧列表有 `subject_id`；番剧详情另返回 `anime_sources` 数组，每项为 `{episode_id,name,url}`。 |
+| `GET /api/oxygen/posts/<id>/forward?phone=…` | 转发给 AI 时重新核对帖子类型、可见性、AI 转发开关和图片的 Plus 权限。普通聊天转发亦验证专属令牌，服务端按帖子生成分享卡。 |
+| `POST /api/oxygen/posts` | 文字用 JSON，单图或单视频用 multipart。传 `sender,kind,text,request_id`，文件字段 `file`。multipart 额外带 `X-JIMI-Account`。重试使用同一编号；文字上限 2000 字，照片 8 MiB，视频 32 MiB。 |
+| `POST /api/oxygen/posts/<id>/reaction` | 传 `phone,action,enabled`。动作是 `like` 或 `favorite`，状态须为布尔值，可安全重试。 |
+| `GET /api/oxygen/media/<id>` | 可见的公开帖子媒体，允许无账号的播放器用 Range 分段读取。帖子正文和私人收藏仍需有效账号凭证。 |
+| `GET /api/oxygen/watch/<id>` | 可见视频帖的同源 HTML 播放页，供 Android WebView 使用。 |
+
+上传以 128 KiB 分块写到磁盘。服务端按页查询元数据，媒体由文件响应传输。发布会检查封禁状态、协议和现有文字审核规则。远控下架沿用二次确认、版本校验和管理员审计。测试在独立目录运行 `python -m unittest discover -s tests -p test_oxygen_feed_server.py`。
+
+聊天上传由 `chat_audio`（含录音）、`chat_video`、`chat_files` 独立控制，并继承 `send_messages`。服务端在上传和最终发送时检查开关；通用文件选择器中的已知音视频类型同时受对应媒体开关控制。旧聊天附件仍可阅读。Oxygen 的帖子、点赞、收藏、番剧、发布、分享等子开关均归在「JIMI Oxygen」组；新发视频帖同时检查「发布视频帖子」与「上传视频」本身的值。
