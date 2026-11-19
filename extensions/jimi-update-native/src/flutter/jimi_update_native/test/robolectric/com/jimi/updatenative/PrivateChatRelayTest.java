@@ -15,6 +15,9 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import okhttp3.mockwebserver.Dispatcher;
@@ -123,6 +126,104 @@ public class PrivateChatRelayTest {
         assertNull(s.buffer(1, null));
         assertFalse(s.transfer(partialPhoto));
         Arrays.fill(delivered, (byte)0);
+    }
+
+    @Test public void acknowledgedFlightWakesReadBackoffAndCannotLoseAnEarlySignal() throws Exception {
+        PrivateChatRelay.Session s = new PrivateChatRelay.Session("test-room", "peer", true);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            long observed = s.readSignal();
+            CountDownLatch entered = new CountDownLatch(1);
+            Future<?> waiting = worker.submit(() -> {
+                entered.countDown();
+                try { s.awaitRead(observed, 10_000); }
+                catch (InterruptedException error) { Thread.currentThread().interrupt(); }
+            });
+            assertTrue(entered.await(1, TimeUnit.SECONDS));
+            try { waiting.get(100, TimeUnit.MILLISECONDS); fail("empty read should back off"); }
+            catch (TimeoutException expected) { }
+            s.wakeRead();
+            waiting.get(1, TimeUnit.SECONDS);
+
+            // The send may finish before the HTTP read returns an empty body.
+            long beforeSend = s.readSignal();
+            s.wakeRead();
+            Future<?> early = worker.submit(() -> {
+                try { s.awaitRead(beforeSend, 10_000); }
+                catch (InterruptedException error) { Thread.currentThread().interrupt(); }
+            });
+            early.get(1, TimeUnit.SECONDS);
+        } finally {
+            s.stop(); worker.shutdownNow();
+        }
+    }
+
+    @Test public void stoppingSessionImmediatelyReleasesReadBackoff() throws Exception {
+        PrivateChatRelay.Session s = new PrivateChatRelay.Session("test-room", "peer", true);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            long observed = s.readSignal();
+            CountDownLatch entered = new CountDownLatch(1);
+            Future<?> waiting = worker.submit(() -> {
+                entered.countDown();
+                try { s.awaitRead(observed, 10_000); }
+                catch (InterruptedException error) { Thread.currentThread().interrupt(); }
+            });
+            assertTrue(entered.await(1, TimeUnit.SECONDS));
+            s.stop();
+            waiting.get(1, TimeUnit.SECONDS);
+        } finally {
+            s.stop(); worker.shutdownNow();
+        }
+    }
+
+    @Test public void identityPreparationIsOncePerSessionAndDifferentSessionsNeverShareKeys() throws Exception {
+        PrivateChatRelay.Session first = new PrivateChatRelay.Session("first", "peer", true);
+        PrivateChatRelay.Session second = new PrivateChatRelay.Session("second", "peer", false);
+        AtomicInteger preparations = new AtomicInteger();
+        PrivateChatWire.Identity a = null, b = null;
+        try {
+            first.prepareIdentity(() -> { preparations.incrementAndGet(); return PrivateChatWire.identity(); });
+            first.prepareIdentity(() -> { fail("same session prepared twice"); return null; });
+            second.prepareIdentity(() -> { preparations.incrementAndGet(); return PrivateChatWire.identity(); });
+            a = first.awaitIdentity(); b = second.awaitIdentity();
+            assertSame(a, first.awaitIdentity());
+            assertNotSame(a, b);
+            assertFalse(Arrays.equals(a.getCertificateChain("peer")[0].getEncoded(),
+                                     b.getCertificateChain("peer")[0].getEncoded()));
+            assertEquals(2, preparations.get());
+        } finally {
+            first.stop(); second.stop();
+        }
+        assertNull(a.getPrivateKey("peer"));
+        assertNull(b.getPrivateKey("peer"));
+    }
+
+    @Test public void identityFinishingAfterExitIsImmediatelyRetired() throws Exception {
+        PrivateChatRelay.Session s = new PrivateChatRelay.Session("test-room", "peer", true);
+        PrivateChatWire.Identity generated = PrivateChatWire.identity();
+        CountDownLatch generating = new CountDownLatch(1), finish = new CountDownLatch(1);
+        try {
+            s.prepareIdentity(() -> {
+                generating.countDown();
+                // Model a security provider that cannot interrupt its keygen.
+                boolean completed = false;
+                while (!completed) {
+                    try { finish.await(); completed = true; }
+                    catch (InterruptedException ignored) { }
+                }
+                return generated;
+            });
+            assertTrue(generating.await(2, TimeUnit.SECONDS));
+            s.stop();
+            finish.countDown();
+            assertTrue(s.io.awaitTermination(2, TimeUnit.SECONDS));
+            assertNull(generated.getPrivateKey("peer"));
+            assertNull(generated.getCertificateChain("peer"));
+            assertNull(s.identity);
+        } finally {
+            finish.countDown(); s.stop(); generated.close();
+        }
     }
 
     @Test public void slowDiscoveryCannotDelayInvitationOrOverwriteItsNewSession() throws Exception {

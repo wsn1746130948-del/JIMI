@@ -55,6 +55,65 @@ class PrivateChatUITests(unittest.IsolatedAsyncioTestCase):
         ui.page.platform = ft.PagePlatform.WINDOWS
         self.assertFalse(ui._private_chat.supported)
 
+    async def test_preparation_is_visible_and_cancellable_without_revoking_login(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(style=style):
+                ui, native = self.ready(style)
+                manager = ui._private_chat
+                entered, release = asyncio.Event(), asyncio.Event()
+                async def apply(**_):
+                    entered.set()
+                    await release.wait()
+                    return {"available": True}
+                native.private_chat_configure.side_effect = apply
+                ui.page.scheduled.clear()
+                peer = ui.friends[0]["phone"]
+                task = asyncio.create_task(manager.invite(peer, lambda: True))
+                try:
+                    await asyncio.wait_for(entered.wait(), 1)
+                    dialog = ui.page._dialogs.controls[-1]
+                    self.assertTrue(dialog.open)
+                    self.assertIn("正在准备密聊", [c.value for c in walk(dialog) if isinstance(c, ft.Text)])
+                    self.assertFalse(any(task[0].__name__ == "sync" for task in ui.page.scheduled))
+                    dialog.actions[-1].on_click(None)
+                    self.assertFalse(dialog.open)
+                finally:
+                    release.set()
+                    await task
+                native.private_chat_invite.assert_not_awaited()
+                self.assertIsNotNone(manager._snapshot())
+                self.assertFalse(manager._inviting)
+                # Cancellation abandons only this invitation. The same valid
+                # configuration is reused without clearing login authorization.
+                await manager.invite(peer, lambda: True)
+                native.private_chat_invite.assert_awaited_once_with(peer)
+                self.assertEqual(native.private_chat_configure.await_count, 1)
+
+    async def test_account_change_during_preparation_never_hands_off_old_invitation(self):
+        ui, native = self.ready()
+        manager = ui._private_chat
+        async def apply(**values):
+            if values["account"]:
+                ui.session["phone"] = "13900000002"
+                manager.reset()
+            return {"available": True}
+        native.private_chat_configure.side_effect = apply
+        await manager.invite(ui.friends[0]["phone"], lambda: True)
+        native.private_chat_invite.assert_not_awaited()
+        self.assertEqual(native.private_chat_configure.await_args.kwargs["account"], "")
+        self.assertFalse(ui.page._dialogs.controls[-1].open)
+
+    async def test_native_handoff_removes_only_its_loader_before_opening(self):
+        ui, native = self.ready()
+        def handoff(_):
+            self.assertFalse(ui.page._dialogs.controls[-1].open)
+            ui.show_dialog("其他提示", ft.Text("保留此提示"))
+            return {"available": True}
+        native.private_chat_invite.side_effect = handoff
+        await ui._private_chat.invite(ui.friends[0]["phone"], lambda: True)
+        self.assertTrue(ui.page._dialogs.controls[-1].open)
+        self.assertEqual(ui.page._dialogs.controls[-1].title.value, "其他提示")
+
     async def test_native_grant_handoff_does_not_mutate_settings_and_restore_uses_encrypted_grant(self):
         ui, native = self.ready()
         settings = repr(ui.store.settings)

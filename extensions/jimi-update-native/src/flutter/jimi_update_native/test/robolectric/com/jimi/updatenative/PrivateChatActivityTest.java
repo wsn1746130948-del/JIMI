@@ -18,6 +18,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.ListView;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import java.time.Duration;
@@ -51,12 +52,13 @@ public class PrivateChatActivityTest {
         int accepted, verified, left;
         String sent;
         boolean photos = true;
+        boolean emitInitial = true;
         public String myNickname() { return "水印昵称"; }
         public String myAccount() { return "fixture-account"; }
         public String peerName() { return "朋友"; }
         public void observe(PrivateChatActivity.Listener value) {
             listener = value;
-            if (value != null) value.onState(PrivateChatActivity.Phase.INVITED, "");
+            if (value != null && emitInitial) value.onState(PrivateChatActivity.Phase.INVITED, "");
         }
         public void accept() { accepted++; listener.onState(PrivateChatActivity.Phase.VERIFY, "1234-ABCD-EF00"); }
         public void confirm() { verified++; listener.onState(PrivateChatActivity.Phase.CONFIRMED_WAIT, "1234-ABCD-EF00"); }
@@ -100,6 +102,52 @@ public class PrivateChatActivityTest {
         find(root(), Button.class, "同意邀请").performClick();
         find(root(), Button.class, "已和好友核对，安全码相同").performClick();
         session.listener.onState(PrivateChatActivity.Phase.ACTIVE, "");
+    }
+
+    @Test public void firstFrameHasProtectedWaitingContentBeforeObserverReportsState() {
+        session.emitInitial = false;
+        PrivateChatActivity ui = show(request());
+        assertTrue((ui.getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0);
+        assertNotNull(find(root(), TextView.class, "正在打开密聊"));
+        assertNotNull(find(root(), ProgressBar.class, null));
+        assertNull(find(root(), EditText.class, null));
+        byte[] early = "not ready".getBytes(StandardCharsets.UTF_8);
+        session.listener.onText(false, early);
+        assertArrayEquals(new byte[early.length], early);
+        find(root(), Button.class, "退出").performClick();
+        assertEquals(1, session.left);
+        assertNull(session.listener);
+        assertTrue(ui.isFinishing());
+    }
+
+    @Test public void protocolStepsStayResponsiveAndDuplicateStatesDoNotRebuildTheCard() {
+        show(request());
+        assertNotNull(find(root(), TextView.class, "连接步骤 1 / 3"));
+        TextView invitation = find(root(), TextView.class, "收到密聊邀请");
+        session.listener.onState(PrivateChatActivity.Phase.INVITED, "");
+        assertSame(invitation, find(root(), TextView.class, "收到密聊邀请"));
+        find(root(), Button.class, "同意邀请").performClick();
+        TextView code = find(root(), TextView.class, "1234-ABCD-EF00");
+        assertNotNull(find(root(), TextView.class, "连接步骤 2 / 3"));
+        session.listener.onState(PrivateChatActivity.Phase.VERIFY, "1234-ABCD-EF00");
+        assertSame(code, find(root(), TextView.class, "1234-ABCD-EF00"));
+        assertNull(find(root(), EditText.class, null));
+        find(root(), Button.class, "已和好友核对，安全码相同").performClick();
+        assertNotNull(find(root(), ProgressBar.class, null));
+        assertNull(find(root(), EditText.class, null));
+        session.listener.onState(PrivateChatActivity.Phase.ACTIVE, "");
+        assertNotNull(find(root(), EditText.class, null));
+        assertNull(find(root(), ProgressBar.class, null));
+    }
+
+    @Test public void duplicateSuppressionCannotHideAChangedSecurityCode() {
+        PrivateChatActivity ui = show(request());
+        find(root(), Button.class, "同意邀请").performClick();
+        session.listener.onState(PrivateChatActivity.Phase.VERIFY, "FFFF-FFFF-FFFF");
+        assertTrue(ui.isFinishing());
+        assertNull(find(root(), EditText.class, null));
+        assertEquals(1, session.left);
+        assertNull(session.listener);
     }
 
     @Test public void singleUseTicketSecureWindowAndMutualVerificationGate() {

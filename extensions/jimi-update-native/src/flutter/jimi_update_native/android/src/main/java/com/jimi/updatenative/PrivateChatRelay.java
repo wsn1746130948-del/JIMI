@@ -28,6 +28,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -226,6 +227,7 @@ public final class PrivateChatRelay implements AutoCloseable {
             if (!friends.contains(peer) || owner.equals(peer)) { error("仅能邀请当前好友"); idle(generation); return; }
             cancelDiscovery();
             Session s = begin(id(), peer, true, intent);
+            s.prepareIdentity();
             state(s, "outgoing", "");
             try {
                 JSONObject reply = command(s, "invite", body(s).put("peer", peer), intent);
@@ -245,6 +247,7 @@ public final class PrivateChatRelay implements AutoCloseable {
         submit(() -> {
             if (s == null || live != s || s.initiator || s.connecting) return;
             cancelDiscovery();
+            s.prepareIdentity();
             try {
                 s.acceptedHere = true;
                 observe(command(s, "accept", body(s), intent));
@@ -274,10 +277,9 @@ public final class PrivateChatRelay implements AutoCloseable {
 
     // 审阅说明：会话独占临时 TLS 身份与本地回环连接；网络中继只承载加密后的传输字节。
     private void secure(Session s) {
-        try (PrivateChatWire.Identity identity = PrivateChatWire.identity()) {
+        try (PrivateChatWire.Identity identity = s.awaitIdentity()) {
             synchronized (s) {
                 if (s.stopped) return;
-                s.identity = identity;
             }
             Socket[] ends = loopbackPair();
             synchronized (s) {
@@ -440,6 +442,9 @@ public final class PrivateChatRelay implements AutoCloseable {
                 JSONObject packet = body(s).put("index", seq)
                         .put("data", ByteString.of(buf, 0, n).base64());
                 if (exchange(s, "write", packet).getInt("next") != seq + 1) throw new IOException();
+                // A TLS flight can immediately produce a peer reply. Wake the
+                // read backoff instead of adding its full idle delay to it.
+                s.wakeRead();
             }
         } catch (Exception e) { fail(s); }
     }
@@ -449,6 +454,7 @@ public final class PrivateChatRelay implements AutoCloseable {
             OutputStream out = s.pipe.getOutputStream();
             int seq = 0, empty = 0;
             while (!s.stopped) {
+                long wake = s.readSignal();
                 JSONObject response = exchange(s, "read", body(s).put("index", seq));
                 if (response.getInt("index") != seq) throw new IOException();
                 String data = response.getString("data");
@@ -456,7 +462,7 @@ public final class PrivateChatRelay implements AutoCloseable {
                     // Initial TLS/identity exchange needs several round trips. Avoid
                     // an extra 80–200 ms idle delay on every handshake flight.
                     boolean negotiating = !s.ready && s.out == null;
-                    Thread.sleep(negotiating ? Math.min(60, 20L * ++empty)
+                    s.awaitRead(wake, negotiating ? Math.min(60, 20L * ++empty)
                             : Math.min(s.ready ? 800 : 200, 80L * ++empty));
                     continue;
                 }
@@ -657,6 +663,7 @@ public final class PrivateChatRelay implements AutoCloseable {
         volatile Socket app, pipe;
         volatile DataOutputStream out;
         PrivateChatWire.Identity identity;
+        private Future<PrivateChatWire.Identity> preparedIdentity;
         SSLSocket tls;
         volatile boolean photos;
         // Includes partial reads, queued writes and callbacks waiting on Android's UI.
@@ -665,12 +672,47 @@ public final class PrivateChatRelay implements AutoCloseable {
         volatile boolean stopped, localConfirmed, remoteConfirmed, ready, explicitExit;
         volatile long eventIntent;
         boolean connecting, acceptedHere;
+        private long readWake;
         long window;
         int count;
         Session(String room,String peer,boolean initiator) {
             this.room=room; this.peer=peer; this.initiator=initiator;
         }
         boolean expired() { return System.nanoTime()-verificationStarted > TimeUnit.SECONDS.toNanos(75); }
+        interface IdentityFactory { PrivateChatWire.Identity create() throws Exception; }
+        void prepareIdentity() { prepareIdentity(PrivateChatWire::identity); }
+        synchronized void prepareIdentity(IdentityFactory factory) {
+            if (stopped || preparedIdentity != null) return;
+            // Use this session's existing bounded worker count while its
+            // invitation/accept HTTP request is in flight. Never cache keys
+            // across sessions or prepare merely because an invite was seen.
+            preparedIdentity = io.submit(() -> {
+                PrivateChatWire.Identity created = factory.create();
+                synchronized (Session.this) {
+                    // Providers need not honor interruption during keygen.
+                    // An identity returned after exit must still be retired.
+                    if (stopped) { created.close(); throw new IOException("session closed"); }
+                    identity = created;
+                }
+                return created;
+            });
+        }
+        PrivateChatWire.Identity awaitIdentity() throws Exception {
+            Future<PrivateChatWire.Identity> preparation;
+            synchronized (this) {
+                if (stopped) throw new IOException("session closed");
+                prepareIdentity();
+                preparation = preparedIdentity;
+            }
+            return preparation.get();
+        }
+        synchronized long readSignal() { return readWake; }
+        synchronized void wakeRead() { readWake++; notifyAll(); }
+        synchronized void awaitRead(long observed, long delayMs) throws InterruptedException {
+            // Check the generation under the same monitor as wait: a write
+            // acknowledged during the HTTP read must not become a lost wakeup.
+            if (!stopped && readWake == observed) wait(delayMs);
+        }
         synchronized boolean tooManyMessages() {
             if (stopped) return true;
             long now = System.nanoTime();
@@ -700,11 +742,16 @@ public final class PrivateChatRelay implements AutoCloseable {
         synchronized void stop() {
             if (stopped) return;
             stopped = true;
+            wakeRead();
             ready = localConfirmed = remoteConfirmed = photos = false;
             peer = "";
             count = 0;
             window = verificationStarted = 0;
             out = null;
+            if (preparedIdentity != null) {
+                preparedIdentity.cancel(true);
+                preparedIdentity = null;
+            }
             for (byte[] data : buffers) Arrays.fill(data, (byte) 0);
             buffers.clear();
             allocated = 0;

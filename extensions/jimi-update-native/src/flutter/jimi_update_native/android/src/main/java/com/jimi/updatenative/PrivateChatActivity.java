@@ -6,8 +6,10 @@
 package com.jimi.updatenative;
 
 import android.app.Activity;
+import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
@@ -25,12 +27,14 @@ import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import java.nio.ByteBuffer;
@@ -127,6 +131,7 @@ public final class PrivateChatActivity extends Activity {
     private Phase phase;
     private boolean invited, accepted;
     private String displayedCode, confirmedCode;
+    private String renderedDetail;
     private boolean ended;
 
     @Override protected void onCreate(Bundle savedInstanceState) {
@@ -179,6 +184,14 @@ public final class PrivateChatActivity extends Activity {
         body.setOrientation(LinearLayout.VERTICAL);
         column.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
         frame.addView(new Watermark(this, session.myNickname(), session.myAccount()), fill());
+        // Draw useful, protected content even if the session observer cannot
+        // provide its first state until after this Activity's first frame.
+        body.setGravity(Gravity.CENTER);
+        addWaitingIndicator();
+        TextView opening = text("正在打开密聊", 18, true);
+        opening.setGravity(Gravity.CENTER);
+        opening.setPadding(0, dp(12), 0, 0);
+        body.addView(opening);
         setContentView(frame);
         transcript = new PrivateChatTranscript(this);
         session.observe(new Listener() {
@@ -293,7 +306,13 @@ public final class PrivateChatActivity extends Activity {
             showClosed("安全码尚未核对，密聊已结束");
             return;
         }
+        String detail = value == null ? "" : value;
+        // Validate the security state above before suppressing identical
+        // notifications. Polling must not rebuild or replay the same card.
+        if (phase == next && detail.equals(renderedDetail)) return;
         phase = next;
+        renderedDetail = detail;
+        body.animate().cancel();
         body.removeAllViews();
         if (next == Phase.ACTIVE) {
             body.setGravity(Gravity.NO_GRAVITY);
@@ -333,9 +352,11 @@ public final class PrivateChatActivity extends Activity {
             compose.addView(draft, weightWidth());
             compose.addView(button("发送", true, this::sendDraft), wrap());
             body.addView(compose);
+            animateContent();
             return;
         }
         body.setGravity(Gravity.CENTER);
+        if (next == Phase.WAITING || next == Phase.CONFIRMED_WAIT) addWaitingIndicator();
         TextView title = text(next == Phase.INVITED ? "收到密聊邀请" :
                 next == Phase.WAITING ? "等待对方回应" : "核对安全码", 23, true);
         title.setGravity(Gravity.CENTER);
@@ -348,6 +369,14 @@ public final class PrivateChatActivity extends Activity {
         info.setGravity(Gravity.CENTER);
         info.setPadding(dp(12), dp(12), dp(12), dp(16));
         body.addView(info);
+        // This is a protocol step, not a time estimate or a download percent.
+        // The composer appears only after the existing mutual-confirmation gate.
+        TextView step = text("连接步骤 " +
+                (next == Phase.VERIFY || next == Phase.CONFIRMED_WAIT ? "2 / 3" : "1 / 3"), 12, false);
+        step.setGravity(Gravity.CENTER);
+        step.setTextColor(0xff647882);
+        step.setPadding(0, 0, 0, dp(16));
+        body.addView(step);
         if (next == Phase.VERIFY || next == Phase.CONFIRMED_WAIT) {
             TextView code = text(value, 23, true);
             code.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
@@ -366,6 +395,31 @@ public final class PrivateChatActivity extends Activity {
                 session.confirm();
             }));
         }
+        animateContent();
+    }
+
+    private void addWaitingIndicator() {
+        ProgressBar spinner = new ProgressBar(this);
+        spinner.setSaveEnabled(false);
+        spinner.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(ACCENT));
+        LinearLayout.LayoutParams position = new LinearLayout.LayoutParams(dp(26), dp(26));
+        position.gravity = Gravity.CENTER_HORIZONTAL;
+        position.bottomMargin = dp(12);
+        body.addView(spinner, position);
+    }
+
+    private void animateContent() {
+        if (body == null) return;
+        body.setAlpha(1f);
+        body.setTranslationY(0f);
+        if (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled()) return;
+        body.setAlpha(.65f);
+        body.setTranslationY(dp(6));
+        // No completion callback or minimum dwell: a ready state can replace
+        // this immediately, and cancel() cannot retain the secure conversation.
+        body.animate().alpha(1f).translationY(0f).setDuration(160)
+                .setInterpolator(new DecelerateInterpolator()).start();
     }
 
     private Button button(String label, boolean primary, Runnable action) {
@@ -443,8 +497,10 @@ public final class PrivateChatActivity extends Activity {
     private void discard() {
         if (ended) return;
         ended = true;
+        if (body != null) body.animate().cancel();
         displayedCode = null;
         confirmedCode = null;
+        renderedDetail = null;
         if (picker != null) { picker.close(); picker = null; }
         dismissPreview(previewLine);
         clearDraft();

@@ -141,6 +141,10 @@ Android 在 Python 就绪前由受控壳的 `lib/jimi_boot_screen.dart` 显示�
 
 `jimi_private_chat_ui.PrivateChat` 只同步已检查的账号、好友和授权，打开 Android 临时密聊。原生入口是 `PrivateChatHost.java` / `PrivateChatActivity.java`，中继端在 `jimi_private_relay.py`。密聊内容、会话密钥和验证信息不经普通 Python 聊天桥，也不写普通聊天历史；不要为了复用消息列表而合并两条通路。离线 UI 测试不能代替密聊协议或真机验证。
 
+密聊打开时先显示共享弹窗的准备状态，允许在原生邀请交接前取消；取消只撤销本次意图，不清除登录授权。同步目标后直接等待同一配置任务，不再额外排队一次 `sync`。交接前关闭本请求的等待弹窗，之后退出由受 `FLAG_SECURE` 保护的原生窗口接管。原生首帧和等待阶段显示小加载环与真实连接步骤，轻量入场动画不会延后发送门禁；重复状态先完成安全校验，再决定是否需要重建画面。
+
+`PrivateChatRelay.Session` 仅在用户发起或同意本次密聊时，通过现有线程池并行准备该会话的临时 TLS 身份和邀请请求；不得跨会话复用身份。退出取消准备任务，密码库若忽略中断、迟到返回，仍立即关闭该身份。密文发送完成可唤醒接收退避，空闲时仍有界等待；TLS、账号绑定、安全码核对和双方确认完成前禁止收发正文的规则保持。
+
 ### AI 请求
 
 `perform_ai_search/perform_ai_followup -> call_api(_run_ai) -> _ai_request_context/_run_ai -> run_desktop_ai` 是当前入口链。配置验证/服务商适配在 `jimi_ai.py`，附件处理在 `jimi_ai_attachments.py`。服务端发布配置与手机直连服务商推理是不同链路；不要把画面上的模型选择当成另一份可绕过额度的请求入口。

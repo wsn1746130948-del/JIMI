@@ -54,7 +54,7 @@ class PrivateChat:
             return None
         return (ui.api.base_url, ui.phone, str(ui.session.get("nickname") or ui.phone), self.members)
 
-    def schedule(self):
+    def schedule(self, *, enqueue=True):
         # 只记录最新目标；跨账号或撤权先安排清空，后续 sync 用同一把锁消化目标变化。
         if not self.supported:
             return
@@ -64,7 +64,7 @@ class PrivateChat:
         if self._target is not None and (target is None or target[:2] != self._target[:2]):
             self._clear_required = True
         self._target = target
-        if self._clear_required or (target is not None and (self._applied != target or self._grant)):
+        if enqueue and (self._clear_required or (target is not None and (self._applied != target or self._grant))):
             self.ui.page.run_task(self.sync)
 
     def reset(self):
@@ -112,17 +112,54 @@ class PrivateChat:
             self.ui.show_snack("请先联网确认账号状态和好友关系，再发起密聊。", True)
             return
         self._inviting = True
+        cancelled = False
+        handed_off = False
+        dialog = None
+        scope = self.ui._cache_scope()
+
+        def close_wait():
+            if dialog is not None and dialog.open:
+                # Only remove this request's loader, never a new ban/password dialog.
+                self.ui._close_removal_progress(dialog)
+
+        def cancel(_=None):
+            nonlocal cancelled
+            if not handed_off:
+                cancelled = True
+                close_wait()
+
+        def eligible():
+            return (not cancelled and scope == self.ui._cache_scope() and current()
+                    and bool(self._snapshot()) and peer in self.members)
+
         try:
-            self.schedule()
+            # Paint before waiting for the serialized credential/configuration bridge.
+            # The loader contains no transcript, key, credential or safety code.
+            dialog = self.ui.show_dialog("临时加密聊天", ft.Column(tight=True, spacing=16, controls=[
+                ft.Row(tight=True, spacing=12, controls=[
+                    ft.ProgressRing(width=22, height=22, stroke_width=2,
+                                    color=self.ui.palette.accent),
+                    ft.Text("正在准备密聊", size=14, color=self.ui.palette.text),
+                ]),
+            ]), [ft.TextButton("取消", on_click=cancel)])
+            dialog.on_dismiss = cancel
+            # This coroutine already awaits sync; do not enqueue a second sync
+            # which could retry the same failing credential lookup behind it.
+            self.schedule(enqueue=False)
             reason = await self.sync()
-            if not current() or not self._snapshot() or peer not in self.members:
+            if not eligible():
                 return
             if not reason:
+                # Android owns cancellation once its protected window opens.
+                # Hide the Python cancel button before handing the request over.
+                handed_off = True
+                close_wait()
                 result = await self.ui._app_icon_service().private_chat_invite(peer)
                 if result.get("available"):
                     return
                 reason = result.get("reason")
-            if not current():
+            close_wait()
+            if not eligible():
                 return
             if reason == "credential_required":
                 self._verify_dialog(peer, current)
@@ -133,9 +170,10 @@ class PrivateChat:
                         "activity_unavailable": "请返回 JIMI 后再试。"}
             self.ui.show_snack(messages.get(reason, "密聊暂不可用，请确认手机和服务端都已更新。"), True)
         except (AttributeError, RuntimeError, OSError, ValueError):
-            if current():
+            if eligible():
                 self.ui.show_snack("密聊暂不可用，请稍后重试。", True)
         finally:
+            close_wait()
             self._inviting = False
 
     def _verify_dialog(self, peer, current):
