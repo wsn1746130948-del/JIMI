@@ -119,9 +119,13 @@ Compose 当前接管的是 `chat/search/mine` 三个主页面及其导航表现�
 
 `ChatComposer.prepare` 先探测能力，旧客户端继续兼容输入路径。每次 `build` 生成新的 `chat_epoch:serial`；`handle` 检查活动控件、session key、房间和功能开关。迟到语音事件只清理临时录音，不能投递给新房间。发送动作使用原生事件携带的最终文字，光标按 UTF-16 单元计算，不要换成 Python 字符个数。
 
+输入框必须注册 `on_selection_change` 并记录选区，回调不主动 `update`。Flet 0.86.5 仅在注册此事件时跟踪客户端选区，否则父控件刷新会重新应用语音或 @ 插入留下的旧光标。原生识别写入控制器后还需调用原 `EditableText.onChanged`，让 Flet 同步文本缓存。带 `client_applied` 的 `text` 动作只作确认，Python 不再回写快照；旧客户端的文字动作仍可接收。用户移动光标、改变选区或中文输入法 composing 区间都会停止当前识别，迟到结果不能覆盖编辑。
+
 聊天附件业务在 `jimi_chat_media.py`：选择、大小限制、本地待发副本、上传、下载、重试和打开；Android 的 `ChatAttachments.java` 负责文件/视频的只读打开。语音消息不再显示文件大小，也不再弹系统播放对话框：气泡内是播放/暂停、条形动画和可拖动的进度条，原生侧由 `ChatAudioPlayer.java` 播放、Python 每 300 毫秒轮询一次位置。长按语音消息的“转文字”复用同一个离线模型（`LocalVoiceTools`），结果写回该消息并随聊天缓存保存。成功发送与失败待发文件的清理规则不同，改清理逻辑同时核对 `jimi_storage_cleanup.py` 的保护机制。
 
 离线语音模型在输入栏探测到原生能力后由 `ChatComposer.prepare` 在后台静默准备：构建时把 `model.int8.onnx` 与 `tokens.txt` 放进扩展的 `assets/voice_models/` 会直接安装，否则静默下载一次；两条路径都校验固定大小与 SHA-256，不再向用户弹下载确认框。
+
+后台预热和输入栏可能创建指向同一模型目录的不同 `VoiceModelStore`。安装按目录排队，使用独立暂存目录，校验完成后再安装，SHA 校验复用独立 isolate；不要恢复成固定 `.bundled` 临时文件或仅实例内互斥，否则并发初始化会互相移走文件。
 
 搜索与 AI 追问使用 `SearchAIComposer`，不自动获得普通聊天发送权限。照片/文档选择只登记本地描述，真正上传发生在 AI 请求链路；保留 Plus 与模型能力双重校验、当前输入框/登录对象检查。更多交互背景见 [CHAT_VOICE.md](../CHAT_VOICE.md)，以当前 `mode` 分支为准。
 

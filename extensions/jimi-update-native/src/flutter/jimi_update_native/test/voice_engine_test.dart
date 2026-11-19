@@ -7,6 +7,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jimi_update_native/src/voice_engine.dart';
 
@@ -54,6 +55,7 @@ class FakeSession implements VoiceRecognitionSession {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late Directory root;
   late VoiceModelStore store;
   final content = <int>[1, 2, 3, 4];
@@ -72,7 +74,107 @@ void main() {
     store = VoiceModelStore(model, files: [spec]);
   });
   tearDown(() async {
+    rootBundle.evict(
+      'packages/jimi_update_native/assets/voice_models/model.bin',
+    );
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMessageHandler('flutter/assets', null);
     if (await root.exists()) await root.delete(recursive: true);
+  });
+
+  test(
+    'bundled model installation is serialized across store instances',
+    () async {
+      final target = Directory('${root.path}/bundled');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMessageHandler(
+            'flutter/assets',
+            (_) async => ByteData.sublistView(Uint8List.fromList(content)),
+          );
+      final first = VoiceModelStore(target, files: [spec]);
+      final second = VoiceModelStore(target, files: [spec]);
+      expect(
+        await Future.wait([first.installBundled(), second.installBundled()]),
+        [true, true],
+      );
+      expect(await first.isReady(), isTrue);
+      expect(await second.isReady(), isTrue);
+      expect(
+        root.listSync().where((entry) => entry.path.contains('model.bundled-')),
+        isEmpty,
+      );
+    },
+  );
+
+  test(
+    'bad bundled model preserves the installed model and removes staging',
+    () async {
+      await File(
+        '${store.directory.path}/model.bin',
+      ).writeAsBytes([9, 9, 9, 9]);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMessageHandler(
+            'flutter/assets',
+            (_) async => ByteData.sublistView(Uint8List.fromList([4, 3, 2, 1])),
+          );
+      expect(await store.installBundled(), isFalse);
+      expect(await File('${store.directory.path}/model.bin').readAsBytes(), [
+        9,
+        9,
+        9,
+        9,
+      ]);
+      expect(
+        root.listSync().where((entry) => entry.path.contains('model.bundled-')),
+        isEmpty,
+      );
+    },
+  );
+
+  test('ready model is reused without loading bundled assets', () async {
+    var assetLoads = 0;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMessageHandler('flutter/assets', (_) async {
+          assetLoads++;
+          return null;
+        });
+    expect(await store.installBundled(), isTrue);
+    expect(assetLoads, 0);
+    expect(await store.isReady(), isTrue);
+  });
+
+  test('cancelling a bundled model load does not install it', () async {
+    final started = Completer<void>();
+    final asset = Completer<ByteData?>();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMessageHandler('flutter/assets', (_) {
+          if (!started.isCompleted) started.complete();
+          return asset.future;
+        });
+    final target = Directory('${root.path}/cancelled-bundle');
+    final installer = VoiceModelStore(target, files: [spec]);
+    final installing = installer.installBundled();
+    await started.future;
+    installer.cancel();
+    asset.complete(ByteData.sublistView(Uint8List.fromList(content)));
+    await expectLater(
+      installing,
+      throwsA(
+        isA<VoiceException>().having(
+          (error) => error.code,
+          'code',
+          'cancelled',
+        ),
+      ),
+    );
+    expect(await target.exists(), isFalse);
+    expect(
+      root.listSync().where((entry) => entry.path.contains('model.bundled-')),
+      isEmpty,
+    );
+    final retry = VoiceModelStore(target, files: [spec]);
+    expect(await retry.installBundled(), isTrue);
+    expect(await retry.isReady(), isTrue);
   });
 
   test('existing model requires matching size and SHA256', () async {

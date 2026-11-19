@@ -10,6 +10,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flet/flet.dart';
+import 'package:flet/src/controls/textfield.dart';
+import 'package:provider/provider.dart';
 import 'package:jimi_update_native/src/chat_composer.dart';
 import 'package:jimi_update_native/src/voice_engine.dart';
 
@@ -21,6 +24,7 @@ class FakeVoiceEngine implements VoiceEngine {
   int readyChecks = 0, preparations = 0;
   bool? dictation;
   Completer<void>? pendingStart;
+  Completer<void>? pendingPreparation;
   Completer<VoiceResult>? pendingStop;
   VoiceResult result = const VoiceResult(
     text: '你好世界',
@@ -42,6 +46,7 @@ class FakeVoiceEngine implements VoiceEngine {
       downloads++;
       ready = true;
     }
+    await pendingPreparation?.future;
   }
 
   @override
@@ -68,6 +73,20 @@ class FakeVoiceEngine implements VoiceEngine {
     disposals++;
     await controller.close();
   }
+}
+
+class ComposerOfflineBackend extends FletBackend {
+  ComposerOfflineBackend() : super(
+    pageUri: Uri.parse('http://127.0.0.1/offline-composer'),
+    assetsDir: '', multiView: false, extensions: [],
+  );
+  @override
+  void updateControl(int id, Map<String, dynamic> props,
+      {bool dart = true, bool python = true, bool notify = false}) {
+    if (dart) controlsIndex.get(id)?.update(props, shouldNotify: notify);
+  }
+  @override
+  void triggerControlEvent(Control control, String name, [dynamic data]) {}
 }
 
 class Harness {
@@ -149,6 +168,99 @@ double rotation(WidgetTester tester) {
 }
 
 void main() {
+  testWidgets('real Flet field keeps caret and Chinese composing after dictation and rebuild', (tester) async {
+    final backend = ComposerOfflineBackend();
+    final engine = FakeVoiceEngine();
+    final actions = <Map<String, dynamic>>[];
+    final field = Control.fromMap({
+      '_c': 'TextField', '_i': 51, 'value': '',
+      'on_change': true, 'on_selection_change': true,
+      'selection': {'base_offset': 0, 'extent_offset': 0},
+    }, backend);
+    late StateSetter rebuild;
+    await tester.pumpWidget(ChangeNotifierProvider<FletBackend>.value(
+      value: backend,
+      child: MaterialApp(home: Scaffold(body: StatefulBuilder(builder: (context, setState) {
+        rebuild = setState;
+        return ChatComposer(
+          sessionKey: 'flet-room:1', voiceIntroSeen: true, voiceEngine: engine,
+          textValue: field.getString('value', '')!, onAction: actions.add,
+          input: TextFieldControl(control: field),
+        );
+      }))),
+    ));
+    await tester.pump();
+    await tester.tap(send);
+    await tester.pump(); await tester.pump();
+    engine.controller.add(const VoiceEvent(VoiceEventKind.partial, text: '你好🙂'));
+    await tester.pump();
+    expect(field.getString('value'), '你好🙂');
+    engine.result = const VoiceResult(text: '你好🙂', path: '', duration: Duration(seconds: 2));
+    await tester.tap(send);
+    await tester.pump(); await tester.pump();
+    expect(actions.single['client_applied'], isTrue);
+
+    await tester.tap(find.byType(TextField));
+    const edited = TextEditingValue(text: '你ni好🙂',
+      selection: TextSelection.collapsed(offset: 3), composing: TextRange(start: 1, end: 3));
+    tester.testTextInput.updateEditingValue(edited);
+    await tester.pump();
+    rebuild(() {});
+    await tester.pump(); await tester.pump();
+    final editable = tester.widget<EditableText>(find.byType(EditableText));
+    expect(editable.controller.value, edited);
+    expect(field.getString('value'), edited.text);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+    backend.dispose();
+  });
+
+  testWidgets('moving only the caret cancels a pending recognition result', (tester) async {
+    final h = Harness();
+    h.engine.pendingStop = Completer<VoiceResult>();
+    await h.mount(tester);
+    await tester.tap(send);
+    await tester.pump(); await tester.pump();
+    h.engine.controller.add(const VoiceEvent(VoiceEventKind.partial, text: '你好'));
+    await tester.pump();
+    await tester.tap(send);
+    await tester.pump();
+    h.field.selection = const TextSelection.collapsed(offset: 0);
+    await tester.pump();
+    h.engine.pendingStop!.complete(h.engine.result);
+    await tester.pump(); await tester.pump();
+    expect(h.field.text, '你好');
+    expect(h.field.selection.extentOffset, 0);
+    expect(h.actions, isEmpty);
+    expect(h.engine.cancels, greaterThanOrEqualTo(1));
+  });
+
+  for (final selectionOnly in [false, true]) {
+    testWidgets('editing during microphone setup cancels dictation (selection=$selectionOnly)', (tester) async {
+      final h = Harness();
+      h.mode = 'search';
+      h.field.value = const TextEditingValue(text: '原草稿', selection: TextSelection.collapsed(offset: 3));
+      h.engine.pendingStart = Completer<void>();
+      await h.mount(tester);
+      await tester.tap(send);
+      await tester.pump(); await tester.pump();
+      if (selectionOnly) {
+        h.field.selection = const TextSelection.collapsed(offset: 1);
+      } else {
+        await tester.enterText(find.byKey(const ValueKey('input')), '准备期间修改');
+      }
+      final expected = h.field.value;
+      await tester.pump();
+      h.engine.pendingStart!.complete();
+      await tester.pump(); await tester.pump();
+      h.engine.controller.add(const VoiceEvent(VoiceEventKind.finalText, text: '迟到的识别'));
+      await tester.pump();
+      expect(h.field.value, expected);
+      expect(h.actions, isEmpty);
+      expect(h.engine.cancels, greaterThanOrEqualTo(1));
+    });
+  }
+
   testWidgets('AI attachment menu has only Plus photos and documents', (
     tester,
   ) async {
@@ -497,24 +609,25 @@ void main() {
   });
 
   testWidgets(
-    'first model download asks consent and never resumes released hold',
+    'silent model setup never resumes a released hold',
     (tester) async {
       final h = Harness();
       h.engine.ready = false;
+      h.engine.pendingPreparation = Completer<void>();
       await h.mount(tester);
       final gesture = await tester.startGesture(tester.getCenter(send));
       await tester.pump(const Duration(milliseconds: 230));
       await tester.pump();
       await gesture.up();
       await tester.pump(const Duration(milliseconds: 300));
-      expect(find.text('准备离线语音'), findsOneWidget);
-      expect(h.engine.downloads, 0);
-      await tester.tap(find.text('下载'));
+      expect(find.text('准备离线语音'), findsNothing);
+      expect(h.engine.downloads, 1);
+      h.engine.pendingPreparation!.complete();
       await tester.pump();
       await tester.pump();
       expect(h.engine.downloads, 1);
       expect(h.engine.starts, 0);
-      expect(h.actions.single['action'], 'info');
+      expect(h.actions.every((action) => action['action'] == 'info'), isTrue);
     },
   );
 
@@ -532,22 +645,28 @@ void main() {
   });
 
   testWidgets(
-    'changing rooms dismisses pending model consent without a download',
+    'changing rooms during silent model setup never starts the microphone',
     (tester) async {
       final h = Harness();
       h.engine.ready = false;
+      h.engine.pendingPreparation = Completer<void>();
       await h.mount(tester);
       await tester.tap(send);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
-      expect(find.text('准备离线语音'), findsOneWidget);
+      expect(find.text('准备离线语音'), findsNothing);
       h.refresh(() => h.session = 'room-b:2');
+      await tester.pump();
+      h.engine.pendingPreparation!.complete();
       await tester.pump();
       await tester.pump();
       expect(find.text('准备离线语音'), findsNothing);
       expect(tester.takeException(), isNull);
-      expect(h.engine.downloads, 0);
+      expect(h.engine.downloads, 1);
       expect(h.engine.starts, 0);
+      expect(h.actions.length, 1);
+      expect(h.actions.single['action'], 'info');
+      expect(h.actions.single['message'], '正在准备离线语音模型…');
     },
   );
 
@@ -606,7 +725,7 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(h.field.text, '我的修正');
-      expect(h.actions.single['text'], '我的修正');
+      expect(h.actions, isEmpty);
     },
   );
 

@@ -57,6 +57,28 @@ class AISearchComposerTests(unittest.IsolatedAsyncioTestCase):
         await self.event(bridge,"text",text="迟到结果")
         self.assertEqual(ui.search_draft,"搜索🙂")
 
+    async def test_search_and_ai_native_ack_preserve_newer_edit_and_selection(self):
+        for mode in ("search", "ai"):
+            with self.subTest(mode=mode):
+                if mode == "ai":
+                    ui, bridge = self.conversation()
+                else:
+                    ui = self.make_ui("legacy")
+                    ui._chat_composer.ready = ui._chat_composer.supports_search = True
+                    ui.active_tab = "search"
+                    ui.build_aurora_search_box()
+                    bridge = ui._search_composer
+                field = bridge.field
+                field.value = "已经开始新的编辑🙂"
+                current = ft.TextSelection(base_offset=1, extent_offset=3)
+                self.assertTrue(callable(field.on_selection_change))
+                with patch.object(field, "update") as update:
+                    field.on_selection_change(SimpleNamespace(control=field, selection=current))
+                    bridge.changed()
+                    await self.event(bridge, "text", text="迟到的识别文本", client_applied=True)
+                self.assertEqual(field.value, "已经开始新的编辑🙂")
+                self.assertEqual(field.selection, current)
+                update.assert_not_called()
     async def test_delayed_capability_upgrades_existing_draft_in_place(self):
         ui=self.make_ui("legacy")
         ui.active_tab="search"

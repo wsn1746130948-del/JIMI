@@ -97,7 +97,14 @@ class ChatComposer:
             on_action=self.handle,
         )
         field.on_change = self.changed
+        field.on_selection_change = self.remember_selection
         return self.control
+
+    @staticmethod
+    def remember_selection(event):
+        # Flet only keeps its local selection current when this handler exists.
+        # Track the user's caret without sending another update back to the IME.
+        event.control.selection = event.selection
 
     def changed(self, _=None):
         ui, control = self.ui, self.control
@@ -171,15 +178,20 @@ class ChatComposer:
             text = value.get("text")
             if not isinstance(text, str) or len(text) > 100000:
                 return
+            if action == "text" and value.get("client_applied") is True:
+                # New native clients already called the original field's
+                # onChanged. Replaying that snapshot can erase newer typing.
+                return
             token = (control.session_key, text)
             if action == "send" and token in self._sending:
                 return
             # The widget reads EditableText directly; Python change events can
             # arrive later than a quick tap on Send.
-            ui.chat_input.value = text
-            end = len(text.encode("utf-16-le")) // 2
-            ui.chat_input.selection = ft.TextSelection(base_offset=end, extent_offset=end)
-            self._update(ui.chat_input)
+            if ui.chat_input.value != text:
+                ui.chat_input.value = text
+                end = len(text.encode("utf-16-le")) // 2
+                ui.chat_input.selection = ft.TextSelection(base_offset=end, extent_offset=end)
+                self._update(ui.chat_input)
             self.changed()
             if action == "send" and text.strip():
                 self._sending.add(token)
@@ -271,6 +283,7 @@ class SearchAIComposer:
             body = ft.Row(controls=actions, spacing=2,
                           vertical_alignment=ft.CrossAxisAlignment.CENTER)
         field.on_change = self.changed
+        field.on_selection_change = ChatComposer.remember_selection
         self.body_host = ft.Container(content=body,expand=self.mode == "search")
         if self.mode == "search":
             return self.body_host
@@ -413,10 +426,13 @@ class SearchAIComposer:
             text = value.get("text")
             if not isinstance(text,str) or len(text) > 100000:
                 return
-            self.field.value = text
-            end = len(text.encode("utf-16-le")) // 2
-            self.field.selection = ft.TextSelection(base_offset=end,extent_offset=end)
-            ChatComposer._update(self.field)
+            if action == "text" and value.get("client_applied") is True:
+                return
+            if self.field.value != text:
+                self.field.value = text
+                end = len(text.encode("utf-16-le")) // 2
+                self.field.selection = ft.TextSelection(base_offset=end,extent_offset=end)
+                ChatComposer._update(self.field)
             self.changed()
             if action == "send" and self.mode == "ai" and not self._sending:
                 self._sending = True

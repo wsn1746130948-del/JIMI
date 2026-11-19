@@ -94,6 +94,8 @@ class _ChatComposerState extends State<ChatComposer>
   late final AnimationController _waveAnimation;
   StreamSubscription<VoiceEvent>? _events;
   TextEditingController? _fieldController;
+  ValueChanged<String>? _fieldOnChanged;
+  TextEditingValue? _lastFieldValue;
   OverlayEntry? _menu, _recording;
   Timer? _holdTimer, _clock;
   _VoiceMode _mode = _VoiceMode.idle;
@@ -104,6 +106,7 @@ class _ChatComposerState extends State<ChatComposer>
   int _generation = 0, _seconds = 0;
   bool _holdTriggered = false, _menuOpen = false;
   bool _writingRecognition = false;
+  bool _preparingDictation = false;
   late bool _voiceIntroSeen;
   double _level = 0, _progress = 0;
   String _text = '', _partial = '';
@@ -150,19 +153,22 @@ class _ChatComposerState extends State<ChatComposer>
   void _scheduleFieldDiscovery() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      TextEditingController? found;
+      EditableText? editable;
       void visit(Element element) {
         if (element.widget is EditableText) {
-          found = (element.widget as EditableText).controller;
-        } else if (found == null) {
+          editable = element.widget as EditableText;
+        } else if (editable == null) {
           element.visitChildren(visit);
         }
       }
 
       _fieldKey.currentContext?.visitChildElements(visit);
+      final found = editable?.controller;
+      _fieldOnChanged = editable?.onChanged;
       if (found == _fieldController) return;
       _fieldController?.removeListener(_onTextChanged);
       _fieldController = found;
+      _lastFieldValue = found?.value;
       found?.addListener(_onTextChanged);
       _onTextChanged();
     });
@@ -177,14 +183,19 @@ class _ChatComposerState extends State<ChatComposer>
       return;
     }
     final value = _fieldController?.text ?? widget.textValue;
+    final editing = _fieldController?.value;
+    final edited = editing != _lastFieldValue;
+    _lastFieldValue = editing;
+    if (mounted && edited && !_writingRecognition &&
+        (_mode == _VoiceMode.dictation || _mode == _VoiceMode.finishing ||
+            (_mode == _VoiceMode.preparing && _preparingDictation))) {
+      // A moved caret, selected range or IME composing change also hands the
+      // draft back to the user, even when the visible text has not changed.
+      _abort();
+      // The field's normal change/selection events already synchronize this
+      // edit. An extra text action would echo an older snapshot over it.
+    }
     if (mounted && value != _text) {
-      // Typing takes ownership of the draft immediately. An outstanding ASR
-      // result must never overwrite the user's correction.
-      if ((_mode == _VoiceMode.dictation || _mode == _VoiceMode.finishing) &&
-          !_writingRecognition) {
-        _abort();
-        _emit('text', {'text': value});
-      }
       setState(() => _text = value);
     }
   }
@@ -193,15 +204,24 @@ class _ChatComposerState extends State<ChatComposer>
   void _writeRecognition(String value, {bool partial = false}) {
     _writingRecognition = true;
     try {
-      _fieldController?.value = TextEditingValue(
-        text: value,
-        selection: TextSelection.collapsed(offset: value.length),
-      );
+      if (_fieldController?.text != value) {
+        _fieldController?.value = TextEditingValue(
+          text: value,
+          selection: TextSelection.collapsed(offset: value.length),
+        );
+        // Programmatic controller writes bypass TextField.onChanged. Notify
+        // the existing Flet field so its cached text cannot reset the IME on
+        // the next rebuild or a delayed Python echo.
+        _fieldOnChanged?.call(value);
+      }
+      _lastFieldValue = _fieldController?.value;
       setState(() => _text = value);
     } finally {
       _writingRecognition = false;
     }
-    if (!partial) _emit('text', {'text': value});
+    if (!partial) {
+      _emit('text', {'text': value, 'client_applied': _fieldOnChanged != null});
+    }
   }
 
   @override
@@ -489,6 +509,7 @@ class _ChatComposerState extends State<ChatComposer>
     final generation = ++_generation;
     _closeMenu();
     if (holding) FocusScope.of(context).unfocus();
+    _preparingDictation = !holding;
     setState(() {
       _mode = _VoiceMode.preparing;
       _progress = 0;
@@ -690,6 +711,7 @@ class _ChatComposerState extends State<ChatComposer>
   void _abort() {
     final introOnly = _voiceIntroDialog != null && _mode == _VoiceMode.idle;
     ++_generation;
+    _preparingDictation = false;
     _holdTimer?.cancel();
     _pointerId = null;
     _stopVisuals();

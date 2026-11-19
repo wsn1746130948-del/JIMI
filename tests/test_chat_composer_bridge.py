@@ -100,6 +100,31 @@ class ChatComposerBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ui.chat_input.value, "编辑后的内容")
         ui.send_chat_message.assert_awaited_once()
 
+    async def test_native_ack_does_not_replace_newer_typing_or_caret(self):
+        ui, bridge = self.open()
+        field = ui.chat_input
+        field.value = "识别之后我继续修改🙂"
+        field.selection = ft.TextSelection(base_offset=2, extent_offset=4)
+        with patch.object(field, "update") as update:
+            await self.event(bridge, "text", text="过期的识别文本", client_applied=True)
+        self.assertEqual(field.value, "识别之后我继续修改🙂")
+        self.assertEqual(field.selection, ft.TextSelection(base_offset=2, extent_offset=4))
+        update.assert_not_called()
+
+    async def test_unchanged_send_preserves_selection_and_selection_tracking_does_not_echo(self):
+        ui, bridge = self.open()
+        field = ui.chat_input
+        field.value = "保留选择范围"
+        current = ft.TextSelection(base_offset=1, extent_offset=3)
+        self.assertTrue(callable(field.on_selection_change))
+        with patch.object(field, "update") as update:
+            field.on_selection_change(SimpleNamespace(control=field, selection=current))
+            ui.send_chat_message = AsyncMock()
+            await self.event(bridge, "send", text=field.value)
+        self.assertEqual(field.selection, current)
+        update.assert_not_called()
+        ui.send_chat_message.assert_awaited_once()
+
     async def test_real_session_dispatch_reaches_voice_confirmation_dictation_and_send(self):
         ui, bridge = self.open()
         ui.send_chat_message = AsyncMock()
@@ -118,6 +143,9 @@ class ChatComposerBridgeTests(unittest.IsolatedAsyncioTestCase):
                     "action": action, "session_key": control.session_key, **extra})})
             self.assertIs(ui.store.settings.get("voice_input_intro_seen"), True)
             self.assertEqual(ui.chat_input.value, "语音输入🙂")
+            await session.dispatch_event(ui.chat_input._i, "selection_change", {
+                "selected_text": "音输", "selection": {"base_offset": 1, "extent_offset": 3}})
+            self.assertEqual(ui.chat_input.selection, ft.TextSelection(base_offset=1, extent_offset=3))
             ui.send_chat_message.assert_not_awaited()
             ui._chat_media.send_recording.assert_not_awaited()
             await session.dispatch_event(control._i, "action", {"payload": json.dumps({

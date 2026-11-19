@@ -106,6 +106,28 @@ class VoiceModelStore {
   int _generation = 0;
   Future<void>? _preparing;
   final _verified = <String, (int, DateTime, DateTime)>{};
+  // Background prewarm and the input bar have separate stores for one model
+  // directory. Serialize installation across those stores, not just per instance.
+  static final _installationTails = <String, Future<void>>{};
+
+  Future<T> _withInstallationLock<T>(Future<T> Function() action) {
+    var key = directory.absolute.uri.normalizePath().toString();
+    if (Platform.isWindows) key = key.toLowerCase();
+    final previous = _installationTails[key] ?? Future<void>.value();
+    final operation = previous.then((_) => action());
+    final tail = operation.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stack) {},
+    );
+    _installationTails[key] = tail;
+    unawaited(
+      tail.then((_) {
+        if (identical(_installationTails[key], tail))
+          _installationTails.remove(key);
+      }),
+    );
+    return operation;
+  }
 
   // 审阅说明：已验证文件缓存按大小、修改和变更时间失效；重启或文件变化后重新算摘要。
   Future<bool> isReady() async {
@@ -145,11 +167,12 @@ class VoiceModelStore {
   Future<void> prepare({
     required bool allowDownload,
     void Function(double)? onProgress,
-  }) {    // 审阅说明：并发准备请求共享一次下载；无论成功失败，完成后都释放单航班标记。
-    return _preparing ??= _prepare(
-      allowDownload,
-      onProgress,
-    ).whenComplete(() => _preparing = null);
+  }) {
+    final generation = _generation;
+    return _preparing ??= _withInstallationLock(() async {
+      _check(generation);
+      await _prepare(allowDownload, onProgress);
+    }).whenComplete(() => _preparing = null);
   }
 
   void cancel() {
@@ -165,35 +188,53 @@ class VoiceModelStore {
 
   /// 优先使用随 APK 打包的模型：字节数与摘要都必须与固定版本一致。
   /// 没有打包、字节数不符或摘要不符时返回 false，调用方回退到在线下载。
-  Future<bool> installBundled() async {
-    final staged = <String, Uint8List>{};
-    for (final spec in files) {
-      try {
-        final data = await rootBundle.load(
-          'packages/jimi_update_native/assets/voice_models/${spec.name}',
+  Future<bool> installBundled() {
+    final generation = _generation;
+    return _withInstallationLock(() async {
+      _check(generation);
+      return _installBundled(generation);
+    });
+  }
+
+  Future<bool> _installBundled(int generation) async {
+    _check(generation);
+    final ready = await isReady();
+    _check(generation);
+    if (ready) return true;
+    await directory.parent.create(recursive: true);
+    final staging = await directory.parent.createTemp('model.bundled-');
+    try {
+      for (final spec in files) {
+        ByteData data;
+        try {
+          data = await rootBundle.load(
+            'packages/jimi_update_native/assets/voice_models/${spec.name}',
+          );
+        } catch (_) {
+          _check(generation);
+          return false;
+        }
+        _check(generation);
+        if (data.lengthInBytes != spec.size) return false;
+        final file = File('${staging.path}/${spec.name}');
+        await file.writeAsBytes(
+          data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+          flush: true,
         );
-        staged[spec.name] = data.buffer.asUint8List(
-          data.offsetInBytes,
-          data.lengthInBytes,
-        );
-      } catch (_) {
-        return false;
+        _check(generation);
+        // Reuse the streaming isolate verifier instead of hashing 26 MB on UI.
+        if (!await validate(file, spec)) return false;
+        _check(generation);
       }
+      _check(generation);
+      if (await directory.exists()) await directory.delete(recursive: true);
+      _check(generation);
+      await staging.rename(directory.path);
+      _verified.clear();
+      return true;
+    } finally {
+      if (await staging.exists()) await staging.delete(recursive: true);
     }
-    for (final spec in files) {
-      final bytes = staged[spec.name]!;
-      if (bytes.length != spec.size) return false;
-      if (sha256.convert(bytes).toString() != spec.sha256Hex) return false;
-    }
-    await directory.create(recursive: true);
-    for (final spec in files) {
-      final target = File('${directory.path}/${spec.name}');
-      final temporary = File('${target.path}.bundled');
-      await temporary.writeAsBytes(staged[spec.name]!, flush: true);
-      await temporary.rename(target.path);
-    }
-    _verified.clear();
-    return true;
   }
 
   Future<void> _prepare(
@@ -203,7 +244,7 @@ class VoiceModelStore {
     final generation = _generation;
     if (await isReady()) return;
     _check(generation);
-    if (await installBundled()) return;
+    if (await _installBundled(generation)) return;
     _check(generation);
     if (!allowDownload)
       throw const VoiceException('modelRequired', '请先下载约 25 MB 的中文离线语音模型');

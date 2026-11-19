@@ -7807,6 +7807,7 @@ class MobileUI:
             hint_style=ft.TextStyle(color=self.palette.subtext, size=14),
             content_padding=ft.Padding(2, 11, 2, 11),
             on_submit=self.send_chat_message,
+            on_selection_change=self._chat_composer.remember_selection,
             expand=True,
         )
         self.chat_input._millennium_role = "chat-input"
