@@ -133,7 +133,7 @@ Compose 当前接管的是 `chat/search/mine` 三个主页面及其导航表现�
 
 ### 开屏等待内容
 
-Android 在 Python 就绪前由受控壳的 `lib/jimi_boot_screen.dart` 显示本地品牌介绍和加载状态，`main.dart::_BootOverlay` 沿用既有 ready 移除和错误回退。背景动画随系统减少动态效果设置停用，状态监听与动画控制器随页面销毁释放。Python 入口在日志与原生能力准备前挂载 `MobileUI.build_startup_screen()`，账号检查阶段也复用同一视觉，避免 ready 之后出现纯色空页。该画面没有网络请求、用户数据、额外延时或假进度，账号门禁、更新确认和首次欢迎视频的触发条件保持原有实现。
+Android 在 Python 就绪前由受控壳的 `lib/jimi_boot_screen.dart` 显示纯色底、JIMI 字样与加载状态，`main.dart::_BootOverlay` 沿用既有 ready 移除和错误回退。开屏不放宣传语、功能标签或另外设计的图标；无自建背景动画、定时器和状态监听，系统减少动态效果时用静态等待标记。Python 入口在日志与原生能力准备前挂载 `MobileUI.build_startup_screen()`，账号检查阶段也复用同一视觉。该画面没有网络请求、用户数据、额外延时或假进度，账号门禁、更新确认和首次欢迎视频的触发条件保持原有实现。
 
 ### 后台收信与临时密聊
 

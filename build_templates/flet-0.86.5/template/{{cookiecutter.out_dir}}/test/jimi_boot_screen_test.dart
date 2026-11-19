@@ -28,18 +28,20 @@ void main() {
   }
 
   testWidgets(
-    'brand content covers startup and preparation without remounting',
+    'minimal content covers startup and preparation without remounting',
     (tester) async {
       final status = ValueNotifier(const BootStatus(BootStage.startingUp));
       await tester.pumpWidget(screen(status));
       expect(find.text('JIMI'), findsOneWidget);
-      expect(find.text('聊天、搜索，让想法随时发生'), findsOneWidget);
       expect(find.text('正在准备'), findsOneWidget);
-      final state = tester.state(find.byType(JimiBootScreen));
+      expect(tester.widgetList<Text>(find.byType(Text)).map((text) => text.data),
+          ['JIMI', '正在准备']);
+      expect(find.byType(Icon), findsNothing);
+      final element = tester.element(find.byType(JimiBootScreen));
       await tester.pump(const Duration(seconds: 1));
       status.value = const BootStatus(BootStage.preparing);
       await tester.pump();
-      expect(tester.state(find.byType(JimiBootScreen)), same(state));
+      expect(tester.element(find.byType(JimiBootScreen)), same(element));
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 8));

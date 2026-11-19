@@ -134,11 +134,11 @@ class WelcomeEntryTests(unittest.TestCase):
                     nodes = list(walk(screen))
                     texts = [node.value for node in nodes if isinstance(node, ft.Text)]
                     self.assertEqual(screen.data, "startup-wait-screen")
-                    self.assertIn("JIMI", texts)
-                    self.assertIn("正在准备", texts)
-                    self.assertIn("聊天、搜索，让想法随时发生", texts)
+                    self.assertEqual(texts, ["JIMI", "正在准备"])
                     self.assertTrue(any(isinstance(node, ft.ProgressRing) for node in nodes))
                     self.assertFalse(any(isinstance(node, ft.Image) for node in nodes))
+                    self.assertFalse(any(isinstance(node, ft.Icon) for node in nodes))
+                    self.assertFalse(any(getattr(node, "gradient", None) is not None for node in nodes))
                     self.assertNotIn(ui.phone, texts)
                     self.assertEqual(len(ui.page.scheduled), before)
 
