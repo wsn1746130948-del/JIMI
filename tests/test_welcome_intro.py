@@ -124,6 +124,60 @@ class WelcomeEntryTests(unittest.TestCase):
     setUp = fixtures.LiquidContactsTests.setUp
     make_ui = fixtures.LiquidContactsTests.make_ui
 
+    def test_startup_wait_page_is_local_and_readable_in_each_theme(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            for dark in (False, True):
+                with self.subTest(style=style, dark=dark):
+                    ui = self.make_ui(style, dark=dark)
+                    before = len(ui.page.scheduled)
+                    screen = ui.build_startup_screen()
+                    nodes = list(walk(screen))
+                    texts = [node.value for node in nodes if isinstance(node, ft.Text)]
+                    self.assertEqual(screen.data, "startup-wait-screen")
+                    self.assertIn("JIMI", texts)
+                    self.assertIn("正在准备", texts)
+                    self.assertIn("聊天、搜索，让想法随时发生", texts)
+                    self.assertTrue(any(isinstance(node, ft.ProgressRing) for node in nodes))
+                    self.assertFalse(any(isinstance(node, ft.Image) for node in nodes))
+                    self.assertNotIn(ui.phone, texts)
+                    self.assertEqual(len(ui.page.scheduled), before)
+
+    def test_account_gate_shows_brand_page_until_existing_check_finishes(self):
+        ui = self.make_ui("new")
+        ui._startup_access_ready = False
+        ui._startup_access_checking = False
+        ui.call_api = AsyncMock(return_value={})
+        ui.mount_shell = Mock()
+        ui.page.scheduled.clear()
+        ui.mount()
+        self.assertTrue(any(getattr(node, "data", None) == "startup-wait-screen"
+                            for node in walk(ui.page)))
+        ui.mount_shell.assert_not_called()
+        checks = [task for task in ui.page.scheduled if task[0].__name__ == "_check_startup_account"]
+        self.assertEqual(len(checks), 1)
+        asyncio.run(checks[0][0](*checks[0][1], **checks[0][2]))
+        self.assertTrue(ui._startup_access_ready)
+        ui.mount_shell.assert_called_once_with()
+
+    def test_all_themes_paint_before_awaiting_log_and_native_preparation(self):
+        for style in ("legacy", "new", "millennium", "liquid"):
+            with self.subTest(style=style):
+                ui = self.make_ui(style)
+                ui.page.clean()
+                visible = []
+                def record(*_):
+                    visible.append(any(getattr(node, "data", None) == "startup-wait-screen"
+                                       for node in walk(ui.page)))
+                ui.prepare_saved_ui = AsyncMock(side_effect=record)
+                ui.prepare_page_motion = AsyncMock(side_effect=record)
+                ui.mount = Mock()
+                with patch.object(fixtures.app, "MobileUI", return_value=ui), \
+                        patch.object(fixtures.app, "capture_flet_errors"), \
+                        patch.object(fixtures.app.FeedbackLog, "started", side_effect=record):
+                    asyncio.run(fixtures.app.main(ui.page))
+                self.assertEqual(visible, [True, True])
+                ui.mount.assert_called_once_with()
+
     @staticmethod
     def welcome_tasks(ui):
         return [task for task in ui.page.scheduled if task[0] is show_startup_welcome]

@@ -27,6 +27,7 @@ import 'native_runtime_stub.dart'
 // list, python module name, boot screen config — live in this generated file
 // so that main.dart stays plain, editable Dart.
 import 'flet_generated.dart';
+import 'jimi_boot_screen.dart';
 
 const bool isRelease = bool.fromEnvironment('dart.vm.product');
 
@@ -306,12 +307,24 @@ class _BootOverlayState extends State<_BootOverlay> {
         // theme/Directionality while leaving the URL untouched.
         child: MaterialApp(
           debugShowCheckedModeBanner: false,
-          builder: (context, _) => resolveBootScreen(
-            name: bootScreenName,
-            options: bootScreenOptions,
-            extensions: extensions,
-            status: widget.status,
-          ),
+          builder: (context, _) {
+            Widget fallback(BuildContext context) => resolveBootScreen(
+                  name: bootScreenName,
+                  options: bootScreenOptions,
+                  extensions: extensions,
+                  status: widget.status,
+                );
+            // Keep other products and explicitly selected custom boot screens
+            // on their existing path; this branding is for JIMI Android only.
+            if (!kIsWeb &&
+                defaultTargetPlatform == TargetPlatform.android &&
+                (pythonModuleName == 'jimitalk_phone' ||
+                    pythonModuleName == 'jimitalk_phone.py') &&
+                bootScreenName == 'flet') {
+              return JimiBootScreen(status: widget.status, errorBuilder: fallback);
+            }
+            return fallback(context);
+          },
         ),
       ),
     );

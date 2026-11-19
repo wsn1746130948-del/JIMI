@@ -2491,6 +2491,51 @@ class MobileUI:
             if generation == self._heartbeat_generation:
                 self._heartbeat_started = False
 
+    def build_startup_screen(self) -> ft.Control:
+        """本地品牌等待页；准备能力或检查账号时也能显示内容，不启动额外任务。"""
+        dark = self.dark
+        ink = "#EDF1FF" if dark else "#20263B"
+        muted = "#AEB9D1" if dark else "#67748E"
+        return ft.Container(
+            data="startup-wait-screen", expand=True,
+            bgcolor="#111522" if dark else "#F6F8FF",
+            gradient=ft.LinearGradient(
+                begin=ft.Alignment.TOP_LEFT, end=ft.Alignment.BOTTOM_RIGHT,
+                colors=["#111522", "#192337", "#211B35"] if dark
+                else ["#F6F8FF", "#EAF4FF", "#F1EDFF"]),
+            content=ft.SafeArea(expand=True, content=ft.Container(
+                alignment=ft.Alignment.CENTER, padding=24,
+                content=ft.Column(tight=True, spacing=0, scroll=ft.ScrollMode.HIDDEN,
+                    alignment=ft.MainAxisAlignment.CENTER,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    controls=[
+                        ft.Container(width=80, height=80, border_radius=25,
+                            alignment=ft.Alignment.CENTER,
+                            gradient=ft.LinearGradient(
+                                begin=ft.Alignment.TOP_LEFT, end=ft.Alignment.BOTTOM_RIGHT,
+                                colors=["#608BEF", "#8667D8"]),
+                            content=ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED,
+                                size=42, color="#FFFFFF")),
+                        ft.Container(height=22),
+                        ft.Text("JIMI", size=36, weight=ft.FontWeight.W_700, color=ink),
+                        ft.Container(height=12),
+                        ft.Text("聊天、搜索，让想法随时发生", size=14, color=muted,
+                            text_align=ft.TextAlign.CENTER),
+                        ft.Container(height=28),
+                        ft.Row(tight=True, wrap=True, spacing=8, run_spacing=8,
+                            alignment=ft.MainAxisAlignment.CENTER,
+                            controls=[ft.Container(padding=ft.Padding(10, 6, 10, 6),
+                                border_radius=14, bgcolor="#10FFFFFF" if dark else "#88FFFFFF",
+                                content=ft.Text(label, size=11, color=muted))
+                                for label in ("好友与群聊", "AI 搜索", "扩展功能")]),
+                        ft.Container(height=40),
+                        ft.Row(tight=True, spacing=10, alignment=ft.MainAxisAlignment.CENTER,
+                            controls=[ft.ProgressRing(width=16, height=16, stroke_width=2,
+                                          color="#9BAEF4" if dark else "#637FC9"),
+                                      ft.Text("正在准备", size=12, color=muted)]),
+                    ]))),
+        )
+
     def mount(self) -> None:
         # 先选择登录、账号检查或主界面路径；公告、协议和更新检查独立调度，不阻塞首次绘制。
         self._feature_flags.start()
@@ -2503,7 +2548,7 @@ class MobileUI:
             if self._startup_access_ready or self._full_account_ban:
                 self.mount_shell()
             else:
-                self.page.add(ft.Container(expand=True, bgcolor=self.palette.bg))
+                self.page.add(self.build_startup_screen())
                 if not self._startup_access_checking:
                     self._startup_access_checking = True
                     self.page.run_task(self._check_startup_account)
@@ -13154,11 +13199,11 @@ async def main(page: ft.Page) -> None:
     page.data = ui
     capture_flet_errors(ui)
     page.on_error = lambda event: ui._feedback_log.page_error(event.data) if ui.phone else None
+    # 所有主题都先给出本地等待画面，再等待原生能力；账号门禁复用相同画面。
+    page.add(ui.build_startup_screen())
     if ui.phone:
         await asyncio.to_thread(ui._feedback_log.started, ui.ui_version)
     if ui._requested_ui_version == "liquid":
-        page.add(ft.Container(expand=True, alignment=ft.Alignment.CENTER,
-            content=ft.ProgressRing(width=32, height=32, stroke_width=3)))
         await ui.prepare_saved_ui()
     else:
         await ui.prepare_page_motion()
