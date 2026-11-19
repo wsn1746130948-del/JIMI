@@ -111,7 +111,7 @@ class _SubscriptionPage:
         self.subscribe_button.disabled = True
         self.subscribe_button.visible = not self.is_plus
         self.subscribe_row = ft.Row(controls=[self.subscribe_button], visible=not self.is_plus)
-        self.member_message = ft.Text("你已经是 PLUS 会员", color=ui.palette.text,
+        self.member_message = ft.Text("您已经是Plus会员了", color=ui.palette.text,
             text_align=ft.TextAlign.CENTER,
             style=ft.TextStyle(size=18, weight=ft.FontWeight.W_600), visible=self.is_plus)
         self.price.visible = not self.is_plus

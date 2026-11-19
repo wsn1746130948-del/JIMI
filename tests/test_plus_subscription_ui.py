@@ -131,7 +131,7 @@ class PlusSubscriptionUITests(unittest.TestCase):
                 ui = self.configured(theme)
                 ui._plus_quota_state.return_value = {"is_plus": True, "remaining": 0, "total": 300}
                 state = self.opened(ui)
-                self.assertEqual(state.member_message.value, "你已经是 PLUS 会员")
+                self.assertEqual(state.member_message.value, "您已经是Plus会员了")
                 self.assertTrue(state.member_message.visible)
                 self.assertFalse(state.price.visible)
                 self.assertFalse(state.subscribe_row.visible)
