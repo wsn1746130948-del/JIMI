@@ -89,6 +89,7 @@ class _LiquidContactsControlState extends State<LiquidContactsControl> {
       transitionCopy: widget.control.getBool('transition_copy', false)!,
       trackTransform: widget.control.getBool('track_transform', false)!,
       advancedMaterial: widget.control.getBool('advanced_material', false)!,
+      edgeToEdgePages: widget.control.getBool('edge_to_edge_pages', false)!,
       duration: widget.control.getDuration(
         'animation_duration',
         const Duration(milliseconds: 330),
@@ -116,6 +117,7 @@ class NativeLiquidContacts extends StatefulWidget {
     this.transitionCopy = false,
     this.trackTransform = false,
     this.advancedMaterial = false,
+    this.edgeToEdgePages = false,
     this.duration = const Duration(milliseconds: 330),
     this.header,
     this.scrollBottomPadding = 0,
@@ -127,6 +129,7 @@ class NativeLiquidContacts extends StatefulWidget {
   final int selectedIndex;
   final bool dark, enabled, transitionCopy, trackTransform;
   final bool advancedMaterial;
+  final bool edgeToEdgePages;
   final Color accent;
   final Duration duration;
   @override
@@ -382,6 +385,9 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
         trackTransform: widget.trackTransform,
         transitionCopy: widget.transitionCopy,
         advancedMaterial: widget.advancedMaterial,
+        highlightBlendMode: widget.edgeToEdgePages
+            ? BlendMode.srcOver
+            : BlendMode.plus,
         onSelect: moveTo,
         onDragStart: _startSegmentDrag,
         onDragProgress: _dragSegment,
@@ -420,7 +426,16 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
             .map(
               (page) => LiquidMotionScope(
                 motion: _surfaceMotion,
-                child: _ContactPage(child: page),
+                child: _ContactPage(
+                  // The inset travels with each page. An inset around PageView
+                  // leaves fixed blank strips while the two pages are moving.
+                  child: widget.edgeToEdgePages && widget.header != null
+                      ? Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: page,
+                        )
+                      : page,
+                ),
               ),
             )
             .toList(),
@@ -431,7 +446,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
         header: widget.header!,
         toolbar: segment,
         content: pages,
-        horizontalPadding: 16,
+        horizontalPadding: widget.edgeToEdgePages ? 0 : 16,
         bottomPadding: widget.scrollBottomPadding,
         blurBoundaryInset: 18,
       );
@@ -538,6 +553,7 @@ class NativeLiquidContactSegment extends StatefulWidget {
     this.transitionCopy = false,
     this.trackTransform = false,
     this.advancedMaterial = false,
+    this.highlightBlendMode = BlendMode.plus,
     this.onDragRelease,
     this.onDragCancel,
   });
@@ -549,6 +565,7 @@ class NativeLiquidContactSegment extends StatefulWidget {
   final VoidCallback? onDragCancel;
   final bool dark, enabled, transitionCopy, trackTransform;
   final bool advancedMaterial;
+  final BlendMode highlightBlendMode;
   final Color accent;
   @override
   State<NativeLiquidContactSegment> createState() =>
@@ -842,6 +859,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                                 lensAmount: 0,
                                 dark: widget.dark,
                                 highlight: 0.36,
+                                highlightBlendMode: widget.highlightBlendMode,
                                 softHighlight: true,
                                 surfaceColor:
                                     (widget.dark
@@ -879,6 +897,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                                   dispersion: true,
                                   dark: widget.dark,
                                   highlight: 0.72 * progress,
+                                  highlightBlendMode: widget.highlightBlendMode,
                                   softHighlight: true,
                                   press: progress,
                                   pointer: Offset(_slot / 2, 20),

@@ -63,6 +63,16 @@ class EmbeddedBrowserLifecycleTest {
     private fun configure(url: String = "https://www.baidu.com/s?wd=JIMI", active: Boolean = true) =
         messenger.call("configure", mapOf("url" to url, "active" to active, "bgcolor" to "#FFFFFF"))
 
+    @Test fun onlyTheInlineFeedPlayerPermitsMutedAutoplay() {
+        configure()
+        assertTrue(web.settings.mediaPlaybackRequiresUserGesture)
+        platform.dispose()
+        platform = EmbeddedBrowserFactory(messenger) { activity.get() }
+            .create(activity.get(), 91, mapOf("feedVideo" to true))
+        configure("https://example.test/api/oxygen/watch/17")
+        assertFalse(web.settings.mediaPlaybackRequiresUserGesture)
+    }
+
     @Test fun factoryDoesNotCreateAWebViewBeforeTheListenerIsConfigured() {
         assertEquals(0, root.childCount)
         assertTrue(messenger.states.isEmpty())

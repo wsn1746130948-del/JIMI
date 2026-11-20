@@ -644,6 +644,11 @@ private fun Mine(model: JSONObject, backdrop: Backdrop, cardBackdrop: Backdrop,
                     }
                 }
             }
+            if (model.optBoolean("edition_switch")) item {
+                Glass(cardBackdrop, Modifier.fillMaxWidth(), onClick = { dispatch("oxygen", null) }) {
+                    Text("切换至 JIMI Oxygen", fontWeight = FontWeight.Medium)
+                }
+            }
             if (model.featureEnabled("plus")) item {
                 val anchor = remember { ActionAnchor() }
                 val density = LocalDensity.current.density

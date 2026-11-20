@@ -56,15 +56,20 @@ class NativeLiquidTabs extends StatefulWidget {
     required this.onChange,
     this.selectedIndex = 0,
     this.labels = const ['聊天', '搜索', '我的'],
+    this.icons,
     this.dark = false,
     this.accent = const Color(0xff0088ff),
     this.transitionCopy = false,
     this.trackTransform = false,
     this.enabled = true,
     this.advancedMaterial = false,
+    this.height = 64,
+    this.iconSize = 23,
+    this.expansion,
   });
   final int selectedIndex;
   final List<String> labels;
+  final List<IconData>? icons;
   final bool dark, transitionCopy, trackTransform, enabled;
 
   // Compatibility with the current Python control protocol. Bottom navigation
@@ -73,6 +78,10 @@ class NativeLiquidTabs extends StatefulWidget {
   final bool advancedMaterial;
   final Color accent;
   final ValueChanged<int> onChange;
+  // Oxygen uses its own shorter track. Lay glyphs out at their real size rather
+  // than squeezing the 64 px Hydrogen track through an anisotropic FittedBox.
+  final double height, iconSize;
+  final Animation<double>? expansion;
 
   @override
   State<NativeLiquidTabs> createState() => _NativeLiquidTabsState();
@@ -87,7 +96,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   late final AnimationController _velocity;
   late final AnimationController _panel;
   late final List<AnimationController> _controllers;
-  late final Listenable _motion;
+  late Listenable _motion;
   late int _selected;
   double _target = 0;
   double _valueSpringTarget = 0;
@@ -213,7 +222,10 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     _velocity = AnimationController.unbounded(vsync: this);
     _panel = AnimationController.unbounded(vsync: this);
     _controllers = [_value, _press, _scaleX, _scaleY, _velocity, _panel];
-    _motion = Listenable.merge(_controllers);
+    _motion = Listenable.merge([
+      ..._controllers,
+      if (widget.expansion != null) widget.expansion!,
+    ]);
     _value.addListener(_trackVelocityAndRelease);
     _press.addStatusListener((status) {
       if (status == AnimationStatus.completed &&
@@ -319,6 +331,12 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   // 外部选中、数量或禁用状态改变时协调活动手势；转场副本保持只读且不占交互预算。
   void didUpdateWidget(NativeLiquidTabs oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.expansion != widget.expansion) {
+      _motion = Listenable.merge([
+        ..._controllers,
+        if (widget.expansion != null) widget.expansion!,
+      ]);
+    }
     final wasInteractive =
         oldWidget.enabled &&
         !oldWidget.transitionCopy &&
@@ -381,17 +399,19 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   List<Widget> _glyphs(Color color) => List.generate(widget.labels.length, (
     index,
   ) {
-    final icon = index == 0
-        ? Icons.chat_bubble_outline_rounded
-        : index == 1
-        ? Icons.search_rounded
-        : Icons.person_outline_rounded;
+    final icon =
+        widget.icons?[index] ??
+        (index == 0
+            ? Icons.chat_bubble_outline_rounded
+            : index == 1
+            ? Icons.search_rounded
+            : Icons.person_outline_rounded);
     // Only the glyph display lists are isolated, never the live glass backdrop.
     return RepaintBoundary(
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(icon, color: color, size: 23),
+          Icon(icon, color: color, size: widget.iconSize),
           const SizedBox(height: 2),
           Text(
             widget.labels[index],
@@ -442,6 +462,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
     final fraction = (_panel.value / width).clamp(-1.0, 1.0);
     return _LiquidTabsGeometry(
       width: width,
+      height: widget.height,
       tabWidth: _tabWidth,
       press: progress,
       panelOffset: 4 * fraction.sign * Curves.easeOut.transform(fraction.abs()),
@@ -457,18 +478,19 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   LiquidSettings _settings(int layer, double width, bool ltr) {
     final geometry = _geometry(width, ltr);
     final progress = geometry.press;
+    final glass = widget.expansion?.value.clamp(0.0, 1.0) ?? 1.0;
     if (layer == 2) {
       return LiquidSettings(
         blurRadius: 0,
         saturation: 1,
-        lensHeight: 10 * progress,
-        lensAmount: 14 * progress,
+        lensHeight: 10 * progress * glass,
+        lensAmount: 14 * progress * glass,
         dispersion: true,
         dark: widget.dark,
-        highlight: _navigationEdgeHighlight * progress,
+        highlight: _navigationEdgeHighlight * progress * glass,
         highlightBlendMode: BlendMode.srcOver,
         press: progress,
-        pointer: Offset(_tabWidth / 2, 28),
+        pointer: Offset(_tabWidth / 2, (widget.height - 8) / 2),
         innerShadow: true,
         surfaceColor:
             (widget.dark ? const Color(0xffffffff) : const Color(0xff000000))
@@ -479,23 +501,23 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
       );
     }
     return LiquidSettings(
-      blurRadius: 8,
+      blurRadius: 8 * glass,
       saturation: 1.5,
-      lensHeight: layer == 0 ? 24 : 24 * progress,
-      lensAmount: layer == 0 ? 24 : 24 * progress,
+      lensHeight: (layer == 0 ? 24 : 24 * progress) * glass,
+      lensAmount: (layer == 0 ? 24 : 24 * progress) * glass,
       dark: widget.dark,
       highlight: layer == 0
-          ? _navigationEdgeHighlight
-          : _navigationEdgeHighlight * progress,
+          ? _navigationEdgeHighlight * glass
+          : _navigationEdgeHighlight * progress * glass,
       highlightBlendMode: BlendMode.srcOver,
       press: progress,
       pointer: Offset(
         geometry.selectedLeft + _tabWidth / 2,
-        layer == 0 ? 32 : 28,
+        layer == 0 ? widget.height / 2 : (widget.height - 8) / 2,
       ),
       surfaceColor:
           (widget.dark ? const Color(0xff121212) : const Color(0xfffafafa))
-              .withValues(alpha: 0.4),
+              .withValues(alpha: 0.4 * glass),
     );
   }
 
@@ -562,6 +584,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
               motion: _motion,
               geometry: () => _geometry(width, ltr),
               width: width,
+              height: widget.height,
               count: widget.labels.length,
               children: [
                 // All three layers remain live GPU backdrop samples. Motion
@@ -571,7 +594,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
                   backdropKey: _sourceBackdrop,
                   transitionCopy: widget.transitionCopy,
                   trackTransform: widget.trackTransform,
-                  borderRadius: BorderRadius.circular(32),
+                  borderRadius: BorderRadius.circular(widget.height / 2),
                   paintSettings: () => _settings(0, width, ltr),
                   child: neutralIcons,
                 ),
@@ -581,7 +604,9 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
                     backdropKey: _sourceBackdrop,
                     transitionCopy: widget.transitionCopy,
                     trackTransform: widget.trackTransform,
-                    borderRadius: BorderRadius.circular(28),
+                    borderRadius: BorderRadius.circular(
+                      (widget.height - 8) / 2,
+                    ),
                     paintSettings: () => _settings(1, width, ltr),
                     child: _icons(
                       activeGlyphs,
@@ -595,7 +620,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
                   key: const ValueKey('liquid-tabs-lens'),
                   transitionCopy: widget.transitionCopy,
                   trackTransform: widget.trackTransform,
-                  borderRadius: BorderRadius.circular(28),
+                  borderRadius: BorderRadius.circular((widget.height - 8) / 2),
                   paintSettings: () => _settings(2, width, ltr),
                   child: const SizedBox.expand(),
                 ),
@@ -611,6 +636,7 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
 class _LiquidTabsGeometry {
   const _LiquidTabsGeometry({
     required this.width,
+    required this.height,
     required this.tabWidth,
     required this.press,
     required this.panelOffset,
@@ -618,19 +644,30 @@ class _LiquidTabsGeometry {
     required this.sx,
     required this.sy,
   });
-  final double width, tabWidth, press, panelOffset, selectedLeft, sx, sy;
+  final double width,
+      height,
+      tabWidth,
+      press,
+      panelOffset,
+      selectedLeft,
+      sx,
+      sy;
 
   RRect get blueClip {
     final rect = Rect.fromCenter(
       // The map's parent already translates it down by four pixels. Use the
       // same local center as the 56-high lens, not the 64-high outer base.
-      center: Offset(selectedLeft + tabWidth / 2, 28),
+      center: Offset(selectedLeft + tabWidth / 2, (height - 8) / 2),
       width: tabWidth * sx,
-      height: 56 * sy,
+      height: (height - 8) * sy,
     );
     // Preserve the lens's anisotropic corner deformation, not a second
     // circular capsule whose arc would separate from the lens while dragging.
-    return RRect.fromRectAndRadius(rect, Radius.elliptical(28 * sx, 28 * sy));
+    final radius = (height - 8) / 2;
+    return RRect.fromRectAndRadius(
+      rect,
+      Radius.elliptical(radius * sx, radius * sy),
+    );
   }
 
   Matrix4 transform(int index) {
@@ -641,8 +678,8 @@ class _LiquidTabsGeometry {
     );
     if (index == 1) return matrix;
     final center = index == 0
-        ? Offset(width / 2, 32)
-        : Offset(tabWidth / 2, 28);
+        ? Offset(width / 2, height / 2)
+        : Offset(tabWidth / 2, (height - 8) / 2);
     if (index == 2) matrix.translateByDouble(selectedLeft, 0, 0, 1);
     matrix.translateByDouble(center.dx, center.dy, 0, 1);
     final baseScale = 1 + 16 / width * press;
@@ -663,23 +700,25 @@ class _LiquidTabsRenderWidget extends MultiChildRenderObjectWidget {
     required this.motion,
     required this.geometry,
     required this.width,
+    required this.height,
     required this.count,
     required super.children,
   });
   final Listenable motion;
   final ValueGetter<_LiquidTabsGeometry> geometry;
   final double width;
+  final double height;
   final int count;
 
   @override
   _RenderLiquidTabs createRenderObject(BuildContext context) =>
-      _RenderLiquidTabs(motion, geometry, width, count);
+      _RenderLiquidTabs(motion, geometry, width, height, count);
 
   @override
   void updateRenderObject(
     BuildContext context,
     _RenderLiquidTabs renderObject,
-  ) => renderObject.update(motion, geometry, width, count);
+  ) => renderObject.update(motion, geometry, width, height, count);
 }
 
 class _LiquidTabsParentData extends ContainerBoxParentData<RenderBox> {
@@ -690,10 +729,17 @@ class _LiquidTabsParentData extends ContainerBoxParentData<RenderBox> {
 // 运动仅标脏 paint 与语义，配置尺寸变化才重新 layout；图层句柄随 RenderObject 释放。
 class _RenderLiquidTabs extends RenderBox
     with ContainerRenderObjectMixin<RenderBox, _LiquidTabsParentData> {
-  _RenderLiquidTabs(this._motion, this._geometry, this._width, this._count);
+  _RenderLiquidTabs(
+    this._motion,
+    this._geometry,
+    this._width,
+    this._height,
+    this._count,
+  );
   Listenable _motion;
   ValueGetter<_LiquidTabsGeometry> _geometry;
   double _width;
+  double _height;
   int _count;
   _LiquidTabsGeometry? _paintingGeometry;
   final _transforms = List.generate(3, (_) => LayerHandle<TransformLayer>());
@@ -712,7 +758,7 @@ class _RenderLiquidTabs extends RenderBox
   @visibleForTesting
   Rect get debugLensBounds => MatrixUtils.transformRect(
     _geometry().transform(2),
-    Rect.fromLTWH(0, 0, (_width - 8) / _count, 56),
+    Rect.fromLTWH(0, 0, (_width - 8) / _count, _height - 8),
   );
 
   @override
@@ -734,6 +780,7 @@ class _RenderLiquidTabs extends RenderBox
     Listenable motion,
     ValueGetter<_LiquidTabsGeometry> geometry,
     double width,
+    double height,
     int count,
   ) {
     if (_motion != motion) {
@@ -742,8 +789,9 @@ class _RenderLiquidTabs extends RenderBox
       if (attached) _motion.addListener(_onMotion);
     }
     _geometry = geometry;
-    if (_width != width || _count != count) {
+    if (_width != width || _height != height || _count != count) {
       _width = width;
+      _height = height;
       _count = count;
       markNeedsLayout();
     }
@@ -772,7 +820,7 @@ class _RenderLiquidTabs extends RenderBox
 
   @override
   Size computeDryLayout(BoxConstraints constraints) =>
-      constraints.constrain(Size(_width, 64));
+      constraints.constrain(Size(_width, _height));
 
   @override
   void performLayout() {
@@ -787,7 +835,7 @@ class _RenderLiquidTabs extends RenderBox
         BoxConstraints.tight(
           Size(
             index == 2 ? (_width - 8) / _count : _width,
-            index == 0 ? 64 : 56,
+            index == 0 ? _height : _height - 8,
           ),
         ),
       );
@@ -858,7 +906,7 @@ class _RenderLiquidTabs extends RenderBox
                 context.canvas.drawRRect(
                   RRect.fromRectAndRadius(
                     (offset + shadow.offset) & current.size,
-                    const Radius.circular(28),
+                    Radius.circular((_height - 8) / 2),
                   ),
                   shadow.toPaint(),
                 );

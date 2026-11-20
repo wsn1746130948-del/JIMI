@@ -21,7 +21,9 @@ import 'keyboard_fixed_viewport.dart';
 import 'header_viewport.dart';
 import 'chat_avatar_flight.dart';
 import 'center_tip.dart';
+import 'floating_ball.dart';
 import 'minimal_tabs.dart';
+import 'oxygen_dock.dart';
 import 'functions_grid.dart';
 
 class Extension extends FletExtension {
@@ -29,12 +31,16 @@ class Extension extends FletExtension {
   Widget? createWidget(Key? key, Control control) {
     // 注册名称与 Python @ft.control 保持逐字一致，未知类型返回 null 让宿主继续查找其他扩展。
     switch (control.type) {
+      case 'JimiFloatingBall':
+        return FloatingBallControl(key: key, control: control);
       case 'JimiFunctionsScene':
         return FunctionsSceneControl(key: key, control: control);
       case 'JimiFunctionsGrid':
         return FunctionsGridControl(key: key, control: control);
       case 'JimiMinimalTabs':
         return MinimalTabsControl(key: key, control: control);
+      case 'JimiOxygenDock':
+        return OxygenDockControl(key: key, control: control);
       case 'JimiCenterTip':
         return RootCenterTip(key: key, child: control.buildWidget('content')!);
       case 'JimiChatAvatarAnchor':

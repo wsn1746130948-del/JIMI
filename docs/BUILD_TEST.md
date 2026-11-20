@@ -196,6 +196,30 @@ try {
 
 `--no-pub` 不会更新已解析依赖。运行前检查宿主 `.dart_tool/package_config.json` 中插件的 `rootUri`：当前生成宿主可能仍指 `build/flutter-packages`，那只验证打包副本。对最新 Dart 改动，应使用已解析到当前源码的专用依赖宿主，再跑相同命令；不要把旧副本的通过结果当成新源码验证。Gradle init 的源码重定向只影响 Android 项目，不会改 Flutter 的 package_config。更完整渲染用例及测试前提见 `extensions/jimi-liquid-glass/README.md`。
 
+### JIMI 同包集成 Animeko 的安卓构建
+
+Hydrogen 和 Oxygen 是同一个 JIMI 应用里的模式，共用一个安装包和应用 ID `com.flet.jimi`。包含 Oxygen 原版选源与 BT 的构建入口为 `tools/animeko_full/run.py`，将 JIMI 的 Flutter、Python 和本地插件接入 Animeko 安卓手机工程。中间文件默认位于 `build/animeko-full`，验证成功的最终安装包统一输出到原有的 `build/apk/JIMI.apk`，并更新旁边的 SHA-1 文件。集成版限 arm64、Android 8.1（API 27）及以上。APK 使用与已装 JIMI 相同的签名身份才能覆盖升级。
+
+从项目根目录运行。先设置 `$Jdk17` 为构建原有 JIMI 的 JDK 路径，`$Jbr21` 为 JetBrains JDK 21 路径。当前项目的默认中间目录 `D:\ai code\build\animeko-full` 满足 Windows 上 aapt2 对纯 ASCII 路径的要求。首次运行会下载官方 v6.4.1，并核对提交 `0aec07af6b4e04ff2a500170ea93368a7ee7ac25`。已有干净的本地源码可用 `--upstream` 指定。Gradle 构建需要 Android SDK 37。
+
+```powershell
+python tools/animeko_full/run.py --version 3.0.0 --build-number 30000 --flutter-jdk $Jdk17 --animeko-jdk $Jbr21 --proxy-port 7897
+```
+
+每次准备构建时，Flet 将命令中的版本号和构建号交给 Flutter 的 `--config-only` 步骤，更新 Android 配置后再交给 Gradle 导出。若导出版本与请求版本不符且尚未生成宿主工程，直接重跑原命令即可，已有 Gradle 缓存可复用。
+
+部分 Kotlin 库会在 APK 的 `META-INF/` 中生成带有组名和模块名的 `.kotlin_module` 元数据文件，例如 `META-INF/me.him188.ani:app-data.kotlin_module`。更新协议仅在读取外层 APK 和计算 APK 字节差分时接受这一特定格式，不将这些成员解包到 Windows 文件系统。应用快照、Python 运行库和差分补丁 ZIP 的路径规则继续拒绝冒号、目录上跳和其他危险路径。修改更新协议后，必须把新源码重新装入 APK，再校验最终成品。
+
+2026-11-20 实际构建完成三端验证。JIMI 为 `3.0.0 / 30001`，包名 `com.flet.jimi`，最终 APK 为 129,979,085 字节。远控为 `0.1.3 / 7`，包名 `com.jimi.remotecontrol`，最终 APK 为 54,903,103 字节。两个 APK 均经 `apksigner verify` 验证，并与各自备份旧包比对证书，另核对版本、ARM64 和 SHA-1 文件。JIMI 成品中更新协议、天气与悬浮球源码已与工作区原文逐字比对。Windows 服务端 PyInstaller 返回成功，生成 46,872,849 字节的 x64 GUI EXE，静态归档检查包含修复后的更新协议及必需模块。此记录覆盖构建与产物检查，真机交互、联网和线上升级需另行验收。
+
+本次完整构建日志在 `build/animeko-full/build-30001.log`，更新协议修复后的重新封装及最终校验在 `build/animeko-full/final-build-30001.log`。远控日志为 `build/remote-control-verification.log`，服务端日志为 `build/server-plus-verification.log`。本次使用的中间工程位于 `build/animeko-full/release-30001`，下载缓存仍复用 `build/animeko-full/gradle-cache`，同一源码重试可沿用该工作目录和发布参数并加 `--resume`。
+
+默认任务编译代码、合并安卓清单、检查重复依赖与原生库。Windows 上 JBR、Gradle 分发包及缓存也应放在纯 ASCII 实体路径，指向中文目录的联接可能导致 Kotlin DSL 解析失败。准备阶段会核验 Flet 的 app.zip 以及原生插件来源。已准备好源码、仅重试 Gradle 时，加 `--resume` 并使用相同工作目录和版本参数。修改客户端源码后应重新准备。要正式生成安装包才加 `--apk`；签名沿用既有 JIMI 的 `FLET_ANDROID_SIGNING_*` 环境配置。发行前需核对上游 AGPL-3.0 许可及对应源码交付。
+
+验收可用同一台手机、相同订阅、同一番剧条目和集数做对照。分别试一条在线线路和一条有可用节点的授权 BT 测试片，检查首播、拖动进度、换源与返回信息流。仅源码检查或合并清单无法代替这一轮播放验证。
+
+集成版的语音输入和 Animeko 使用不同版本的 ONNX Runtime。准备脚本校验已锁定的 arm64 语音库后，将它和两个调用方的库名配对改为 `libjimi_sherpa.so`，让 Animeko 的 Java JNI 继续加载自己的 `libonnxruntime.so`。升级 Sherpa 后若摘要变化，需重新核对导入、导出及符号版本，并在同一台手机上测试语音识别和播放。直接用 Gradle 的 `pickFirst` 保留其中一个版本会丢失另一方所需的接口。
+
 ## 7. Windows 服务端产物与更新边界
 
 `requirements-server.txt` 是服务端依赖清单。PyInstaller 的以下三个历史 spec 都使用 **`Analysis(['123.py'], ...)`**，不要按文件名推断入口是 `serve plus.py`：

@@ -13,5 +13,6 @@ from .controls import KeyboardFixedViewport
 from .controls import HeaderViewport
 from .controls import ChatAvatarAnchor
 from .controls import CenterTip
+from .controls import FloatingBall, FloatingBallActionEvent
 
-__all__ = ["LiquidCapability", "LiquidContacts", "LiquidDialog", "LiquidGlass", "LiquidTabChangeEvent", "LiquidTabs", "LiquidPageFrame", "PrimaryMotionScope", "PrimaryPages", "SceneStack", "ComposePrimary", "ComposeActionEvent", "EmbeddedBrowser", "BrowserStateEvent", "FloatingChat", "KeyboardFixedViewport", "HeaderViewport", "ChatAvatarAnchor", "CenterTip"]
+__all__ = ["LiquidCapability", "LiquidContacts", "LiquidDialog", "LiquidGlass", "LiquidTabChangeEvent", "LiquidTabs", "LiquidPageFrame", "PrimaryMotionScope", "PrimaryPages", "SceneStack", "ComposePrimary", "ComposeActionEvent", "EmbeddedBrowser", "BrowserStateEvent", "FloatingChat", "KeyboardFixedViewport", "HeaderViewport", "ChatAvatarAnchor", "CenterTip", "FloatingBall", "FloatingBallActionEvent"]

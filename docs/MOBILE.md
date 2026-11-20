@@ -2,6 +2,14 @@
 
 本文按当前源码梳理 JIMI 手机端，供接手的 AI 或开发者定位修改点。入口是 `jimitalk_phone.py`；四种外观共用 `MobileUI`、账号、聊天、搜索和持久化。名称含 `desktop` 的 `run_desktop_ai` 也是手机端的实际调用路径，不能凭名称删除。
 
+### Oxygen 主页面动效与安全区（2026-11-20）
+
+`jimi_oxygen._Scenes` 管理五个固定页面槽，支持 `direct_primary_motion` 的客户端复用 `JimiPrimaryPages`，由 Flutter 原生轨道绘制完整的左右滑动。聊天、搜索和我的保留控件；首页媒体与生活天气在滑出完成后释放。账号、主题、能力或功能开关变化会使场景失效，旧完成事件不能修改新场景。进入 Oxygen 时清除 Hydrogen 三页宿主的引用，避免其预构建器填入错误的搜索页。旧客户端使用端点驱动的整页位移动画，连续目标合并为一个待处理项。
+
+Oxygen 的底栏外层保持 64px 宿主，内部以真实 50px 高度排布。`oxygen_dock.dart` 只在绘制阶段改变外框和垂直位置，不缩放文字；液态轨道始终保留。`NativeLiquidTabs.height/iconSize/expansion` 的默认值保留 Hydrogen 行为。联系人控件的 `edge_to_edge_pages` 默认关闭，Oxygen 开启后将左右内距放进各自页面，同时用 `srcOver` 合成高光，保留实时折射与弹性。
+
+`oxygen_search.dart` 保持两个完整标题的控件身份与字号，连续移动、换色和换层，移动途中没有按宽度裁字。生活页复用 `JimiHeaderViewport` 预留状态栏高度，旧能力路径使用 `SafeArea`。以上原生展示改动需要新客户端 APK，源码检查和离线 Flutter 测试不代表旧安装包已更新，也不等于真机帧率验收。
+
 ## 从入口读起
 
 | 阅读位置 | 负责什么 | 修改时必须保留 |
@@ -129,7 +137,45 @@ Compose 当前接管的是 `chat/search/mine` 三个主页面及其导航表现�
 
 搜索与 AI 追问使用 `SearchAIComposer`，不自动获得普通聊天发送权限。照片/文档选择只登记本地描述，真正上传发生在 AI 请求链路；保留 Plus 与模型能力双重校验、当前输入框/登录对象检查。更多交互背景见 [CHAT_VOICE.md](../CHAT_VOICE.md)，以当前 `mode` 分支为准。
 
+普通聊天的独立附件开关为 `chat_audio`（包括语音消息）、`chat_video` 和 `chat_files`。通用文件选择器选中视听文件时同时检查对应的两项权限。原生输入栏按照允许类型显示按钮，Python 在选择、上传、重试和提交时再次检查。语音转文字生成的是文字草稿，始终与发送录音的权限分开。
+
+Oxygen 的搜索页通过 `OxygenSearch.build(search_body)` 嵌入原主题的搜索内容。`JimiOxygenSearch` 在 Flutter 中联动分页位置和叠字标题。能力探测沿用 `chat_composer_capabilities` revision 1，并读取可选的 `oxygen` 字段。旧壳使用 Flet 分页入口。按住转文字复用 `ChatComposer` 的本地引擎，松开后用户可编辑、发送。最近对话复用当前账号的 AI 搜索记录。`begin_share` 检查权限，`open_shared` 只放置待提问内容，用户点击发送后由 `_run_ai` 统一处理模型、Plus 和额度。动漫只引用片名，视频引用帖子简介，图片经 Plus 与模型检查后临时读取，完成后删除临时副本。转发会话对支持联网的模型打开本次联网请求。
+
+小基米对话复用 `JimiFloatingChat` 的全高视口。原生分页通过 `float_assistant_header` 将标题叠在内容上方，搜索和最近对话沿用原来的顶部间距。额度提示、引用和输入栏悬浮在消息之上，运行时测量栏高，给首尾消息预留滚动距离。输入框增高时，列表仍占用完整视口。
+
 语音气泡的播放按钮和波形进度位于同一个 32dp 高的内容行。波形条布局高度固定为 20dp，动画只改变 `scale`，不能恢复为每个采样周期修改 `height`，否则插值时会反复改变气泡高度。这里使用统一缩放数值，Flet 0.86.5 的单轴动画缩放会同时填写 Flutter 的 scale 与 scaleY，引发断言错误。滑动波形可以调整进度，媒体消息隐藏时间，文字消息保留时间。
+
+### Hydrogen 与 Oxygen
+
+在“我的”的常规设置和 JIMI Plus 之间切换版本。设备偏好 `edition` 缺省为 Hydrogen，主题仍由 `ui_version` 单独控制。Oxygen 的五栏顺序固定为生活、搜索、首页、聊天、我的。服务端关闭固定栏目时，保留导航位置并清空栏目内容。关闭 Oxygen 总开关时回到 Hydrogen，收到新的开关快照后重新判断。
+
+`jimi_oxygen.py` 负责两种导航之间的切换和 Oxygen 收藏分类。Flutter 的 `OxygenDockView` 负责贴底与悬浮之间的动画，并在 220 毫秒的形变期间锁住底栏。三个 Hydrogen 导航索引不能用于此页面。普通聊天查看长图使用按宽度布局的纵向列表，密聊中的 `PrivatePhotoView` 只变换原生安全窗口中已有的图像。
+
+`jimi_oxygen_feed.py` 维护当前账号的一页展示和有限的帖子缓存。离开首页时释放播放器和控件，切换账号或退出 Oxygen 时清理内存。图片、视频、番剧选集与帖子转发各有独立显示路径。点击模式按钮直接进入 Oxygen，公开首页、帖子搜索和详情读取支持匿名浏览。发布、互动、收藏和转发直接复用普通登录签发的凭据。凭据缺失或被拒绝时显示重新登录 JIMI 的提示，保留当前发布草稿。Android 的 `oxygen_grant` 桥通过 Keystore 加密 Oxygen 凭证，按服务端、账号和本次登录隔离，设置文件仅存登录作用域的随机标识。服务端的发布、身份校验与分页接口见 [服务端和远控文档](SERVER_REMOTE.md)。
+
+主壳切换页签时 `leave_home` 保留最多 60 帖与当前页位置，`dispose` 失效账号内进行中的请求。发往聊天的卡片仅持有帖子 ID；Oxygen 凭证随请求单独发送，不进入待发送队列。仅 Plus 允许转发图片帖，发给小基米时使用受校验的相对媒体地址；番剧只传片名。
+
+生活页通过 `jimi_weather.py` 显示地区、当前温度、今日温差、湿度和风速，沿用现有卡片与主题，界面不显示天气数据来源。入口受 `oxygen_life` 控制。首次点“开启定位天气”时说明位置用途，再请求 Android 的 `ACCESS_COARSE_LOCATION`。只在生活页获取一次位置，离开页面或应用进入后台时注销监听，用户拒绝后提供系统设置和重新获取入口。
+
+定位链路为 Python `UpdateNative.weather_location` → Dart 同名方法 → `WeatherLocation.java`。有界前台定位最久 15 秒，系统权限确认等待最多 60 秒。系统地区名查询最多等待 1.8 秒，旧系统 Geocoder 最多占一条无排队线程。离页、宿主重建或引擎销毁都会取消本次请求并使迟到的结果失效。
+
+天气直接使用开源项目 [wttr.in 的 JSON API](https://github.com/chubin/wttr.in)，主域名失败后只重试官方备用域名 `wttr.is`。请求仅携带四舍五入到两位小数的坐标，程序无须提供管理员联系方式或 API Key。网络读取有大小和超时限制，只保留一份 `weather_cache.json`，相同地区缓存 30 分钟，避免连续点击重复下载。服务是外部公共接口，部署后的中国移动网络可达性和真机定位需另行验证。缓存只包含粗略坐标和天气摘要，不保存定位轨迹或账号凭据。
+
+首页左上角的搜索按标题、正文或作者分批查询本站帖子，复用 `/api/oxygen/feed` 的 `q` 参数和游标。独立开关为 `oxygen_feed_search`，底栏搜索继续打开原有综合搜索。切换查询、返回或切换账号后，旧请求不会打开详情或覆盖新结果。
+
+普通视频从当前 JIMI 服务端的 `/api/oxygen/watch/<id>` 同源播放页加载。原生控件 `EmbeddedBrowser.feed_gestures` 仅用于首页当前可见的视频，将纵向拖动交给外层分页。
+
+番剧从 `jimi_oxygen_anime.py` 打开。手机先向 JIMI 读取当前账号有权访问的推荐卡，用服务端返回的 Bangumi 条目 ID 决定播放入口。旧推荐缺少条目 ID 时，管理员可在原卡上补录。
+
+集成 Animeko 的安卓壳声明私有 Activity 别名 `com.jimi.oxygen.animeko.FullAnimekoActivity`。手机在用户点番剧卡时探测该入口，用显式 Intent 打开同一包内的原版番剧页，只传公开条目 ID。选集、订阅、在线源、BT 选源和播放由 Animeko 接管。返回后回到原信息流。账号、聊天记录、JIMI 服务端地址和登录凭证均不进入 Intent。独立进程和目录用于避免运行时互相干扰，两者仍共享 Android 包及 UID。
+
+番剧详情顶部的齿轮直达原版数据源设置，可启用线路和管理订阅。首次打开使用 Animeko 的默认配置；用户在另行安装的 Animeko 中添加过的订阅，需在此处另行配置。JIMI 服务端保存推荐卡，视频和 BT 分片由手机直接读取。
+
+普通安卓壳走兼容选集页，由手机按 Bangumi 条目 ID 分页获取剧集。服务端提供的直连线路按 Bangumi 剧集 ID 精确匹配。即使 Bangumi 暂时无法连接，已配置直链的剧集也能打开。
+
+选集后，`jimi_animeko.py` 根据 Animeko 订阅的声明式 `json-api` 规则查找播放地址。片源订阅按钮可更换公开 HTTPS 订阅，留空恢复默认。当直连查询无结果或失败，或用户点「查找网页线路」时，`jimi_animeko_web.py` 会解析支持的静态 `web-selector` 规则。线路列表标明使用 JIMI 内置播放器或片源网页播放器。打开某条线路需要用户点选。元数据和播放请求均由手机发出，JIMI 的账号凭证只发往自己的服务端。
+
+安卓壳通过 `LiquidCapability.motion_capabilities()["anime_player"]` 声明原生播放能力，`open_anime_player(url, title, referer)` 启动应用内的 `AnimePlayerActivity`。该 Activity 使用 OpenAni MediaMP 的 Android ExoPlayer 后端处理直链，停止时释放解码器并保留当前播放位置。新增原生能力需要更新安卓安装包。此接入支持上述订阅格式与 HTTPS 流；Animeko 的 BT、弹幕及 Bangumi 账号进度同步不属于此播放模块。[Animeko](https://github.com/open-ani/animeko) · [MediaMP](https://github.com/open-ani/mediamp)
 
 ### 开屏等待内容
 
@@ -140,6 +186,8 @@ Android 在 Python 就绪前由受控壳的 `lib/jimi_boot_screen.dart` 显示�
 `jimi_background_messages.BackgroundMessages` 将当前账号、授权、前后台可见性和当前会话交给 `UpdateNative`，原生实现从 `BackgroundMessages.java`、`BackgroundMessageService.java` 继续读。`schedule` 合并变更，revision/锁追到最新目标；通知点击由 `consume_click` 校验再进入房间。服务端 inbox 在 `jimi_background_inbox.py`，属于独立服务端边界，不能在 UI 修改中顺手改协议或通知权限策略。
 
 `jimi_private_chat_ui.PrivateChat` 只同步已检查的账号、好友和授权，打开 Android 临时密聊。原生入口是 `PrivateChatHost.java` / `PrivateChatActivity.java`，中继端在 `jimi_private_relay.py`。密聊内容、会话密钥和验证信息不经普通 Python 聊天桥，也不写普通聊天历史；不要为了复用消息列表而合并两条通路。离线 UI 测试不能代替密聊协议或真机验证。
+
+密聊缩略图在原 Activity 内打开 `PrivatePhotoView`，复用当条消息解码的内存位图；双击将图像宽度对齐到可视区域，单指拖动可阅读长图。查看层沿用活动的防截屏标志和水印，退出预览或会话时解除引用。
 
 密聊打开时先显示共享弹窗的准备状态，允许在原生邀请交接前取消；取消只撤销本次意图，不清除登录授权。同步目标后直接等待同一配置任务，不再额外排队一次 `sync`。交接前关闭本请求的等待弹窗，之后退出由受 `FLAG_SECURE` 保护的原生窗口接管。原生首帧和等待阶段显示小加载环与真实连接步骤，轻量入场动画不会延后发送门禁；重复状态先完成安全校验，再决定是否需要重建画面。
 
@@ -152,6 +200,14 @@ Android 在 Python 就绪前由受控壳的 `lib/jimi_boot_screen.dart` 显示�
 请求提交前固定账号、模型和配置快照，线程开始执行时再检查登录及额度；限额调用先预约，取得非空有效回答后提交，最终释放预约。UI 结果和历史写入另受 `ai_request_generation` 与账号 scope 保护。附件在上传前还需再次校验 Plus 和模型能力；UI 隐藏附件按钮不能代替请求侧校验。
 
 ## 安全修改与验证入口
+
+### 应用内悬浮球
+
+`jimi_floating_ball.FloatingShortcuts` 在四种主题的外观页提供“悬浮球”入口，默认关闭。开关与最多六个快捷入口保存在原有设置中，Hydrogen 缺省使用聊天、搜索和我的，Oxygen 缺省使用五个主导航入口。切换模式时保存自选列表，只展示该模式可以使用的目标。原有“外观”远程总开关同时控制悬浮球，快捷页面仍通过各自业务入口的门禁。
+
+`FloatingBall` 仅在原生能力 `floating_ball` 为真时挂入 `page.overlay`，根 `OverlayEntry` 独立于场景树。点按发送 `return_home`，回到 Oxygen 首页或 Hydrogen 默认的聊天页。长按展开四分之一圆，手指保持按住并拖到目标，松手时才发送快捷入口动作；拖到加号可打开管理页，松手在空处则收起。跳转前走现有二级页面清理。主球贴近右下角，主页面避开底栏，聊天、AI 和网页详情为底部操作预留空间，简单详情降低位置。Oxygen 首页的右侧按钮给主球留出纵向空位，输入法打开时暂时收起主球。登出、连接结束、完全封禁和协议确认期间移除悬浮球，主题刷新复用现有控件。
+
+应用内另一个 Android Activity 的窗口由液态扩展的 `FloatingBallWindows` 添加装饰层，采用应用生命周期回调，沿用该 Activity 的退出清理。没有跨应用悬浮窗权限。Animeko 独立进程只共享无备份目录中的快捷入口设置和短期目标标识，动作回到主 Activity 后重新检查登录、开关和目标。每个窗口卸载时取消手势计时和动画，Flutter 卸载时释放根 OverlayEntry 和监听器。这些原生能力需要重新生成客户端 APK。
 
 开始前读根 `AGENTS.md`，检查 `git status`，使用任务分支并保留用户改动。此文不授权构建 APK、安装客户端、访问生产账号/聊天服务器/付费 AI。备份只能放 `D:\JIMI备份` 或用户批准的非 C 盘位置；不要提交运行数据库、凭据、构建输出、模型或虚拟环境。
 

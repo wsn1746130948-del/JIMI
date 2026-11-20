@@ -51,6 +51,9 @@ class LiquidCapabilityService extends FletService {
       return probeMotionCapabilities(
         browser: embeddedBrowserSupported,
         nativeBrowser: nativeBrowserSupported,
+        animePlayer: () async =>
+            await const MethodChannel('jimi/liquid_glass/performance')
+                .invokeMethod<bool>('animePlayerSupported') == true,
       );
     }
     if (method == 'capabilities') {
@@ -66,6 +69,14 @@ class LiquidCapabilityService extends FletService {
       throw ArgumentError('Capability arguments must be a map');
     }
     final args = arguments as Map? ?? const {};
+    if (method == 'full_animeko_supported' || method == 'open_full_animeko') {
+      return const MethodChannel('jimi/liquid_glass/performance').invokeMethod<bool>(
+          method == 'full_animeko_supported' ? 'fullAnimekoSupported' : 'openFullAnimeko', args);
+    }
+    if (method == 'open_anime_player') {
+      return const MethodChannel('jimi/liquid_glass/performance')
+          .invokeMethod<bool>('openAnimePlayer', args);
+    }
     if (method == 'open_function') {
       if (_disposed) throw StateError('Function service is closed');
       final reply = await const MethodChannel('jimi/liquid_glass/performance').invokeMethod('openFunction', args);
