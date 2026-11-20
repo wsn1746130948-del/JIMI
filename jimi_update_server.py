@@ -13,10 +13,12 @@ import tempfile
 import threading
 import time
 import uuid
+import urllib.request
+from urllib.parse import urlsplit
 from datetime import datetime, timezone
 
 from jimi_update_protocol import (
-    CURRENT_CHALLENGE_HEADER, apk_inventory, canonical_json, create_apk_delta,
+    CURRENT_CHALLENGE_HEADER, MAX_APK_SIZE, apk_inventory, canonical_json, create_apk_delta,
     current_proof_payload, key_id, sha256_file, verify_envelope,
 )
 
@@ -359,6 +361,8 @@ class HybridPublisher:
                 return None
             candidates = ([payload["apk"]] + list(payload.get("deltas", []))
                           + list(payload.get("deltas_v2", [])))
+            if payload.get("apk_gzip"):
+                candidates.append(payload["apk_gzip"])
             if payload.get("hot"):
                 candidates += payload["hot"]["files"]
             expected_url = self._url(release_id, filename)
@@ -443,6 +447,44 @@ class HybridPublisher:
             elif commit_callback is not None:
                 commit_callback(None, None)
 
+    @contextlib.contextmanager
+    def download_apk(self, url):
+        """Stage an administrator's URL for the same signed publication as an upload."""
+        def valid_url(value):
+            parsed = urlsplit(value)
+            return (parsed.scheme in ("http", "https") and parsed.hostname
+                    and not parsed.username and not parsed.password and not any(c.isspace() for c in value))
+        if not isinstance(url, str) or not valid_url(url):
+            raise UpdatePublicationError("请填写有效的 HTTP 或 HTTPS APK 地址。")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=".remote-apk-", suffix=".apk", dir=self.directory)
+        path = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                request = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    if not valid_url(response.geturl()) or response.status != 200:
+                        raise UpdatePublicationError("更新地址未返回完整 APK 文件。")
+                    length = response.headers.get("Content-Length")
+                    expected = int(length) if length is not None else None
+                    if expected is not None and not 0 < expected <= MAX_APK_SIZE:
+                        raise UpdatePublicationError("更新文件大小超出限制。")
+                    total, deadline = 0, time.monotonic() + 600
+                    while chunk := response.read(256 * 1024):
+                        total += len(chunk)
+                        if total > MAX_APK_SIZE or time.monotonic() > deadline:
+                            raise UpdatePublicationError("更新下载超出大小或时间限制。")
+                        output.write(chunk)
+                    if not total or expected is not None and total != expected:
+                        raise UpdatePublicationError("更新文件未完整下载，请稍后重试。")
+            yield path
+        except UpdatePublicationError:
+            raise
+        except (OSError, ValueError) as error:
+            raise UpdatePublicationError("无法下载或分析更新地址，请检查文件链接后重试。") from error
+        finally:
+            path.unlink(missing_ok=True)
+
     def publish(self, apk_path, display_version, notes="", allow_hot=True, commit_callback=None):
         # 在隔离暂存目录分析 APK、生成完整快照/差分并签名；只有最终 state 提交后才可对外下载。
         # display_version 仅供展示，兼容性由 native_id 和物理 APK 哈希决定，不按版本文字猜测。
@@ -466,6 +508,18 @@ class HybridPublisher:
                 inventory = apk_inventory(apk_path)
                 apk_item = {name: inventory[name] for name in ("sha256", "size", "bundle_fingerprint")}
                 apk_item["url"] = self._url(release_id, filename)
+                # Compress transport bytes, preserving the exact signed APK after extraction.
+                compressed_path = stage / "install.apk.gz"
+                with apk_path.open("rb") as original, compressed_path.open("wb") as wire:
+                    with gzip.GzipFile(filename="", mode="wb", fileobj=wire, compresslevel=9, mtime=0) as compressed:
+                        shutil.copyfileobj(original, compressed, 256 * 1024)
+                apk_gzip = None
+                if compressed_path.stat().st_size < inventory["size"] * 0.95:
+                    apk_gzip = {"url": self._url(release_id, compressed_path.name),
+                                "sha256": sha256_file(compressed_path), "size": compressed_path.stat().st_size,
+                                "output_sha256": inventory["sha256"], "output_size": inventory["size"]}
+                else:
+                    compressed_path.unlink()
                 hot = None
                 files = inventory.get("files", {})
                 entry = next((name for name in ("jimitalk_phone.py", "jimitalk_phone.pyc")
@@ -536,6 +590,8 @@ class HybridPublisher:
                     "native_id": inventory["native_id"], "apk": apk_item,
                     "hot": hot, "deltas": deltas, "deltas_v2": deltas_v2, "enabled": True,
                 }
+                if apk_gzip:
+                    payload["apk_gzip"] = apk_gzip
                 envelope = self._sign(payload, private_key)
                 _atomic_json(stage / "manifest.json", envelope)
                 os.replace(stage, final_directory)

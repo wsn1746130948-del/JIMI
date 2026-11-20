@@ -1,0 +1,221 @@
+"""Oxygen wire contract using synthetic accounts and disposable SQLite/media."""
+import io
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+import uuid
+
+from flask import Flask, jsonify
+from PIL import Image
+
+from jimi_feature_flags_server import FeatureFlagStore
+from jimi_oxygen_server import OxygenFeed
+from jimi_remote_admin import install_remote_admin, PREFIX
+
+
+class OxygenServerTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(__file__).resolve().parents[1] / "build" / "test-temp"
+        root.mkdir(parents=True, exist_ok=True)
+        temp = tempfile.TemporaryDirectory(dir=root)
+        self.addCleanup(temp.cleanup)
+        self.store = FeatureFlagStore(Path(temp.name) / "flags.json")
+        self.users = {"alice": "fixture-a", "bob": "fixture-b"}
+        self.bans, self.policies, self.plus = {}, {}, set()
+        self.lock = threading.RLock()
+        self.feed = OxygenFeed(temp.name, lock=self.lock, flags=self.store, users=lambda: self.users,
+                               uids=lambda: {"alice":"uid-a","bob":"uid-b"}, nickname=str.title,
+                               ban=self.bans.get, policy=lambda p: self.policies.get(p, {}), plus=self.plus.__contains__,
+                               moderate=lambda _p,_room,_id,msg: {"code":"CONTENT_REJECTED","msg":"违规"}
+                               if "blocked" in msg["msg"] else None)
+        self.app = Flask(__name__)
+        self.app.testing = True
+        @self.app.post("/api/login")
+        def login():
+            return jsonify(status="success")
+        self.feed.install(self.app)
+        self.admin = install_remote_admin(self.app, {"BASE_DIR": temp.name, "DB_LOCK": self.lock,
+                                                    "oxygen_feed":self.feed, "feature_flags":self.store})
+        self.client = self.app.test_client()
+        self.client.environ_base["jimi.secure_channel"] = True
+        self.headers = {}
+        for phone, password in self.users.items():
+            response = self.client.post("/api/login", json={"phone":phone, "password":password})
+            self.headers[phone] = {"X-JIMI-Account":phone, "X-JIMI-Oxygen-Token":response.json["oxygen_token"]}
+
+    def publish(self, **fields):
+        return self.client.post("/api/oxygen/posts", headers=self.headers["alice"],
+                                json={"sender":"alice", "text":"正文", **fields})
+
+    def page(self, user="alice", **params):
+        return self.client.get("/api/oxygen/feed", headers=self.headers[user], query_string={"phone":user, **params})
+
+    def reaction(self, post, action="favorite", enabled=True):
+        return self.client.post(f"/api/oxygen/posts/{post}/reaction", headers=self.headers["alice"],
+                                json={"phone":"alice", "action":action, "enabled":enabled})
+
+    def test_auth_restrictions_and_moderation(self):
+        self.assertEqual(self.publish(sender="bob").status_code, 401)
+        self.assertEqual(self.publish(text="blocked").json["code"], "CONTENT_REJECTED")
+        self.assertEqual(self.publish(kind="anime").status_code, 400)
+        self.bans["alice"] = {"mode":"chat", "message":"禁言"}
+        self.assertEqual(self.publish().status_code, 403)
+        self.assertEqual(self.page().status_code, 200)
+        self.bans["alice"]["mode"] = "full"
+        self.assertEqual(self.page().status_code, 403)
+        self.bans.clear()
+        self.policies["alice"] = {"policy_required":True}
+        self.assertEqual(self.page().json["code"], "POLICY_REQUIRED")
+        self.policies.clear()
+        self.users["alice"] = "replacement"
+        self.assertEqual(self.page().status_code, 401)
+        self.assertIn("oxygen_token", self.client.post("/api/oxygen/auth",
+                       json={"phone":"alice","password":"replacement"}).json)
+
+    def test_retries_scroll_and_account_scoped_reactions(self):
+        post = self.publish(request_id="retry").json["post"]
+        self.assertEqual(post["author"], "uid-a")
+        self.assertEqual(post, self.publish(request_id="retry").json["post"])
+        self.assertEqual(self.publish(text="不同",request_id="retry").status_code,409)
+        for _ in range(11):
+            self.publish()
+        page = self.page(limit=100).json
+        next_page = self.page(cursor=page["next_cursor"]).json
+        self.assertEqual(len(page["items"]),10)
+        self.assertEqual(len(next_page["items"]),3)
+        self.assertFalse(set(r["id"] for r in page["items"]) & set(r["id"] for r in next_page["items"]))
+        for _ in range(2):
+            self.assertEqual(self.reaction(post["id"]).json["post"]["favorite_count"],1)
+            self.assertEqual(self.reaction(post["id"],"like").json["post"]["like_count"],1)
+        self.assertEqual(self.page(saved="1").json["items"][0]["id"],post["id"])
+        self.assertEqual(self.page("bob",saved="1").json["items"],[])
+        self.assertFalse(self.reaction(post["id"],enabled=False).json["post"]["favorited"])
+        self.store.update({"oxygen_favorites":False, "oxygen_anime":False})
+        self.assertEqual(self.reaction(post["id"]).status_code,403)
+        self.assertEqual(self.client.get("/api/oxygen/posts/1?phone=alice", headers=self.headers["alice"]).status_code,404)
+        self.store.update({"oxygen":False})
+        self.assertEqual(self.publish().status_code,403)
+        self.assertEqual(self.page().status_code,403)
+
+    def test_bounded_media_duplicate_cleanup_and_takedown(self):
+        image = io.BytesIO()
+        Image.new("RGB",(8,8)).save(image,format="PNG")
+        def upload(data, name, kind, rid="fixture"):
+            return self.client.post("/api/oxygen/posts", headers=self.headers["alice"], data={
+                "sender":"alice", "file":(io.BytesIO(data),name), "kind":kind,"request_id":rid})
+        post = upload(image.getvalue(),"img.png","image").json["post"]
+        route = "/api/oxygen/posts/" + post["id"] + "/forward?phone=alice"
+        self.assertEqual(self.client.get(route, headers=self.headers["alice"]).json["code"], "PLUS_REQUIRED")
+        self.plus.add("alice")
+        self.assertEqual(self.client.get(route, headers=self.headers["alice"]).json["post"]["id"], post["id"])
+        self.assertEqual(upload(image.getvalue(),"img.png","image").json["post"],post)
+        self.assertEqual(len(list(self.feed.root.glob("*.upload"))),1)
+        self.assertEqual(upload(b"not a photo","fake.png","image").status_code,400)
+        media = self.client.get(post["media_url"],headers={"Range":"bytes=0-7"})
+        self.assertEqual((media.status_code,media.data),(206,image.getvalue()[:8]))
+        media.close()
+        self.store.update({"chat_video":False})
+        self.assertEqual(upload(b"x","video.mp4","video").status_code,403)
+        self.store.update({"chat_video":True,"oxygen_publish_video":False})
+        self.assertEqual(upload(b"x","video.mp4","video").status_code,403)
+        self.store.update({"oxygen_publish_video":True,"send_messages":False})
+        video = upload(b"\0\0\0\x18ftyp"+bytes(64),"video.mp4","video","video").json["post"]
+        watch = "/api/oxygen/watch/" + video["id"]
+        response = self.client.get(watch)
+        self.assertIn(video["media_url"].encode(), response.data)
+        self.assertIn("media-src 'self'", response.headers["Content-Security-Policy"])
+        self.feed.unpublish(video["id"])
+        self.assertEqual(self.client.get(watch).status_code,404)
+        self.assertEqual(self.client.get("/api/oxygen/watch/"+post["id"]).status_code,404)
+        self.reaction(post["id"])
+        self.feed.unpublish(post["id"])
+        self.assertEqual(self.client.get(post["media_url"]).status_code,404)
+        self.assertEqual(self.page(saved="1").json["items"],[])
+        self.assertEqual(self.reaction(post["id"]).status_code,404)
+
+    def test_search_matches_visible_posts_by_title_text_and_author(self):
+        first = self.publish(text="露营_装备 20%").json["post"]["id"]
+        second = self.publish(text="组队露营").json["post"]["id"]
+        hidden = self.publish(text="露营地址").json["post"]["id"]
+        self.feed.unpublish(hidden)
+        season = self.feed.publish_anime(12345, "露营故事", "片单")
+        self.assertEqual(self.page(q="%", limit=5).json["items"][0]["id"], first)
+        self.assertEqual(len(self.page(q="_").json["items"]), 1)
+        self.assertEqual(self.page(q="ALIcE").json["items"][0]["id"], second)
+        page = self.page(q="  露营  ", limit=2).json
+        self.assertEqual([row["id"] for row in page["items"]], [str(season), second])
+        self.assertEqual([row["id"] for row in self.page(q="露营", cursor=page["next_cursor"]).json["items"]], [first])
+        self.assertEqual(self.page(q="x"*101).status_code, 400)
+        self.store.update({"oxygen_anime": False})
+        self.assertEqual(len(self.page(q="露营").json["items"]), 2)
+        self.store.update({"oxygen_feed_search": False})
+        self.assertEqual(self.page(q="露营").status_code, 403)
+        self.assertEqual(self.page().status_code, 200)
+        self.bans["alice"] = {"mode": "full", "message": "封禁"}
+        self.assertEqual(self.page(q="露营").json["code"], "ACCOUNT_BANNED")
+
+    def test_open_film_and_migrate_old_saved_cards_without_reinterpreting_season_ids(self):
+        fresh = self.page().json["items"][0]
+        self.assertEqual(fresh["subject_id"], 49696)
+        self.assertNotIn("anime_sources", fresh)
+        self.assertEqual(self.feed.detail("uid-a", fresh["id"])["anime_sources"][0]["episode_id"], 912433)
+        with self.feed.connection() as db:
+            db.execute("DROP TABLE anime_catalog")
+            db.execute("DELETE FROM posts")
+            for key, title, season, request, digest in (
+                    (1, "罗小黑战记", 1733, "oxygen-anime-1733", "seed"),
+                    (9, "旧管理员推荐", 13603, "old-admin-card", "catalog")):
+                db.execute("""INSERT INTO posts(id,uid,author,author_name,kind,title,text,created_at,season_id,request_id,digest)
+                    VALUES(?,'','','JIMI','anime',?,'简介',1,?,?,?)""", (key, title, season, request, digest))
+            db.execute("INSERT INTO reactions VALUES(9,'uid-a','favorite')")
+        self.feed._ready = False
+        self.assertEqual(self.feed.detail("", 1)["subject_id"], 13603)
+        saved = self.page(saved=1).json["items"]
+        self.assertEqual([(p["id"],p["subject_id"]) for p in saved], [("9", None)])
+        self.feed.publish_anime(23456, "修正后的片名", "简介", "777 | 测试源 | https://media.example/ep.m3u8", post_id="9")
+        self.feed._ready = False
+        post = self.feed.detail("uid-a", 9)
+        self.assertEqual((post["subject_id"], post["anime_sources"][0]["episode_id"], post["favorited"]), (23456,777,True))
+        self.assertEqual(len(self.page().json["items"]), 3)
+        with self.assertRaisesRegex(ValueError, "已发布"):
+            self.feed.publish_anime(23456, "重复", "简介")
+        for bad in ("abc", "777 | 视频 | file:///storage/private/secret", "777 | 片源 | https://name:pw@foo/v",
+                    "777 | 片源 | https://host.invalid:abc/v", "777 | 片源 | https://host.invalid/v\tname"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.feed.publish_anime(333, "新片", "简介", bad)
+
+    def test_remote_paged_admin_publish_detail_and_hide(self):
+        self.assertNotEqual(self.client.get(PREFIX+"/sections/oxygen_posts").status_code,200)
+        self.admin.set_enabled(True)
+        self.admin.accounts.create("tester","fixture-control-password")
+        admin_headers = {"Authorization":"Bearer "+self.admin.accounts.login("tester","fixture-control-password")["token"]}
+        def get(path):
+            return self.client.get(PREFIX+path,headers=admin_headers)
+        def perform(action, revision, target, values):
+            return self.client.post(PREFIX+"/actions/"+action, headers=admin_headers, json={
+                "revision":revision,"target_id":target,"values":values,"confirmed":True,
+                "request_id":uuid.uuid4().hex})
+        forms = get("/manage/oxygen_posts").json
+        self.assertEqual(forms["forms"][0]["id"],"oxygen.publish_anime")
+        self.assertEqual(perform("oxygen.publish_anime",forms["revision"],"", {
+            "subject_id":"12345","title":"测试片","description":"介"*90}).status_code,200)
+        for _ in range(10):
+            self.publish()
+        rows = get("/sections/oxygen_posts").json
+        self.assertTrue(rows["has_more"])
+        self.assertEqual(len(rows["items"]),10)
+        card = get("/sections/oxygen_posts?q=测试片").json["items"][0]
+        self.assertEqual(len(card["text"]),64)
+        path = "/sections/oxygen_posts/"+card["id"]
+        self.assertEqual(len(get(path).json["item"]["text"]),90)
+        form = get("/manage/oxygen_posts?target_id="+card["id"]).json
+        self.assertEqual([f["id"] for f in form["forms"]], ["oxygen.edit_anime", "oxygen.hide"])
+        self.assertEqual(perform("oxygen.edit_anime",form["revision"],card["id"],{
+            "subject_id":"12345","title":"测试片","description":"新简介",
+            "sources":"3701 | 正片 | https://media.example/episode.mp4"}).status_code,200)
+        self.assertEqual(get(path).json["item"]["anime_sources"],[
+            {"episode_id":3701,"name":"正片","url":"https://media.example/episode.mp4"}])
+        form = get("/manage/oxygen_posts?target_id="+card["id"]).json
+        self.assertEqual(perform("oxygen.hide",form["revision"],card["id"],{}).status_code,200)
+        self.assertTrue(get(path).json["item"]["hidden"])

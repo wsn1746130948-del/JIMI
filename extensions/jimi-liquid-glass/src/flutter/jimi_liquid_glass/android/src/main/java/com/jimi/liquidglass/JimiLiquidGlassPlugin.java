@@ -21,6 +21,8 @@ import io.flutter.plugin.common.MethodChannel;
 public final class JimiLiquidGlassPlugin
         implements FlutterPlugin, ActivityAware, MethodChannel.MethodCallHandler {
     private MethodChannel channel;
+    private MethodChannel floatingChannel;
+    private FloatingBallWindows floatingWindows;
     private Activity activity;
     private String nativeBrowserSessionId;
     private boolean active;
@@ -30,6 +32,20 @@ public final class JimiLiquidGlassPlugin
     private float requestedRate;
 
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
+        floatingWindows = FloatingBallWindows.install((android.app.Application) binding.getApplicationContext());
+        floatingChannel = new MethodChannel(binding.getBinaryMessenger(), "jimi/floating_ball");
+        floatingChannel.setMethodCallHandler((call, result) -> {
+            if (!"configure".equals(call.method) || !(call.arguments instanceof java.util.Map)) {
+                result.notImplemented();
+                return;
+            }
+            try {
+                floatingWindows.configure((java.util.Map<?, ?>) call.arguments);
+                result.success(null);
+            } catch (RuntimeException | org.json.JSONException failure) {
+                result.error("floating_ball_configuration", "无法更新悬浮球设置", null);
+            }
+        });
         // 平台视图绑定当前引擎 messenger；Activity 使用动态提供者，旋转重建后不能保留旧宿主。
         binding.getPlatformViewRegistry().registerViewFactory(
                 "jimi/compose_primary", new ComposePrimaryFactory(binding.getBinaryMessenger(), () -> activity));
@@ -48,6 +64,31 @@ public final class JimiLiquidGlassPlugin
     }
 
     @Override public void onMethodCall(MethodCall call, MethodChannel.Result result) {
+        if ("fullAnimekoSupported".equals(call.method)) {
+            result.success(FullAnimeko.available(activity));
+            return;
+        }
+        if ("openFullAnimeko".equals(call.method)) {
+            try {
+                result.success(FullAnimeko.open(activity, call.argument("subject_id")));
+            } catch (RuntimeException | LinkageError failure) {
+                result.error("full_animeko_unavailable", "无法打开内置 Animeko", null);
+            }
+            return;
+        }
+        if ("animePlayerSupported".equals(call.method)) {
+            result.success(activity != null && !activity.isFinishing() && !FullAnimeko.available(activity));
+            return;
+        }
+        if ("openAnimePlayer".equals(call.method)) {
+            try {
+                result.success(!FullAnimeko.available(activity) && AnimePlayerActivity.open(activity, call.argument("url"),
+                        call.argument("title"), call.argument("referer")));
+            } catch (RuntimeException | LinkageError failure) {
+                result.error("anime_player_unavailable", "无法打开番剧播放器", null);
+            }
+            return;
+        }
         if ("functionEvents".equals(call.method)) {
             result.success(NativeFunctionSessions.events(call.argument("session_id")));
             return;
@@ -199,6 +240,9 @@ public final class JimiLiquidGlassPlugin
 
     @Override public void onAttachedToActivity(ActivityPluginBinding binding) {
         activity = binding.getActivity();
+        if (floatingWindows != null) floatingWindows.attach(activity, action -> {
+            if (floatingChannel != null) floatingChannel.invokeMethod("action", action);
+        });
         if (active) {
             try { apply(); } catch (RuntimeException ignored) {
                 // A window/OEM refresh policy must not prevent reattachment.
@@ -214,6 +258,7 @@ public final class JimiLiquidGlassPlugin
     }
 
     @Override public void onDetachedFromActivityForConfigChanges() {
+        if (floatingWindows != null) floatingWindows.detach();
         restoreSafely();
         activity = null;
     }
@@ -223,11 +268,15 @@ public final class JimiLiquidGlassPlugin
     }
 
     @Override public void onDetachedFromActivity() {
+        if (floatingWindows != null) floatingWindows.detach();
         restoreSafely();
         activity = null;
     }
 
     @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
+        if (floatingWindows != null) floatingWindows.shutdown();
+        if (floatingChannel != null) floatingChannel.setMethodCallHandler(null);
+        floatingChannel = null;
         NativeFunctionSessions.closeAll();
         // 引擎销毁是最终所有者：撤监听、结束其独立浏览会话并恢复窗口偏好，防止桥接失去清理入口。
         restoreSafely();

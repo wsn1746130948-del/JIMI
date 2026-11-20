@@ -14,6 +14,7 @@ import json
 from dataclasses import dataclass
 
 import flet as ft
+from jimi_feature_flags import CHAT_UPLOAD_FLAGS
 
 
 @dataclass
@@ -31,6 +32,10 @@ class NativeChatComposer(ft.LayoutControl):
     session_key: str = ""
     active: bool = True
     allow_images: bool = True
+    allow_audio: bool = True
+    allow_video: bool = True
+    allow_files: bool = True
+    allow_dictation: bool = True
     mode: str = "chat"
     has_attachments: bool = False
     voice_intro_seen: bool = False
@@ -49,6 +54,7 @@ class ChatComposer:
         self.control: NativeChatComposer | None = None
         self.ready = False
         self.supports_search = False
+        self.supports_oxygen = False
         self._checked = False
         self._sending: set[tuple[str, str]] = set()
         self._serial = 0
@@ -63,6 +69,7 @@ class ChatComposer:
                 self.ui._app_icon_service().chat_composer_capabilities(), timeout=1.5)
             self.ready = isinstance(result, dict) and result.get("available") is True
             self.supports_search = self.ready and result.get("search_ai") is True
+            self.supports_oxygen = self.ready and result.get("oxygen") is True
         except Exception:
             # Old installed native renderers must never receive unknown widgets.
             self.ready = False
@@ -90,6 +97,9 @@ class ChatComposer:
         self.control = NativeChatComposer(
             input=field, mention=mention, text_value=str(field.value or ""),
             session_key=session, allow_images=ui.feature_enabled("chat_images"),
+            allow_audio=ui.feature_enabled(CHAT_UPLOAD_FLAGS["audio"]),
+            allow_video=ui.feature_enabled(CHAT_UPLOAD_FLAGS["video"]),
+            allow_files=ui.feature_enabled(CHAT_UPLOAD_FLAGS["file"]),
             voice_intro_seen=ui.store.settings.get("voice_input_intro_seen") is True,
             accent=ui.palette.accent, on_accent=ui.palette.on_accent,
             text_color=ui.palette.text, subtext=ui.palette.subtext,
@@ -99,6 +109,14 @@ class ChatComposer:
         field.on_change = self.changed
         field.on_selection_change = self.remember_selection
         return self.control
+
+    def refresh_upload_policy(self):
+        control = self.control
+        if control is not None:
+            control.allow_audio = self.ui.feature_enabled(CHAT_UPLOAD_FLAGS["audio"])
+            control.allow_video = self.ui.feature_enabled(CHAT_UPLOAD_FLAGS["video"])
+            control.allow_files = self.ui.feature_enabled(CHAT_UPLOAD_FLAGS["file"])
+            self._update(control)
 
     @staticmethod
     def remember_selection(event):
@@ -165,11 +183,15 @@ class ChatComposer:
             if ui.feature_enabled("chat_images"):
                 ui.open_chat_image_options()
         elif action in {"file", "audio", "video"}:
-            await ui._chat_media.pick(action)
+            if ui.feature_enabled(CHAT_UPLOAD_FLAGS[action]):
+                await ui._chat_media.pick(action)
+            else:
+                ui.show_snack("管理员已关闭这类附件上传", True)
         elif action == "voice":
             path = value.get("path")
             duration = value.get("duration_ms")
-            if (isinstance(path, str) and isinstance(duration, (int, float))
+            if (ui.feature_enabled(CHAT_UPLOAD_FLAGS["voice"])
+                    and isinstance(path, str) and isinstance(duration, (int, float))
                     and not isinstance(duration, bool) and 0 < duration <= 61000):
                 await ui._chat_media.send_recording(path, duration / 1000)
             else:
@@ -211,10 +233,10 @@ class SearchAIComposer:
     The draft and pending attachment descriptors belong to this exact field and
     account. No selected file is copied into history or uploaded by the picker.
     """
-    def __init__(self, ui, mode):
-        if mode not in {"ai", "search"}:
+    def __init__(self, ui, mode, owner=None):
+        if mode not in {"ai", "search", "oxygen"}:
             raise ValueError("unsupported composer mode")
-        self.ui, self.mode = ui, mode
+        self.ui, self.mode, self.owner = ui, mode, owner
         self.control = self.field = self.strip = self.body_host = None
         self.attachments = []
         self.scope = ""
@@ -224,6 +246,9 @@ class SearchAIComposer:
 
     def _current(self):
         ui = self.ui
+        if self.mode == "oxygen":
+            return (self.owner.can_type() and self.field is not None and not self.field.disabled
+                    and self.scope == ui._cache_scope() and self._login_session is ui.session)
         # 同账号重新登录会得到相同 scope，但 session 对象已换；这两道检查分别隔离账号数据和登录生命周期。
         expected = ui.followup_input if self.mode == "ai" else ui.aurora_input
         entry = ui._secondary_stack[-1] if ui._secondary_stack else None
@@ -240,6 +265,7 @@ class SearchAIComposer:
     def _native(self, field):
         ui = self.ui
         return NativeChatComposer(input=field, mode=self.mode,
+            allow_dictation=self.mode != "oxygen" or ui.feature_enabled("oxygen_voice"),
             session_key=f"{self.mode}:{self._serial}", text_value=str(field.value or ""),
             active=self._current() and self._visible(), has_attachments=bool(self.attachments),
             voice_intro_seen=ui.store.settings.get("search_voice_intro_seen") is True,
@@ -265,7 +291,8 @@ class SearchAIComposer:
         self._login_session = self.ui.session
         self._serial += 1
         ui = self.ui
-        native = ui._chat_composer.ready and ui._chat_composer.supports_search
+        native = (ui._chat_composer.supports_oxygen if self.mode == "oxygen" else
+                  ui._chat_composer.ready and ui._chat_composer.supports_search)
         if native:
             self.control = self._native(field)
             body = self.control
@@ -278,7 +305,7 @@ class SearchAIComposer:
                 icon=ft.Icons.MIC_NONE_ROUNDED if self.mode == "search" else ft.Icons.SEND_ROUNDED,
                 icon_color=ui.palette.subtext if self.mode == "search" else ui.palette.on_accent,
                 bgcolor="#00000000" if self.mode == "search" else ui.palette.accent,
-                on_click=unavailable if self.mode == "search" else ui.perform_ai_followup,
+                on_click=unavailable if self.mode == "search" else self._send,
                 tooltip="语音输入" if self.mode == "search" else "发送")])
             body = ft.Row(controls=actions, spacing=2,
                           vertical_alignment=ft.CrossAxisAlignment.CENTER)
@@ -420,7 +447,7 @@ class SearchAIComposer:
             self.ui.store.save_settings()
             control.voice_intro_seen = True
             ChatComposer._update(control)
-        elif action in {"image","file"} and self.mode == "ai":
+        elif action in {"image","file"} and self.mode in {"ai","oxygen"}:
             await self.pick(action)
         elif action in {"text","send"}:
             text = value.get("text")
@@ -434,14 +461,20 @@ class SearchAIComposer:
                 self.field.selection = ft.TextSelection(base_offset=end,extent_offset=end)
                 ChatComposer._update(self.field)
             self.changed()
-            if action == "send" and self.mode == "ai" and not self._sending:
+            if action == "send" and self.mode in {"ai","oxygen"} and not self._sending:
                 self._sending = True
                 try:
-                    await self.ui.perform_ai_followup()
+                    await self._send()
                 finally:
                     self._sending = False
         elif action in {"error","info"} and isinstance(value.get("message"),str):
             self.ui.show_snack(value["message"][:300], action == "error")
+
+    async def _send(self, _=None):
+        if self.mode == "oxygen":
+            await self.owner.send()
+        else:
+            await self.ui.perform_ai_followup()
 
 
 def search_composer(ui, field):

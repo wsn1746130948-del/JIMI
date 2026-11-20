@@ -266,11 +266,10 @@ public final class PrivateChatActivity extends Activity {
         if (ended || line.bitmap == null || line.wiped || frame == null) return;
         dismissPreview(previewLine);
         previewLine = line;
-        preview = new ImageView(this);
+        preview = new PrivatePhotoView(this);
         preview.setSaveEnabled(false);
         preview.setContentDescription("关闭密聊照片");
         preview.setBackgroundColor(PAPER);
-        preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
         preview.setImageBitmap(line.bitmap);
         preview.setOnClickListener(v -> dismissPreview(line));
         // Keep the viewer in the same FLAG_SECURE surface, below the watermark.

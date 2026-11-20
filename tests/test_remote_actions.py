@@ -409,6 +409,18 @@ class RemoteActionTests(unittest.TestCase):
         self.assertEqual(self.backend["perform_update_publication"].call_count, 1)
         self.assertEqual(list((self.folder / "updates" / "remote-upload").iterdir()), [])
 
+    def test_uploaded_update_preserves_auto_mode_and_reports_generated_artifacts(self):
+        summary = "已生成 2 个基包差分，压缩下载 12.0 MB。"
+        self.backend["perform_update_publication"] = Mock(return_value=summary)
+        identifier = self.upload()
+        response = self.act("updates", "update.publish", {"upload_id": identifier, "version": "3.0.0"})
+        job = self.wait_job(response.json["job"]["id"])
+        self.assertEqual(job["state"], "done")
+        self.assertEqual(job["msg"], summary)
+        args = self.backend["perform_update_publication"].call_args.args
+        self.assertIs(args[-1], True)
+        self.assertTrue(args[-2].endswith(".apk"))
+
     def test_withdraw_waits_for_publisher_outside_db_and_preserves_new_other_channel(self):
         publication_lock = threading.Lock()
         publication_lock.acquire()

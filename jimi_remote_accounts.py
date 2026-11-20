@@ -34,6 +34,7 @@ ACTION_NAMES = {
     "function.publish": "发布功能", "function.unpublish": "下架功能",
     "feature_flags.save": "修改手机功能开关",
     "feedback.accept": "受理反馈", "feedback.resolve": "解决反馈",
+    "oxygen.hide": "下架 Oxygen 帖子", "oxygen.publish_anime": "发布番剧卡",
     "appeal.approve": "同意申诉并解封", "appeal.reject": "拒绝申诉",
     "user.rename": "修改用户昵称", "user.password": "重置用户密码",
     "user.ban": "封禁用户", "user.unban": "解除封禁", "user.plus": "调整 Plus 权限",

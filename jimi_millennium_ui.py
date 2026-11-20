@@ -841,7 +841,8 @@ def appearance_page(ui: Any, replace: bool = False) -> None:
         content=ft.Column(expand=True, spacing=0, controls=[
             ui_header(ui, "外观", back=ui.go_back),
             ft.ListView(expand=True, spacing=12, padding=ft.Padding(16, 4, 16, 22),
-                        controls=[ui._ui_version_selector(), ui.app_icon_settings_card()]),
+                        controls=[ui._ui_version_selector(), ui.app_icon_settings_card(),
+                                  ui._floating_shortcuts.settings_card()]),
         ]),
     )
     normalize_tree(ui, view)

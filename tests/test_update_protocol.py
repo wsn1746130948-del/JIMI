@@ -477,6 +477,54 @@ class ProtocolTests(unittest.TestCase):
         make_apk(candidate, native={"res/RV.png": b"first", "res/Rv.png": b"second"})
         self.assertIn("jimitalk_phone.py", protocol.apk_inventory(candidate)["files"])
 
+    def test_kotlin_module_colons_are_allowed_only_in_outer_apk_metadata(self):
+        name = "META-INF/me.him188.ani:app-data.kotlin_module"
+        candidate = self.root / "kotlin-metadata.apk"
+        make_apk(candidate, native={name: b"Kotlin module metadata"})
+        self.assertIn("jimitalk_phone.py", protocol.apk_inventory(candidate)["files"])
+        with self.assertRaises(ValueError):
+            protocol.safe_relative_path(name)
+        self.assertFalse(protocol.is_hot_path(name))
+        with self.assertRaises(ValueError):
+            protocol._runtime_zip_fingerprint(zip_bytes({name: b"metadata"}))
+        files = app_files()
+        files[name] = b"metadata must never become a local snapshot path"
+        make_apk(candidate, files)
+        with self.assertRaises(ValueError):
+            protocol.apk_inventory(candidate)
+
+    def test_kotlin_metadata_exception_does_not_allow_other_unsafe_apk_paths(self):
+        candidate = self.root / "unsafe-metadata.apk"
+        for name in (
+            "META-INF/a:b.kotlin_module:extra", "META-INF/a:b.txt",
+            "META-INF/a:b.kotlin_module/", "META-INF/a:b/c.kotlin_module",
+            "META-INF/a:b.kotlin_module/../outside", "META-INF/../a:b.kotlin_module",
+            "META-INF/C:/a.kotlin_module", "assets/a:b.kotlin_module",
+            "META-INF/a:b.kotlin_module ", "META-INF/a:b\x00.kotlin_module",
+        ):
+            with self.subTest(name=name):
+                make_apk(candidate, native={name: b"invalid"})
+                with self.assertRaises(ValueError):
+                    protocol.apk_inventory(candidate)
+
+    def test_kotlin_metadata_apk_delta_roundtrip_preserves_exact_bytes(self):
+        name = "META-INF/me.him188.ani:app-data.kotlin_module"
+        old, new = self.root / "metadata-old.apk", self.root / "metadata-new.apk"
+        make_apk(old, native={name: b"old module metadata"})
+        files = app_files()
+        files["jimitalk_phone.py"] = b"print('new')\n"
+        target = make_apk(new, files, native={name: b"new module metadata"}, signing=b"exact signing block")
+        for residual in (False, True):
+            with self.subTest(residual=residual):
+                patch = self.root / f"metadata-{residual}.patch"
+                output = self.root / f"metadata-{residual}.apk"
+                metadata = protocol.create_apk_delta(old, new, patch, residual=residual)
+                protocol.apply_apk_delta(old, patch, output, expected_sha256=metadata["to_sha256"])
+                self.assertEqual(output.read_bytes(), target)
+                altered = self.rewrite_patch(patch, extra={name: b"not a patch chunk"})
+                with self.assertRaises(ValueError):
+                    protocol.apply_apk_delta(old, altered, output)
+
     def test_inventory_refuses_input_changes_during_inspection(self):
         candidate = self.root / "unstable.apk"
         make_apk(candidate)

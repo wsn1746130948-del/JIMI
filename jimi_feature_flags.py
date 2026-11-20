@@ -6,7 +6,24 @@
 """Small shared catalog for the server-controlled mobile feature switches."""
 from __future__ import annotations
 
+import mimetypes
 
+CHAT_UPLOAD_FLAGS = {"file": "chat_files", "audio": "chat_audio", "voice": "chat_audio", "video": "chat_video"}
+
+
+def chat_upload_flags(kind, filename="", mime=""):
+    flag = CHAT_UPLOAD_FLAGS.get(kind) if isinstance(kind, str) else None
+    if kind != "file":
+        return (flag,) if flag else ()
+    keys = [flag]
+    # The generic file picker also accepts music/video. Apply both choices even
+    # when the picker only supplies application/octet-stream.
+    guessed, _ = mimetypes.guess_type(str(filename).rsplit("/", 1)[-1])
+    for value in (guessed, mime):
+        category = str(value or "").partition("/")[0].lower()
+        if category in ("audio", "video") and CHAT_UPLOAD_FLAGS[category] not in keys:
+            keys.append(CHAT_UPLOAD_FLAGS[category])
+    return tuple(keys)
 _ROWS = (
     ("chat", "聊天主界面", "主界面", "", True),
     ("search", "搜索主界面", "主界面", "", True),
@@ -18,6 +35,9 @@ _ROWS = (
     ("private_chat", "临时加密聊天", "聊天", "friends", False),
     ("send_messages", "发送消息", "聊天", "chat", False),
     ("chat_images", "发送聊天照片", "聊天", "send_messages", False),
+    ("chat_audio", "上传音频与语音消息", "聊天", "send_messages", False),
+    ("chat_video", "上传视频", "聊天", "send_messages", False),
+    ("chat_files", "上传文件", "聊天", "send_messages", False),
     ("chat_wallpaper", "聊天背景设置", "聊天", "chat", False),
     ("group_settings", "群聊设置", "聊天", "groups", False),
     ("group_assistant", "小基米群助手", "聊天", "groups", False),
@@ -45,6 +65,20 @@ _ROWS = (
     ("wallpaper", "主界面背景设置", "外观", "appearance", False),
     ("ai_model", "AI 模型选择", "搜索偏好", "search_preferences", False),
     ("search_engine", "搜索引擎选择", "搜索偏好", "search_preferences", False),
+    ("oxygen", "JIMI Oxygen", "JIMI Oxygen", "", False),
+    ("oxygen_life", "生活", "JIMI Oxygen", "oxygen", True),
+    ("oxygen_feed", "首页信息流", "JIMI Oxygen", "oxygen", True),
+    ("oxygen_feed_search", "搜索首页帖子", "JIMI Oxygen", "oxygen_feed", False),
+    ("oxygen_publish", "发布帖子", "JIMI Oxygen", "oxygen_feed", False),
+    ("oxygen_publish_video", "发布视频帖子", "JIMI Oxygen", "oxygen_publish", False),
+    ("oxygen_likes", "帖子点赞", "JIMI Oxygen", "oxygen_feed", False),
+    ("oxygen_favorites", "帖子收藏", "JIMI Oxygen", "oxygen_feed", False),
+    ("oxygen_share", "转发首页内容", "JIMI Oxygen", "oxygen_feed", False),
+    ("oxygen_anime", "番剧推荐与站内播放", "JIMI Oxygen", "oxygen_feed", False),
+    ("oxygen_assistant", "小基米对话", "JIMI Oxygen", "oxygen", False),
+    ("oxygen_voice", "小基米语音转文字", "JIMI Oxygen", "oxygen_assistant", False),
+    ("oxygen_ai_forward", "转发给小基米", "JIMI Oxygen", "oxygen_assistant", False),
+    ("oxygen_ai_history", "小基米最近对话", "JIMI Oxygen", "oxygen_assistant", False),
 )
 FEATURE_SPECS = tuple(dict(zip(("key", "label", "group", "parent", "fixed"), row)) for row in _ROWS)
 DEFAULT_FLAGS = {item["key"]: True for item in FEATURE_SPECS}

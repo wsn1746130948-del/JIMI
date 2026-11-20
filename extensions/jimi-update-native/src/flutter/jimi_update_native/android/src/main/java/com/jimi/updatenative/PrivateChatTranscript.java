@@ -127,15 +127,14 @@ final class PrivateChatTranscript extends BaseAdapter {
             if ("image/jpeg".equals(options.outMimeType) && options.outWidth > 0 && options.outHeight > 0
                     && Math.max(options.outWidth, options.outHeight) <= 4096
                     && (long) options.outWidth * options.outHeight <= 16_777_216L) {
-                options.inSampleSize = 1;
-                while ((Math.max(options.outWidth, options.outHeight) + options.inSampleSize - 1)
-                        / options.inSampleSize > EDGE) options.inSampleSize *= 2;
+                // Preserve tall photos' detail within the same per-line pixel reservation.
+                options.inSampleSize = PrivateChatPhotoPicker.sample(options.outWidth, options.outHeight, 4096, EDGE * EDGE);
                 options.inJustDecodeBounds = false;
                 options.inMutable = true;
                 options.inPreferredConfig = Bitmap.Config.ARGB_8888;
                 decoded = BitmapFactory.decodeByteArray(input, 0, input.length, options);
             }
-        } catch (RuntimeException invalid) { /* A corrupt peer photo is omitted. */ }
+        } catch (RuntimeException | java.io.IOException invalid) { /* A corrupt peer photo is omitted. */ }
         finally { Arrays.fill(input, (byte) 0); }
         synchronized (line) {
             line.jpeg = null;

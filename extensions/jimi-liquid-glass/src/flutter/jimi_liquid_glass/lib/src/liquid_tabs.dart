@@ -56,6 +56,7 @@ class NativeLiquidTabs extends StatefulWidget {
     required this.onChange,
     this.selectedIndex = 0,
     this.labels = const ['聊天', '搜索', '我的'],
+    this.icons,
     this.dark = false,
     this.accent = const Color(0xff0088ff),
     this.transitionCopy = false,
@@ -65,6 +66,7 @@ class NativeLiquidTabs extends StatefulWidget {
   });
   final int selectedIndex;
   final List<String> labels;
+  final List<IconData>? icons;
   final bool dark, transitionCopy, trackTransform, enabled;
 
   // Compatibility with the current Python control protocol. Bottom navigation
@@ -381,11 +383,11 @@ class _NativeLiquidTabsState extends State<NativeLiquidTabs>
   List<Widget> _glyphs(Color color) => List.generate(widget.labels.length, (
     index,
   ) {
-    final icon = index == 0
+    final icon = widget.icons?[index] ?? (index == 0
         ? Icons.chat_bubble_outline_rounded
         : index == 1
         ? Icons.search_rounded
-        : Icons.person_outline_rounded;
+        : Icons.person_outline_rounded);
     // Only the glyph display lists are isolated, never the live glass backdrop.
     return RepaintBoundary(
       child: Column(

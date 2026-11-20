@@ -55,7 +55,7 @@ class ConsoleNavigationTests(unittest.TestCase):
                 self.assertEqual(self.visible(), [name])
                 reached.add(name)
         self.assertEqual(reached, {"服务器总览", "实时审查中心", "强推全网公告", "视频库管理", "功能管理", "功能开关", "更新发布",
-                                   "状态监测", "AI 服务", "Plus开通状况", "远程管理"})
+                                   "状态监测", "AI 服务", "Plus开通状况", "远程管理", "Oxygen 帖子"})
         self.select(self.groups, "内容与发布")
         self.select(self.selector, "强推全网公告")
         draft = ctk.CTkEntry(self.pages["强推全网公告"])

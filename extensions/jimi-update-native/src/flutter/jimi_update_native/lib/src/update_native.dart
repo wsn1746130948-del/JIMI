@@ -181,9 +181,15 @@ class UpdateNativeService extends FletService {
   Future<dynamic> _invoke(String method, dynamic arguments) async {
     switch (method) {
       case 'chat_composer_capabilities':
-        return {'available': true, 'revision': 1, 'search_ai': true};
+        return {'available': true, 'revision': 1, 'search_ai': true, 'oxygen': true};
       case 'chat_attachment_stop':
         return _bridge.chatAttachment(method);
+      case 'oxygen_grant':
+        if (arguments is! Map || arguments['scope'] is! String ||
+            arguments['action'] is! String || arguments['token'] is! String) {
+          return {'available': false};
+        }
+        return _bridge._invoke(method, Map<String, dynamic>.from(arguments));
       case 'chat_attachment_open':
         if (arguments is! Map || arguments['path'] is! String ||
             arguments['mime'] is! String || arguments['title'] is! String) {
@@ -209,6 +215,18 @@ class UpdateNativeService extends FletService {
       case 'background_messages_request_permission':
       case 'background_messages_pending_click':
         return _bridge.backgroundMessages(method);
+      case 'weather_location':
+        if (arguments is! Map || arguments['request_permission'] is! bool) {
+          return {'available': false, 'reason': 'invalid_arguments'};
+        }
+        return _bridge._invoke(method, {'request_permission': arguments['request_permission']});
+      case 'weather_location_cancel':
+        return _bridge._invoke(method);
+      case 'weather_location_settings':
+        if (arguments is! Map || arguments['location_service'] is! bool) {
+          return {'available': false, 'reason': 'invalid_arguments'};
+        }
+        return _bridge._invoke(method, {'location_service': arguments['location_service']});
       // 审阅说明：此白名单是 Python 到 Android 的中间门槛，必须与两端支持的设置分类保持一致。
       case 'background_messages_open_settings':
         if (arguments is! Map ||

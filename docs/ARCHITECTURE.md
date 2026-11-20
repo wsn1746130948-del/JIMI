@@ -60,6 +60,8 @@ flowchart TD
 | `jimi_liquid_ui.py` | 液态玻璃能力探测、Python 控件适配及原生渲染入口 |
 | `jimi_compose_ui.py` | Android Compose 主界面投影与语义动作分发，不拥有另一套账号/聊天数据库 |
 | `jimi_ui_picker.py` | 外观选项锚点弹出/收回的统一交互；不要在无关设置页复制一份不同动画 |
+| `jimi_floating_ball.py` | 应用内悬浮球快捷入口、外观设置与导航调度；逐帧手势由原生扩展处理 |
+| `jimi_weather.py` | Oxygen 生活天气卡片、单次定位授权及有界天气缓存，不参与账号或聊天定位上传 |
 | `jimi_ui_skins.py` | 皮肤声明校验与既有组件绑定；不等于可以远程执行任意 Python |
 | `jimi_performance.py` | 性能/动效配置及能力协作；隐藏开关不等于删除实现 |
 | `jimi_browser.py` | 内嵌联网搜索页面、导航与浏览器状态协作 |
@@ -125,6 +127,8 @@ flowchart TD
 
 ### 普通聊天和页面
 
+Hydrogen 和 Oxygen 共用账号、主题、聊天与搜索数据。Oxygen 的五栏及收藏切换在 `jimi_oxygen.py`，首页和普通视频在 `jimi_oxygen_feed.py`，番剧选集与播放入口在 `jimi_oxygen_anime.py`，小基米分页与语音入口在 `jimi_oxygen_search.py`。手机上的 `jimi_animeko.py` 和 `jimi_animeko_web.py` 负责读目录与找线路。直连视频交给 Android 的 `AnimePlayerActivity`。服务端入口与远控共用 `jimi_oxygen_server.py` 的帖子库和管理操作。导航形变和搜索标题的逐帧绘制分别在 `oxygen_dock.dart` 和 `oxygen_search.dart`。
+
 `MobileUI.open_chat()` → 构造/挂载聊天页 → 本地缓存与消息加载 → `ApiClient` → 服务端路由。异步回填必须仍属于原账号、原会话、原控件。输入栏事件由 `ChatComposer` 与原生输入器协作。
 
 四种主题的用户名称与内部值分别是：经典 `legacy`、简约 `new`、千禧年 `millennium`、液态玻璃 `liquid`。它们共享业务状态，不应切主题就退出账号。新增按钮既要核对 Python 控件，也要核对 Compose 投影是否另有语义事件入口。
@@ -170,6 +174,7 @@ flowchart TD
 | AI 失败、模型选择或扣费不对 | `jimi_ai.py`、手机调用处、`123.py` 的配置/Plus 路由 | `test_ai_*`、`test_plus_*` 对应模块，模拟提供商响应 |
 | 管理端新操作或角标 | 控制端页面 → 管理请求 → actions → 业务存储 | `test_remote_*`，不要只改显示项 |
 | 功能包发布/权限/分享 | 协议 → 服务端签名 → 客户端验签 → 原生运行器 → SDK | `test_function_*`、`test_functions_publication` |
+| Oxygen 番剧推荐、原版在线及 BT 选源 | `jimi_oxygen_anime.py` → `FullAnimeko.java` → 同包 Animeko 番剧页；构建时的源码适配在 `tools/animeko_full` | `test_oxygen_feed_mobile`、Android 别名测试，并在集成版本上验证同条目同集选源 |
 | 更新又下载整包 | `apk_inventory()`、native 指纹、发布基准、客户端计划和回退原因 | `test_update_*`、`test_apk_packaging`；不要从下载总量猜原因 |
 | 缓存增长或清理误删 | `StorageCleaner` 的候选与保护路径、原生缓存分类 | `test_storage_cleanup*`、`test_update_cleanup` |
 

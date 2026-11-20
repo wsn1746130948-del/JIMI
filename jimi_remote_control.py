@@ -24,10 +24,24 @@ from jimi_server_connection import DEFAULT_SERVER_URL, publication_time_label
 # 独立 Android 管理端：设备私钥留在 Keystore，会话和表单仅驻内存，服务器地址来自包内配置。
 # 网络/磁盘任务放到工作线程；所有迟到结果由会话、页面、选择三重代次判断是否仍可显示。
 PAGE_SIZE = 10
+MAX_BUFFERED_ITEMS = 50
 REVIEW_FILTERS = {"feedback": {"new": "新反馈", "pending": "待处理反馈", "resolved": "已解决"},
                   "appeals": {"pending": "待处理", "history": "处理记录"}}
 FEEDBACK_TYPES = {"ui": "软件UI相关", "performance": "软件流畅度相关", "bug": "软件bug相关"}
 APPEAL_STATES = {"pending": "待处理", "approved": "已同意", "rejected": "未同意", "expired": "已失效"}
+
+# 仅补充远控端的展示说明，不新增协议字段。旧服务端返回哪个总开关，
+# 才显示它覆盖的新功能；保存时仍只提交原表单字段，不要求服务端升级。
+FEATURE_SWITCH_COVERAGE = {
+    "send_messages": "同时控制：聊天语音输入、语音消息、文件、音频和视频发送。",
+    "chat_audio": "控制录制的语音消息和音频附件。本地语音转文字仍可使用。",
+    "chat_video": "控制视频附件，也适用于从文件入口选择的视频。",
+    "chat_files": "控制文件附件。独立的音频、视频入口按各自开关执行。",
+    "search": "包含搜索框的语音输入；关闭后搜索页内容隐藏，底部入口保留。",
+    "ai_search": "同时控制：AI 语音输入、照片分析和文档分析。附件分析仍须满足 Plus 会员和模型支持条件。",
+    "functions": "同时控制：下载的小功能、功能管理、运行与分享入口。",
+    "private_chat": "同时控制：临时加密聊天中的文字和照片发送。",
+}
 
 
 class RemoteError(Exception):
@@ -160,10 +174,11 @@ class RequestContext:
 
 @dataclass
 class PageBuffer:
-    """A page is added only after an explicit user action and success reply."""
+    """Retain a bounded window while the server cursor continues through all pages."""
     items: list = field(default_factory=list)
     cursor: Any = 0
     has_more: bool = True
+    trimmed: bool = False
 
     def apply(self, payload: dict, *, key: str = "items",
               cursor_key: str = "next_cursor", prepend: bool = False):
@@ -175,7 +190,14 @@ class PageBuffer:
         more = bool(payload.get("has_more"))
         if more and (cursor is None or cursor == self.cursor):
             raise RemoteError("服务器的分页游标没有前进，请刷新后重试。")
-        self.items = records + self.items if prepend else self.items + records
+        # Keep the edge being read. Older windows can be requested again from
+        # the start; they must not remain referenced by this page indefinitely.
+        self.trimmed = self.trimmed or len(self.items) + len(records) > MAX_BUFFERED_ITEMS
+        if prepend:
+            self.items = (records + self.items)[:MAX_BUFFERED_ITEMS]
+        else:
+            self.items.extend(records)
+            del self.items[:-MAX_BUFFERED_ITEMS]
         self.cursor, self.has_more = cursor, more
 
 
@@ -279,9 +301,9 @@ class RemoteControlApp:
               "ai": "AI 服务", "plus": "Plus", "moderation": "封禁与违规",
               "feedback": "意见与反馈", "appeals": "封禁申述",
               "videos": "视频与信息库", "audit": "管理记录", "functions": "功能管理",
-              "feature_flags": "功能开关"}
+              "feature_flags": "功能开关", "oxygen_posts": "Oxygen 帖子"}
     MORE = ("groups", "announcements", "policies", "updates", "ai", "plus",
-            "moderation", "appeals", "feedback", "videos", "functions", "feature_flags", "audit")
+            "moderation", "appeals", "feedback", "videos", "oxygen_posts", "functions", "feature_flags", "audit")
 
     def __init__(self, page, ft=None):
         if ft is None:
@@ -331,6 +353,9 @@ class RemoteControlApp:
         self._badge_targets = []
         self._review_wake = self._review_task = None
         self._asset_ticket = None
+        self._file_picker = self._clipboard = None
+        self._picking_file = False
+        self._upload_controls = None
         self.pairing_code = ft.TextField(label="六位配对码", max_length=6,
                                          keyboard_type=ft.KeyboardType.NUMBER,
                                          autocorrect=False, enable_suggestions=False,
@@ -410,6 +435,7 @@ class RemoteControlApp:
             return
         ft = self.ft
         self._badge_targets = []
+        self._upload_controls = None
         title = self.TITLES[self.current_view] if self.connected else "JIMI Remote Control"
         back = self.connected and (self.level != "directory" or self.current_view in self.MORE)
         self.page.appbar = ft.AppBar(
@@ -498,7 +524,7 @@ class RemoteControlApp:
                 self._counted((ft.FilledButton if self.review_filters[self.current_view] == state else ft.OutlinedButton)(
                     label, on_click=self._review_filter_handler(state)), f"{self.current_view}.{state}")
                 for state, label in REVIEW_FILTERS[self.current_view].items()], wrap=True))
-        if self.current_view in {"users", "rooms", "groups"}:
+        if self.current_view in {"users", "rooms", "groups", "oxygen_posts"}:
             controls.append(self.query_input)
         for item in self.directory.items:
             if self.current_view == "users":
@@ -510,6 +536,9 @@ class RemoteControlApp:
             elif self.current_view in REVIEW_FILTERS:
                 title = self._review_title(item)
                 sub = f"账号 {item.get('phone') or '未知'} · " + time_label(item.get("submitted_at") or item.get("created_at"))
+            elif self.current_view == "oxygen_posts":
+                title = item.get("title") or item.get("text") or "媒体帖子"
+                sub = ("已下架" if item.get("hidden") else "已发布") + " · " + str(item.get("author_name") or "JIMI")
             elif self.current_view == "audit":
                 controls.append(self._card([self._text(item.get("message") or item.get("action_label") or "管理记录", bold=True),
                                             self._text("对象 · " + (item.get("target_label") or item.get("target") or "服务器")),
@@ -517,7 +546,7 @@ class RemoteControlApp:
                 continue
             else:
                 title, sub = item.get("title") or item.get("name") or "", ""
-            if self.current_view in {"users", "rooms", "groups", "policies", *REVIEW_FILTERS}:
+            if self.current_view in {"users", "rooms", "groups", "policies", "oxygen_posts", *REVIEW_FILTERS}:
                 controls.append(self._card([ft.ListTile(
                     title=ft.Text(str(title), weight=ft.FontWeight.W_600),
                     subtitle=ft.Text(sub) if sub else None,
@@ -531,8 +560,10 @@ class RemoteControlApp:
                 controls.append(self._card(body))
         if not self.directory.items and not self.list_busy:
             controls.append(ft.Text("暂无匹配的信息。", color="#657285"))
+        if self.directory.trimmed:
+            controls.append(ft.TextButton("从头查看", disabled=self.list_busy, on_click=self.search_directory))
         controls.append(ft.OutlinedButton(
-            "正在读取…" if self.list_busy else "加载更多（10 条）" if self.directory.has_more else "已加载全部",
+            "正在读取…" if self.list_busy else "加载更多（10 条）" if self.directory.has_more else "已到目录末尾",
             icon=ft.Icons.EXPAND_MORE, disabled=self.list_busy or not self.directory.has_more,
             on_click=self.load_directory))
         return controls
@@ -542,11 +573,22 @@ class RemoteControlApp:
         key = self.current_view
         if key in REVIEW_FILTERS:
             return self._review_controls()
+        if key == "oxygen_posts":
+            item = self.detail_data
+            if not item:
+                return [self._text("正在读取帖子…" if self.detail_busy else "请刷新帖子详情。")]
+            controls = [self._text(item.get("title") or "帖子详情", size=21, bold=True),
+                        self._text(f"{item['author_name']} · {time_label(item['created_at'])}"),
+                        self._text(item.get("text") or "媒体帖子"),
+                        self._text("已下架" if item["hidden"] else "已发布")]
+            return controls
         title = (self.selected or {}).get("nickname") or (self.selected or {}).get("title") or (self.selected or {}).get("name") or ""
         controls = [self._text(title, size=21, bold=True)]
         if key == "users":
             controls.append(self._card([self._text(readable(self.detail_data) if self.detail_data else "正在读取选中用户…")]))
         elif key == "rooms":
+            if self.detail_page.trimmed:
+                controls.append(ft.TextButton("回到最新消息", disabled=self.detail_busy, on_click=self.restart_detail))
             controls.append(ft.OutlinedButton(
                 "正在读取…" if self.detail_busy else "加载更早 10 条" if self.detail_page.has_more else "已到最早消息",
                 icon=ft.Icons.EXPAND_LESS, disabled=self.detail_busy or not self.detail_page.has_more,
@@ -558,10 +600,12 @@ class RemoteControlApp:
         else:
             controls.append(self._card([self._text(readable(self.detail_data) if self.detail_data else "正在读取群聊…")]))
             controls.append(self._text("群成员（仅已加载部分）", bold=True))
+            if self.detail_page.trimmed:
+                controls.append(ft.TextButton("从头查看成员", disabled=self.detail_busy, on_click=self.restart_detail))
             controls.extend(self._card([self._text(readable(member))])
                             for member in self.detail_page.items)
             controls.append(ft.OutlinedButton(
-                "正在读取…" if self.detail_busy else "加载更多成员（10 人）" if self.detail_page.has_more else "已加载全部成员",
+                "正在读取…" if self.detail_busy else "加载更多成员（10 人）" if self.detail_page.has_more else "已到成员末尾",
                 disabled=self.detail_busy or not self.detail_page.has_more, on_click=self.load_detail))
         return controls
 
@@ -645,7 +689,9 @@ class RemoteControlApp:
                     log = result.get("diagnostics")
                     if not isinstance(log, str) or not log or len(log.encode("utf-8")) > 65536:
                         raise ValueError
-                    await self.ft.Clipboard().set(log)
+                    if self._clipboard is None:
+                        self._clipboard = self.ft.Clipboard()
+                    await self._clipboard.set(log)
                     if self.context.accepts(stamp):
                         self._status("日志已复制。")
                 else:
@@ -679,6 +725,9 @@ class RemoteControlApp:
     def _can_manage(self):
         if not self.connected or self.current_view in {"overview", "more", "audit"}:
             return False
+        if self.current_view == "oxygen_posts":
+            return self.level in {"directory", "manage", "form"} or (
+                self.level == "detail" and bool(self.detail_data) and not self.detail_data.get("hidden"))
         if self.current_view in REVIEW_FILTERS:
             return self.level in {"manage", "form"} or (
                 self.level == "detail" and self.detail_data.get("status") in
@@ -717,6 +766,8 @@ class RemoteControlApp:
         if not self.connected or getattr(self, "write_busy", False) or not self._can_manage():
             return
         if self.level not in {"manage", "form"}:
+            # The return snapshot needs text and cursors, not a decoded screenshot.
+            self.detail_data.pop("_image", None)
             self.manage_origin = {"level": self.level, "selected": self.selected,
                                   "detail_data": self.detail_data, "detail_page": self.detail_page}
             self.manage_target = str(target_id if target_id is not None else
@@ -784,6 +835,9 @@ class RemoteControlApp:
         form = self.form or {}
         fields = [self._text(form.get("title") or "管理操作", size=21, bold=True),
                   self._text(self._target_description())]
+        feature_switches = form.get("id") == "feature_flags.save"
+        if feature_switches:
+            fields.append(self._text("下列功能随对应总开关一起启停。提交后，用户下次进入程序并成功同步时生效。", size=13))
         group = None
         for field in form.get("fields", []):
             if field.get("group") and field["group"] != group:
@@ -804,10 +858,15 @@ class RemoteControlApp:
                 control = self.form_inputs[name]
                 control.disabled = self.write_busy
                 fields.append(control)
+                if feature_switches and field.get("type") == "boolean" and name in FEATURE_SWITCH_COVERAGE:
+                    fields.append(ft.Text(FEATURE_SWITCH_COVERAGE[name], size=13, color="#657285"))
         if self.upload_progress is not None:
             sent, total = self.upload_progress
-            fields.extend([ft.ProgressBar(value=sent / total if total else None),
-                           ft.Text(f"{sent / 1048576:.1f} MB / {total / 1048576:.1f} MB")])
+            self._upload_controls = (
+                ft.ProgressBar(value=sent / total if total else None),
+                ft.Text(f"{sent / 1048576:.1f} MB / {total / 1048576:.1f} MB"),
+            )
+            fields.extend(self._upload_controls)
         if self.job:
             fields.append(self._text("服务端正在分析并发布，请等待结果…"))
         fields.append(ft.FilledButton("正在执行…" if self.write_busy else "确认提交",
@@ -817,11 +876,14 @@ class RemoteControlApp:
     async def pick_form_file(self, field):
         # 大文件只保存本地路径待分块上传，小图片才读入内存；选择器返回后需核对表单仍是同一份。
         import asyncio
-        if self.write_busy:
+        if self.write_busy or self._picking_file:
             return
+        self._picking_file = True
         stamp, form = self.context.capture(), self.form
         try:
-            result = await self.ft.FilePicker().pick_files(allow_multiple=False, with_data=False)
+            if self._file_picker is None:
+                self._file_picker = self.ft.FilePicker()
+            result = await self._file_picker.pick_files(allow_multiple=False, with_data=False)
             if not result or not self.context.accepts(stamp) or self.form is not form:
                 return
             selected = result[0]
@@ -853,8 +915,11 @@ class RemoteControlApp:
                 self.form_inputs[field["name"]].value = f"{selected.name} · {selected.size / 1048576:.1f} MB"
                 self._render()
         except Exception as exc:
-            self._status(str(exc) if isinstance(exc, RemoteError) else "文件读取失败，请重新选择。", error=True)
-            self._render()
+            if not self.closed and self.context.accepts(stamp) and self.form is form:
+                self._status(str(exc) if isinstance(exc, RemoteError) else "文件读取失败，请重新选择。", error=True)
+                self._render()
+        finally:
+            self._picking_file = False
 
     def collect_form_values(self):
         values = {}
@@ -923,7 +988,13 @@ class RemoteControlApp:
         self.write_busy, self.upload_progress, self.job = True, None, None
         self._status("正在提交管理操作…")
         loop, outcome = asyncio.get_running_loop(), {}
+        last_progress = 0.0
         def progress(sent, total):
+            nonlocal last_progress
+            now = time.monotonic()
+            if sent != total and now - last_progress < 0.2:
+                return
+            last_progress = now
             loop.call_soon_threadsafe(self._set_upload_progress, sent, total, stamp)
         def perform():
             wire_values = dict(values)
@@ -1004,7 +1075,13 @@ class RemoteControlApp:
             self.upload_progress = sent, total
             self._status("正在上传功能与封面…" if (self.form or {}).get("id") == "function.publish"
                          else "正在上传更新文件…")
-            self._render()
+            if self._upload_controls is None:
+                self._render()
+            else:
+                bar, label = self._upload_controls
+                bar.value = sent / total if total else None
+                label.value = f"{sent / 1048576:.1f} MB / {total / 1048576:.1f} MB"
+                self.page.update(bar, label)
 
     def _remember_upload(self, name, identifier, stamp):
         if not self.closed and self.context.accepts(stamp):
@@ -1391,6 +1468,7 @@ class RemoteControlApp:
         self._identity_task = None
         self.write_busy, self.job, self.upload_progress = False, None, None
         self.forms, self.form_inputs, self.form_files, self.form = [], {}, {}, None
+        self._upload_controls = None
         self.manage_origin, self.manage_revision, self.manage_target = None, None, ""
         self._submission_id, self._submission_fingerprint = None, None
         self._submission_uploads = {}
@@ -1531,11 +1609,15 @@ class RemoteControlApp:
             self.list_busy = False
         def ready(payload):
             self.directory.apply(payload)
-            self._status(f"已加载 {len(self.directory.items)} 条；详情按点击读取。")
+            self._status(f"当前显示 {len(self.directory.items)} 条；详情按点击读取。")
         path = key if key in {"users", "rooms", "groups", "audit"} else "sections/" + key
         params = {"status": self.review_filters[key]} if key in REVIEW_FILTERS else {"q": query}
         await self._request(lambda: client.get(path, cursor=cursor, **params), ready,
                             scope=(self.context.session, self.context.view, None), done=done)
+
+    async def restart_detail(self, event=None):
+        if self.selected is not None and not self.detail_busy:
+            await self.select_item(self.selected)
 
     async def select_item(self, item):
         if self.current_view == "policies":
@@ -1558,7 +1640,7 @@ class RemoteControlApp:
         item_id = quote(str(self.selected["id"]), safe="")
         if key == "users":
             action = lambda: client.get("users/" + item_id)
-        elif key in REVIEW_FILTERS:
+        elif key in REVIEW_FILTERS or key == "oxygen_posts":
             action = lambda: client.get("sections/" + key + "/" + item_id)
         elif key == "rooms":
             action = lambda: client.get("rooms/" + item_id + "/messages", before=cursor)
@@ -1567,7 +1649,7 @@ class RemoteControlApp:
         def done():
             self.detail_busy = False
         def ready(payload):
-            if key in REVIEW_FILTERS:
+            if key in REVIEW_FILTERS or key == "oxygen_posts":
                 item = payload.get("item")
                 if not isinstance(item, dict) or str(item.get("id")) != str(self.selected["id"]):
                     raise RemoteError("服务端没有返回所选记录。")

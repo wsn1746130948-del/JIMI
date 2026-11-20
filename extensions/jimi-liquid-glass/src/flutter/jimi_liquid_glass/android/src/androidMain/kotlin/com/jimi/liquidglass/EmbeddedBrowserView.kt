@@ -95,6 +95,7 @@ private class EmbeddedBrowserView(
     private val channel = MethodChannel(messenger, "jimi/embedded_browser/$viewId")
     private val session = BrowserSession(context, owner,
         initialBackground = args?.get("bgcolor") as? String,
+        feedVideo = args?.get("feedVideo") == true,
         simplifySearchChrome = true) { state ->
         channel.invokeMethod("state", state.toString())
     }
@@ -114,6 +115,7 @@ internal class BrowserSession(
     initialBackground: String? = null,
     private val observeMedia: Boolean = false,
     private val simplifySearchChrome: Boolean = false,
+    private val feedVideo: Boolean = false,
     private val onShowFullscreen: ((View, WebChromeClient.CustomViewCallback) -> Unit)? = null,
     private val onHideFullscreen: (() -> Unit)? = null,
     private val listener: (JSONObject) -> Unit,
@@ -233,7 +235,7 @@ internal class BrowserSession(
                     javaScriptCanOpenWindowsAutomatically = false
                     setSupportMultipleWindows(false)
                     setGeolocationEnabled(false)
-                    mediaPlaybackRequiresUserGesture = true
+                    mediaPlaybackRequiresUserGesture = !feedVideo
                     builtInZoomControls = true
                     displayZoomControls = false
                     useWideViewPort = true

@@ -209,7 +209,7 @@ def is_hot_path(path) -> bool:
     return False
 
 
-def _zip_infos(archive, *, app=False):
+def _zip_infos(archive, *, app=False, apk=False):
     # 外层 APK 不解包，可保留合法大小写差异；会落盘的 app 快照按 casefold 去重避免跨平台覆盖。
     # 逐项检查压缩方式、文件类型与展开比例，再累加总量，阻止归档炸弹或链接成员进入更新目录。
     infos = archive.infolist()
@@ -218,7 +218,15 @@ def _zip_infos(archive, *, app=False):
     seen, total = set(), 0
     maximum = MAX_FILE_SIZE if app else MAX_BUNDLE_SIZE
     for info in infos:
-        name = safe_relative_path(info.filename[:-1] if info.is_dir() else info.filename)
+        name = info.filename[:-1] if info.is_dir() else info.filename
+        # Kotlin's Android module names may contain a group/artifact colon.
+        # These exact outer APK entries stay inside the APK and are never
+        # extracted as Windows paths. App/runtime/patch ZIPs remain strict.
+        if (apk and not info.is_dir()
+                and re.fullmatch(r"META-INF/[A-Za-z0-9][A-Za-z0-9_.-]*:[A-Za-z0-9][A-Za-z0-9_.-]*\.kotlin_module", name)):
+            safe_relative_path(name.replace(":", "-"))
+        else:
+            safe_relative_path(name)
         # Android resource names can legitimately differ only by case. Outer
         # APK members are never extracted; app snapshots reject such collisions.
         collision = name.casefold() if app else name
@@ -574,7 +582,7 @@ def apk_inventory(path) -> dict:
     native, app_members, candidates = {}, {}, []
     try:
         with zipfile.ZipFile(source) as apk:
-            infos = _zip_infos(apk)
+            infos = _zip_infos(apk, apk=True)
             for info in infos:
                 if info.is_dir():
                     continue
@@ -685,7 +693,7 @@ def _raw_spans(path):
     spans = []
     try:
         with zipfile.ZipFile(path) as archive, open(path, "rb") as stream:
-            infos = _zip_infos(archive)
+            infos = _zip_infos(archive, apk=True)
             for info in infos:
                 if info.header_offset < 0:
                     raise ValueError("Invalid ZIP header offset")

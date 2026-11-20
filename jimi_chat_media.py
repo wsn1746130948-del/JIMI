@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 
 import flet as ft
+from jimi_feature_flags import chat_upload_flags
 from jimi_storage_cleanup import protect_cache_path
 
 
@@ -64,6 +65,12 @@ class ChatMedia:
         self._voice_busy = False
         self._voice_generation = 0
 
+    def _require_upload(self, kind, name="", mime=""):
+        labels = {"chat_audio": "音频", "chat_video": "视频", "chat_files": "文件"}
+        for flag in chat_upload_flags(kind, name, mime):
+            if not self.ui.feature_enabled(flag):
+                raise ValueError(f"管理员已关闭{labels[flag]}上传")
+
     async def pick(self, kind):
         # 选择器期间可能切换账号或房间；选择完成后先校验原 scope/epoch，再创建待发记录。
         ui = self.ui
@@ -72,6 +79,7 @@ class ChatMedia:
         self._picking = True
         chat, scope, epoch = dict(ui.active_chat), ui._cache_scope(), ui.chat_epoch
         try:
+            self._require_upload(kind)
             options = {"dialog_title": {"file": "选择文件", "audio": "选择音频", "video": "选择视频"}[kind],
                        "allow_multiple": False, "with_data": False}
             if kind != "file":
@@ -80,6 +88,7 @@ class ChatMedia:
             if not files or scope != ui._cache_scope() or epoch != ui.chat_epoch:
                 return
             selected = files[0]
+            self._require_upload(kind, selected.name)
             if selected.path:
                 protect_cache_path(selected.path)
             if (selected.size or 0) > MAX_BYTES:
@@ -103,6 +112,7 @@ class ChatMedia:
         try:
             if not ui.active_chat:
                 return
+            self._require_upload("audio")
             chat = dict(ui.active_chat)
             duration = float(duration)
             if not math.isfinite(duration) or not 0 < duration <= 60.25:
@@ -136,6 +146,7 @@ class ChatMedia:
         if scope != ui._cache_scope() or epoch != ui.chat_epoch:
             return
         name = Path(str(name).replace("\\", "/")).name
+        self._require_upload(kind, name)
         metadata = {"name": name, "size": len(content), "mime": mimetypes.guess_type(name)[0] or "application/octet-stream",
                     "duration": duration, "voice": voice}
         outgoing = ui._new_outgoing("", kind, attachment=metadata, _upload_filename=name)
@@ -172,9 +183,12 @@ class ChatMedia:
         ui._publish_outgoing(chat, scope, outgoing)
         ui.page.run_task(ui._scroll_outgoing_latest, epoch)
         try:
+            metadata = outgoing["attachment"]
+            kind, name, mime = outgoing["type"], metadata.get("name", ""), metadata.get("mime", "")
+            self._require_upload(kind, name, mime)
             if not outgoing.get("media_url"):
                 content = await asyncio.to_thread(read_bounded, outgoing["_local_attachment"])
-                metadata = outgoing["attachment"]
+                self._require_upload(kind, name, mime)
                 uploaded = await ui.call_api(ui.api.upload_bytes, "/api/upload_chat_attachment",
                     {"sender": outgoing["sender"], "receiver": str(chat["id"]),
                      "target_type": str(chat["type"]), "kind": outgoing["type"],
@@ -184,6 +198,7 @@ class ChatMedia:
                     raise ValueError("附件上传未完成，请重试")
                 outgoing.update(media_url=uploaded["media_url"], attachment=uploaded["attachment"])
                 ui._publish_outgoing(chat, scope, outgoing)
+                self._require_upload(kind, name, mime)
             result = await ui.call_api(ui.api.send_message, outgoing["sender"], str(chat["id"]),
                 str(chat["type"]), "", outgoing["type"], outgoing["media_url"], None, [],
                 outgoing["client_message_id"], outgoing["attachment"])

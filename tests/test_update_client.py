@@ -130,6 +130,40 @@ class UpdateClientTests(unittest.TestCase):
         self.assertEqual(entry.read_bytes(), b"MARKER='new'\n" * 50)
         self.assertTrue(self.f.engine.is_current(envelope["payload"]))
 
+    def test_first_apk_download_uses_compressed_transport_and_restores_original_bytes(self):
+        old = self.f.make_apk("installed.apk")
+        self.f.engine.set_runtime(old)
+        target = self.f.make_apk("target.apk", native=b"compressible native payload" * 20000)
+        envelope = self.f.publisher.publish(target, "compressed")
+        self.f.engine.fetch_manifest()
+        self.f.calls.clear()
+        payload = envelope["payload"]
+        wire = payload["apk_gzip"]
+        plan = self.f.engine.apk_download_plan(payload)
+        self.assertEqual(plan, {"kind": "full", "download_size": wire["size"], "apk_size": target.stat().st_size})
+        result = self.f.engine.prepare_apk(envelope)
+        self.assertEqual(result.read_bytes(), target.read_bytes())
+        self.assertEqual([url for url, _ in self.f.calls], ["https://fixture.invalid" + wire["url"]])
+
+    def test_compressed_apk_rejects_wrong_output_and_removes_partial_file(self):
+        self.f.engine.set_runtime(self.f.make_apk("installed.apk"))
+        target = self.f.make_apk("target.apk", native=b"compressible data" * 30000)
+        envelope = self.f.publisher.publish(target, "compressed")
+        self.f.engine.fetch_manifest()
+        for raw in (b"too short", b"x" * (target.stat().st_size + 1)):
+            with self.subTest(size=len(raw)):
+                payload = copy.deepcopy(envelope["payload"])
+                wire = payload["apk_gzip"]
+                artifact = self.f.publisher.artifact_path(payload["release_id"], "install.apk.gz")
+                artifact.write_bytes(gzip.compress(raw))
+                wire["sha256"], wire["size"] = sha256_file(artifact), artifact.stat().st_size
+                signed = self.f.sign(payload)
+                # Only the signed descriptor changes; the APK hash is still the original target.
+                with self.assertRaises(UpdateError):
+                    self.f.engine.prepare_apk(signed)
+                self.assertEqual(list((self.f.engine.root / "apk").glob("*.apk")), [])
+                self.assertEqual(list((self.f.engine.root / "apk").glob(".jimi-update-*.tmp")), [])
+
     def test_identical_installed_apk_is_current_even_after_app_data_clear(self):
         _, new, envelope = self.f.setup()
         fresh = HybridUpdateClient(Path(self.temp.name) / "fresh", "https://fixture.invalid", self.f.public)

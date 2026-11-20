@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import threading
 
-from jimi_feature_flags import FEATURE_SPECS, normalize_flags, effective_enabled
+from jimi_feature_flags import FEATURE_SPECS, normalize_flags, effective_enabled, chat_upload_flags
 
 
 class FeatureFlagStore:
@@ -92,7 +92,7 @@ _ENDPOINTS = {
 
 # 功能开关用于业务可用性，不替代账号权限；会话离开及更新恢复入口独立保留。
 def install_feature_flag_routes(app, store):
-    from flask import jsonify, request
+    from flask import g, jsonify, request
 
     @app.get("/api/mobile/features")
     def mobile_features():
@@ -119,6 +119,21 @@ def install_feature_flag_routes(app, store):
                 keys.append("send_messages")
                 if data.get("content_type") == "image":
                     keys.append("chat_images")
+                share = data.get("share_data")
+                if data.get("content_type") == "share" and isinstance(share, dict) and share.get("kind") == "oxygen_post":
+                    keys.append("oxygen_share")
+                keys.extend(chat_upload_flags(data.get("content_type")))
+        if endpoint == "upload_chat_attachment":
+            keys.extend(("groups" if request.form.get("target_type") == "group" else "friends",
+                         "send_messages"))
+            upload = request.files.get("file")
+            keys.extend(chat_upload_flags(request.form.get("kind"), getattr(upload, "filename", ""),
+                                          getattr(upload, "mimetype", "")))
+            if upload is not None and request.form.get("kind") == "file":
+                from jimi_chat_media_server import detected_media_category
+                category = detected_media_category(upload.stream.read(64))
+                upload.stream.seek(0)
+                keys.extend(chat_upload_flags(category))
         if endpoint == "private_chat_relay" and (request.view_args or {}).get("op") != "leave":
             keys.append("private_chat")
         if request.path in {"/api/background/messages", "/api/background/register"}:
@@ -129,6 +144,7 @@ def install_feature_flag_routes(app, store):
             snapshot = store.snapshot()
         except (OSError, ValueError, TypeError):
             return jsonify(status="error", msg="功能配置暂时无法读取"), 503
+        g.mobile_feature_flags = snapshot["flags"]
         for key in keys:
             if not effective_enabled(snapshot["flags"], key):
                 return jsonify(status="error", code="FEATURE_DISABLED", feature=key,

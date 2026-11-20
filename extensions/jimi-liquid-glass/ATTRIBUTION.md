@@ -44,3 +44,12 @@ Android Compose integration added 2026-10-17:
 The upstream repository has no NOTICE file. The complete Apache-2.0 license is
 retained in LICENSE. Flet's Container renderer is imported unmodified from the
 separately installed/pinned Flet package; Flet retains its own BSD-3-Clause license.
+
+## Oxygen episode playback
+
+Oxygen uses OpenAni's [MediaMP](https://github.com/open-ani/mediamp/tree/v0.1.2)
+Android backend (`org.openani.mediamp:mediamp-exoplayer:0.1.2`) and AndroidX
+Media3 1.5.1. Both use the Apache License, Version 2.0. The Flutter plugin
+includes the license for the generated application notice bundle.
+JIMI provides the activity, controls and lifecycle integration. Neither library
+supplies episode rights or hosts video files.

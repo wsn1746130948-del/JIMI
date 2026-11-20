@@ -239,6 +239,7 @@ class PackagingTests(unittest.TestCase):
         config = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text("utf-8"))
         self.assertEqual(set(config["project"]["dependencies"]), {
             "flet==0.86.5", "jimi-liquid-glass==0.1.0", "jimi-update-native==0.1.0",
+            "beautifulsoup4==4.14.3", "soupsieve==2.8.3",
         })
 
     def test_target_override_preserves_old_device_and_universal_choices(self):

@@ -54,6 +54,7 @@ public final class JimiUpdateNativePlugin
     private Activity activity;
     private ActivityPluginBinding activityBinding;
     private PrivateChatHost privateChat;
+    private WeatherLocation weatherLocation;
     private final ChatAttachments chatAttachments = new ChatAttachments();
     private final ChatAudioPlayer chatAudio = new ChatAudioPlayer();
     private int attachmentEpoch;
@@ -64,6 +65,7 @@ public final class JimiUpdateNativePlugin
                 attachmentEpoch++;
                 chatAttachments.stop();
                 chatAudio.stop();
+                if (weatherLocation != null) weatherLocation.cancel();
                 BackgroundMessages.visible = false;
                 if (privateChat != null) privateChat.stopped(value);
             }
@@ -88,6 +90,7 @@ public final class JimiUpdateNativePlugin
     @Override public void onAttachedToEngine(FlutterPluginBinding binding) {
         context = binding.getApplicationContext();
         privateChat = new PrivateChatHost(context);
+        weatherLocation = new WeatherLocation(context);
         ((Application) context).registerActivityLifecycleCallbacks(messageLifecycle);
         worker = Executors.newSingleThreadExecutor(r -> new Thread(r, "jimi-update-native"));
         launcherWorker = Executors.newSingleThreadExecutor(r -> new Thread(r, "jimi-launcher-native"));
@@ -105,6 +108,48 @@ public final class JimiUpdateNativePlugin
         boolean cacheCall = "cache_storage_info".equals(call.method);
         final Context app = context;
         final int requestGeneration = generation;
+        if ("weather_location".equals(call.method)) {
+            if (weatherLocation == null) result.success(unavailable("engine_detached"));
+            else weatherLocation.request(activity, Boolean.TRUE.equals(call.argument("request_permission")), result);
+            return;
+        }
+        if ("weather_location_cancel".equals(call.method)) {
+            if (weatherLocation != null) weatherLocation.cancel();
+            result.success(java.util.Collections.singletonMap("available", true));
+            return;
+        }
+        if ("weather_location_settings".equals(call.method)) {
+            result.success(WeatherLocation.settings(activity, Boolean.TRUE.equals(call.argument("location_service"))));
+            return;
+        }
+        if ("oxygen_grant".equals(call.method)) {
+            Object scope = call.argument("scope"), action = call.argument("action"), token = call.argument("token");
+            if (app == null || worker == null || !(scope instanceof String) || !((String) scope).matches("[0-9a-f]{64}")
+                    || !(token instanceof String) || ((String) token).length() > 2048
+                    || !("load".equals(action) || "clear".equals(action) || "save".equals(action))) {
+                result.success(unavailable("invalid_arguments")); return;
+            }
+            try { worker.execute(() -> {
+                android.content.SharedPreferences prefs = app.getSharedPreferences("jimi_oxygen_access", Context.MODE_PRIVATE);
+                String grant = "";
+                try {
+                    if ("save".equals(action) && !((String) token).isEmpty()) {
+                        String wrapped = BackgroundMessages.encrypt((String) token, "jimi-oxygen", (String) scope);
+                        prefs.edit().clear().putString((String) scope, wrapped).commit();
+                    } else if ("clear".equals(action)) {
+                        prefs.edit().remove((String) scope).commit();
+                    } else if (prefs.contains((String) scope)) {
+                        grant = BackgroundMessages.decrypt(prefs.getString((String) scope, ""), "jimi-oxygen", (String) scope);
+                    }
+                } catch (Exception unavailable) {
+                    prefs.edit().remove((String) scope).commit();
+                }
+                Map<String, Object> answer = new HashMap<>();
+                answer.put("token", grant);
+                main.post(() -> result.success(generation == requestGeneration ? answer : unavailable("engine_detached")));
+            }); } catch (RejectedExecutionException detached) { result.success(unavailable("engine_detached")); }
+            return;
+        }
         if ("chat_attachment_stop".equals(call.method)) {
             attachmentEpoch++;
             chatAttachments.stop();
@@ -574,6 +619,7 @@ public final class JimiUpdateNativePlugin
         BackgroundMessages.taskRemoved = false;
         activityBinding = binding;
         binding.addOnNewIntentListener(this);
+        if (weatherLocation != null) binding.addRequestPermissionsResultListener(weatherLocation);
         activity = binding.getActivity();
         if (privateChat != null) privateChat.attach(activity);
         if (welcome != null) welcome.attach(activity);
@@ -603,6 +649,10 @@ public final class JimiUpdateNativePlugin
     }
     // 审阅说明：配置重建也终止附件与密聊 UI，欢迎页可保留可恢复状态；不把 Activity 引用留给新宿主。
     @Override public void onDetachedFromActivityForConfigChanges() {
+        if (weatherLocation != null) {
+            weatherLocation.cancel();
+            if (activityBinding != null) activityBinding.removeRequestPermissionsResultListener(weatherLocation);
+        }
         attachmentEpoch++;
         chatAttachments.stop();
         chatAudio.stop();
@@ -617,6 +667,10 @@ public final class JimiUpdateNativePlugin
         onAttachedToActivity(binding);
     }
     @Override public void onDetachedFromActivity() {
+        if (weatherLocation != null) {
+            weatherLocation.cancel();
+            if (activityBinding != null) activityBinding.removeRequestPermissionsResultListener(weatherLocation);
+        }
         attachmentEpoch++;
         chatAttachments.stop();
         chatAudio.stop();
@@ -630,6 +684,11 @@ public final class JimiUpdateNativePlugin
 
     // 审阅说明：先失效回调代次并释放界面资源，再解绑平台通道/生命周期监听并中断所有工作队列。
     @Override public void onDetachedFromEngine(FlutterPluginBinding binding) {
+        if (weatherLocation != null) {
+            if (activityBinding != null) activityBinding.removeRequestPermissionsResultListener(weatherLocation);
+            weatherLocation.dispose();
+            weatherLocation = null;
+        }
         attachmentEpoch++;
         chatAttachments.stop();
         chatAudio.stop();

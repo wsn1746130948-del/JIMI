@@ -14,6 +14,7 @@ import 'package:flet/flet.dart';
 import 'package:flet/src/controls/textfield.dart';
 import 'package:provider/provider.dart';
 import 'package:jimi_update_native/src/chat_composer.dart';
+import 'package:jimi_update_native/src/oxygen_search.dart';
 import 'package:jimi_update_native/src/voice_engine.dart';
 
 class FakeVoiceEngine implements VoiceEngine {
@@ -76,6 +77,7 @@ class FakeVoiceEngine implements VoiceEngine {
 }
 
 class ComposerOfflineBackend extends FletBackend {
+  final changes = <int>[];
   ComposerOfflineBackend() : super(
     pageUri: Uri.parse('http://127.0.0.1/offline-composer'),
     assetsDir: '', multiView: false, extensions: [],
@@ -86,7 +88,9 @@ class ComposerOfflineBackend extends FletBackend {
     if (dart) controlsIndex.get(id)?.update(props, shouldNotify: notify);
   }
   @override
-  void triggerControlEvent(Control control, String name, [dynamic data]) {}
+  void triggerControlEvent(Control control, String name, [dynamic data]) {
+    if (name == 'change' && data is Map && data['index'] is int) changes.add(data['index'] as int);
+  }
 }
 
 class Harness {
@@ -95,6 +99,7 @@ class Harness {
   final actions = <Map<String, dynamic>>[];
   String session = 'room-a:1';
   bool active = true, images = true;
+  bool audio = true, video = true, files = true;
   bool voiceIntroSeen = true;
   bool mention = false;
   String mode = 'chat';
@@ -126,6 +131,7 @@ class Harness {
                       active: active,
                       voiceIntroSeen: voiceIntroSeen,
                       allowImages: images,
+                      allowAudio: audio, allowVideo: video, allowFiles: files,
                       mode: mode,
                       hasAttachments: hasAttachments,
                       onAction: actions.add,
@@ -168,6 +174,63 @@ double rotation(WidgetTester tester) {
 }
 
 void main() {
+  testWidgets('Oxygen search accepts two rightward swipes and returns via a native page request', (tester) async {
+    final backend = ComposerOfflineBackend();
+    final pager = Control.fromMap({'_c': 'JimiOxygenSearch', '_i': 67, 'target': 2,
+      'on_change': true, 'allow_history': true}, backend);
+    late StateSetter rebuild;
+    await tester.pumpWidget(ChangeNotifierProvider<FletBackend>.value(value: backend,
+      child: MaterialApp(home: Scaffold(body: StatefulBuilder(builder: (context, setState) {
+        rebuild = setState;
+        return OxygenSearchControl(control: pager);
+      })))));
+    await tester.pumpAndSettle();
+    for (final index in [1,0]) {
+      await tester.drag(find.byType(PageView), const Offset(720,0));
+      await tester.pumpAndSettle();
+      expect(backend.changes.last, index);
+    }
+    rebuild(() => pager.update({'request': 1, 'target': 1}, shouldNotify: false));
+    await tester.pumpAndSettle();
+    expect(backend.changes.last, 1);
+    await tester.pumpWidget(const SizedBox());
+    backend.dispose();
+  });
+  testWidgets('closed chat upload types disappear; local dictation remains', (tester) async {
+    final h = Harness()..audio = false..video = false..files = false;
+    await h.mount(tester);
+    await tester.tap(plus);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('attachment-image')), findsOneWidget);
+    for (final name in ['audio','file','video']) {
+      expect(find.byKey(ValueKey('attachment-$name')), findsNothing);
+    }
+    await tester.tapAt(const Offset(5,5));
+    await tester.pumpAndSettle();
+    await tester.longPress(send);
+    await tester.pump();
+    expect(h.engine.starts, 0);
+    await tester.tap(send);
+    await tester.pump();
+    expect(h.engine.dictation, true);
+  });
+
+  testWidgets('Oxygen holds to dictate without sending a voice message', (tester) async {
+    final h = Harness()..mode = 'oxygen';
+    await h.mount(tester);
+    await tester.tap(send);
+    await tester.pump();
+    expect(h.engine.starts, 0);
+    expect(find.byIcon(Icons.keyboard_alt_outlined), findsOneWidget);
+    final gesture = await tester.startGesture(tester.getCenter(find.text('按住说话')));
+    await tester.pump();
+    expect(h.engine.dictation, true);
+    await gesture.up();
+    await tester.pump();
+    expect(h.field.text, '你好世界');
+    expect(h.actions.where((e) => e['action'] == 'send' || e['action'] == 'voice'), isEmpty);
+    expect(find.byIcon(Icons.send_rounded), findsOneWidget);
+  });
   testWidgets('real Flet field keeps caret and Chinese composing after dictation and rebuild', (tester) async {
     final backend = ComposerOfflineBackend();
     final engine = FakeVoiceEngine();

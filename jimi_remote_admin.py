@@ -44,7 +44,7 @@ _SECTION_TITLES = {"announcements": "公告", "policies": "用户协议与隐私
                    "updates": "更新发布", "ai": "AI 服务", "plus": "Plus 状态",
                    "moderation": "违禁词与封禁记录", "videos": "视频与信息库",
                    "feedback": "意见与反馈", "appeals": "封禁申述", "functions": "功能管理",
-                   "feature_flags": "功能开关"}
+                   "feature_flags": "功能开关", "oxygen_posts": "Oxygen 帖子"}
 
 
 class _InvalidQuery(ValueError):
@@ -522,6 +522,12 @@ class RemoteAdminService:
         def target_label(action, raw):
             kind = action.split(".", 1)[0]
             target, _, detail = raw.partition(" / ")
+            if action == "oxygen.publish_anime":
+                return target
+            if kind == "oxygen" and target:
+                rows = self.backend["oxygen_feed"].admin_rows(post=target, limit=1)
+                label = (rows[0]["title"] or rows[0]["text"][:30]) if rows else ""
+                return "Oxygen 帖子 " + (label or target)
             if kind == "user" or action.startswith("moderation.history_"):
                 return account(target) + (f" · 第 {detail} 条违规记录" if detail else "")
             if kind == "group":
@@ -704,11 +710,14 @@ class RemoteAdminService:
         if name not in _SECTION_TITLES:
             raise _NotFound()
         cursor = _query_index()
-        if name == "feedback":
-            state = request.args.get("status", "new")
-            if state not in ("new", "pending", "resolved"):
-                raise _InvalidQuery()
-            rows = self.backend["feedback_service"].admin_list(state, cursor, PAGE_SIZE + 1, query=_query_text())
+        if name in ("feedback", "oxygen_posts"):
+            if name == "oxygen_posts":
+                rows = self.backend["oxygen_feed"].admin_rows(cursor, PAGE_SIZE + 1, query=_query_text())
+            else:
+                state = request.args.get("status", "new")
+                if state not in ("new", "pending", "resolved"):
+                    raise _InvalidQuery()
+                rows = self.backend["feedback_service"].admin_list(state, cursor, PAGE_SIZE + 1, query=_query_text())
             more = len(rows) > PAGE_SIZE
             return {"title": _SECTION_TITLES[name], "items": rows[:PAGE_SIZE], "has_more": more,
                     "next_cursor": cursor + PAGE_SIZE if more else None}
@@ -727,6 +736,11 @@ class RemoteAdminService:
         return {"title": _SECTION_TITLES[name], **page}
 
     def review_record(self, section, identifier):
+        if section == "oxygen_posts":
+            rows = self.backend["oxygen_feed"].admin_rows(post=identifier, limit=1)
+            if rows:
+                return rows[0]
+            raise _NotFound()
         if section == "feedback":
             return self.backend["feedback_service"].admin_detail(identifier, photos=False)
         if section == "appeals":

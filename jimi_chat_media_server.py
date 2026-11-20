@@ -53,6 +53,23 @@ def _media_signature(suffix: str, head: bytes) -> bool:
     return False
 
 
+def detected_media_category(head: bytes) -> str:
+    """Recognize common media in generic uploads, without classifying MP4-family images or ZIPs."""
+    if head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand in {b"M4A ", b"M4B ", b"F4A "}:
+            return "audio"
+        if brand in {b"isom", b"iso2", b"mp41", b"mp42", b"avc1", b"dash", b"qt  ", b"M4V "}:
+            return "video"
+    if _media_signature(".wav", head) or head.startswith((b"fLaC", b"OggS")):
+        return "audio"
+    if head.startswith(b"ID3") and len(head) >= 10 and head[3] in (2, 3, 4):
+        return "audio"
+    if head.startswith(b"\x1aE\xdf\xa3") or (head[:4] == b"RIFF" and head[8:12] == b"AVI "):
+        return "video"
+    return ""
+
+
 # 分块读取并限制总字节；随机 token 关联二进制文件及发送者/会话元数据。
 # 语音 WAV 单独验证采样参数、实际帧数与时长；任一失败会清理本次两个文件。
 def save_attachment(root, upload, *, sender, receiver, target_type, kind,
@@ -116,6 +133,9 @@ def save_attachment(root, upload, *, sender, receiver, target_type, kind,
                 raise ValueError("语音录音无法读取") from exc
         metadata = {"name": name, "size": size, "mime": mime,
                     "duration": round(duration, 2), "voice": bool(voice)}
+        media_category = detected_media_category(head) or (upload.mimetype or "").partition("/")[0]
+        if kind == "file" and media_category in ("audio", "video"):
+            metadata["source_mime"] = media_category + "/*"
         record = {"sender": sender, "receiver": receiver, "target_type": target_type,
                   "kind": kind, "attachment": metadata}
         metadata_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
@@ -146,9 +166,16 @@ def validate_attachment(root, media_url, *, sender, receiver, target_type, kind)
     """Only previously uploaded content owned by this sender/room can be sent."""
     if not isinstance(media_url, str) or not media_url.startswith(_PREFIX):
         raise ValueError("附件地址无效，请重新上传")
-    _, record = read_attachment(root, media_url[len(_PREFIX):])
+    path, record = read_attachment(root, media_url[len(_PREFIX):])
     if any(record.get(key) != value for key, value in {
         "sender": sender, "receiver": receiver, "target_type": target_type, "kind": kind,
     }.items()):
         raise ValueError("附件不属于当前会话，请重新上传")
-    return dict(record["attachment"])
+    attachment = dict(record["attachment"])
+    if kind == "file" and not attachment.get("source_mime"):
+        # Earlier versions did not record the container class on generic files.
+        with path.open("rb") as stream:
+            category = detected_media_category(stream.read(64))
+        if category:
+            attachment["source_mime"] = category + "/*"
+    return attachment

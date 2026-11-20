@@ -21,6 +21,14 @@ class UpdateNative(ft.Service):
 
     on_message_click: ft.EventHandler[ft.Event["UpdateNative"]] | None = None
 
+    async def oxygen_grant(self, scope: str, action: str, token: str = "") -> str:
+        try:
+            result = await self._invoke_method("oxygen_grant", {
+                "scope": scope, "action": action, "token": token}, timeout=3)
+        except Exception:
+            return ""
+        return result["token"] if isinstance(result, dict) and isinstance(result.get("token"), str) else ""
+
     async def chat_composer_capabilities(self) -> dict:
         try:
             result = await self._invoke_method("chat_composer_capabilities", timeout=1)
@@ -48,6 +56,26 @@ class UpdateNative(ft.Service):
         except Exception:
             pass
         return {"available": False}
+
+    async def weather_location(self, request_permission: bool = False) -> dict:
+        """Obtain one approximate foreground fix, with explicit permission when requested."""
+        try:
+            value = await self._invoke_method("weather_location", {"request_permission": request_permission}, timeout=85)
+            return value if isinstance(value, dict) else {"available": False, "reason": "native_unavailable"}
+        except Exception:
+            return {"available": False, "reason": "native_unavailable"}
+
+    async def weather_location_cancel(self) -> None:
+        try:
+            await self._invoke_method("weather_location_cancel", timeout=3)
+        except Exception:
+            pass
+
+    async def weather_location_settings(self, location_service: bool = False) -> dict:
+        try:
+            return await self._invoke_method("weather_location_settings", {"location_service": location_service}, timeout=3)
+        except Exception:
+            return {"available": False}
 
     # 语音气泡的无对话框播放：Python 只发命令并轮询状态，不接收音频帧或进度回调。
     async def chat_audio_open(self, path: str) -> dict:

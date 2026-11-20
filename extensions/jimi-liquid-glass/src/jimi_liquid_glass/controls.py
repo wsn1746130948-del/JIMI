@@ -13,6 +13,28 @@ class CenterTip(ft.Container):
     """Display content at the center of the root Flutter overlay."""
 
 
+@dataclass
+class FloatingBallActionEvent(ft.Event["FloatingBall"]):
+    action: str = ""
+
+
+@ft.control("JimiFloatingBall")
+class FloatingBall(ft.LayoutControl):
+    """Application-owned shortcut overlay. Dragging and animation remain native.
+
+    Mount once in Page.overlay, then update targets when permissions, the
+    account, or the Hydrogen/Oxygen mode changes. Each target has id, label,
+    and a semantic icon name. The native menu adds its management button.
+    """
+
+    enabled: bool = False
+    targets: list[dict[str, str]] = field(default_factory=list)
+    accent: str = "#3478DF"
+    dark: bool = False
+    bottom_offset: float = 96.0
+    on_action: Optional[ft.EventHandler[FloatingBallActionEvent]] = None
+
+
 @ft.control("JimiLiquidGlass")
 # 属性名按 Flet 协议发送到同名 Dart 控件；光学参数是逻辑像素，原生绘制时统一换算 DPR。
 class LiquidGlass(ft.Container):
@@ -210,6 +232,8 @@ class EmbeddedBrowser(ft.LayoutControl):
     url: str = ""
     dark: bool = False
     bgcolor: str = "#FFFFFF"
+    # An inline feed player gives vertical drags to its enclosing pager.
+    feed_gestures: bool = False
     on_state: Optional[ft.EventHandler[BrowserStateEvent]] = None
 
     async def go_back(self) -> bool:
@@ -272,6 +296,20 @@ class LiquidCapability(ft.Service):
     async def motion_capabilities(self, timeout: float = 1.0) -> dict[str, Any]:
         result = await self._invoke_method("motion_capabilities", timeout=timeout)
         return result if isinstance(result, dict) else {}
+
+    async def open_anime_player(self, url: str, title: str, referer: str = "",
+                                timeout: float = 3.5) -> bool:
+        """Play an episode with MediaMP in an Activity owned by JIMI."""
+        args = {"url": url, "title": title, "referer": referer}
+        return await self._invoke_method("open_anime_player", args, timeout=timeout) is True
+
+    async def full_animeko_supported(self) -> bool:
+        return await self._invoke_method("full_animeko_supported", timeout=1.5) is True
+
+    async def open_full_animeko(self, subject_id: int) -> bool:
+        if type(subject_id) is not int or not 0 < subject_id <= 2147483647:
+            return False
+        return await self._invoke_method("open_full_animeko", {"subject_id": subject_id}, timeout=4) is True
 
     async def open_function(self, *, root: str, entry: str, name: str,
                             session_id: Optional[str] = None, function_id: Optional[str] = None,

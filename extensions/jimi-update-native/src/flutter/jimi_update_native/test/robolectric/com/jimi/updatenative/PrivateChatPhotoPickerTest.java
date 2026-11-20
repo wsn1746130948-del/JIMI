@@ -38,11 +38,12 @@ import static org.robolectric.Shadows.shadowOf;
 @Config(sdk = 33)
 public class PrivateChatPhotoPickerTest {
     @Test public void malformedBoundsCannotRequestAnOversizeDecode() throws Exception {
-        assertEquals(4, PrivateChatPhotoPicker.sample(4200, 3800, 1600));
-        assertEquals(1, PrivateChatPhotoPicker.sample(192, 150, 192));
-        assertThrows(IOException.class, () -> PrivateChatPhotoPicker.sample(32768, 32768, 1600));
-        assertThrows(IOException.class, () -> PrivateChatPhotoPicker.sample(-1, 80, 192));
-        assertThrows(IOException.class, () -> PrivateChatPhotoPicker.sample(128, 128, 0));
+        assertEquals(4, PrivateChatPhotoPicker.sample(4200, 3800, 4096, 1600 * 1600));
+        assertEquals(1, PrivateChatPhotoPicker.sample(192, 150, 192, 192 * 192));
+        assertEquals(1, PrivateChatPhotoPicker.sample(256, 4096, 4096, 1024 * 1024));
+        assertThrows(IOException.class, () -> PrivateChatPhotoPicker.sample(32768, 32768, 4096, 1600 * 1600));
+        assertThrows(IOException.class, () -> PrivateChatPhotoPicker.sample(-1, 80, 192, 192 * 192));
+        assertThrows(IOException.class, () -> PrivateChatPhotoPicker.sample(128, 128, 0, 192 * 192));
     }
 
     @Test @GraphicsMode(GraphicsMode.Mode.NATIVE)

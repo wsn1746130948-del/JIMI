@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from jimi_update_protocol import (CURRENT_CHALLENGE_HEADER, apk_inventory, apply_apk_delta,
+from jimi_update_protocol import (CURRENT_CHALLENGE_HEADER, MAX_APK_SIZE, apk_inventory, apply_apk_delta,
                                   canonical_json, current_proof_payload, is_hot_path,
                                   sha256_file, verify_envelope)
 
@@ -30,7 +30,7 @@ from jimi_update_protocol import (CURRENT_CHALLENGE_HEADER, apk_inventory, apply
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_FILE = 32 * 1024 * 1024
 MAX_BUNDLE = 256 * 1024 * 1024
-MAX_APK = 512 * 1024 * 1024
+MAX_APK = MAX_APK_SIZE
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _RELEASE = re.compile(r"[0-9a-f]{32}\Z")
 _ARTIFACT = re.compile(r"/api/mobile_update/artifact/[0-9a-f]{32}/[A-Za-z0-9][A-Za-z0-9._-]{0,159}\Z")
@@ -131,6 +131,14 @@ def validate_payload(payload: dict) -> dict:
     _hash(payload.get("native_id"))
     _file_descriptor(payload.get("apk"))
     _hash(payload["apk"].get("bundle_fingerprint"))
+    compressed = payload.get("apk_gzip")
+    if compressed is not None:
+        _file_descriptor(compressed)
+        _number(compressed.get("output_size"), MAX_APK, minimum=1)
+        if (compressed.get("output_sha256") != payload["apk"]["sha256"]
+                or compressed.get("output_size") != payload["apk"]["size"]
+                or compressed["size"] >= payload["apk"]["size"]):
+            raise UpdateError("压缩安装包与目标 APK 不匹配")
     hot = payload.get("hot")
     if hot is not None:
         if not isinstance(hot, dict):
@@ -647,10 +655,11 @@ class HybridUpdateClient:
 
     def _matching_apk_deltas(self, payload, runtime=None):
         runtime = self.state().get("runtime", {}) if runtime is None else runtime
+        full_size = (payload.get("apk_gzip") or payload["apk"])["size"]
         # Match the physically installed APK, never the last hot snapshot.
         return sorted((delta for delta in payload.get("deltas", []) + payload.get("deltas_v2", [])
                        if delta["from_sha256"] == runtime.get("sha256")
-                       and delta["size"] < payload["apk"]["size"]),
+                       and delta["size"] < full_size),
                       key=lambda descriptor: descriptor["size"])
 
     def apk_download_plan(self, payload):
@@ -659,8 +668,9 @@ class HybridUpdateClient:
         if not payload["enabled"]:
             raise UpdateError("更新已经撤下")
         candidates = self._matching_apk_deltas(payload)
+        full = payload.get("apk_gzip") or payload["apk"]
         return {"kind": "delta" if candidates else "full",
-                "download_size": candidates[0]["size"] if candidates else payload["apk"]["size"],
+                "download_size": candidates[0]["size"] if candidates else full["size"],
                 "apk_size": payload["apk"]["size"]}
 
     def prepare_apk(self, envelope, progress=None, *, allow_full_fallback=False):
@@ -714,7 +724,33 @@ class HybridUpdateClient:
         self._check_cancel()
         self._require_current_release(self.state(), payload["release_id"])
         if candidates and allow_full_fallback is not True:
-            raise FullApkFallbackRequired(payload["apk"]["size"])
+            raise FullApkFallbackRequired((payload.get("apk_gzip") or payload["apk"])["size"])
+        compressed = payload.get("apk_gzip")
+        if compressed:
+            archive = self._download(compressed, self.root / "downloads" / (compressed["sha256"] + ".wire"), progress)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix=".jimi-update-", suffix=".tmp", dir=output.parent)
+            temporary = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as destination, gzip.open(archive, "rb") as source:
+                    count, digest = 0, hashlib.sha256()
+                    while chunk := source.read(128 * 1024):
+                        self._check_cancel()
+                        count += len(chunk)
+                        if count > payload["apk"]["size"]:
+                            raise UpdateError("压缩安装包解压超过声明大小")
+                        digest.update(chunk)
+                        destination.write(chunk)
+                if count != payload["apk"]["size"] or digest.hexdigest() != payload["apk"]["sha256"]:
+                    raise UpdateError("压缩安装包还原校验失败")
+                self._check_cancel()
+                self._require_current_release(self.state(), payload["release_id"])
+                os.replace(temporary, output)
+                return output
+            except (OSError, EOFError) as error:
+                raise UpdateError("压缩安装包读取或解压失败，请重试") from error
+            finally:
+                temporary.unlink(missing_ok=True)
         return self._download(payload["apk"], output, progress)
 
     def record_install_request(self, expected_hash, release_id=None):

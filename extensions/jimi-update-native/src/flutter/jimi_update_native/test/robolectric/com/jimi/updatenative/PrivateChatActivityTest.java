@@ -7,9 +7,11 @@ package com.jimi.updatenative;
 import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Bitmap;
+import android.graphics.Matrix;
 import android.os.Bundle;
 import android.os.Looper;
 import android.view.View;
+import android.view.MotionEvent;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
@@ -315,6 +317,38 @@ public class PrivateChatActivityTest {
         assertTrue(source.compress(Bitmap.CompressFormat.JPEG, 90, out));
         source.recycle();
         return out.toByteArray();
+    }
+
+    @Test public void doubleTapFitsTallPhotoToWidthAndDragReadsBothEnds() {
+        PrivatePhotoView view = new PrivatePhotoView(host.get());
+        Bitmap bitmap = Bitmap.createBitmap(200, 2000, Bitmap.Config.ARGB_8888);
+        bitmap.setDensity(Bitmap.DENSITY_NONE);
+        view.setImageBitmap(bitmap);
+        view.layout(0, 0, 400, 800);
+        long t = android.os.SystemClock.uptimeMillis();
+        touch(view, t, t, MotionEvent.ACTION_DOWN, 200, 400);
+        touch(view, t, t + 10, MotionEvent.ACTION_UP, 200, 400);
+        touch(view, t + 90, t + 90, MotionEvent.ACTION_DOWN, 200, 400);
+        touch(view, t + 90, t + 100, MotionEvent.ACTION_UP, 200, 400);
+        float[] matrix = new float[9];
+        view.getImageMatrix().getValues(matrix);
+        assertEquals(2f, matrix[Matrix.MSCALE_X], .001f);
+        assertEquals(0f, matrix[Matrix.MTRANS_X], .001f);
+        touch(view, t + 500, t + 500, MotionEvent.ACTION_DOWN, 200, 400);
+        touch(view, t + 500, t + 580, MotionEvent.ACTION_MOVE, 200, -4000);
+        view.getImageMatrix().getValues(matrix);
+        assertEquals(-3200f, matrix[Matrix.MTRANS_Y], .01f);
+        touch(view, t + 500, t + 650, MotionEvent.ACTION_MOVE, 200, 4000);
+        view.getImageMatrix().getValues(matrix);
+        assertEquals(0f, matrix[Matrix.MTRANS_Y], .01f);
+        touch(view, t + 500, t + 660, MotionEvent.ACTION_UP, 200, 400);
+        view.setImageDrawable(null);
+        bitmap.recycle();
+    }
+
+    private static void touch(View view, long start, long time, int action, int x, int y) {
+        MotionEvent e = MotionEvent.obtain(start, time, action, x, y, 0);
+        try { view.onTouchEvent(e); } finally { e.recycle(); }
     }
 
     private static void awaitPhoto(PrivateChatTranscript.Line line) throws InterruptedException {

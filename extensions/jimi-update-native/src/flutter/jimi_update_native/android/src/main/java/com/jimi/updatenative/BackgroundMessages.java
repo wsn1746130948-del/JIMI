@@ -132,7 +132,7 @@ final class BackgroundMessages {
         } catch (RuntimeException error) { throw new IllegalArgumentException("invalid_server"); }
     }
 
-    private static SecretKey key() throws Exception {
+    private static synchronized SecretKey key() throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
         if (!store.containsAlias(KEY)) {

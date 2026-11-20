@@ -78,17 +78,18 @@ from jimi_background_messages import BackgroundMessages
 from jimi_private_chat_ui import PrivateChat
 from jimi_functions_ui import Functions
 from jimi_feature_flags_ui import FeatureSwitches, MENU_FEATURES, DETAIL_FEATURES, feature_action, feature_view, allowed as feature_allowed
-from jimi_feature_flags import effective_enabled, PARENTS
+from jimi_feature_flags import CHAT_UPLOAD_FLAGS, effective_enabled, PARENTS
 from jimi_ban_appeals_ui import BanAppeals
 from jimi_feedback_log import FeedbackLog, capture_flet_errors
 from jimi_feedback_ui import Feedback
 from jimi_chat_composer import ChatComposer, ai_composer, search_composer
 from jimi_chat_media import ChatMedia
+from jimi_floating_ball import FloatingShortcuts
 
 
 APP_NAME = "JIMI"
 APP_TASK_TITLE = "JIMI"
-APP_VERSION = "2.0.0"
+APP_VERSION = "3.0.0"
 UPDATE_CHANNEL = "mobile"
 
 AI_NAME = "小基米"
@@ -646,7 +647,7 @@ class LocalStore:
         self.save_history()
 
     def clear_session(self) -> None:
-        for key in ("phone", "nickname", "avatar", "uid"):
+        for key in ("phone", "nickname", "avatar", "uid", "oxygen_login_slot"):
             self.settings.pop(key, None)
         self.save_settings()
 
@@ -1217,6 +1218,7 @@ class ApiClient:
         mentions: Iterable[str] = (),
         client_message_id: str = "",
         attachment: dict[str, Any] | None = None,
+        oxygen_token: str = "",
     ) -> dict[str, Any]:
         # 客户端消息 ID 随消息提交用于重试去重；文本、图片、分享和附件共用同一业务入口。
         return self.post(
@@ -1233,6 +1235,7 @@ class ApiClient:
                 "mentions": list(mentions),
                 "client_message_id": client_message_id,
                 "attachment": attachment,
+                **({"oxygen_token": oxygen_token} if oxygen_token else {}),
             },
         )
 
@@ -1375,6 +1378,8 @@ class MobileUI:
         self._header_viewport_ready = False
         self._floating_dialog_ready = False
         self._center_tip_ready = False
+        self._floating_ball_ready = False
+        self._floating_shortcuts = FloatingShortcuts(self)
         self._tip_layer = None
         self._tip_timeout = None
         self._keyboard_fixed_viewport_ready = False
@@ -1401,6 +1406,8 @@ class MobileUI:
         self._ui_switch_stage = None
 
         self.active_tab = "chat"
+        self._oxygen_search = None
+        self._oxygen_dock_ready = False
         self.contact_mode = "friends"
         self.friends: list[dict[str, Any]] = []
         self.groups: list[dict[str, Any]] = []
@@ -1541,7 +1548,7 @@ class MobileUI:
         # Motion efficiency is independent of the optional optical treatment.
         # The new capability prevents hot Python updates from assuming that an
         # older APK supports direct, non-adjacent page transitions.
-        return bool(self.liquid_ui and not compose_design.enabled(self) and (self._native_direct_primary_motion
+        return bool(self.liquid_ui and not self.oxygen_active and not compose_design.enabled(self) and (self._native_direct_primary_motion
                     or self.advanced_material_active))
 
     def _motion_service(self) -> Any:
@@ -1565,6 +1572,7 @@ class MobileUI:
             result = await self._motion_service().motion_capabilities(timeout=1.0)
             self._native_scene_motion = result.get("scene_snapshot_motion") is True
             self._minimal_tabs_ready = result.get("minimal_tabs") is True
+            self._oxygen_dock_ready = result.get("oxygen_dock") is True
             self._functions_grid_ready = result.get("function_grid") is True
             self._function_viewer_ready = result.get("function_viewer") is True
             self._function_sdk = 1 if result.get("function_sdk") == 1 else 0
@@ -1574,6 +1582,7 @@ class MobileUI:
             self._header_viewport_ready = result.get("header_viewport") is True
             self._floating_dialog_ready = result.get("floating_dialog_actions") is True
             self._center_tip_ready = result.get("center_tip") is True
+            self._floating_ball_ready = result.get("floating_ball") is True
             self._keyboard_fixed_viewport_ready = result.get("keyboard_fixed_viewport") is True
             self._native_primary_motion_scope = (result.get("primary_motion_scope") is True
                 and liquid_design.supports_primary_motion_scope())
@@ -1589,6 +1598,7 @@ class MobileUI:
             self._header_viewport_ready = False
             self._floating_dialog_ready = False
             self._center_tip_ready = False
+            self._floating_ball_ready = False
             self._keyboard_fixed_viewport_ready = False
             self._native_primary_motion_scope = False
             self._advanced_material_ready = False
@@ -1630,6 +1640,7 @@ class MobileUI:
                 and result.get("available") is True and result.get("shader_ready") is True)
             self._liquid_native_page_motion = bool(self._liquid_ready
                 and result.get("native_page_motion") is True)
+            self._oxygen_dock_ready = result.get("oxygen_dock") is True
             self._advanced_material_ready = bool(self._liquid_ready
                 and result.get("advanced_materials") is True)
             self._native_direct_primary_motion = bool(self._liquid_ready
@@ -1646,6 +1657,7 @@ class MobileUI:
             self._header_viewport_ready = result.get("header_viewport") is True
             self._floating_dialog_ready = result.get("floating_dialog_actions") is True
             self._center_tip_ready = result.get("center_tip") is True
+            self._floating_ball_ready = result.get("floating_ball") is True
             self._keyboard_fixed_viewport_ready = result.get("keyboard_fixed_viewport") is True
             self._native_primary_motion_scope = bool(isinstance(result, dict)
                 and result.get("primary_motion_scope") is True
@@ -1659,6 +1671,7 @@ class MobileUI:
             self._header_viewport_ready = False
             self._floating_dialog_ready = False
             self._center_tip_ready = False
+            self._floating_ball_ready = False
             self._compose_primary_ready = False
             self._compose_edge_to_edge_ready = False
             self._liquid_ready = False
@@ -1685,10 +1698,12 @@ class MobileUI:
     @property
     def effective_navigation_style(self) -> str:
         # Retain the old orb preference without letting it break modern gestures.
-        return "dock" if self.modern_ui or self.millennium_ui or self.liquid_ui else self.navigation_style
+        return "dock" if self.oxygen_active or self.modern_ui or self.millennium_ui or self.liquid_ui else self.navigation_style
 
     def _primary_navigation_clearance(self) -> float:
         """Reserve the whole floating navigation within the shared SafeArea."""
+        if self.oxygen_active:
+            return 72
         orb = self.effective_navigation_style == "orb"
         height, bottom = (118.0, 0.0) if orb else (70.0, 10.0)
         key = getattr(self, "_nav_palette_key", None)
@@ -2230,6 +2245,10 @@ class MobileUI:
             await root_view.confirm_pop(False)
             self.go_back()
             return
+        if self._oxygen_page_back():
+            self._last_exit_back_at = None
+            await root_view.confirm_pop(False)
+            return
         if self.active_tab == "search" and self.aurora_active:
             self._last_exit_back_at = None
             await self.dismiss_search_input()
@@ -2307,6 +2326,7 @@ class MobileUI:
         # 远端开关改变后撤销相关任务与入口，必要时退出受影响二级页；更新现有主界面模型。
         self._background_messages.schedule()
         self._private_chat.schedule()
+        self._floating_shortcuts.sync()
         if not self.feature_enabled("web_search"):
             browser_design.detach(self)
         if not self.feature_enabled("functions"):
@@ -2322,8 +2342,13 @@ class MobileUI:
         self._primary_scene_key = None
         self._primary_mine_key = None
         stack = list(self._secondary_stack)
-        affected = set(changed)
-        for key in changed:
+        # Attachment policy can update the open composer without discarding a
+        # draft or leaving the room. Other switch changes retain their guards.
+        upload_flags = set(CHAT_UPLOAD_FLAGS.values())
+        if changed & upload_flags:
+            self._chat_composer.refresh_upload_policy()
+        affected = changed - upload_flags
+        for key in changed - upload_flags:
             parent = PARENTS.get(key)
             while parent:
                 affected.add(parent)
@@ -2344,6 +2369,15 @@ class MobileUI:
             self.stop_thinking_strip_animation()
         if not self.phone or not self._startup_access_ready or self._full_account_ban or self._policy_pending():
             return
+        if "oxygen" in changed and self.store.settings.get("edition") == "oxygen":
+            from jimi_oxygen import detach
+            detach(self)
+            self._navigation_generation += 1
+            self._primary_panes.clear()
+            self._primary_current = self._compose_primary = None
+            self.active_tab = "home" if self.oxygen_active else "mine"
+            self.rebuild_shell()
+            return
         if compose_design.current(self) is not None:
             compose_design.sync(self)
         elif not self._secondary_stack:
@@ -2352,6 +2386,10 @@ class MobileUI:
     def stop(self) -> None:
         # 这是客户端连接停止入口；普通 HIDE/PAUSE 另走 _handle_online_lifecycle，不能等同于 logout。
         # 解除交互、停止原生展示并推进各任务代次；工作线程中的已提交业务操作仍允许完成收尾。
+        self._floating_shortcuts.detach()
+        if self.oxygen_active or self._oxygen_search is not None:
+            from jimi_oxygen import detach
+            detach(self)
         self._chat_composer.set_active(False)
         self.ai_request_generation += 1
         if self.followup_input is not None:
@@ -2422,6 +2460,7 @@ class MobileUI:
         self.page.run_task(self._background_messages.startup)
         was_stopped = self._stopped
         self._stopped = False
+        self._floating_shortcuts.sync(update=True)
         if self._functions._pending_theme_refresh:
             self._functions.refresh_effects()
         self._feature_flags.start()
@@ -2435,6 +2474,12 @@ class MobileUI:
         # exists. Only account polling depends on a signed-in session.
         if not self.phone:
             return
+        if (was_stopped and self.oxygen_active and self._startup_access_ready
+                and not self._full_account_ban and not self._policy_pending()
+                and hasattr(self, "_scene_host") and self._root_scene in self._scene_host.controls):
+            self.show_primary(self.active_tab, animate=False)
+        elif (feed := getattr(self, "_oxygen_feed", None)) is not None and self.active_tab == "home":
+            feed.resume_inline()
         if not self._contacts_poll_started and not self._full_account_ban and not self._policy_pending():
             self._contacts_poll_started = True
             self._poll_generation += 1
@@ -2458,6 +2503,11 @@ class MobileUI:
             await self._resume_online_tasks()
         else:
             self._chat_composer.set_active(False)
+            if self._oxygen_search is not None:
+                self._oxygen_search.composer.set_active(False)
+            feed = getattr(self, "_oxygen_feed", None)
+            if feed is not None:
+                feed.stop_inline()
             for name in ("_search_composer", "_ai_composer"):
                 bridge = getattr(self, name, None)
                 if bridge is not None:
@@ -2516,6 +2566,7 @@ class MobileUI:
 
     def mount(self) -> None:
         # 先选择登录、账号检查或主界面路径；公告、协议和更新检查独立调度，不阻塞首次绘制。
+        self._floating_shortcuts.detach()
         self._feature_flags.start()
         self._start_ai_config_sync()
         self._clear_secondary_views(update=False)
@@ -2586,7 +2637,7 @@ class MobileUI:
         )
         self._mount_scene_host()
         self._performance.background = False
-        self.show_primary("chat", animate=False)
+        self.show_primary("home" if self.oxygen_active else "chat", animate=False)
         # The native welcome slides away onto a ready, signed-in main screen.
         # This path also runs after registration/login and policy acceptance.
         from jimi_welcome import show_startup_welcome
@@ -2854,13 +2905,17 @@ class MobileUI:
     def _run_ai(self, query: str, messages: list[dict[str, str]] | None = None,
                 system_prompt: str = JIMI_SYSTEM_PROMPT,
                 attachments: list[dict[str, Any]] | None = None,
-                request_generation: int | None = None, *,
+                request_generation: int | None = None, force_web: bool = False, *,
                 _context: dict[str, Any] | None = None) -> dict[str, Any]:
         # 工作线程开始时重新核对账号与权益；先预约额度，只有得到非空有效回答后提交，最终释放未提交预约。
         if not str(query or "").strip():
             raise ApiError("请输入要询问小基米的内容")
         context = _context if _context is not None else self._ai_request_context()
         scope, profile = context["scope"], context["profile"]
+        if force_web and profile is not None:
+            if profile.get("provider") not in {"deepseek", "zhipu"}:
+                raise ApiError("当前模型不支持联网，请在搜索偏好中选择支持联网的模型")
+            profile = {**profile, "web_search": True}
         if (scope != self._cache_scope() or context["phone"] != self.phone
                 or context["server"] != self.api.base_url or self._stopped
                 or context.get("login_session", self.session) is not self.session):
@@ -2986,6 +3041,7 @@ class MobileUI:
             self._scene_host.advanced_material = self.advanced_material_active
             self._scene_host.liquid_scroll = self.liquid_ui
         self.page.add(self._scene_host)
+        self._floating_shortcuts.sync()
 
     async def _allow_system_orientation(self) -> None:
         """手机旋转时让布局跟随系统，图片查看页也能自然横屏。"""
@@ -3213,6 +3269,7 @@ class MobileUI:
         # 协议待确认时切换到专用门禁页，并使受限业务异步回填失效。
         if not self._policy_pending() or self._full_account_ban:
             return
+        self._floating_shortcuts.detach()
         self._private_chat.schedule()
         self._background_messages.schedule()
         self._performance.cancel()
@@ -3498,6 +3555,7 @@ class MobileUI:
     def _show_full_ban_page(self) -> None:
         if not self._full_account_ban:
             return
+        self._floating_shortcuts.detach()
         self._background_messages.schedule()
         self._performance.cancel()
         self._performance.sync_native()
@@ -4194,6 +4252,9 @@ class MobileUI:
     def _float_search_header(self, view: ft.Container, controls: list[ft.Control], *,
                              horizontal_padding: float = 16) -> ft.Container:
         self._primary_search_viewport = None
+        if self.oxygen_active and self.feature_enabled("oxygen_assistant") and self.feature_enabled("ai_search"):
+            # The Oxygen pager owns the title and its top system inset.
+            return view
         if not self._header_viewport_ready:
             return view
         if isinstance(self.search_result_host.content, ft.ListView):
@@ -4314,6 +4375,10 @@ class MobileUI:
                     "uid": str(result.get("uid") or ""),
                 }
                 self.store.settings.update(self.session)
+                self.store.settings["oxygen_login_slot"] = secrets.token_hex(16)
+                if isinstance(result.get("oxygen_token"), str):
+                    self.session["oxygen_token"] = result["oxygen_token"]
+                    self.page.run_task(self._remember_oxygen_token, result["oxygen_token"], self.session)
                 self._background_messages.remember_login(result.get("background_messages"))
                 self._private_chat.remember_login(result.get("private_chat_token"))
                 self._ban_appeals.remember_login(result.get("appeal_token"))
@@ -4426,6 +4491,9 @@ class MobileUI:
         self._liquid_navigation = None
         self._modern_segment = None
         self._liquid_primary_target = None
+        if self.oxygen_active:
+            from jimi_oxygen import build_dock
+            return build_dock(self)
         if compose_design.enabled(self):
             return ft.Container(visible=False)
         if self.liquid_ui:
@@ -5092,6 +5160,10 @@ class MobileUI:
         self._orb_label.color = self.palette.accent if selected else self.palette.subtext
 
     async def navigate_primary(self, tab: str) -> None:
+        if self.oxygen_active:
+            if not self._stopped and not self._secondary_stack:
+                self.show_primary(tab)
+            return
         if tab not in {"chat", "search", "mine"} or self._stopped or self._secondary_stack:
             return
         self._primary_request += 1
@@ -5261,6 +5333,12 @@ class MobileUI:
         self._last_exit_back_at = None
         if self._full_account_ban or self._policy_pending():
             return
+        if self.oxygen_active:
+            from jimi_oxygen import show
+            show(self, tab)
+            return
+        if self.active_tab not in {"chat", "search", "mine"}:
+            self.active_tab = "chat"
         if tab not in {"chat", "search", "mine"}:
             tab = "chat"
         self._sync_search_ai_focus(tab=tab)
@@ -5402,6 +5480,9 @@ class MobileUI:
     def _clear_secondary_views(self, *, update: bool = True) -> None:
         # 释放二级控件、弹层和转场引用，确保旧聊天或浏览器不继续持有页面所有权。
         self._chat_composer.detach()
+        feed = getattr(self, "_oxygen_feed", None)
+        if feed is not None:
+            feed.saved = feed.remove_saved = None
         bridge = getattr(self, "_ai_composer", None)
         if bridge is not None:
             bridge.detach()
@@ -5429,6 +5510,14 @@ class MobileUI:
         if not entry:
             return
         kind = str(entry.get("kind") or "")
+        if not self._secondary_stack and self.active_tab == "home":
+            feed = getattr(self, "_oxygen_feed", None)
+            if feed is not None:
+                feed.resume_inline()
+        if kind == "favorites" and not any(row.get("kind") == kind for row in self._secondary_stack):
+            feed = getattr(self, "_oxygen_feed", None)
+            if feed is not None:
+                feed.saved = feed.remove_saved = None
         if kind == "search_preferences":
             self._search_preferences_ai_refresh = None
         if kind == "functions":
@@ -5485,13 +5574,18 @@ class MobileUI:
         kind = next_kind if next_kind is not None else (top.get("kind") if top and not top.get("closing") else "")
         search = getattr(self, "_search_composer", None)
         ai = getattr(self, "_ai_composer", None)
+        oxygen = getattr(self, "_oxygen_search", None)
         visible = (not self._stopped and self._background_messages.visible
                    and self._functions._active is None)
         if search is not None:
             search.set_active(not kind and not self._secondary_stack and visible
-                              and (tab or self.active_tab) == "search")
+                              and (tab or self.active_tab) == "search"
+                              and (not self.oxygen_active or oxygen is None or oxygen.pane == 2))
         if ai is not None:
             ai.set_active(kind == "ai" and visible and ai.field is not None and not ai.field.disabled)
+        if oxygen is not None:
+            oxygen.composer.set_active(visible and not kind and (tab or self.active_tab) == "search"
+                                       and oxygen.can_type())
 
     def _pop_secondary_now(self) -> bool:
         if not self._secondary_stack:
@@ -5535,6 +5629,8 @@ class MobileUI:
     def _handle_system_view_pop(self, event: Any = None) -> None:
         if self._ban_appeals.handle_pop(str(getattr(event, "route", ""))):
             return
+        if self._oxygen_page_back():
+            return
         if not self._secondary_stack and self.active_tab == "search" and self.aurora_active:
             self.page.run_task(self.dismiss_search_input)
         else:
@@ -5554,6 +5650,8 @@ class MobileUI:
         if self._full_account_ban:
             return
         if browser_design.intercept_back(self):
+            return
+        if self._oxygen_page_back():
             return
         if self._secondary_stack and not self._secondary_closing:
             bridge = getattr(self, "_ai_composer", None)
@@ -8441,16 +8539,30 @@ class MobileUI:
         if self.active_chat and self._outgoing_room(self.active_chat, self._cache_scope()) == self._outgoing_room(chat, scope):
             self.page.run_task(self._scroll_outgoing_latest, self.chat_epoch)
         try:
+            auth_args = ()
+            if outgoing["share_data"].get("kind") == "oxygen_post":
+                if not self.oxygen_active or not self.feature_enabled("oxygen_share"):
+                    raise ApiError("请在启用首页转发的 Oxygen 模式下分享")
+                grant = self.session.get("oxygen_token") or await self._load_oxygen_token()
+                if scope != self._cache_scope() or outgoing["sender"] != self.phone:
+                    return False
+                # Append the scoped grant only to the transport call. The optimistic
+                # message and retry queue contain the share reference alone.
+                auth_args = (None, grant)
             result = await self.call_api(self.api.send_message, outgoing["sender"], str(chat["id"]),
                                          str(chat["type"]), "", "share", "", outgoing["share_data"], [],
-                                         outgoing["client_message_id"])
+                                         outgoing["client_message_id"], *auth_args)
             self._confirm_outgoing(result, outgoing, chat, scope)
             return True
         except ApiError as exc:
             outgoing.update(_send_state="failed", _send_error=str(exc))
             current = self._publish_outgoing(chat, scope, outgoing)
             if current and current.get("_send_state") == "failed" and scope == self._cache_scope():
-                self.show_chat_error(exc)
+                if exc.code == "OXYGEN_AUTH_REQUIRED" and self.oxygen_active:
+                    from jimi_oxygen_feed import verify_share
+                    verify_share(self, lambda: self._send_outgoing_share(outgoing, chat, scope))
+                else:
+                    self.show_chat_error(exc)
             return False
         finally:
             self._finish_outgoing(token)
@@ -8595,9 +8707,17 @@ class MobileUI:
             shared = message["share_data"]
             function_id = str(shared.get("function_id") or "")
             is_function = shared.get("kind") == "function" and bool(re.fullmatch(r"[a-z][a-z0-9-]{0,47}", function_id))
+            post_id = str(shared.get("post_id") or "")
+            is_post = shared.get("kind") == "oxygen_post" and bool(re.fullmatch(r"[1-9][0-9]{0,18}", post_id))
+            handler = None
+            if is_function:
+                handler = lambda _, identifier=function_id: self._functions.open_shared(identifier)
+            elif is_post:
+                from jimi_oxygen_feed import open_shared
+                handler = lambda _, identifier=post_id: open_shared(self, identifier)
             body = ft.Container(
-                url=None if is_function else str(shared.get("url") or ""),
-                on_click=(lambda _, identifier=function_id: self._functions.open_shared(identifier)) if is_function else None,
+                url=None if handler else str(shared.get("url") or ""),
+                on_click=handler,
                 padding=10,
                 border_radius=12,
                 bgcolor=_with_opacity(0.10, "#FFFFFF")
@@ -8615,7 +8735,7 @@ class MobileUI:
                                     color=text_color,
                                 ),
                                 ft.Text(
-                                    "JIMI 小功能" if is_function else "分享记录",
+                                    "JIMI 小功能" if is_function else "Oxygen 帖子" if is_post else "分享记录",
                                     size=11,
                                     weight=ft.FontWeight.W_700,
                                     color=text_color,
@@ -8632,7 +8752,7 @@ class MobileUI:
                             overflow=ft.TextOverflow.ELLIPSIS,
                         ),
                         ft.Text(
-                            "点击打开或下载" if is_function else str(shared.get("url") or ""),
+                            "点击打开或下载" if is_function else "点击查看帖子" if is_post else str(shared.get("url") or ""),
                             size=10.5,
                             color=_with_opacity(0.78, text_color),
                             max_lines=1,
@@ -9061,55 +9181,57 @@ class MobileUI:
         image_url = str(image_url or "").strip()
         if not image_url:
             return
-        photo: ft.Control = ft.Image(
-            src=self._media_source(image_url), fit=ft.BoxFit.CONTAIN, expand=True,
-        )
-        if allow_save:
-            async def save_on_long_press(_: Any = None) -> None:
-                await self.confirm_photo_save(image_url, save_label)
-            photo = ft.GestureDetector(expand=True, content=photo, on_long_press=save_on_long_press)
-        viewer = ft.InteractiveViewer(
-            expand=True,
-            min_scale=1.0,
-            max_scale=5.0,
-            pan_enabled=True,
-            scale_enabled=True,
-            constrained=True,
-            boundary_margin=ft.Margin.all(120),
-            interaction_update_interval=40,
-            content=ft.Container(
-                expand=True,
-                alignment=ft.Alignment.CENTER,
-                content=photo,
-            ),
-        )
         photos = list(gallery or [(image_url, allow_save)])
         current_index = selected_index if 0 <= selected_index < len(photos) else 0
         download_container = None
+
+        def image_page(url, can_save):
+            source = self._media_source(url)
+            holder = ft.GestureDetector(expand=True)
+            scale = start_scale = 1.0
+
+            def start_zoom(_):
+                nonlocal start_scale
+                start_scale = scale
+
+            def update_zoom(event):
+                nonlocal scale
+                scale = max(1.0, min(5.0, start_scale * float(event.scale)))
+                if gallery and zoom.pan_enabled != (scale > 1.01):
+                    zoom.pan_enabled = scale > 1.01
+                    zoom.update()
+
+            zoom = ft.InteractiveViewer(expand=True, min_scale=1, max_scale=5,
+                pan_enabled=not gallery, on_interaction_start=start_zoom,
+                on_interaction_update=update_zoom,
+                content=ft.Container(expand=True, alignment=ft.Alignment.CENTER,
+                    content=ft.Image(src=source, fit=ft.BoxFit.CONTAIN, expand=True)))
+
+            def toggle_reading(_):
+                nonlocal scale, start_scale
+                if holder.content is zoom:
+                    # Sliver children get tight screen width and unrestricted height.
+                    # Even a panorama taller than 5 viewports can be read to the end.
+                    holder.content = ft.ListView(expand=True, padding=0, spacing=0,
+                        controls=[ft.Image(src=source, fit=ft.BoxFit.FIT_WIDTH)])
+                else:
+                    scale = start_scale = 1.0
+                    zoom.pan_enabled = not gallery
+                    holder.content = zoom
+                holder.update()
+
+            async def long_press(_):
+                await self.confirm_photo_save(url, save_label)
+
+            holder.content = zoom
+            holder.on_double_tap = toggle_reading
+            if can_save:
+                holder.on_long_press = long_press
+            return holder
+
+        pages = [image_page(url, can_save) for url, can_save in photos]
+        viewer = pages[current_index]
         if gallery:
-            pages = []
-            for url, can_save in photos:
-                async def long_press(_: Any = None, source=url, enabled=can_save) -> None:
-                    if enabled:
-                        await self.confirm_photo_save(source, save_label)
-                picture = ft.Image(src=self._media_source(url), fit=ft.BoxFit.CONTAIN, expand=True)
-                zoom = ft.InteractiveViewer(expand=True, min_scale=1, max_scale=5,
-                    pan_enabled=False, scale_enabled=True, boundary_margin=ft.Margin.all(0),
-                    content=ft.Container(expand=True, alignment=ft.Alignment.CENTER,
-                        content=ft.GestureDetector(expand=True, content=picture, on_long_press=long_press)))
-                # 原始尺寸时将横向拖动留给分页，放大后可拖动查看图片细节。
-                zoom_state = {"scale": 1.0, "start": 1.0}
-                def start_zoom(event: Any, state=zoom_state) -> None:
-                    state["start"] = state["scale"]
-                def update_zoom(event: Any, state=zoom_state, control=zoom) -> None:
-                    state["scale"] = max(1.0, min(5.0, state["start"] * float(event.scale)))
-                    enabled = state["scale"] > 1.01
-                    if control.pan_enabled != enabled:
-                        control.pan_enabled = enabled
-                        control.update()
-                zoom.on_interaction_start = start_zoom
-                zoom.on_interaction_update = update_zoom
-                pages.append(zoom)
             def changed(event: Any) -> None:
                 nonlocal current_index
                 index = int(event.data)
@@ -10744,7 +10866,7 @@ class MobileUI:
         normal_button.visible = self.feature_enabled("local_search")
         ai_button.visible = self.feature_enabled("ai_search")
         search_controls = [
-            self.page_header("搜索"),
+            ft.Container(height=0) if self.oxygen_active and self.feature_enabled("oxygen_assistant") and self.feature_enabled("ai_search") else self.page_header("搜索"),
             search_box,
             ft.Container(
                 padding=ft.Padding(16, 0, 16, 12),
@@ -11138,6 +11260,9 @@ class MobileUI:
             return
         from jimi_plus_ui import refresh_membership
         state = self._plus_quota_state()
+        oxygen = getattr(self, "_oxygen_search", None)
+        if oxygen is not None:
+            oxygen.refresh_quota(state)
         if refresh_membership(self, state=state):
             compose_design.sync(self)
         refresh = getattr(self, "_search_preferences_ai_refresh", None)
@@ -11620,6 +11745,89 @@ class MobileUI:
         from jimi_plus_ui import menu_card
         return menu_card(self)
 
+    @property
+    def oxygen_active(self) -> bool:
+        return self.store.settings.get("edition") == "oxygen" and self.feature_enabled("oxygen")
+
+    def _oxygen_page_back(self):
+        assistant = self._oxygen_search
+        if self.active_tab == "search" and not self._secondary_stack and assistant and assistant.pane < 2:
+            assistant._select(assistant.pane + 1)
+            return True
+        return False
+
+    def _oxygen_grant_scope(self):
+        slot = self.store.settings.get("oxygen_login_slot", "")
+        if slot and self.phone:
+            return hashlib.sha256(f"{self._cache_scope()}:{slot}".encode()).hexdigest()
+        return ""
+
+    async def _oxygen_grant(self, scope, action, token=""):
+        if scope and self.page.platform == ft.PagePlatform.ANDROID:
+            bridge = getattr(self._app_icon_service(), "oxygen_grant", None)
+            if bridge:
+                return await bridge(scope, action, token)
+        return ""
+
+    async def _load_oxygen_token(self):
+        session = self.session
+        if not session.get("oxygen_token"):
+            token = await self._oxygen_grant(self._oxygen_grant_scope(), "load")
+            if token and session is self.session:
+                session["oxygen_token"] = token
+        return session.get("oxygen_token", "") if session is self.session else ""
+
+    async def _remember_oxygen_token(self, token, session=None):
+        if (session is not None and session is not self.session) or not self.phone:
+            return
+        self.session["oxygen_token"] = token
+        if not self.store.settings.get("oxygen_login_slot"):
+            self.store.settings["oxygen_login_slot"] = secrets.token_hex(16)
+            self.store.save_settings()
+        await self._oxygen_grant(self._oxygen_grant_scope(), "save", token)
+
+    def edition_menu_cards(self):
+        if not self.feature_enabled("oxygen"):
+            return []
+        label = "切换至 JIMI Hydrogen" if self.oxygen_active else "切换至 JIMI Oxygen"
+        if self.liquid_ui:
+            return [liquid_design.mine_menu(self, label, "", ft.Icons.SWAP_HORIZ_ROUNDED,
+                                            self.switch_edition, backdrop_grouped=True)]
+        return [self.mine_menu_card(label, "", ft.Icons.SWAP_HORIZ_ROUNDED, self.switch_edition)]
+
+    def switch_edition(self, _=None):
+        if (not self.feature_enabled("oxygen") or self._secondary_stack or self._stopped
+                or self._full_account_ban or self._policy_pending()):
+            return
+        was_oxygen = self.oxygen_active
+        self.store.settings["edition"] = "hydrogen" if was_oxygen else "oxygen"
+        try:
+            self.store.save_settings()
+        except OSError:
+            self.store.settings["edition"] = "oxygen" if was_oxygen else "hydrogen"
+            self.show_snack("切换失败，请检查存储空间", True)
+            return
+        if was_oxygen:
+            from jimi_oxygen import detach
+            detach(self)
+        self._navigation_generation += 1
+        self._primary_scene_key = self._primary_current = None
+        self._primary_panes.clear()
+        self._compose_primary = None
+        self.active_tab = "mine" if was_oxygen else "home"
+        self.rebuild_shell()
+
+    def oxygen_share_ai(self, post):
+        if not self.oxygen_active or not all(self.feature_enabled(key) for key in
+                ("search", "ai_search", "oxygen_assistant", "oxygen_ai_forward")):
+            self.show_snack("小基米暂不可用")
+            return
+        from jimi_oxygen import assistant
+        target = assistant(self)
+        if target.begin_share(post):
+            self.return_to_primary("search")
+            target.open_shared(post)
+
     @feature_action("plus")
     def open_plus_page(self, _: Any = None) -> None:
         from jimi_plus_ui import open_page
@@ -11721,7 +11929,7 @@ class MobileUI:
                 ft.Icons.SYSTEM_UPDATE_ALT_ROUNDED,
                 lambda _: self.page.run_task(self.check_mobile_update, False),
             ),
-            self.plus_menu_card(),
+            *self.edition_menu_cards(), self.plus_menu_card(),
         ]
         view = ft.Container(
             expand=True,
@@ -12205,6 +12413,9 @@ class MobileUI:
 
     def logout(self) -> None:
         # 先撤销各功能授权与任务，再清空登录态和控件；保留原账号待落盘发送快照，不删除历史数据。
+        grant_scope = self._oxygen_grant_scope()
+        if grant_scope:
+            self.page.run_task(self._oxygen_grant, grant_scope, "clear")
         self._private_chat.reset()
         self._feedback.reset()
         self._ban_appeals.reset()
@@ -12621,6 +12832,7 @@ class MobileUI:
                                 self._ui_version_selector(),
                                 self.app_icon_settings_card(),
                                 self.navigation_style_settings_card(),
+                                self._floating_shortcuts.settings_card(),
                                 ui_picker.appearance_section(self,
                                     ft.Row(
                                         controls=[
@@ -12714,6 +12926,7 @@ class MobileUI:
     def refresh_appearance_in_place(self) -> None:
         """更新主题但保留当前二级页层级，避免退出再进入造成闪烁。"""
         self.configure_page()
+        self._floating_shortcuts.sync()
         # 二级页覆盖在根页面上方，根页面可以在用户无感知时同步换肤。
         self.show_primary(self.active_tab, animate=False)
         self.open_appearance_page(replace=True)
@@ -12837,6 +13050,7 @@ class MobileUI:
         records = self.store.favorite_records(self._cache_scope())
         labels = {"message": "聊天消息", "history": "搜索记录", "result": "搜索结果", "ai": "AI 回答"}
         cards = []
+        chat_cards, search_cards = [], []
         for record in records:
             kind, payload = str(record.get("kind") or ""), record.get("payload", {})
             if not isinstance(payload, dict):
@@ -12853,9 +13067,13 @@ class MobileUI:
                 ]), padding=14, radius=18,
                 on_click=lambda _, value=record: self.open_favorite_detail(value),
             ))
+            (chat_cards if kind == "message" else search_cards).append(cards[-1])
         body = (ft.ListView(expand=True, spacing=10, padding=ft.Padding(16, 6, 16, 20), controls=cards)
                 if cards else self.empty_state(ft.Icons.STAR_BORDER_ROUNDED, "还没有收藏",
                                                "长按聊天消息，或点击搜索内容旁的星星即可收藏"))
+        if self.oxygen_active:
+            from jimi_oxygen import favorites
+            body = favorites(self, chat_cards, search_cards, replace=replace)
         self.show_secondary(ft.Container(
             expand=True, bgcolor=self.palette.bg,
             content=ft.Column(expand=True, spacing=0, controls=[
