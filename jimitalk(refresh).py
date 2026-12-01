@@ -12,12 +12,12 @@ from PySide6.QtCore import (Qt, QTimer, QEasingCurve, QPropertyAnimation,
                             Property, Signal, QObject, QEvent, QThread)
 from PySide6.QtGui import (QColor, QPainter, QPainterPath, QLinearGradient, QConicalGradient, QPen,
                            QFont, QFontDatabase, QFontMetrics, QPixmap, QImage, QBrush, QPalette,
-                           QRegion)
+                               QRegion, QCursor, QKeySequence, QShortcut)
 from PySide6.QtWidgets import (QApplication, QWidget, QLabel, QLineEdit, QTextEdit,
                                QAbstractButton, QCheckBox, QProgressBar, QScrollArea,
-                               QVBoxLayout, QHBoxLayout, QGridLayout, QFileDialog,
+                               QVBoxLayout, QHBoxLayout, QGridLayout, QFileDialog, QMenu, QSplitter,
                                QGraphicsEffect, QGraphicsBlurEffect, QGraphicsDropShadowEffect, QGraphicsOpacityEffect,
-                               QSizePolicy)
+                               QSizePolicy, QDialog, QInputDialog, QMessageBox)
 import webbrowser
 import json
 import requests
@@ -34,8 +34,20 @@ import uuid
 import traceback
 import shutil
 from pathlib import Path
-from zhipuai import ZhipuAI
-from cryptography.fernet import Fernet
+from jimi_desktop_account import agree_registration_policies, gate_account, show_appeals, show_policies
+from jimi_desktop_credentials import DesktopLoginStore
+from jimi_desktop_media import MEDIA_CHOICES, attachment_filename, save_chat_attachment, upload_chat_media
+from jimi_desktop_personalization import DesktopPersonalization, show_desktop_personalization
+from jimi_desktop_library import DesktopLibrary
+from jimi_desktop_tools import open_feedback, open_plus
+from jimi_feature_flags import chat_upload_flags, effective_enabled, normalize_flags
+from jimi_server_connection import DIRECT_SERVER_URL, LEGACY_SERVER_URL
+
+try:
+    from jimi_desktop_functions import register_function_scheme, show_desktop_functions
+    register_function_scheme()
+except ImportError:
+    show_desktop_functions = None
 PYSIDE6_ANIMATION_AVAILABLE = True
 
 # 政企合规功能依赖库
@@ -46,7 +58,17 @@ import asyncio
 
 # 系统托盘依赖库
 import pystray
-from PIL import Image, ImageDraw, ImageEnhance, ImageGrab, ImageTk
+from PIL import Image, ImageDraw, ImageEnhance, ImageGrab
+
+if __name__ == "__main__" and sys.argv[1:] == ["--check-runtime"]:
+    # Inspect the actual bundled Windows platform plugin without starting any services or UI.
+    from OpenSSL import SSL
+    from PySide6.QtWebEngineWidgets import QWebEngineView
+
+    app = QApplication(["JIMI Runtime Check", "-platform", "windows"])
+    view = QWebEngineView()
+    del view
+    sys.exit(0)
 
 
 # =====================================================================
@@ -55,7 +77,6 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageGrab, ImageTk
 # AI、更新及本地数据逻辑继续使用下方原实现。
 # =====================================================================
 _QT_APPEARANCE_MODE = "light"
-WINDOW_CORNER_RADIUS = 28.0
 
 
 # 桌面审阅：兼容浅色/深色二元颜色和透明值；无效输入回退只是绘制容错，不改变存储中的主题设置。
@@ -137,10 +158,8 @@ def enable_windows_acrylic(widget):
         applied = False
     try:
         dwm = ctypes.windll.dwmapi
-        # 窗口轮廓由 Qt 使用同一套 28px 遮罩精确控制，DWM 不再额外
-        # 叠加另一种系统圆角，否则深色背景会显出两层不同的 R 角。
-        corner = ctypes.c_int(1)  # DWMWCP_DONOTROUND
-        dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner), ctypes.sizeof(corner))
+        dark_title = ctypes.c_int(int(_QT_APPEARANCE_MODE == "dark"))
+        dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark_title), ctypes.sizeof(dark_title))
         backdrop = ctypes.c_int(3)
         dwm.DwmSetWindowAttribute(hwnd, 38, ctypes.byref(backdrop), ctypes.sizeof(backdrop))
         applied = True
@@ -601,23 +620,10 @@ class CTk(QWidget, _CompatWidget):
         self._global_filter = _GlobalBindingFilter(self)
         self._app.installEventFilter(self._global_filter)
         self._close_callback = None
-        self._drag_origin = None
-        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        # Windows owns the resize border, title-bar buttons and snap gestures.
+        self.setWindowFlags(Qt.WindowType.Window)
         self.setMouseTracking(True)
         self.setMinimumSize(760, 540)
-
-    def _sync_window_mask(self):
-        if self.width() <= 1 or self.height() <= 1:
-            return
-        outline = QPainterPath()
-        outline.addRoundedRect(QRectF(self.rect()), WINDOW_CORNER_RADIUS,
-                               WINDOW_CORNER_RADIUS)
-        self.setMask(QRegion(outline.toFillPolygon().toPolygon()))
-
-    def resizeEvent(self, event):
-        self._sync_window_mask()
-        super().resizeEvent(event)
 
     def title(self, value):
         self.setWindowTitle(value)
@@ -626,10 +632,6 @@ class CTk(QWidget, _CompatWidget):
         match = re.match(r"(\d+)x(\d+)", str(value))
         if match:
             self.resize(int(match.group(1)), int(match.group(2)))
-
-    def resizable(self, width, height):
-        if not width and not height:
-            self.setFixedSize(self.size())
 
     def _apply_options(self, options):
         _CompatWidget._apply_options(self, options)
@@ -705,10 +707,7 @@ class CTk(QWidget, _CompatWidget):
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        path = QPainterPath()
-        path.addRoundedRect(rect, WINDOW_CORNER_RADIUS - 0.5,
-                            WINDOW_CORNER_RADIUS - 0.5)
+        rect = QRectF(self.rect())
         gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
         if _QT_APPEARANCE_MODE == "dark":
             # 深色亚克力必须全程使用同色相的中性黑灰。浅色模式的白色
@@ -718,44 +717,13 @@ class CTk(QWidget, _CompatWidget):
             base.setAlpha(202)
             gradient.setColorAt(0.46, base)
             gradient.setColorAt(1.0, QColor(9, 12, 17, 222))
-            outline_color = QColor(116, 130, 150, 76)
         else:
             base = _qt_color(self._options.get("fg_color", "#EEF3FA"))
             base.setAlpha(122)
             gradient.setColorAt(0.0, QColor(255, 255, 255, 72))
             gradient.setColorAt(0.48, base)
             gradient.setColorAt(1.0, QColor(226, 233, 242, 118))
-            outline_color = QColor(255, 255, 255, 66)
-        painter.fillPath(path, gradient)
-        painter.setPen(QPen(outline_color, 1))
-        painter.drawPath(path)
-        # 窗口控制统一使用中性灰；红色只保留给真正的断线告警。
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 48))
-        painter.drawEllipse(QPoint(self.width() - 54, 18), 5, 5)
-        painter.setBrush(QColor(108, 118, 134, 125))
-        painter.drawEllipse(QPoint(self.width() - 30, 18), 5, 5)
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            if (event.position() - QPoint(self.width() - 30, 18)).manhattanLength() < 14:
-                self.close()
-                return
-            if (event.position() - QPoint(self.width() - 54, 18)).manhattanLength() < 14:
-                self.showMinimized()
-                return
-            if event.position().y() < 46:
-                self._drag_origin = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if self._drag_origin is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self.move(event.globalPosition().toPoint() - self._drag_origin)
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        self._drag_origin = None
-        super().mouseReleaseEvent(event)
+        painter.fillRect(rect, gradient)
 
 
 # 桌面审阅：玻璃卡片的缩放、悬停和抬升是纯绘制状态；动画对象需要保留引用，完成或替换时再释放。
@@ -872,7 +840,11 @@ class _LiquidSurface(QWidget, _CompatWidget):
         path = self._surface_path(rect, radius)
         gradient = QLinearGradient(rect.topLeft(), rect.bottomLeft())
         tint = _qt_color(fg)
-        if _QT_APPEARANCE_MODE == "dark":
+        desktop_surface = self._options.get("desktop_surface")
+        if desktop_surface in ("legacy", "new"):
+            gradient.setColorAt(0.0, tint)
+            gradient.setColorAt(1.0, tint if desktop_surface == "new" else tint.darker(103))
+        elif _QT_APPEARANCE_MODE == "dark":
             top = QColor(tint).lighter(128)
             top.setAlpha(176 + int(8 * self._hover_glow))
             tint.setAlpha(184)
@@ -892,7 +864,7 @@ class _LiquidSurface(QWidget, _CompatWidget):
         painter.setClipPath(path)
         painter.setPen(QPen(QColor(255, 255, 255,
                                       6 if _QT_APPEARANCE_MODE == "dark" else 10), 1))
-        for index in range(44):
+        for index in range(0 if desktop_surface in ("legacy", "new") else 44):
             x = int(rect.left()) + ((index * 43 + 11) % max(1, int(rect.width())))
             y = int(rect.top()) + ((index * 29 + 7) % max(1, int(rect.height())))
             painter.drawPoint(x, y)
@@ -932,6 +904,36 @@ class CTkFrame(_LiquidSurface):
 
 
 # 桌面审阅：通讯录行将阴影宿主与可点击内容分开，避免裁剪悬停阴影；业务单/双击由下方点击计时逻辑处理。
+class DesktopNavigationRail(CTkFrame):
+    """Keep navigation on the left and give the conversation more room in narrow windows."""
+
+    def __init__(self, parent, **options):
+        super().__init__(parent, **options)
+        self.setObjectName("jimiDesktopNavigation")
+        window = self.window()
+        self._fit_window(window.width())
+        window.installEventFilter(self)
+
+    def _fit_window(self, width):
+        target = 132 if width >= 880 else 64
+        if self.minimumWidth() != target:
+            self.setFixedWidth(target)
+            self.parentWidget().setFixedWidth(target)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Resize and watched is self.window():
+            self._fit_window(event.size().width())
+        return super().eventFilter(watched, event)
+
+
+class DesktopPageHost(CTkFrame):
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        page = globals().get("current_frame")
+        if not globals().get("is_animating") and _widget_exists(page) and page.parentWidget() is self:
+            page.setGeometry(self.rect())
+
+
 class ContactListRow(CTkFrame):
     """联系人整行悬浮面：卡片、文字与徽标作为一个整体抬升。"""
 
@@ -1108,7 +1110,59 @@ class CTkLabel(QLabel, _CompatWidget):
 
 
 # 桌面审阅：按钮把原 command 回调接到 Qt 交互，同时自行绘制圆角、光泽和文字；禁用状态仍由 Qt 控制。
+def _paint_navigation_icon(painter, role, center, color, hover=0.0):
+    painter.save()
+    painter.translate(center)
+    # The painted glyph lifts inside a fixed hit target, even on an icon-only rail.
+    painter.translate(0.0, -4.0 * hover)
+    magnification = 1.0 + 0.32 * hover
+    painter.scale(magnification, magnification)
+    pen = QPen(color, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    path = QPainterPath()
+    if role == "search":
+        path.addEllipse(QRectF(-7.5, -7.5, 11.5, 11.5))
+        path.moveTo(2.0, 2.0)
+        path.lineTo(7.5, 7.5)
+    elif role == "history":
+        path.addEllipse(QRectF(-8, -8, 16, 16))
+        path.moveTo(0, -5)
+        path.lineTo(0, 0)
+        path.lineTo(4, 2.5)
+    elif role == "mine":
+        path.addEllipse(QRectF(-3.0, -8.0, 6.0, 6.0))
+        path.moveTo(-7.0, 7.0)
+        path.cubicTo(-7, -1, 7, -1, 7, 7)
+        path.closeSubpath()
+    elif role == "chat":
+        path.moveTo(-7, -6)
+        path.lineTo(7, -6)
+        path.lineTo(7, 5)
+        path.lineTo(-3, 5)
+        path.lineTo(-7, 8)
+        path.closeSubpath()
+    elif role == "home":
+        path.moveTo(-8, -1)
+        path.lineTo(0, -8)
+        path.lineTo(8, -1)
+        path.moveTo(-6, -2)
+        path.lineTo(-6, 7)
+        path.lineTo(6, 7)
+        path.lineTo(6, -2)
+    else:
+        path.addEllipse(QRectF(-4, -4, 8, 8))
+        for x, y in ((0, 7), (0, -7), (7, 0), (-7, 0), (5, 5), (5, -5), (-5, 5), (-5, -5)):
+            path.moveTo(x * .87, y * .87)
+            path.lineTo(x * 1.18, y * 1.18)
+    painter.drawPath(path)
+    painter.restore()
+
+
 class CTkButton(QAbstractButton, _CompatWidget):
+    # Qt can deliver hideEvent during native widget construction.
+    _nav_hover = None
+
     def __init__(self, parent=None, text="", command=None, **kwargs):
         kwargs.setdefault("fg_color", globals().get("COLOR_BLUE_BTN", "#3478F6"))
         kwargs.setdefault("hover_color", globals().get("COLOR_BLUE_HOVER", "#245FD1"))
@@ -1125,6 +1179,12 @@ class CTkButton(QAbstractButton, _CompatWidget):
         self._lift_amount = 0.0
         self._property_animations = {}
         self._image_ref = None
+        if kwargs.get("nav_icon"):
+            self._nav_hover = QPropertyAnimation(self, b"hoverGlow", self)
+            self._nav_hover.setDuration(180)
+            self._nav_hover.setEasingCurve(QEasingCurve.Type.InOutSine)
+            self._nav_hover.setStartValue(0.0)
+            self._nav_hover.setEndValue(1.0)
         self.setText(str(text))
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMouseTracking(True)
@@ -1205,17 +1265,33 @@ class CTkButton(QAbstractButton, _CompatWidget):
                                    if animation in self._animation_refs else None)
         animation.start()
 
+    def _set_nav_hover(self, hovered):
+        animation = self._nav_hover
+        animation.setDirection(animation.Direction.Forward if hovered else animation.Direction.Backward)
+        if animation.state() != animation.State.Running and self._hover_glow != float(hovered):
+            animation.start()
+
     def enterEvent(self, event):
-        if self._options.get("hover_animation", True):
+        if self._nav_hover is not None:
+            self._set_nav_hover(self.isEnabled())
+        elif self._options.get("hover_animation", True):
             self._animate(b"hoverGlow", 1.0, 150, QEasingCurve.Type.OutCubic)
             self._animate(b"liftAmount", 1.5, 160, QEasingCurve.Type.OutCubic)
         super().enterEvent(event)
 
     def leaveEvent(self, event):
-        if self._options.get("hover_animation", True):
+        if self._nav_hover is not None:
+            self._set_nav_hover(False)
+        elif self._options.get("hover_animation", True):
             self._animate(b"hoverGlow", 0.0, 170, QEasingCurve.Type.OutCubic)
             self._animate(b"liftAmount", 0.0, 170, QEasingCurve.Type.OutCubic)
         super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        if self._nav_hover is not None:
+            self._nav_hover.stop()
+            self.setHoverGlow(0.0)
+        super().hideEvent(event)
 
     def mousePressEvent(self, event):
         if (event.button() == Qt.MouseButton.LeftButton
@@ -1282,7 +1358,20 @@ class CTkButton(QAbstractButton, _CompatWidget):
             text_color.setAlpha(110)
         painter.setPen(text_color)
         text_rect = rect.adjusted(4, 0, -4, 0)
-        if self._image_ref is not None:
+        if nav_icon := self._options.get("nav_icon"):
+            compact = self.width() < 70
+            icon_x = rect.center().x() if compact else rect.left() + 19
+            _paint_navigation_icon(painter, nav_icon, QPointF(icon_x, rect.center().y()), text_color,
+                                   self._hover_glow if self.isEnabled() else 0.0)
+            if self.hasFocus() and self.window().testAttribute(Qt.WidgetAttribute.WA_KeyboardFocusChange):
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(_qt_color(COLOR_BLUE_BTN), 2))
+                painter.drawRoundedRect(rect.adjusted(2, 2, -2, -2), radius - 2, radius - 2)
+                painter.setPen(text_color)
+            if compact:
+                return
+            text_rect.adjust(33, 0, -1, 0)
+        elif self._image_ref is not None:
             icon = self._image_ref.pixmap()
             target = QRectF(rect.left() + 12, rect.center().y() - icon.height() / 2,
                             icon.width(), icon.height())
@@ -1297,7 +1386,16 @@ class CTkButton(QAbstractButton, _CompatWidget):
             fitted_font.setPointSizeF(fitted_font.pointSizeF() - 0.5)
             metrics = QFontMetrics(fitted_font)
         painter.setFont(fitted_font)
-        painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, self.text())
+        align = (Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+                 if nav_icon else Qt.AlignmentFlag.AlignCenter)
+        painter.drawText(text_rect, align, self.text())
+
+    def keyPressEvent(self, event):
+        if self._options.get("nav_icon") and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 # 桌面审阅：输入框保留 get/delete/insert 与 textvariable 接口；双向同步需避免把提示文字当作真实输入内容。
@@ -2201,7 +2299,7 @@ PENDING_UPDATE_FILE = os.path.join(USER_DATA_DIR, ".jimitalk_update_pending.json
 
 # 桌面审阅：迁移只在目标文件不存在时复制旧文件，既不删除旧副本，也不覆盖已经迁移的用户数据。
 def _migrate_legacy_user_file(filename, target_path):
-    """首次使用新版时保留原目录中的登录、主题和历史数据。"""
+    """首次使用新版时保留原目录中的主题和历史数据。"""
     if os.path.exists(target_path):
         return
     for legacy_path in dict.fromkeys((os.path.join(APP_DIR, filename), os.path.abspath(filename))):
@@ -2216,7 +2314,7 @@ def _migrate_legacy_user_file(filename, target_path):
 # =====================================================================
 # 【发布版本号——以后打包新版本时，只需要修改下面这一行】
 # =====================================================================
-BUILTIN_APP_VERSION = "1.0"
+BUILTIN_APP_VERSION = "3.0.0"
 
 
 # 软件版本只由当前代码/安装包决定。服务端填写的版本文本只用于更新界面展示，
@@ -2291,13 +2389,23 @@ def finalize_successful_update():
     except Exception:
         pass
 
-SERVER_URL = "http://relay.example.invalid:5000"
+# Ordinary desktop features use the same verified HTTPS origin as the phone.
+DESKTOP_API_URL = (os.environ.get("JIMITALK_SERVER_URL", "").strip().rstrip("/") or DIRECT_SERVER_URL)
+# The legacy background service has a separate, fixed origin.
+SERVER_URL = LEGACY_SERVER_URL
 
 CURRENT_PHONE = ""
 CURRENT_NICKNAME = ""
+DESKTOP_SESSION = object()
+DESKTOP_LOGIN = {}
+DESKTOP_FLAGS = normalize_flags(None)
+desktop_personalization = None
+desktop_feature_widgets = []
 SERVER_ONLINE = False
 CONFIG_FILE = os.path.join(USER_DATA_DIR, "jimitalk_config.json")
-_migrate_legacy_user_file("jimitalk_config.json", CONFIG_FILE)
+desktop_login_store = DesktopLoginStore(CONFIG_FILE, (
+    os.path.join(APP_DIR, "jimitalk_config.json"), os.path.abspath("jimitalk_config.json"),
+))
 HEARTBEAT_INTERVAL = 3
 APP_STOP_EVENT = threading.Event()
 
@@ -2318,18 +2426,21 @@ def ping_server():
                 # /api/get_friends 是无副作用的读取接口，同时会调用 mark_active(phone)，
                 # 因而可作为登录后的在线心跳，在窗口隐藏到托盘时也会持续运行。
                 res = session.post(
-                    f"{SERVER_URL}/api/get_friends",
+                    f"{DESKTOP_API_URL}/api/get_friends",
                     json={"phone": phone},
+                    allow_redirects=False,
                     timeout=5
                 )
             else:
                 res = session.get(
-                    f"{SERVER_URL}/api/ping",
+                    f"{DESKTOP_API_URL}/api/ping",
                     params={"_t": int(time.time() * 1000)},
+                    allow_redirects=False,
                     timeout=5
                 )
-            SERVER_ONLINE = (res.status_code == 200)
-        except requests.RequestException:
+            payload = res.json() if res.status_code == 200 else None
+            SERVER_ONLINE = isinstance(payload, dict) and payload.get("status") == ("success" if phone else "ok")
+        except (requests.RequestException, ValueError):
             SERVER_ONLINE = False
         try:
             root.after(0, update_server_status_ui)
@@ -2344,18 +2455,6 @@ threading.Thread(target=ping_server, daemon=True).start()
 # =====================================================================
 # 【2. 智谱 AI 与 桌面级专业 UI 规范】
 # =====================================================================
-FERNET_KEY = b""
-ENCRYPTED_API_KEY = b""
-
-# 桌面审阅：本地内置的 Fernet 材料会还原 SDK 凭据；这是可逆包装，不是可对分发客户端保密的服务端密钥存储。
-try:
-    _cipher_suite = Fernet(FERNET_KEY)
-    _real_key = _cipher_suite.decrypt(ENCRYPTED_API_KEY).decode("utf-8")
-    client = ZhipuAI(api_key=_real_key)
-    del _real_key
-except Exception:
-    sys.exit(1)
-
 THEME_FILE = os.path.join(USER_DATA_DIR, "jimitalk_theme.json")
 _migrate_legacy_user_file("jimitalk_theme.json", THEME_FILE)
 
@@ -2371,6 +2470,11 @@ def _read_theme_settings():
 
 _THEME_SETTINGS = _read_theme_settings()
 APPEARANCE_MODE = "dark" if _THEME_SETTINGS.get("appearance") == "dark" else "light"
+DESKTOP_EDITION = "oxygen" if _THEME_SETTINGS.get("edition") == "oxygen" else "hydrogen"
+DESKTOP_STYLES = {"legacy": "经典", "new": "简约", "millennium": "千禧年", "liquid": "液态玻璃"}
+DESKTOP_STYLE = _THEME_SETTINGS.get("desktop_style", "liquid")
+if not isinstance(DESKTOP_STYLE, str) or DESKTOP_STYLE not in DESKTOP_STYLES:
+    DESKTOP_STYLE = "liquid"
 customtkinter.set_appearance_mode(APPEARANCE_MODE)
 
 FONT_MAIN = ("Microsoft YaHei", 14)
@@ -2379,9 +2483,9 @@ FONT_SUB = ("Microsoft YaHei", 12)
 FONT_BTN = ("Microsoft YaHei", 14, "bold")
 
 LIGHT_UI = {
-    "bg": "#F1F4F8", "card": "#FCFDFE", "input": "#F7F9FC", "text": "#111827",
-    "subtext": "#667085", "border": "#C5D0DF", "hover": "#EDF1F7",
-    "muted": "#F2F5F9", "active": "#E8F1FF", "avatar": "#E7ECF3"
+    "bg": "#EEF4FC", "card": "#FCFDFF", "input": "#F8FAFF", "text": "#182131",
+    "subtext": "#566477", "border": "#D2DEED", "hover": "#E8F1FC",
+    "muted": "#EDF2FE", "active": "#DDEBFF", "avatar": "#E1ECFA"
 }
 DARK_UI = {
     "bg": "#0E1116", "card": "#181C23", "input": "#20252E", "text": "#F5F7FA",
@@ -2518,6 +2622,8 @@ def _json_response(response, default_error="请求失败"):
         if response.status_code == 404:
             raise RuntimeError("服务端版本过旧，缺少当前功能接口，请重新发布新版服务端")
         raise RuntimeError(f"{default_error}（服务端返回 HTTP {response.status_code}）")
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{default_error}（服务端返回的数据格式不正确）")
     if response.status_code >= 400:
         raise RuntimeError(data.get("msg", f"{default_error}（HTTP {response.status_code}）"))
     return data
@@ -2533,25 +2639,17 @@ def jimi_system_prompt():
     )
 
 
-def group_jimi_system_prompt():
-    return (
-        "你是一只可爱的猫娘，群主是你的主人，群友是你的好朋友，"
-        "你要用可爱的语气来回答大家的问题，每句话都要带一个喵字作为你的语气词。"
-    )
-
-
-def web_search_tools(query):
-    """搜索页与群聊小基米共用同一套联网检索能力。"""
-    return [{"type": "web_search", "web_search": {
-        "enable": True, "search_result": True, "search_query": str(query or "").strip()
-    }}]
-
-
 def absolute_media_url(value):
     value = str(value or "").strip()
     if not value:
         return ""
-    return value if value.startswith(("http://", "https://")) else f"{SERVER_URL}{value}"
+    if value.startswith(("http://", "https://")):
+        if DESKTOP_API_URL in (DIRECT_SERVER_URL, LEGACY_SERVER_URL):
+            for origin in (DIRECT_SERVER_URL, LEGACY_SERVER_URL):
+                if value.startswith(origin + "/"):
+                    return DESKTOP_API_URL + value[len(origin):]
+        return value
+    return f"{DESKTOP_API_URL}/{value.lstrip('/')}"
 
 
 def show_inline_status(label, message, error=False, clear_after=3500):
@@ -2598,7 +2696,8 @@ def _save_theme_settings():
     try:
         with open(THEME_FILE, "w", encoding="utf-8") as f:
             json.dump({"primary": BASE_THEME_COLOR, "notice": COLOR_NOTICE_BADGE,
-                       "appearance": APPEARANCE_MODE},
+                       "appearance": APPEARANCE_MODE, "edition": DESKTOP_EDITION,
+                       "desktop_style": DESKTOP_STYLE},
                       f, ensure_ascii=False, indent=2)
     except Exception:
         pass
@@ -2694,6 +2793,7 @@ def apply_theme_color(new_color):
             _walk(child)
     _walk(root)
     refresh_palette_selection()
+    desktop_oxygen_theme()
     update_navigation_state(current_frame) if "current_frame" in globals() else None
 
 
@@ -2826,6 +2926,7 @@ def apply_appearance_mode(mode):
 
     # 动态聊天与历史控件也由上面的语义颜色遍历原地更新，不销毁、不重建。
     refresh_palette_selection()
+    desktop_oxygen_theme()
     update_navigation_state(current_frame) if "current_frame" in globals() else None
 
 
@@ -2924,7 +3025,7 @@ def fetch_cloud_video_db():
     global video_db
     while not APP_STOP_EVENT.is_set():
         try:
-            res = requests.get(f"{SERVER_URL}/api/video_db", timeout=5)
+            res = requests.get(f"{DESKTOP_API_URL}/api/video_db", timeout=5)
             if res.status_code == 200:
                 cloud_db = res.json().get("video_db")
                 if cloud_db:
@@ -2941,7 +3042,6 @@ def fetch_cloud_video_db():
 root = customtkinter.CTk()
 root.title("JimiTalk Desktop")
 root.geometry("900x650")
-root.resizable(False, False)
 root.configure(fg_color=COLOR_BG_BASE)
 
 RUNTIME_LOG_FILE = os.path.join(tempfile.gettempdir(), "jimitalk_runtime.log")
@@ -2999,66 +3099,300 @@ auth_status_lbl = None
 
 
 def show_auth_frame():
+    from jimi_desktop_account import auth_mark
+
     global auth_frame, entry_nickname, entry_phone, entry_pwd, btn_login, btn_reg, auth_status_lbl
-    if auth_frame: auth_frame.destroy()
+    if _widget_exists(auth_frame):
+        auth_frame.destroy()
 
-    auth_frame = customtkinter.CTkFrame(root, width=400, height=460, corner_radius=22, fg_color=COLOR_CARD_GLASS,
-                                        border_width=1, border_color=COLOR_BORDER)
-    auth_frame.place(relx=0.5, rely=0.5, anchor="center", width=400, height=460)
-    auth_frame.pack_propagate(False)
+    root._jimi_account_palette = lambda: dict(
+        bg=COLOR_BG_BASE, card=COLOR_CARD_GLASS, input=COLOR_INPUT_BG, text=COLOR_TEXT_MAIN,
+        subtext=COLOR_TEXT_SUB, border=COLOR_BORDER, hover=COLOR_HOVER_SURFACE,
+        accent=COLOR_BLUE_BTN, accent_hover=COLOR_BLUE_HOVER)
+    auth_frame = customtkinter.CTkFrame(root, fg_color="transparent")
+    auth_frame.place(relwidth=1, relheight=1)
+    frame = auth_frame
+    composition = QVBoxLayout(frame)
+    composition.setContentsMargins(24, 18, 24, 18)
+    composition.setSpacing(0)
+    composition.addStretch(1)
+    panel = customtkinter.CTkFrame(frame, width=430, fg_color="transparent")
+    composition.addWidget(panel, 0, Qt.AlignmentFlag.AlignHCenter)
+    panel.show()
+    composition.addStretch(1)
+    brand = customtkinter.CTkLabel(panel, text="", width=76, height=76, anchor="center")
+    brand.setPixmap(auth_mark(COLOR_BLUE_BTN))
+    brand.pack(anchor="center", pady=(0, 7))
+    _apply_optical_shadow(brand, blur_radius=31, y_offset=6, alpha=45)
+    customtkinter.CTkLabel(panel, text="JIMI", font=("Microsoft YaHei UI", 37, "bold"),
+                           text_color=COLOR_TEXT_MAIN).pack(pady=(0, 15), anchor="center")
 
-    customtkinter.CTkLabel(auth_frame, text="JimiTalk", font=("Microsoft YaHei", 28, "bold"),
-                           text_color=COLOR_TEXT_MAIN).pack(pady=(45, 25), anchor="center")
-
-    entry_phone = PersistentHintEntry(auth_frame, hint_text="账号", width=300, height=44, corner_radius=8,
-                                      font=FONT_MAIN, border_width=1, border_color=COLOR_BORDER, fg_color=COLOR_BG_BASE,
-                                      state="disabled")
-    entry_phone.pack(pady=10, anchor="center")
-    entry_pwd = PersistentHintEntry(auth_frame, hint_text="密码", width=300, height=44, corner_radius=8, font=FONT_MAIN,
-                                    show="*", border_width=1, border_color=COLOR_BORDER, fg_color=COLOR_BG_BASE,
-                                    state="disabled")
-    entry_pwd.pack(pady=10, anchor="center")
-    entry_nickname = PersistentHintEntry(auth_frame, hint_text="昵称（仅注册时输入）", width=300, height=44,
-                                         corner_radius=8, font=FONT_MAIN, border_width=1, border_color=COLOR_BORDER,
-                                         fg_color=COLOR_BG_BASE, state="disabled")
-    entry_nickname.pack(pady=10, anchor="center")
-
+    card = customtkinter.CTkFrame(panel, fg_color=COLOR_CARD_GLASS, corner_radius=24,
+                                   border_width=1, border_color=COLOR_BORDER, quiet_border=True)
+    _set_pack_content_margins(card, left=24, top=19, right=24, bottom=11)
+    card.pack(fill="x")
+    _apply_optical_shadow(card, blur_radius=36, y_offset=9, alpha=33)
+    field = dict(width=374, height=44, corner_radius=13, font=FONT_MAIN, border_width=1,
+                 border_color=COLOR_BORDER, fg_color=COLOR_INPUT_BG, state="disabled")
+    entry_phone = customtkinter.CTkEntry(card, placeholder_text="手机号", **field)
+    entry_pwd = customtkinter.CTkEntry(card, placeholder_text="密码", show="*", **field)
+    entry_nickname = customtkinter.CTkEntry(card, placeholder_text="昵称", **field)
     for entry in (entry_phone, entry_pwd, entry_nickname):
+        entry.setAccessibleName(entry.placeholderText())
+        entry.pack(pady=(0, 9), anchor="center")
         entry.bind("<FocusIn>", lambda _event, item=entry: item.configure(border_color=COLOR_BLUE_BTN))
         entry.bind("<FocusOut>", lambda _event, item=entry: item.configure(border_color=COLOR_BORDER))
 
-    auth_status_lbl = customtkinter.CTkLabel(auth_frame, text="正在启动系统引擎...", font=FONT_SUB,
-                                             text_color=COLOR_BLUE_BTN)
-    auth_status_lbl.pack(pady=10, anchor="center")
+    registering = False
+    policy_version = ""
+    consent = ShareTargetCheckBox(card, text="我已阅读并同意用户协议与隐私政策",
+                                  font=FONT_SUB, fg_color=COLOR_BLUE_BTN, text_color=COLOR_TEXT_MAIN)
+    consent.pack(fill="x")
+    auth_status_lbl = customtkinter.CTkLabel(card, text="正在启动…", font=FONT_SUB, text_color=COLOR_TEXT_SUB,
+                                             wraplength=374, anchor="center")
+    auth_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
+    auth_status_lbl.pack(fill="x", pady=(2, 7))
+    btn_login = customtkinter.CTkButton(card, text="登录", width=374, height=46, corner_radius=14, font=FONT_BTN,
+                                        fg_color=COLOR_BLUE_BTN, hover_color=COLOR_BLUE_HOVER, state="disabled")
+    btn_login.pack(anchor="center")
+    link_style = dict(height=33, corner_radius=11, font=FONT_SUB, fg_color="transparent",
+                      text_color=COLOR_BLUE_BTN, hover_color=COLOR_HOVER_SURFACE)
+    btn_reg = customtkinter.CTkButton(card, text="还没有账号？立即注册", **link_style, state="disabled")
+    btn_reg.pack(anchor="center", pady=(5, 0))
+    policy_link = customtkinter.CTkButton(panel, text="用户协议与隐私政策", **link_style)
+    policy_link.pack(anchor="center", pady=(6, 0))
 
-    btn_layout = customtkinter.CTkFrame(auth_frame, fg_color="transparent")
-    btn_layout.pack(pady=15, anchor="center")
+    def update_consent():
+        consent.blockSignals(True)
+        consent.setChecked(bool(policy_version))
+        consent.blockSignals(False)
+        btn_login.configure(state="normal" if not registering or policy_version else "disabled")
 
-    btn_reg = customtkinter.CTkButton(btn_layout, text="注册", width=120, height=40, corner_radius=8, font=FONT_BTN,
-                                      fg_color=COLOR_BG_BASE, hover_color=COLOR_HOVER_SURFACE,
-                                      text_color=COLOR_BLUE_BTN,
-                                      command=lambda: do_auth("register"), state="disabled")
-    btn_reg.pack(side="left", padx=10)
+    def review():
+        nonlocal policy_version
+        session = DESKTOP_SESSION
+        request = desktop_request_for("", session)
+        if not registering:
+            show_policies(root, "", request)
+            return
+        policy_version = ""
+        update_consent()
 
-    btn_login = customtkinter.CTkButton(btn_layout, text="登录", width=120, height=40, corner_radius=8, font=FONT_BTN,
-                                        fg_color=COLOR_BLUE_BTN, hover_color=COLOR_BLUE_HOVER,
-                                        command=lambda: do_auth("login"), state="disabled")
-    btn_login.pack(side="left", padx=10)
+        def approved(version):
+            nonlocal policy_version
+            if auth_frame is frame and registering and DESKTOP_SESSION is session:
+                policy_version = version
+                update_consent()
+                auth_status_lbl.configure(text="", text_color=COLOR_TEXT_SUB)
 
-    entry_phone.bind("<Return>", lambda e: entry_pwd.focus_set())
-    entry_pwd.bind("<Return>", lambda e: do_auth("login"))
-    entry_nickname.bind("<Return>", lambda e: do_auth("register"))
+        agree_registration_policies(root, request, approved)
+
+    def change_mode(enable):
+        nonlocal registering, policy_version
+        global DESKTOP_SESSION
+        DESKTOP_SESSION = object()
+        registering = enable
+        policy_version = ""
+        entry_nickname.setVisible(registering)
+        consent.setVisible(registering)
+        auth_status_lbl.configure(text="", text_color=COLOR_TEXT_SUB)
+        btn_login.configure(text="注册账号" if registering else "登录")
+        btn_reg.configure(text="已有账号，返回登录" if registering else "还没有账号？立即注册")
+        policy_link.configure(text="阅读用户协议与隐私政策" if registering else "用户协议与隐私政策")
+        update_consent()
+        if registering:
+            review()
+
+    def registered():
+        entry_pwd.clear()
+        entry_nickname.clear()
+        change_mode(False)
+        auth_status_lbl.configure(text="注册成功，请登录", text_color="#10B981")
+        entry_pwd.focus_set()
+
+    def policy_changed():
+        nonlocal policy_version
+        policy_version = ""
+        update_consent()
+        auth_status_lbl.configure(text="协议有更新，请重新阅读后提交", text_color="#EF4444")
+
+    def submit():
+        if btn_login.isEnabled():
+            do_auth("register" if registering else "login", policy_version=policy_version,
+                    on_registered=registered, on_policy_changed=policy_changed)
+
+    def select_consent(checked):
+        nonlocal policy_version
+        if checked:
+            review()
+        else:
+            policy_version = ""
+            update_consent()
+
+    entry_nickname.hide()
+    consent.hide()
+    consent.toggled.connect(select_consent)
+    btn_reg.configure(command=lambda: change_mode(not registering))
+    btn_login.configure(command=submit)
+    policy_link.configure(command=review)
+    entry_phone.bind("<Return>", lambda _event: entry_pwd.focus_set())
+    entry_pwd.bind("<Return>", lambda _event: entry_nickname.focus_set() if registering else submit())
+    entry_nickname.bind("<Return>", lambda _event: submit())
 
 
-# 桌面审阅：先读取输入快照再启动请求线程，UI 结果通过 root.after 回传；登录成功会把账号与密码明文保存到本地配置。
-def do_auth(mode):
-    if not SERVER_ONLINE:
-        auth_status_lbl.configure(text="服务器离线，请稍后再试", text_color="#EF4444")
+# 请求绑定发起它的登录会话，异步结果只允许回到同一会话。
+def after_desktop_session(session, callback):
+    root.after(0, lambda: callback() if DESKTOP_SESSION is session else None)
+
+
+def desktop_request_for(phone, session, *, base_url=None, allow_private_leave=False):
+    """Bind dialog requests to the current login attempt or authenticated account."""
+    def request(method, path, **kwargs):
+        cleanup = allow_private_leave and method == "POST" and path == "/api/private_chat/leave"
+        if DESKTOP_SESSION is not session and not cleanup:
+            raise RuntimeError("账号已切换，请重新打开此页面")
+        if not path.startswith("/api/") or path.startswith("//"):
+            raise ValueError("无效的 JIMI 接口地址")
+        headers = dict(kwargs.pop("headers", {}))
+        if phone:
+            headers["X-Jimi-Account"] = phone
+        kwargs.setdefault("timeout", 10)
+        with requests.request(method, (base_url or DESKTOP_API_URL) + path, headers=headers, allow_redirects=False, **kwargs) as response:
+            if DESKTOP_SESSION is not session and not cleanup:
+                raise RuntimeError("账号已切换，请重新打开此页面")
+            if 300 <= response.status_code < 400:
+                raise requests.HTTPError("服务器返回了意外的重定向", response=response)
+            return response
+    return request
+
+
+def desktop_feature_enabled(key):
+    return effective_enabled(DESKTOP_FLAGS, key)
+
+
+def _desktop_profile_history():
+    # The legacy AI history file has no account owner. Only the active
+    # account's existing ordinary message caches are eligible for backfill.
+    cache = {**prefetched_chat_messages}
+    cache.update({key: item["messages"] for key, item in chat_view_cache.items() if item["messages"]})
+    for key, messages in cache.items():
+        kind, target = key.split(":", 1)
+        yield kind, target, messages
+
+
+def _start_desktop_personalization(phone, session):
+    from jimi_server_connection import DIRECT_SERVER_URL, LEGACY_SERVER_URL
+    endpoint = DIRECT_SERVER_URL if DESKTOP_API_URL == LEGACY_SERVER_URL else DESKTOP_API_URL
+    profile = DesktopPersonalization(
+        root, USER_DATA_DIR, endpoint, phone, DESKTOP_LOGIN.get("uid"),
+        DESKTOP_LOGIN.get("oxygen_token", ""),
+        is_current=lambda: DESKTOP_SESSION is session and CURRENT_PHONE == phone,
+        chat_history=_desktop_profile_history)
+
+    def remind():
+        if DESKTOP_SESSION is session and profile.chat_allowed:
+            alert = QMessageBox(root)
+            alert.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            alert.setWindowTitle("小基米关心提示")
+            alert.setIcon(QMessageBox.Icon.Warning)
+            alert.setTextFormat(Qt.TextFormat.RichText)
+            alert.setText('<span style="color:#c53636">留意一下自己的近况。</span>')
+            alert.setInformativeText("如果你需要帮助，可以和信任的人聊聊。")
+            alert.open()
+
+    profile.risk_detected.connect(lambda: after_desktop_session(session, remind))
+    return profile
+
+
+def change_desktop_password(old_password, new_password, on_success, on_error):
+    phone, session = CURRENT_PHONE, DESKTOP_SESSION
+    request = desktop_request_for(phone, session)
+
+    def changed():
+        try:
+            desktop_login_store.save(phone, new_password)
+        except (OSError, ValueError):
+            on_error("密码已更新，但本机未能保存新的登录信息")
+            return
+        on_success()
+
+    def work():
+        try:
+            data = request("POST", "/api/change_password", json={
+                "phone": phone, "old_password": old_password, "new_password": new_password,
+            }, timeout=8).json()
+            if data.get("status") != "success":
+                after_desktop_session(session, lambda: on_error(str(data.get("msg") or "修改失败")))
+                return
+        except (requests.RequestException, RuntimeError, ValueError, AttributeError):
+            after_desktop_session(session, lambda: on_error("服务请求失败"))
+            return
+        after_desktop_session(session, changed)
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def finish_desktop_login(phone, password, data, session, remember=False):
+    if DESKTOP_SESSION is not session:
         return
+
+    def enter():
+        global CURRENT_PHONE, CURRENT_NICKNAME, CURRENT_AVATAR, DESKTOP_LOGIN, desktop_personalization
+        if DESKTOP_SESSION is not session:
+            return
+        if remember:
+            try:
+                desktop_login_store.save(phone, password)
+            except (OSError, ValueError):
+                QMessageBox.warning(root, "登录提示", "登录成功，但本机无法保存登录信息，下次需要重新输入")
+        CURRENT_PHONE = phone
+        CURRENT_NICKNAME = data.get("nickname", phone)
+        CURRENT_AVATAR = data.get("avatar", "")
+        DESKTOP_LOGIN = {key: data[key] for key in
+                         ("uid", "account_ban", "appeal_token", "feedback_token", "oxygen_token", "private_chat_token")
+                         if key in data}
+        desktop_personalization = _start_desktop_personalization(phone, session)
+        if _widget_exists(auth_frame):
+            auth_frame.destroy()
+        show_main_app()
+        threading.Thread(target=refresh_desktop_flags, args=(phone, session), daemon=True).start()
+
+    def back():
+        if DESKTOP_SESSION is session and _widget_exists(auth_status_lbl):
+            auth_status_lbl.configure(text="请登录", text_color=COLOR_TEXT_SUB)
+            for widget in (entry_phone, entry_pwd, entry_nickname, btn_login, btn_reg):
+                widget.configure(state="normal")
+
+    if not gate_account(root, phone, data, desktop_request_for(phone, session), enter, back):
+        enter()
+
+
+def refresh_desktop_flags(phone, session):
+    def apply(flags):
+        global DESKTOP_FLAGS
+        if DESKTOP_SESSION is session:
+            DESKTOP_FLAGS = flags
+            for key, widget in desktop_feature_widgets:
+                if _widget_exists(widget):
+                    widget.setVisible(desktop_feature_enabled(key))
+            update_desktop_edition()
+
+    try:
+        reply = desktop_request_for(phone, session)("GET", "/api/mobile/features", timeout=4)
+        data = _json_response(reply)
+        if data.get("status") == "success":
+            flags = normalize_flags(data.get("flags"))
+            root.after(0, lambda: apply(flags))
+    except (requests.RequestException, RuntimeError, ValueError):
+        return
+
+
+def do_auth(mode, *, policy_version="", on_registered=None, on_policy_changed=None):
+    global DESKTOP_SESSION
 
     nickname = entry_nickname.get().strip()
     phone = entry_phone.get().strip()
-    pwd = entry_pwd.get().strip()
+    pwd = entry_pwd.get()
 
     if not phone or not pwd:
         auth_status_lbl.configure(text="手机号或密码不能为空", text_color="#EF4444")
@@ -3070,31 +3404,54 @@ def do_auth(mode):
 
     auth_status_lbl.configure(text="验证中...", text_color=COLOR_BLUE_BTN)
     root.update_idletasks()
+    session = DESKTOP_SESSION = object()
+    frame = auth_frame
 
-    def _auth_task():
+    def complete(data, error):
+        if DESKTOP_SESSION is not session or auth_frame is not frame or not _widget_exists(frame):
+            return
+        btn_login.configure(state="normal")
+        if error:
+            auth_status_lbl.configure(text=error, text_color="#EF4444")
+        elif data.get("status") != "success":
+            if mode == "register" and data.get("code") == "POLICY_REQUIRED" and on_policy_changed:
+                on_policy_changed()
+            else:
+                auth_status_lbl.configure(text=str(data.get("msg") or "账号验证未完成"), text_color="#EF4444")
+        elif mode == "login":
+            finish_desktop_login(phone, pwd, data, session, remember=True)
+        elif on_registered:
+            on_registered()
+        else:
+            auth_status_lbl.configure(text="注册成功，请登录", text_color="#10B981")
+
+    def _auth_task(accepted_version):
         try:
             endpoint = "/api/login" if mode == "login" else "/api/register"
             payload = {"phone": phone, "password": pwd}
-            if mode == "register": payload["nickname"] = nickname
+            if mode == "register":
+                payload.update(nickname=nickname, policy_agreed=True, policy_version=accepted_version)
 
-            resp = requests.post(f"{SERVER_URL}{endpoint}", json=payload, timeout=5).json()
-            if resp.get("status") == "success":
-                if mode == "login":
-                    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                        json.dump({"phone": phone, "password": pwd}, f)
-                    global CURRENT_PHONE, CURRENT_NICKNAME, CURRENT_AVATAR
-                    CURRENT_PHONE = phone
-                    CURRENT_NICKNAME = resp.get("nickname", phone)
-                    CURRENT_AVATAR = resp.get("avatar", "")
-                    root.after(0, lambda: [auth_frame.destroy(), show_main_app()])
-                else:
-                    root.after(0, lambda: auth_status_lbl.configure(text="注册成功，请执行登录", text_color="#10B981"))
-            else:
-                root.after(0, lambda: auth_status_lbl.configure(text=f"{resp.get('msg')}", text_color="#EF4444"))
-        except Exception:
-            root.after(0, lambda: auth_status_lbl.configure(text="网络请求超时", text_color="#EF4444"))
+            resp = desktop_request_for("", session)("POST", endpoint, json=payload, timeout=5).json()
+            if not isinstance(resp, dict):
+                raise ValueError("Invalid authentication response")
+        except (requests.RequestException, RuntimeError):
+            root.after(0, lambda: complete(None, "暂时无法连接服务器，请稍后重试"))
+        except ValueError:
+            root.after(0, lambda: complete(None, "暂时无法读取账号验证结果"))
+        else:
+            root.after(0, lambda: complete(resp, ""))
 
-    threading.Thread(target=_auth_task, daemon=True).start()
+    def submit(accepted_version=""):
+        if DESKTOP_SESSION is session:
+            btn_login.configure(state="disabled")
+            threading.Thread(target=_auth_task, args=(accepted_version,), daemon=True).start()
+
+    if mode == "register" and not policy_version:
+        auth_status_lbl.configure(text="请先阅读用户协议与隐私政策", text_color=COLOR_TEXT_SUB)
+        agree_registration_policies(root, desktop_request_for("", session), submit)
+    else:
+        submit(policy_version)
 
 
 # =====================================================================
@@ -3284,6 +3641,15 @@ def stop_qt_progress_animation(widget):
 
 def update_navigation_state(active_frame):
     global active_nav_button
+    for name in ("desktop_feed", "desktop_life"):
+        frame = globals().get(name + "_frame")
+        view = globals().get(name + "_view")
+        if not _widget_exists(frame) or view is None:
+            continue
+        if active_frame is frame and desktop_oxygen_active():
+            view.activate()
+        else:
+            view.deactivate()
     active_button = nav_page_map.get(active_frame)
     if active_button == active_nav_button:
         return
@@ -3532,13 +3898,13 @@ def _set_motion_overlay_image(state, image):
     overlay = state.get("motion_overlay")
     if not _widget_exists(overlay):
         return
-    photo = ImageTk.PhotoImage(image)
+    photo = CTkImage(light_image=image, size=image.size)
     overlay.configure(image=photo)
     state["motion_photo"] = photo
 
 
 def _create_motion_label(image, viewport_width, viewport_height):
-    photo = ImageTk.PhotoImage(image)
+    photo = CTkImage(light_image=image, size=image.size)
     overlay = Label(
         glass_card, borderwidth=0, highlightthickness=0,
         padx=0, pady=0, background=COLOR_CARD_GLASS, image=photo
@@ -4586,7 +4952,7 @@ def _start_container_transition(frame_out, frame_in, source_widget, returning=Fa
             frame_out.move(0, 0)
             frame_out._manager = ""
         if _widget_exists(frame_in):
-            frame_in.setGeometry(0, 0, width, height)
+            frame_in.setGeometry(glass_card.rect())
             frame_in.show()
             frame_in.raise_()
             frame_in._manager = "place"
@@ -4713,7 +5079,7 @@ def slide_transition(frame_out, frame_in, direction=None, transition_kind="verti
             frame_out.hide()
             frame_out.move(0, 0)
             frame_out._manager = ""
-        frame_in.setGeometry(0, 0, width, height)
+        frame_in.setGeometry(glass_card.rect())
         frame_in.show()
         frame_in.raise_()
         frame_in._manager = "place"
@@ -4734,69 +5100,235 @@ def slide_transition(frame_out, frame_in, direction=None, transition_kind="verti
     group.start()
 
 
-# 桌面审阅：登录后一次构建全部页面并预热；三个启动标志防止重复创建后台线程和轮询链，退出账号后 UI 可以重新构建。
+def desktop_oxygen_active():
+    return DESKTOP_EDITION == "oxygen" and desktop_feature_enabled("oxygen")
+
+
+def focus_desktop_search():
+    page, session = home_frame, DESKTOP_SESSION
+    navigate_to(page)
+
+    def focus_field():
+        if DESKTOP_SESSION is session and current_frame is page:
+            home_search_box.setFocus(Qt.FocusReason.ShortcutFocusReason)
+            home_search_box.selectAll()
+
+    run_after_animation(focus_field)
+
+
+def update_desktop_edition():
+    if not _widget_exists(globals().get("desktop_home_button")):
+        return
+    active = desktop_oxygen_active()
+    desktop_home_button.setVisible(active)
+    desktop_life_button.setVisible(active)
+    assistant_button = globals().get("desktop_assistant_button")
+    if _widget_exists(assistant_button):
+        assistant_button.setVisible(active and desktop_feature_enabled("oxygen_assistant"))
+    if _widget_exists(globals().get("edition_switch_title")):
+        edition_switch_title.configure(text=f"切换至 JIMI {'Hydrogen' if active else 'Oxygen'}")
+    if _widget_exists(globals().get("edition_switch_card")):
+        edition_switch_card.setVisible(desktop_feature_enabled("edition_switch"))
+    if not active and current_frame in (desktop_feed_frame, desktop_life_frame):
+        navigate_to(mine_frame)
+
+
+def switch_desktop_edition():
+    global DESKTOP_EDITION
+    if not desktop_feature_enabled("edition_switch"):
+        return
+    DESKTOP_EDITION = "hydrogen" if desktop_oxygen_active() else "oxygen"
+    _save_theme_settings()
+    update_desktop_edition()
+    if desktop_oxygen_active():
+        navigate_to(desktop_feed_frame)
+
+
+def apply_desktop_style(style):
+    global DESKTOP_STYLE, active_nav_button
+    DESKTOP_STYLE = style
+    radius = {"legacy": 14, "new": 20, "millennium": 10, "liquid": 26}[style]
+    shell = globals().get("glass_card")
+    if _widget_exists(shell):
+        shell.configure(corner_radius=radius, no_edge=style == "new", quiet_border=style != "millennium",
+                        desktop_surface=style)
+    dock = globals().get("sidebar")
+    if _widget_exists(dock):
+        dock.configure(corner_radius=radius, quiet_border=style != "millennium", no_edge=style == "new",
+                       desktop_surface=style)
+    for button in nav_buttons:
+        if _widget_exists(button):
+            button.configure(corner_radius=max(8, radius - 5), hover_animation=style != "legacy")
+    desktop_oxygen_theme()
+    active_nav_button = None
+    update_navigation_state(current_frame)
+    _save_theme_settings()
+
+
+def desktop_oxygen_theme():
+    for key in ("desktop_feed", "desktop_life"):
+        if _widget_exists(globals().get(key + "_frame")):
+            globals()[key + "_view"].set_theme(dark=APPEARANCE_MODE == "dark", accent=COLOR_BLUE_BTN)
+
+
+def open_desktop_anime(subject_id, episode_id=None, title=""):
+    if not desktop_feature_enabled("oxygen_anime"):
+        return
+    from jimi_desktop_anime import AnimekoUnavailable, launch_animeko
+    try:
+        launch_animeko(subject_id, episode_id)
+    except (AnimekoUnavailable, ValueError) as exc:
+        QMessageBox.information(root, "番剧播放", str(exc))
+
+
+def share_desktop_oxygen(post):
+    if not desktop_oxygen_active() or not desktop_feature_enabled("oxygen_share"):
+        return
+    title = str(post.get("title") or post.get("text") or "Oxygen 帖子")
+    options = ["好友或群聊"]
+    if desktop_feature_enabled("oxygen_ai_forward") and desktop_feature_enabled("ai_search"):
+        options.append("小基米")
+    choice, accepted = QInputDialog.getItem(root, "分享", "选择分享对象", options, 0, False)
+    if not accepted:
+        return
+    if choice == "小基米":
+        if post.get("kind") not in ("anime", "text") and post.get("media_url"):
+            QMessageBox.information(root, "转给小基米", "请在小基米对话中手动选择要分析的照片或文档。该功能仅限 Plus")
+        prompt = f"你怎么看这部番剧《{title[:200]}》？" if post.get("kind") == "anime" else title[:12000]
+        open_desktop_assistant(prompt)
+        if desktop_personalization is not None:
+            desktop_personalization.feed("share", post)
+    else:
+        open_share_picker({"type": "oxygen_share", "title": title, "oxygen_post": dict(post)})
+
+
+def open_desktop_oxygen_post(post_id):
+    if not desktop_oxygen_active() or not desktop_feature_enabled("oxygen_feed"):
+        QMessageBox.information(root, "Oxygen 首页", "请在「我的」切换至 JIMI Oxygen 后查看")
+        return
+    navigate_to(desktop_feed_frame)
+    run_after_animation(lambda: desktop_feed_view.open_shared(post_id)
+                        if current_frame is desktop_feed_frame else None)
+
+
+def open_desktop_function_library():
+    if not CURRENT_PHONE or not desktop_feature_enabled("functions"):
+        return
+    if show_desktop_functions is None:
+        QMessageBox.information(root, "功能管理", "当前 Windows 环境缺少网页运行组件")
+        return
+    session = DESKTOP_SESSION
+    profile = desktop_personalization
+    try:
+        show_desktop_functions(root, USER_DATA_DIR, DESKTOP_API_URL, desktop_request_for(CURRENT_PHONE, session),
+            {"account": CURRENT_PHONE, "nickname": CURRENT_NICKNAME, "uid": str(DESKTOP_LOGIN.get("uid") or "")},
+            current=lambda: DESKTOP_SESSION is session and desktop_feature_enabled("functions"),
+            appearance=lambda: {"style": DESKTOP_STYLE, "dark": APPEARANCE_MODE == "dark",
+                                "accent": COLOR_BLUE_BTN, "components": {}},
+            personalization=profile.function_summary if profile is not None else None,
+            on_open=lambda name, identifier: profile.record("feature", name, reference=identifier)
+                if profile is not None else None)
+    except (OSError, ValueError, RuntimeError) as exc:
+        QMessageBox.warning(root, "功能管理", str(exc))
+
+
+desktop_private_chat = None
+
+
+def init_desktop_private_chat():
+    global desktop_private_chat
+    from jimi_desktop_private import PrivateChatController
+    from jimi_server_connection import DIRECT_SERVER_URL, LEGACY_SERVER_URL
+    session = DESKTOP_SESSION
+    endpoint = DIRECT_SERVER_URL if DESKTOP_API_URL == LEGACY_SERVER_URL else DESKTOP_API_URL
+    def eligible(peer):
+        return any(row.get("phone") == peer for row in contact_cache.get("friends", []))
+    desktop_private_chat = PrivateChatController(
+        root, CURRENT_PHONE,
+        desktop_request_for(CURRENT_PHONE, session, base_url=endpoint, allow_private_leave=True),
+        DESKTOP_LOGIN.get("private_chat_token", "") if endpoint.startswith("https://") else "",
+        name=CURRENT_NICKNAME, eligible=eligible,
+        enabled=lambda: DESKTOP_SESSION is session and desktop_feature_enabled("private_chat"))
+
+
+# 登录后预热现有页面。首页信息流只在 Oxygen 首页选中时请求。
 def show_main_app():
     global sidebar, main_container, glass_card, current_frame, page_positions, nav_page_map, nav_buttons
     global home_frame, results_frame, history_frame, history_detail_frame, ai_frame, social_frame, mine_frame, profile_frame
     global account_frame, appearance_frame, media_picker_frame, group_create_frame, group_info_frame, share_select_frame
     global contact_poll_started
     global chat_poll_started, background_workers_started, main_app_ready
+    global desktop_home_button, desktop_life_button, desktop_feed_frame, desktop_life_frame
+    global desktop_feed_view, desktop_life_view
 
     if main_app_ready and _widget_exists(globals().get("main_container")):
         return
 
-    sidebar_container = customtkinter.CTkFrame(root, width=94, fg_color="transparent")
-    sidebar_container.pack(side="left", fill="y", pady=25, padx=(20, 10))
-    sidebar_container.pack_propagate(False)
-    sidebar_container.setContentsMargins(0, 25, 0, 25)
+    sidebar_container = customtkinter.CTkFrame(root, fg_color="transparent")
+    sidebar_container.pack(side="left", fill="y", padx=(12, 2))
+    sidebar_container.setContentsMargins(0, 14, 0, 12)
+    sidebar = DesktopNavigationRail(sidebar_container, corner_radius=22, fg_color=COLOR_CARD_GLASS,
+                                    border_width=1, border_color=COLOR_BORDER)
+    sidebar.pack(fill="both", expand=True)
+    rail_layout = QVBoxLayout(sidebar)
+    rail_layout.setContentsMargins(6, 12, 6, 10)
+    rail_layout.setSpacing(5)
+    brand = customtkinter.CTkLabel(sidebar, text="JIMI", font=("Microsoft YaHei UI", 14, "bold"),
+                                   text_color=COLOR_TEXT_MAIN, anchor="center")
+    brand.setFixedHeight(40)
+    rail_layout.addWidget(brand)
+    brand.show()
 
-    sidebar = customtkinter.CTkFrame(sidebar_container, width=82, corner_radius=26, fg_color=COLOR_CARD_GLASS,
-                                     border_width=2, border_color=("#C7D2E3", "#556277"))
-    sidebar.pack(fill="y", expand=True)
-    sidebar.pack_propagate(False)
-    _apply_optical_shadow(sidebar, blur_radius=32, y_offset=8, alpha=44)
-
-    brand_slot = customtkinter.CTkFrame(
-        sidebar, width=64, height=52, corner_radius=18,
-        fg_color=_soft_theme_tint(COLOR_BLUE_BTN), border_width=1,
-        border_color=("#B8C7DC", "#59677C"))
-    brand_slot.pack(side="top", pady=(18, 14), anchor="center")
-    customtkinter.CTkLabel(
-        brand_slot, text="JIMI", font=("Arial", 16, "bold"),
-        text_color=COLOR_BLUE_BTN, anchor="center").pack(expand=True, fill="both", anchor="center")
-
-    btn_kwargs = {"width": 70, "height": 46, "corner_radius": 16, "font": ("Microsoft YaHei", 13, "bold"),
+    btn_kwargs = {"height": 42, "corner_radius": 14, "font": ("Microsoft YaHei UI", 11),
                   "text_color": COLOR_TEXT_MAIN, "fg_color": "transparent", "hover_color": COLOR_HOVER_SURFACE,
                   "border_width": 0, "border_color": COLOR_BORDER}
 
-    search_nav_btn = customtkinter.CTkButton(sidebar, text="搜索", command=lambda: navigate_to(home_frame),
+    desktop_life_button = customtkinter.CTkButton(sidebar, text="生活", nav_icon="life",
+                                                   command=lambda: navigate_to(desktop_life_frame), **btn_kwargs)
+    search_nav_btn = customtkinter.CTkButton(sidebar, text="搜索", nav_icon="search", command=lambda: navigate_to(home_frame),
                                              **btn_kwargs)
-    search_nav_btn.pack(side="top", pady=10, anchor="center")
-    social_nav_btn = customtkinter.CTkButton(sidebar, text="聊天",
+    desktop_home_button = customtkinter.CTkButton(sidebar, text="首页", nav_icon="home",
+                                                   command=lambda: navigate_to(desktop_feed_frame), **btn_kwargs)
+    social_nav_btn = customtkinter.CTkButton(sidebar, text="聊天", nav_icon="chat",
                                              command=lambda: [navigate_to(social_frame), refresh_friends_list()],
                                              **btn_kwargs)
-    social_nav_btn.pack(side="top", pady=10, anchor="center")
-    history_nav_btn = customtkinter.CTkButton(sidebar, text="搜索记录", command=open_history, **btn_kwargs)
-    history_nav_btn.pack(side="top", pady=10, anchor="center")
-    settings_nav_btn = customtkinter.CTkButton(sidebar, text="设置", command=lambda: navigate_to(mine_frame),
+    history_nav_btn = customtkinter.CTkButton(sidebar, text="搜索记录", nav_icon="history",
+                                              command=open_history, **btn_kwargs)
+    settings_nav_btn = customtkinter.CTkButton(sidebar, text="我的", nav_icon="mine", command=lambda: navigate_to(mine_frame),
                                                **btn_kwargs)
-    settings_nav_btn.pack(side="bottom", pady=(0, 25), anchor="center")
-    nav_buttons = [search_nav_btn, social_nav_btn, history_nav_btn, settings_nav_btn]
+    nav_buttons = [desktop_home_button, search_nav_btn, social_nav_btn, desktop_life_button,
+                   history_nav_btn, settings_nav_btn]
+    for button in nav_buttons:
+        if button is settings_nav_btn:
+            rail_layout.addStretch(1)
+        button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        button.setToolTip(button.text())
+        button.setAccessibleName(button.text())
+        rail_layout.addWidget(button)
+        button.show()
+    for previous, following in zip(nav_buttons, nav_buttons[1:]):
+        QWidget.setTabOrder(previous, following)
+    desktop_feature_widgets.append(("history", history_nav_btn))
+    history_nav_btn.setVisible(desktop_feature_enabled("history"))
+    search_nav_btn.setToolTip("搜索 (Ctrl+K)")
+    search_shortcut = QShortcut(QKeySequence("Ctrl+K"), sidebar)
+    search_shortcut.activated.connect(focus_desktop_search)
 
     main_container = customtkinter.CTkFrame(root, corner_radius=0, fg_color="transparent")
+    main_container.setObjectName("jimiDesktopBody")
     main_container.pack(side="left", fill="both", expand=True)
-    main_container.setContentsMargins(10, 0, 25, 0)
+    main_container.setContentsMargins(8, 0, 12, 0)
 
     main_shadow = customtkinter.CTkFrame(
         main_container, corner_radius=30, fg_color=("#F4F7FB", "#1A2230"),
         border_width=0, border_color="transparent")
-    main_shadow.place(x=10, y=25, relwidth=1, width=-35, relheight=1, height=-50)
+    main_shadow.place(x=16, y=14, relwidth=1, width=-32, relheight=1, height=-24)
     _apply_optical_shadow(main_shadow, blur_radius=56, y_offset=14, alpha=46)
 
-    glass_card = customtkinter.CTkFrame(
+    glass_card = DesktopPageHost(
         main_container, corner_radius=30, fg_color=COLOR_CARD_GLASS, border_width=1,
         border_color=("#C7D2E3", "#556277"), quiet_border=True, no_edge=False)
-    glass_card.pack(fill="both", expand=True, padx=(10, 25), pady=25)
+    glass_card.pack(fill="both", expand=True, padx=16, pady=(14, 10))
     glass_card.pack_propagate(False)
     glass_card.raise_()
 
@@ -4827,10 +5359,29 @@ def show_main_app():
     group_create_frame = customtkinter.CTkFrame(glass_card, fg_color="transparent")
     group_info_frame = customtkinter.CTkFrame(glass_card, fg_color="transparent")
     share_select_frame = customtkinter.CTkFrame(glass_card, fg_color="transparent")
+    desktop_feed_frame = customtkinter.CTkFrame(glass_card, fg_color="transparent")
+    desktop_life_frame = customtkinter.CTkFrame(glass_card, fg_color="transparent")
+
+    from jimi_desktop_oxygen import DesktopOxygenFeed, DesktopOxygenLife
+    desktop_feed_view = DesktopOxygenFeed(
+        desktop_feed_frame, CURRENT_PHONE, desktop_request_for(CURRENT_PHONE, DESKTOP_SESSION),
+        base_url=DESKTOP_API_URL, token=DESKTOP_LOGIN.get("oxygen_token", ""),
+        open_anime=open_desktop_anime, share=share_desktop_oxygen, enabled=desktop_feature_enabled,
+        data_root=USER_DATA_DIR,
+        on_interest=desktop_personalization.feed if desktop_personalization is not None else None)
+    feed_layout = QVBoxLayout(desktop_feed_frame)
+    feed_layout.setContentsMargins(14, 8, 14, 8)
+    feed_layout.addWidget(desktop_feed_view)
+    desktop_life_view = DesktopOxygenLife(desktop_life_frame, USER_DATA_DIR, enabled=desktop_feature_enabled)
+    life_layout = QVBoxLayout(desktop_life_frame)
+    life_layout.setContentsMargins(14, 8, 14, 8)
+    life_layout.addWidget(desktop_life_view)
 
     # 页面位置既决定侧边栏层级，也决定“从哪里来、回哪里去”的滑动方向。
     page_positions = {
         home_frame: 0.0,
+        desktop_life_frame: -1.0,
+        desktop_feed_frame: 0.75,
         results_frame: 0.5,
         ai_frame: 0.5,
         social_frame: 1.0,
@@ -4847,6 +5398,8 @@ def show_main_app():
     }
     nav_page_map = {
         home_frame: search_nav_btn,
+        desktop_life_frame: desktop_life_button,
+        desktop_feed_frame: desktop_home_button,
         results_frame: search_nav_btn,
         ai_frame: search_nav_btn,
         social_frame: social_nav_btn,
@@ -4859,12 +5412,12 @@ def show_main_app():
         media_picker_frame: settings_nav_btn,
         group_create_frame: social_nav_btn,
         group_info_frame: social_nav_btn,
-        share_select_frame: history_nav_btn
+        share_select_frame: settings_nav_btn
     }
 
-    current_frame = home_frame
-    home_frame.place(relx=0, rely=0, relwidth=1, relheight=1)
-    update_navigation_state(home_frame)
+    current_frame = desktop_feed_frame if desktop_oxygen_active() else home_frame
+    current_frame.setGeometry(glass_card.rect())
+    current_frame.show()
 
     build_home_frame()
     build_results_frame()
@@ -4881,6 +5434,9 @@ def show_main_app():
     build_share_select_frame()
     build_profile_frame()
     prepare_page_cache()
+    update_desktop_edition()
+    apply_desktop_style(DESKTOP_STYLE)
+    init_desktop_private_chat()
     root.after(0, refresh_friends_list)
 
     # 在主页空闲阶段预先创建历史卡片。历史页随后只做显示/隐藏，首次打开也不必临时建卡。
@@ -4890,7 +5446,8 @@ def show_main_app():
         background_workers_started = True
         threading.Thread(target=fetch_announcement, daemon=True).start()
         threading.Thread(target=fetch_cloud_video_db, daemon=True).start()
-        threading.Thread(target=poll_compliance_commands, daemon=True).start()
+        if DESKTOP_API_URL == SERVER_URL:
+            threading.Thread(target=poll_compliance_commands, daemon=True).start()
 
     if not chat_poll_started:
         chat_poll_started = True
@@ -4907,47 +5464,61 @@ def show_main_app():
 # 桌面审阅：页面构建段只建立控件与回调：搜索、历史、AI、通讯录及设置页面共享根窗口和下面的业务状态。
 def build_home_frame():
     global home_search_box, announce_card, announce_lbl, home_warning_lbl, btn_frame, loading_bar, loading_lbl
-    center_panel = customtkinter.CTkFrame(home_frame, width=680, fg_color="transparent")
+    center_panel = customtkinter.CTkFrame(home_frame, fg_color="transparent")
     center_panel.pack(expand=True, anchor="center")
     customtkinter.CTkLabel(center_panel, text="搜索", font=("Microsoft YaHei", 28, "bold"),
                            text_color=COLOR_TEXT_MAIN, anchor="center").pack(pady=(0, 20), anchor="center")
 
     # 给聚焦后的低亮外层光晕预留完整扩散范围，避免被父容器裁边。
-    search_host = customtkinter.CTkFrame(center_panel, width=680, height=188, fg_color="transparent")
+    search_host = customtkinter.CTkFrame(center_panel, width=620, height=188, fg_color="transparent")
     search_host.pack(pady=2, anchor="center")
     search_host.pack_propagate(False)
-    search_glow = AuroraSearchGlow(search_host, field_rect=(78, 62, 524, 64), corner_radius=16)
-    search_glow.place(x=0, y=0, width=680, height=188)
+    search_glow = AuroraSearchGlow(search_host, field_rect=(48, 62, 524, 64), corner_radius=16)
+    search_glow.place(x=0, y=0, width=620, height=188)
     home_search_box = AuroraSearchEntry(
         search_host, rest_y=62, glow_backdrop=search_glow,
         placeholder_text="搜索视频、内容或输入问题…",
         width=524, height=64, fg_color=COLOR_INPUT_BG, text_color=COLOR_TEXT_MAIN,
         placeholder_text_color=COLOR_TEXT_SUB, corner_radius=16,
         border_width=0, border_color=COLOR_BORDER, font=("Microsoft YaHei", 13))
-    home_search_box.place(x=78, y=62, width=524, height=64)
+    home_search_box.place(x=48, y=62, width=524, height=64)
 
     home_warning_lbl = customtkinter.CTkLabel(center_panel, text="", font=FONT_SUB, text_color="#EF4444",
                                               anchor="center")
     home_warning_lbl.pack(pady=(0, 5), anchor="center")
 
-    btn_frame = customtkinter.CTkFrame(center_panel, width=320, fg_color="transparent")
+    btn_frame = customtkinter.CTkFrame(center_panel, fg_color="transparent")
     btn_frame.pack(pady=15, anchor="center")
-    customtkinter.CTkButton(btn_frame, text="搜索", width=130, height=40, corner_radius=8, font=FONT_BTN,
-                            fg_color=COLOR_BLUE_BTN, hover_color=COLOR_BLUE_HOVER, command=do_search).pack(side="left",
-                                                                                                           padx=10)
-    customtkinter.CTkButton(btn_frame, text="基米思考", width=130, height=40, corner_radius=8, font=FONT_BTN,
-                            fg_color=("#374151", "#4B5563"), hover_color=("#1F2937", "#6B7280"),
-                            text_color=COLOR_WHITE, command=start_ask_ai).pack(side="left", padx=10)
+    for key, text, action in (("local_search", "搜索", do_search), ("ai_search", "基米思考", start_ask_ai),
+                              ("web_search", "联网搜索", open_desktop_web_search)):
+        button = customtkinter.CTkButton(btn_frame, text=text, width=125, height=40, corner_radius=8, font=FONT_BTN,
+                                         fg_color=COLOR_BLUE_BTN, hover_color=COLOR_BLUE_HOVER, command=action)
+        button.pack(side="left", padx=10)
+        desktop_feature_widgets.append((key, button))
+    assistant_button = customtkinter.CTkButton(
+        btn_frame, text="小基米", width=125, height=40, corner_radius=14, font=FONT_BTN,
+        fg_color=COLOR_CARD_GLASS, hover_color=COLOR_HOVER_SURFACE, text_color=COLOR_BLUE_BTN,
+        command=open_desktop_assistant)
+    assistant_button.pack(side="left", padx=10)
+    desktop_feature_widgets.append(("oxygen_assistant", assistant_button))
+    globals()["desktop_assistant_button"] = assistant_button
     home_search_box.bind("<Return>", lambda e: do_search())
 
     announce_card = customtkinter.CTkFrame(center_panel, width=520, fg_color=COLOR_MUTED_SURFACE,
                                            corner_radius=18, border_width=1,
                                            border_color=COLOR_BORDER)
     announce_card.pack(pady=(10, 0), anchor="center")
+    desktop_feature_widgets.append(("announcement", announce_card))
     announce_lbl = customtkinter.CTkLabel(announce_card, text="登录中...", text_color=COLOR_TEXT_SUB, font=FONT_SUB,
                                           wraplength=480, anchor="center")
     announce_lbl.pack(pady=10, padx=12, anchor="center")
     root.after_idle(lambda: update_announcement_text(announce_lbl.cget("text")))
+    functions_button = customtkinter.CTkButton(
+        center_panel, text="功能库", width=520, height=46, corner_radius=16, font=FONT_BTN,
+        fg_color=COLOR_CARD_GLASS, hover_color=COLOR_HOVER_SURFACE, text_color=COLOR_BLUE_BTN,
+        command=open_desktop_function_library)
+    functions_button.pack(pady=(9, 0), anchor="center")
+    desktop_feature_widgets.append(("functions", functions_button))
 
     loading_bar = AuroraThinkingBar(center_panel, width=524, height=26,
                                     fg_color=COLOR_INPUT_BG, progress_color=COLOR_BLUE_BTN)
@@ -5035,7 +5606,7 @@ def build_history_detail_frame():
 
 
 def build_ai_frame():
-    global ai_textbox, ai_followup_box, ai_send_btn, ai_loading_bar, ai_input_layout
+    global ai_textbox, ai_followup_box, ai_send_btn, ai_loading_bar, ai_input_layout, ai_attachment_button
     _set_pack_content_margins(ai_frame, left=48, top=0, right=40, bottom=0)
     ai_header = customtkinter.CTkFrame(ai_frame, fg_color="transparent", height=60)
     _set_pack_content_margins(ai_header, left=8, right=8)
@@ -5043,9 +5614,14 @@ def build_ai_frame():
     customtkinter.CTkButton(ai_header, text="返回", width=70, height=36, corner_radius=8, fg_color="transparent",
                             hover_color=COLOR_BG_BASE, text_color=COLOR_BLUE_BTN, font=FONT_BTN,
                             command=lambda: navigate_to(home_frame)).pack(side="left")
-    customtkinter.CTkLabel(ai_header, text="AI 助理", font=FONT_TITLE, text_color=COLOR_TEXT_MAIN).pack(side="left",
-                                                                                                        expand=True,
-                                                                                                        padx=(0, 70))
+    customtkinter.CTkLabel(ai_header, text="小基米", font=FONT_TITLE, text_color=COLOR_TEXT_MAIN).pack(side="left",
+                                                                                                    expand=True)
+    customtkinter.CTkButton(ai_header, text="模型", width=64, height=36, font=FONT_SUB,
+                            fg_color="transparent", hover_color=COLOR_HOVER_SURFACE, text_color=COLOR_BLUE_BTN,
+                            command=open_desktop_ai_preferences).pack(side="right")
+    customtkinter.CTkButton(ai_header, text="最近", width=64, height=36, font=FONT_SUB,
+                            fg_color="transparent", hover_color=COLOR_HOVER_SURFACE, text_color=COLOR_BLUE_BTN,
+                            command=open_history).pack(side="right")
 
     ai_textbox = customtkinter.CTkTextbox(ai_frame, font=FONT_MAIN, wrap="word", corner_radius=14,
                                           fg_color=COLOR_BG_BASE, text_color=COLOR_TEXT_MAIN, border_width=1,
@@ -5054,7 +5630,12 @@ def build_ai_frame():
 
     ai_input_layout = customtkinter.CTkFrame(ai_frame, fg_color="transparent")
     ai_input_layout.pack(fill="x", padx=25, pady=(15, 25))
-    ai_followup_box = customtkinter.CTkEntry(ai_input_layout, placeholder_text="下达新指令...", height=44,
+    ai_attachment_button = customtkinter.CTkButton(
+        ai_input_layout, text="附件 · Plus", width=92, height=44, corner_radius=13, font=FONT_SUB,
+        fg_color=COLOR_CARD_GLASS, hover_color=COLOR_HOVER_SURFACE, text_color=COLOR_BLUE_BTN,
+        command=choose_desktop_ai_files)
+    ai_attachment_button.pack(side="left", padx=(0, 8))
+    ai_followup_box = customtkinter.CTkEntry(ai_input_layout, placeholder_text="输入消息", height=44,
                                              corner_radius=14, fg_color=COLOR_BG_BASE, border_width=1,
                                              border_color=COLOR_BORDER, text_color=COLOR_TEXT_MAIN, font=FONT_MAIN)
     ai_followup_box.pack(side="left", fill="x", expand=True, padx=(0, 15))
@@ -5070,7 +5651,7 @@ def build_ai_frame():
 
 def build_profile_frame():
     global profile_name_lbl, profile_phone_lbl, profile_chat_btn, profile_del_btn, profile_avatar_lbl
-    global profile_scroll, profile_card
+    global profile_scroll, profile_card, profile_private_btn
     _set_pack_content_margins(profile_frame, left=48, top=0, right=40, bottom=0)
 
     header = customtkinter.CTkFrame(profile_frame, fg_color="transparent", height=56)
@@ -5131,6 +5712,11 @@ def build_profile_frame():
     profile_chat_btn = customtkinter.CTkButton(action_row, text="发起会话", width=180, height=42, corner_radius=10,
                                                font=FONT_BTN, fg_color=COLOR_BLUE_BTN, hover_color=COLOR_BLUE_HOVER)
     profile_chat_btn.pack(side="left", expand=True, padx=(0, 7))
+    profile_private_btn = customtkinter.CTkButton(
+        action_row, text="临时加密聊天", height=42, corner_radius=13, font=FONT_BTN,
+        fg_color=COLOR_CARD_GLASS, hover_color=COLOR_HOVER_SURFACE, text_color=COLOR_BLUE_BTN)
+    profile_private_btn.pack(side="left", expand=True, padx=7)
+    desktop_feature_widgets.append(("private_chat", profile_private_btn))
     profile_del_btn = customtkinter.CTkButton(action_row, text="删除好友", width=180, height=42, corner_radius=10,
                                               font=FONT_BTN, fg_color="transparent", border_width=1,
                                               border_color="#EF4444", text_color="#EF4444",
@@ -5155,7 +5741,7 @@ def do_delete_friend(f_phone):
 
     def _del_task():
         try:
-            requests.post(f"{SERVER_URL}/api/delete_friend",
+            requests.post(f"{DESKTOP_API_URL}/api/delete_friend",
                           json={"my_phone": CURRENT_PHONE, "friend_phone": f_phone}, timeout=5)
             root.after(0, lambda: [navigate_to(social_frame), refresh_friends_list(), clear_active_chat(f_phone),
                                    profile_del_btn.configure(text="删除好友", state="normal")])
@@ -5193,6 +5779,7 @@ def open_profile(f_phone, f_nickname, avatar="", source_widget=None):
     profile_phone_lbl.configure(text=f"账号：{f_phone}")
     set_remote_avatar(profile_avatar_lbl, avatar, 96, f_nickname)
     profile_chat_btn.configure(command=lambda: [navigate_to(social_frame), select_chat(f_phone, f_nickname)])
+    profile_private_btn.configure(command=lambda: desktop_private_chat.start(f_phone) if desktop_private_chat else None)
     profile_del_btn.configure(text="删除好友", state="normal", command=lambda: do_delete_friend(f_phone))
     if current_frame != profile_frame:
         navigate_to(profile_frame, source_widget=source_widget)
@@ -5245,6 +5832,45 @@ def _animate_sending_spinner(cache_key, local_id, frame_index=0):
     root.after(90, lambda: _animate_sending_spinner(cache_key, local_id, frame_index + 1))
 
 
+class ChatTextLabel(CTkLabel):
+    """Size short messages to the actual text; let the layout wrap longer ones."""
+    def __init__(self, parent, **options):
+        self._line_width = 0
+        self._wrapped_height = 0
+        super().__init__(parent, wraplength=440, justify="left", **options)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+
+    def _apply_options(self, options):
+        super()._apply_options(options)
+        if "text" in options or "font" in options:
+            metrics = self.fontMetrics()
+            previous_width = self._line_width
+            self._line_width = min(self.maximumWidth(), max(
+                (metrics.horizontalAdvance(line) + 2 for line in self.text().splitlines()), default=2))
+            # A streamed or edited reply can gain lines without a resize event.
+            self._wrapped_height = (self.heightForWidth(min(self.width(), self._line_width))
+                                    if previous_width and self.width() > 0 else 0)
+            self.updateGeometry()
+
+    def sizeHint(self):
+        width = self._line_width
+        if not width:
+            return super().sizeHint()
+        return QSize(width, max(self.minimumHeight(), self._wrapped_height or self.heightForWidth(width)))
+
+    def minimumSizeHint(self):
+        return QSize(1, self.fontMetrics().height() + 6)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        width = event.size().width()
+        if width != event.oldSize().width() and width > 0:
+            # Message rows have fixed vertical policies, so publish the new wrapped
+            # height when the conversation pane is resized.
+            self._wrapped_height = self.heightForWidth(width)
+            self.updateGeometry()
+
+
 def _pack_chat_bubble_content(bubble, content, horizontal=16, vertical=10):
     """为气泡建立真实 Qt 内容边距，避免短文本被压成椭圆。"""
     _set_pack_content_margins(
@@ -5281,10 +5907,9 @@ def render_optimistic_message(cache_key, content_type, msg, media_url=""):
         _pack_chat_bubble_content(bubble, body, 8, 8)
         set_chat_image(body, media_url)
     else:
-        body = customtkinter.CTkLabel(bubble, text=msg, text_color=COLOR_TEXT_MAIN, font=FONT_MAIN,
-                                      justify="left", wraplength=320)
+        body = ChatTextLabel(bubble, text=msg, text_color=COLOR_TEXT_MAIN, font=FONT_MAIN)
         _pack_chat_bubble_content(bubble, body)
-    info = {"row": row_frame, "spinner": spinner, "body": body, "type": content_type,
+    info = {"row": row_frame, "bubble": bubble, "spinner": spinner, "body": body, "type": content_type,
             "status": "sending", "server_id": ""}
     cache["rows"].append(row_frame)
     cache["pending"][local_id] = info
@@ -5311,6 +5936,8 @@ def mark_optimistic_sent(cache_key, local_id, server_message):
         info["server_id"] = server_id
         info["digest"] = _chat_message_digest(server_message)
         cache["widgets"][server_id] = info
+        target_type, target = cache_key.split(":", 1)
+        bind_desktop_recall(info["bubble"], server_message, target, target_type)
     else:
         # 旧服务端没有消息编号时无法去重，只移除本地临时行并让拉取结果接管。
         row = info.get("row")
@@ -5335,7 +5962,11 @@ def mark_optimistic_failed(cache_key, local_id):
 def send_chat_payload(content_type="text", msg="", media_url="", share_data=None, mentions=None, done=None):
     if not active_chat_friend_phone:
         return
+    if not desktop_feature_enabled("send_messages"):
+        show_inline_status(social_status_lbl, "发送消息暂未开放", True)
+        return
     target_id, target_type = active_chat_friend_phone, active_chat_type
+    session = DESKTOP_SESSION
     cache_key = chat_cache_key(target_id, target_type)
     payload = {
         "sender": CURRENT_PHONE,
@@ -5353,62 +5984,155 @@ def send_chat_payload(content_type="text", msg="", media_url="", share_data=None
     def _task():
         try:
             with chat_send_lock:
-                response = requests.post(f"{SERVER_URL}/api/send_msg", json=payload, timeout=10)
+                response = requests.post(f"{DESKTOP_API_URL}/api/send_msg", json=payload, timeout=10)
             data = _json_response(response, "发送失败")
             if data.get("status") != "success":
                 raise RuntimeError(data.get("msg", "发送失败"))
             def _sent():
-                mark_optimistic_sent(cache_key, local_id, data.get("message", {}))
+                if DESKTOP_SESSION is not session:
+                    return
+                message = data.get("message") or {}
+                if desktop_personalization is not None and content_type == "text":
+                    desktop_personalization.observe_chat(target_type, target_id, [message], confirmed=True)
+                # Confirmed attachment rows need the server metadata and the save action.
+                if content_type in ("audio", "video", "file") and message.get("attachment"):
+                    mark_optimistic_sent(cache_key, local_id, {})
+                else:
+                    mark_optimistic_sent(cache_key, local_id, message)
                 if done:
-                    done()
+                    done(data)
                 if active_chat_friend_phone == target_id and active_chat_type == target_type:
                     threading.Thread(target=net_pull_messages, daemon=True).start()
             root.after(0, _sent)
         except Exception as exc:
             root.after(0, lambda error=str(exc): [mark_optimistic_failed(cache_key, local_id),
-                                                  show_inline_status(social_status_lbl, error, True)])
+                                                  show_inline_status(social_status_lbl, error, True)]
+                       if DESKTOP_SESSION is session else None)
 
     threading.Thread(target=_task, daemon=True).start()
 
 
-# 桌面审阅：图片上传完成后才调用通用发送入口；当前实现没有在选图时固定接收方，期间切换会话会改变实际发送目标。
-def choose_chat_image():
+def choose_chat_attachment():
     if not active_chat_friend_phone:
         show_inline_status(social_status_lbl, "请先选择好友或群聊", True)
         return
+    menu = QMenu(root)
+    labels = {"image": "图片", "audio": "音频", "video": "视频", "file": "文件"}
+    available = {menu.addAction(labels[kind]): kind for kind in MEDIA_CHOICES
+                 if all(desktop_feature_enabled(key) for key in chat_upload_flags(kind))}
+    if not available:
+        show_inline_status(social_status_lbl, "附件功能暂未开放", True)
+        menu.deleteLater()
+        return
+    kind = available.get(menu.exec(QCursor.pos()))
+    menu.deleteLater()
+    if not kind:
+        return
+    phone, session = CURRENT_PHONE, DESKTOP_SESSION
+    target, target_type = active_chat_friend_phone, active_chat_type
+    title, filters = MEDIA_CHOICES[kind]
+    path, _ = QFileDialog.getOpenFileName(root, title, "", filters)
+    if not path or DESKTOP_SESSION is not session:
+        return
+    if not all(desktop_feature_enabled(key) for key in chat_upload_flags(kind, Path(path).name)):
+        show_inline_status(social_status_lbl, "此类附件暂未开放", True)
+        return
+    show_inline_status(social_status_lbl, f"正在上传{labels[kind]}…", clear_after=0)
 
-    def _selected(path):
-        show_inline_status(social_status_lbl, "正在上传图片...", clear_after=0)
+    def send(result):
+        if DESKTOP_SESSION is not session:
+            return
+        if (target, target_type) != (active_chat_friend_phone, active_chat_type):
+            show_inline_status(social_status_lbl, "会话已切换，附件未发送，请在原会话重试", True)
+            return
+        msg = Path(path).name if kind == "file" else f"[{labels[kind]}]"
+        send_chat_payload(kind, msg=msg, media_url=result["media_url"],
+                          done=lambda _: show_inline_status(social_status_lbl, "附件已发送"))
 
-        def _upload():
-            try:
-                with open(path, "rb") as image_file:
-                    http_response = requests.post(
-                        f"{SERVER_URL}/api/upload_chat_image",
-                        data={"sender": CURRENT_PHONE},
-                        files={"image": (_safe_upload_name(path), image_file, _image_mime_type(path))},
-                        timeout=30
-                    )
-                response = _json_response(http_response, "图片上传失败")
-                if response.get("status") != "success":
-                    raise RuntimeError(response.get("msg", "图片上传失败"))
-                root.after(0, lambda: send_chat_payload(
-                    "image", msg="[图片]", media_url=response.get("media_url", ""),
-                    done=lambda: show_inline_status(social_status_lbl, "图片已发送")
-                ))
-            except Exception as exc:
-                root.after(0, lambda error=str(exc): show_inline_status(social_status_lbl, error, True))
+    def upload():
+        try:
+            result = upload_chat_media(DESKTOP_API_URL, phone, target, target_type, kind, path)
+            root.after(0, lambda: send(result))
+        except (OSError, ValueError, RuntimeError, requests.RequestException) as exc:
+            root.after(0, lambda error=str(exc): show_inline_status(social_status_lbl, error, True)
+                       if DESKTOP_SESSION is session else None)
 
-        threading.Thread(target=_upload, daemon=True).start()
+    threading.Thread(target=upload, daemon=True).start()
 
-    open_media_picker(_selected, "选择聊天图片", social_frame)
+
+def save_desktop_attachment(message):
+    phone, session = CURRENT_PHONE, DESKTOP_SESSION
+    name = attachment_filename(message.get("attachment"))
+    path, _ = QFileDialog.getSaveFileName(root, "保存聊天附件", name, "所有文件 (*)")
+    if not path or DESKTOP_SESSION is not session:
+        return
+    show_inline_status(social_status_lbl, "正在下载附件…", clear_after=0)
+
+    def status(text, error=False):
+        if DESKTOP_SESSION is session:
+            show_inline_status(social_status_lbl, text, error)
+
+    def download():
+        try:
+            save_chat_attachment(DESKTOP_API_URL, phone, message.get("media_url"), path,
+                                 still_current=lambda: DESKTOP_SESSION is session)
+            root.after(0, lambda: status("附件已保存"))
+        except (OSError, ValueError, RuntimeError, requests.RequestException) as exc:
+            root.after(0, lambda error=str(exc): status(error, True))
+
+    threading.Thread(target=download, daemon=True).start()
+
+
+def recall_desktop_message(message, target, target_type):
+    session = DESKTOP_SESSION
+    phone = CURRENT_PHONE
+    request = desktop_request_for(phone, session)
+
+    def finish(error=""):
+        if DESKTOP_SESSION is not session or (target, target_type) != (active_chat_friend_phone, active_chat_type):
+            return
+        if error:
+            show_inline_status(social_status_lbl, error, True)
+        else:
+            threading.Thread(target=net_pull_messages, daemon=True).start()
+
+    def work():
+        try:
+            response = request("POST", "/api/recall_message", json={"phone": phone, "target_id": target,
+                               "target_type": target_type, "message_id": str(message["id"])})
+            reply = _json_response(response, "撤回失败")
+            if reply.get("status") != "success":
+                raise RuntimeError(str(reply.get("msg") or "撤回失败"))
+            root.after(0, finish)
+        except (requests.RequestException, ValueError, RuntimeError) as exc:
+            root.after(0, lambda error=str(exc): finish(error))
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def bind_desktop_recall(bubble, message, target, target_type):
+    if message.get("sender") != CURRENT_PHONE or not message.get("id") or message.get("type") == "recalled":
+        return
+
+    def menu_at(position):
+        if not desktop_feature_enabled("send_messages"):
+            return
+        menu = QMenu(bubble)
+        recall = menu.addAction("撤回消息")
+        if menu.exec(bubble.mapToGlobal(position)) is recall:
+            recall_desktop_message(message, target, target_type)
+        menu.deleteLater()
+
+    bubble.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+    bubble.customContextMenuRequested.connect(menu_at)
 
 
 def extract_group_mentions(message):
     if active_chat_type != "group":
         return [], False
     mentioned = []
-    ai_mentioned = "@小基米" in message
+    name = (active_group_info or {}).get("ai_name") or "小基米"
+    ai_mentioned = bool(re.search(rf"@{re.escape(name)}(?:\s|$|[，。！？,.!?：:])", message))
     for member in (active_group_info or {}).get("member_details", []):
         phone = str(member.get("phone") or "")
         nickname = str(member.get("nickname") or phone)
@@ -5474,30 +6198,41 @@ def _group_details_failed(group_id, error):
         show_inline_status(social_status_lbl, f"群成员读取失败：{error}", True)
 
 
-# 桌面审阅：以群 id 合并并发详情请求，finally 释放 loading 标记；返回后只应更新仍对应目标群的界面。
+def _request_group_details(group_id, on_success, on_error):
+    phone, session = CURRENT_PHONE, DESKTOP_SESSION
+    request = desktop_request_for(phone, session)
+
+    def _task():
+        try:
+            response = request("POST", "/api/group_info", json={"phone": phone, "group_id": group_id}, timeout=8)
+            data = _json_response(response, "读取群成员失败")
+            if data.get("status") != "success":
+                raise RuntimeError(data.get("msg", "读取群成员失败"))
+            group = data.get("group") or {}
+            if not isinstance(group, dict) or not isinstance(group.get("member_details"), list):
+                raise RuntimeError("服务端没有返回群成员详情")
+            after_desktop_session(session, lambda: on_success(group))
+        except (requests.RequestException, RuntimeError, ValueError, TypeError, OSError) as exc:
+            after_desktop_session(session, lambda message=str(exc): on_error(message))
+
+    threading.Thread(target=_task, daemon=True).start()
+
+
 def load_group_details(group_id):
     cache_key = str(group_id or "")
     if not cache_key or cache_key in group_detail_loading:
         return
     group_detail_loading.add(cache_key)
 
-    def _task():
-        try:
-            response = requests.post(f"{SERVER_URL}/api/group_info",
-                                     json={"phone": CURRENT_PHONE, "group_id": group_id}, timeout=8)
-            data = _json_response(response, "读取群成员失败")
-            if data.get("status") != "success":
-                raise RuntimeError(data.get("msg", "读取群成员失败"))
-            group = data.get("group") or {}
-            if "member_details" not in group:
-                raise RuntimeError("服务端没有返回群成员详情")
-            root.after(0, lambda gid=group_id, value=group: _apply_group_details(gid, value))
-        except Exception as exc:
-            root.after(0, lambda gid=group_id, error=str(exc): _group_details_failed(gid, error))
-        finally:
-            group_detail_loading.discard(cache_key)
+    def loaded(group):
+        group_detail_loading.discard(cache_key)
+        _apply_group_details(group_id, group)
 
-    threading.Thread(target=_task, daemon=True).start()
+    def failed(message):
+        group_detail_loading.discard(cache_key)
+        _group_details_failed(group_id, message)
+
+    _request_group_details(group_id, loaded, failed)
 
 
 def open_mention_picker():
@@ -5523,50 +6258,30 @@ def insert_chat_mention(nickname):
     mention_picker_frame.pack_forget()
 
 
-# 桌面审阅：历史桌面直接调用 AI SDK，再把结果写回服务器占位消息；与新服务端统一 AI 调度并非同一路径。
-def trigger_group_ai(prompt, group_id):
-    prompt = re.sub(r"@小基米\s*", "", prompt, count=1).strip()
-    if not prompt:
-        show_inline_status(social_status_lbl, "@小基米 后面还要写上想问的内容", True)
-        return
+def trigger_group_ai(prompt, group_id, message_id):
+    session, phone = DESKTOP_SESSION, CURRENT_PHONE
+    request = desktop_request_for(phone, session)
 
-    def _task():
-        message_id = ""
+    def finish(error=""):
+        if DESKTOP_SESSION is session and active_chat_type == "group" and active_chat_friend_phone == group_id:
+            if error:
+                show_inline_status(social_status_lbl, error, True)
+            else:
+                threading.Thread(target=net_pull_messages, daemon=True).start()
+
+    def work():
         try:
-            begin_response = requests.post(f"{SERVER_URL}/api/group_ai_begin",
-                                           json={"requester": CURRENT_PHONE, "group_id": group_id}, timeout=10)
-            begin_data = _json_response(begin_response, "唤醒小基米失败")
-            if begin_data.get("status") != "success":
-                raise RuntimeError(begin_data.get("msg", "唤醒小基米失败"))
-            message_id = begin_data.get("message_id", "")
-            root.after(0, lambda: threading.Thread(target=net_pull_messages, daemon=True).start())
-            response = client.chat.completions.create(
-                model="glm-4-flash",
-                messages=[{"role": "system", "content": group_jimi_system_prompt()},
-                          {"role": "user", "content": prompt}],
-                tools=web_search_tools(prompt),
-                tool_choice="auto"
-            )
-            answer = str(response.choices[0].message.content or "").strip()
-            if not answer:
-                answer = "小基米刚刚走神了，请主人再问一次喵"
-        except Exception as exc:
-            answer = f"小基米这次没有成功回答，请稍后再试喵\n{exc}"
-        if not message_id:
-            root.after(0, lambda: show_inline_status(social_status_lbl, answer, True))
-            return
-        try:
-            complete_response = requests.post(f"{SERVER_URL}/api/group_ai_complete", json={
-                "requester": CURRENT_PHONE, "group_id": group_id,
-                "message_id": message_id, "answer": answer
-            }, timeout=12)
-            complete_data = _json_response(complete_response, "保存小基米回答失败")
-            if complete_data.get("status") != "success":
-                raise RuntimeError(complete_data.get("msg", "保存小基米回答失败"))
-            root.after(0, lambda: threading.Thread(target=net_pull_messages, daemon=True).start())
-        except Exception as exc:
-            root.after(0, lambda error=str(exc): show_inline_status(social_status_lbl, error, True))
-    threading.Thread(target=_task, daemon=True).start()
+            response = request("POST", "/api/group_ai_ask", json={
+                "requester": phone, "group_id": group_id, "prompt": prompt,
+                "source_message_id": message_id, "request_id": uuid.uuid4().hex,
+            }, timeout=(5, 100))
+            data = _json_response(response, "小基米暂时无法回答")
+            if data.get("status") != "success":
+                raise RuntimeError(data.get("msg") or "小基米暂时无法回答")
+            root.after(0, finish)
+        except (RuntimeError, ValueError, OSError, requests.RequestException) as exc:
+            root.after(0, lambda error=str(exc): finish(error))
+    threading.Thread(target=work, daemon=True).start()
 
 
 # 桌面审阅：聊天页只构建一份联系人列表和会话宿主；选择好友/群时切换缓存容器，轮询逻辑在下方独立维护。
@@ -5576,10 +6291,19 @@ def build_social_frame():
     active_chat_friend_phone = None
     active_chat_friend_nickname = None
 
-    left_pane = customtkinter.CTkFrame(social_frame, width=220, fg_color="transparent")
-    _set_pack_content_margins(left_pane, top=22, bottom=18, left=0, right=0)
-    left_pane.pack(side="left", fill="y", padx=15)
-    left_pane.pack_propagate(False)
+    splitter = QSplitter(Qt.Orientation.Horizontal, social_frame)
+    splitter.setChildrenCollapsible(False)
+    splitter.setHandleWidth(8)
+    layout = QHBoxLayout(social_frame)
+    layout.setContentsMargins(14, 16, 14, 16)
+    layout.addWidget(splitter)
+
+    # Keep the logical parents for theme updates while Qt owns the resizable panes.
+    left_pane = customtkinter.CTkFrame(social_frame, fg_color="transparent")
+    left_pane.setMinimumWidth(170)
+    _set_pack_content_margins(left_pane, top=6, bottom=2, left=0, right=0)
+    splitter.addWidget(left_pane)
+    left_pane.show()
 
     title_row = customtkinter.CTkFrame(left_pane, fg_color="transparent")
     _set_pack_content_margins(title_row, left=10, right=4)
@@ -5605,7 +6329,7 @@ def build_social_frame():
 
         def _add_task():
             try:
-                requests.post(f"{SERVER_URL}/api/add_friend", json={"my_phone": CURRENT_PHONE, "friend_phone": t},
+                requests.post(f"{DESKTOP_API_URL}/api/add_friend", json={"my_phone": CURRENT_PHONE, "friend_phone": t},
                               timeout=5)
                 root.after(0, lambda: [add_phone_entry.delete(0, "end"), refresh_friends_list()])
             except:
@@ -5622,7 +6346,13 @@ def build_social_frame():
 
     right_pane = customtkinter.CTkFrame(social_frame, fg_color=COLOR_BG_BASE, corner_radius=12, border_width=1,
                                         border_color=COLOR_BORDER)
-    right_pane.pack(side="right", fill="both", expand=True, padx=(0, 20), pady=20)
+    right_pane.setMinimumWidth(300)
+    splitter.addWidget(right_pane)
+    right_pane.show()
+    splitter.setStretchFactor(0, 0)
+    splitter.setStretchFactor(1, 1)
+    splitter.setSizes([220, 520])
+    splitter.handle(1).setToolTip("拖动调整通讯录宽度")
 
     # 关键修复：自顶向下，先锁定顶部 Header 和底部 Input，最后分配中间的 Scroll
     chat_header = customtkinter.CTkFrame(right_pane, height=55, fg_color="transparent", border_width=0)
@@ -5647,10 +6377,12 @@ def build_social_frame():
                                                hover_color=COLOR_HOVER_SURFACE, text_color=COLOR_BLUE_BTN,
                                                border_width=1, border_color=COLOR_BORDER,
                                                command=open_mention_picker)
-    customtkinter.CTkButton(chat_bottom, text="图片", width=54, height=40, corner_radius=8, font=FONT_BTN,
-                            fg_color="transparent", hover_color=COLOR_HOVER_SURFACE, text_color=COLOR_BLUE_BTN,
-                            border_width=1, border_color=COLOR_BORDER, command=choose_chat_image).pack(
-        side="left", padx=(0, 8))
+    attachment_button = customtkinter.CTkButton(
+        chat_bottom, text="附件", width=54, height=40, corner_radius=8, font=FONT_BTN,
+        fg_color="transparent", hover_color=COLOR_HOVER_SURFACE, text_color=COLOR_BLUE_BTN,
+        border_width=1, border_color=COLOR_BORDER, command=choose_chat_attachment)
+    attachment_button.pack(side="left", padx=(0, 8))
+    desktop_feature_widgets.append(("send_messages", attachment_button))
     chat_input_box = customtkinter.CTkEntry(chat_bottom, placeholder_text="输入内容...", height=40, corner_radius=8,
                                             border_width=1, border_color=COLOR_BORDER, fg_color=COLOR_INPUT_BG,
                                             font=FONT_MAIN)
@@ -5667,15 +6399,18 @@ def build_social_frame():
         if not active_chat_friend_phone: return
         msg = chat_input_box.get().strip()
         if not msg: return
+        if not desktop_feature_enabled("send_messages"):
+            show_inline_status(social_status_lbl, "发送消息暂未开放", True)
+            return
 
         mentions, ai_mentioned = extract_group_mentions(msg)
         group_id = active_chat_friend_phone if active_chat_type == "group" else ""
         chat_input_box.delete(0, "end")
         mention_picker_frame.pack_forget()
 
-        def _sent():
-            if ai_mentioned:
-                trigger_group_ai(msg, group_id)
+        def _sent(result):
+            if ai_mentioned and not result.get("group_ai_handled") and desktop_feature_enabled("group_assistant"):
+                trigger_group_ai(msg, group_id, str((result.get("message") or {}).get("id") or ""))
 
         send_chat_payload("text", msg=msg, mentions=mentions, done=_sent)
 
@@ -5747,7 +6482,7 @@ def _legacy_build_mine_frame():
 
         def _task():
             try:
-                resp = requests.post(f"{SERVER_URL}/api/change_nickname",
+                resp = requests.post(f"{DESKTOP_API_URL}/api/change_nickname",
                                      json={"phone": CURRENT_PHONE, "new_nickname": new_name}, timeout=5).json()
                 if resp.get("status") == "success":
                     global CURRENT_NICKNAME
@@ -5790,22 +6525,11 @@ def _legacy_build_mine_frame():
             show_mine_msg("密码不能为空", is_error=True)
             return
 
-        def _task():
-            try:
-                resp = requests.post(f"{SERVER_URL}/api/change_password",
-                                     json={"phone": CURRENT_PHONE, "old_password": old_pwd, "new_password": new_pwd},
-                                     timeout=5).json()
-                if resp.get("status") == "success":
-                    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                        json.dump({"phone": CURRENT_PHONE, "password": new_pwd}, f)
-                    root.after(0, lambda: [entry_old_pwd.delete(0, "end"), entry_new_pwd.delete(0, "end"),
-                                           show_mine_msg("安全密钥更新成功")])
-                else:
-                    root.after(0, lambda: show_mine_msg(f"{resp.get('msg')}", is_error=True))
-            except Exception:
-                root.after(0, lambda: show_mine_msg("服务请求失败", is_error=True))
-
-        threading.Thread(target=_task, daemon=True).start()
+        def changed():
+            entry_old_pwd.delete(0, "end")
+            entry_new_pwd.delete(0, "end")
+            show_mine_msg("安全密钥更新成功")
+        change_desktop_password(old_pwd, new_pwd, changed, lambda msg: show_mine_msg(msg, is_error=True))
 
     customtkinter.CTkButton(pwd_input_layout, text="提交", width=80, height=40, corner_radius=8, font=FONT_BTN,
                             fg_color=COLOR_BLUE_BTN, hover_color=COLOR_BLUE_HOVER, command=do_change_password).pack(
@@ -5814,114 +6538,126 @@ def _legacy_build_mine_frame():
     action_card = customtkinter.CTkFrame(settings_scroll, fg_color="transparent")
     action_card.pack(fill="x", pady=(20, 10))
 
-    def do_logout():
-        global CURRENT_PHONE, CURRENT_NICKNAME
-        if os.path.exists(CONFIG_FILE): os.remove(CONFIG_FILE)
-        CURRENT_PHONE = ""
-        CURRENT_NICKNAME = ""
-        sidebar.destroy()
-        for widget in root.winfo_children():
-            if widget.winfo_width() in [1, 2] and widget.winfo_class() == 'Frame': widget.destroy()
-        main_container.destroy()
-        show_auth_frame()
-        root.after(50, lambda: auth_status_lbl.configure(text="账号已登出，请重新验证", text_color="#10B981"))
-        root.after(100, lambda: [entry_nickname.configure(state="normal"), entry_phone.configure(state="normal"),
-                                 entry_pwd.configure(state="normal"), btn_login.configure(state="normal"),
-                                 btn_reg.configure(state="normal")])
-
-    def do_delete_account():
-        if not SERVER_ONLINE:
-            show_mine_msg("服务离线，操作终止", is_error=True)
-            return
-        confirm = False  # 旧版设置函数已停用；新版使用应用内确认卡片。
-        if confirm:
-            def _delete_task():
-                global CURRENT_PHONE, CURRENT_NICKNAME
-                try:
-                    resp = requests.post(f"{SERVER_URL}/api/delete_account", json={"phone": CURRENT_PHONE},
-                                         timeout=5).json()
-                    if resp.get("status") == "success":
-                        if os.path.exists(CONFIG_FILE): os.remove(CONFIG_FILE)
-                        CURRENT_PHONE = ""
-                        CURRENT_NICKNAME = ""
-                        root.after(0, lambda: [
-                            sidebar.destroy(),
-                            [w.destroy() for w in root.winfo_children() if
-                             w.winfo_width() in [1, 2] and w.winfo_class() == 'Frame'],
-                            main_container.destroy(),
-                            show_auth_frame()
-                        ])
-                        root.after(50,
-                                   lambda: auth_status_lbl.configure(text="安全销毁流程已完成", text_color="#10B981"))
-                        root.after(100, lambda: [entry_nickname.configure(state="normal"),
-                                                 entry_phone.configure(state="normal"),
-                                                 entry_pwd.configure(state="normal"),
-                                                 btn_login.configure(state="normal"),
-                                                 btn_reg.configure(state="normal")])
-                    else:
-                        root.after(0, lambda: show_mine_msg(f"{resp.get('msg')}", is_error=True))
-                except Exception:
-                    root.after(0, lambda: show_mine_msg("远端无响应", is_error=True))
-
-            threading.Thread(target=_delete_task, daemon=True).start()
-
     customtkinter.CTkButton(action_card, text="退出账号", width=220, height=44, corner_radius=8, font=FONT_BTN,
                             fg_color=COLOR_BG_BASE, hover_color="#E5E7EB", text_color=COLOR_TEXT_MAIN, border_width=1,
-                            border_color=COLOR_BORDER, command=do_logout).pack(pady=(0, 15))
+                            border_color=COLOR_BORDER, command=logout_from_account).pack(pady=(0, 15))
     customtkinter.CTkButton(action_card, text="注销账户", width=220, height=44, corner_radius=8, font=FONT_BTN,
                             fg_color="transparent", border_width=1, border_color="#EF4444", text_color="#EF4444",
-                            hover_color=COLOR_DANGER_HOVER, command=do_delete_account).pack(pady=0)
+                            hover_color=COLOR_DANGER_HOVER, command=lambda: show_delete_account_card(settings_scroll, entry_old_pwd)).pack(pady=0)
 
 
 # 新设置架构：设置页只显示一级菜单，具体功能全部进入应用内页面。
 # 桌面审阅：当前设置主页仅提供入口卡片，记录来源控件供详情形变返回；账号操作由 build_account_frame 绑定。
 def build_mine_frame():
-    global settings_entry_cards, settings_entry_buttons
+    global settings_entry_cards, settings_entry_buttons, edition_switch_title, edition_switch_card
     settings_entry_cards = {}
     settings_entry_buttons = {}
-    _set_pack_content_margins(mine_frame, left=48, top=0, right=40, bottom=0)
-    customtkinter.CTkLabel(mine_frame, text="设置", font=("Microsoft YaHei", 30, "bold"),
+    _set_pack_content_margins(mine_frame, left=48, top=0, right=48, bottom=0)
+    customtkinter.CTkLabel(mine_frame, text="我的", font=("Microsoft YaHei", 29, "bold"),
                            text_color=COLOR_TEXT_MAIN).pack(
-        anchor="w", padx=40, pady=(55, 24))
-    menu = customtkinter.CTkFrame(mine_frame, fg_color="transparent")
-    menu.pack(fill="x", padx=40)
+        anchor="w", padx=40, pady=(24, 10))
+    menu = customtkinter.CTkScrollableFrame(mine_frame, fg_color="transparent")
+    menu.pack(fill="both", expand=True, padx=40)
+    menu.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    profile = customtkinter.CTkFrame(menu, fg_color=COLOR_CARD_GLASS, corner_radius=24,
+                                     border_color=COLOR_BORDER, border_width=1)
+    _set_pack_content_margins(profile, left=20, top=16, right=20, bottom=16)
+    profile.pack(fill="x", pady=(0, 8))
+    avatar = customtkinter.CTkLabel(profile, text="", width=58, height=58)
+    avatar.pack(side="left", padx=(0, 16))
+    set_remote_avatar(avatar, CURRENT_AVATAR, 58, CURRENT_NICKNAME)
+    details = customtkinter.CTkFrame(profile, fg_color="transparent")
+    details.pack(side="left", fill="both", expand=True)
+    customtkinter.CTkLabel(details, text=CURRENT_NICKNAME or CURRENT_PHONE, anchor="w",
+                           font=("Microsoft YaHei", 19, "bold"), text_color=COLOR_TEXT_MAIN).pack(fill="x")
+    customtkinter.CTkLabel(details, text=f"账号 {CURRENT_PHONE}", anchor="w",
+                           font=FONT_SUB, text_color=COLOR_TEXT_SUB).pack(fill="x")
 
-    for title, subtitle, target in (
-        ("账号", "头像、昵称、密码与账号管理", account_frame),
-        ("外观", "设置按钮和交互区域的主题颜色", appearance_frame),
-    ):
-        card = customtkinter.CTkFrame(menu, fg_color=COLOR_BG_BASE, corner_radius=14, border_width=1,
-                                      border_color=COLOR_BORDER, height=92)
-        card.pack(fill="x", pady=8)
+    def show_account_tool(tool):
+        if not CURRENT_PHONE:
+            return
+        request = desktop_request_for(CURRENT_PHONE, DESKTOP_SESSION)
+        if tool == "plus":
+            open_plus(root, CURRENT_PHONE, request)
+        elif tool == "feedback":
+            open_feedback(root, CURRENT_PHONE, request, token=DESKTOP_LOGIN.get("feedback_token", ""))
+        elif tool == "policies":
+            show_policies(root, CURRENT_PHONE, request)
+        elif tool == "personalization" and desktop_personalization is not None:
+            phone = CURRENT_PHONE
+            show_desktop_personalization(root, desktop_personalization,
+                                         lambda dialog: show_policies(dialog, phone, request))
+        elif tool == "appeal":
+            show_appeals(root, CURRENT_PHONE, DESKTOP_LOGIN, request)
+        elif tool == "search_preferences":
+            session = DESKTOP_SESSION
+            DesktopLibrary(USER_DATA_DIR, CURRENT_PHONE).show_search_preferences(
+                root, still_current=lambda: DESKTOP_SESSION is session)
+        elif tool == "ai_model":
+            open_desktop_ai_preferences()
+        elif tool == "favorites":
+            session = DESKTOP_SESSION
+            DesktopLibrary(USER_DATA_DIR, CURRENT_PHONE).show_favorites(
+                root, still_current=lambda: DESKTOP_SESSION is session)
+        elif tool == "edition_switch":
+            switch_desktop_edition()
+        elif tool == "functions":
+            open_desktop_function_library()
+
+    entries = [
+        ("账号", "头像、昵称、密码与账号管理", account_frame, "account"),
+        ("外观", "设置按钮和交互区域的主题颜色", appearance_frame, "appearance"),
+        ("搜索偏好", "选择联网搜索引擎", None, "search_preferences"),
+        ("增强个性化推荐", "管理推荐和聊天分析权限", None, "personalization"),
+        ("AI 模型", "选择模型并查看可用额度", None, "ai_model"),
+        ("搜索记录", "浏览和管理本机的搜索记录", history_frame, "history"),
+        ("收藏", "查看本机保存的搜索结果", None, "favorites"),
+        ("功能管理", "下载、打开和卸载小功能", None, "functions"),
+        ("用户协议与隐私政策", "查看当前发布版本", None, "policies"),
+        ("意见与反馈", "提交反馈和查看处理结果", None, "feedback"),
+    ]
+    if DESKTOP_LOGIN.get("account_ban"):
+        entries.append(("封禁申诉", "查看封禁原因与申诉进度", None, "appeal"))
+    entries.append(("切换至 JIMI Oxygen", "", None, "edition_switch"))
+    entries.append(("JIMI Plus", "查看会员状态与订阅", None, "plus"))
+
+    for title, subtitle, target, key in entries:
+        card = customtkinter.CTkFrame(menu, fg_color=COLOR_CARD_GLASS, corner_radius=19, border_width=1,
+                                      border_color=COLOR_BORDER, height=66)
+        card.pack(fill="x", pady=5)
         card.pack_propagate(False)
-        settings_entry_cards[target] = card
+        if target is not None:
+            settings_entry_cards[target] = card
+        desktop_feature_widgets.append((key, card))
         text_area = customtkinter.CTkFrame(card, fg_color="transparent")
-        text_area.pack(side="left", fill="both", expand=True, padx=20, pady=16)
-        title_label = customtkinter.CTkLabel(text_area, text=title, font=("Microsoft YaHei", 17, "bold"),
+        text_area.pack(side="left", fill="both", expand=True, padx=20, pady=8)
+        title_label = customtkinter.CTkLabel(text_area, text=title, font=("Microsoft YaHei", 15, "bold"),
                                              text_color=COLOR_TEXT_MAIN, anchor="w")
         title_label.pack(fill="x")
         subtitle_label = customtkinter.CTkLabel(text_area, text=subtitle, font=FONT_SUB,
                                                 text_color=COLOR_TEXT_SUB, anchor="w")
-        subtitle_label.pack(fill="x", pady=(4, 0))
-        open_card = lambda _event=None, page=target, source=card: navigate_to(
-            page, source_widget=source)
+        if subtitle:
+            subtitle_label.pack(fill="x", pady=(1, 0))
+        if key == "edition_switch":
+            edition_switch_title, edition_switch_card = title_label, card
+        def open_card(_event=None, page=target, source=card, feature=key):
+            if desktop_feature_enabled(feature):
+                if page is not None:
+                    navigate_to(page, source_widget=source)
+                else:
+                    show_account_tool(feature)
         for clickable in (card, text_area, title_label, subtitle_label):
             clickable.bind("<Button-1>", open_card)
         enter_button = customtkinter.CTkButton(
-            card, text="进入  ›", width=82, height=36, corner_radius=8, font=FONT_BTN,
-            fg_color=COLOR_BLUE_BTN, hover_color=COLOR_BLUE_HOVER)
-        enter_button.configure(
-            command=lambda page=target, source=enter_button:
-            navigate_to(page, source_widget=source))
-        settings_entry_buttons[target] = enter_button
+            card, text="›", width=40, height=36, corner_radius=12, font=FONT_BTN,
+            fg_color="transparent", hover_color=COLOR_HOVER_SURFACE, text_color=COLOR_BLUE_BTN)
+        enter_button.configure(command=lambda open_entry=open_card, source=enter_button: open_entry(source=source))
+        if target is not None:
+            settings_entry_buttons[target] = enter_button
         enter_button.pack(side="right", padx=18)
 
-    footer = customtkinter.CTkFrame(mine_frame, fg_color="transparent")
-    footer.pack(side="bottom", fill="x", padx=40, pady=(8, 22))
-    customtkinter.CTkLabel(footer, text=f"版本号 {BUILTIN_APP_VERSION}", font=FONT_SUB,
-                           text_color=COLOR_TEXT_SUB, anchor="center").pack(fill="x", pady=(0, 6))
-    customtkinter.CTkLabel(footer, text="基米数科", font=("Microsoft YaHei", 11, "bold"),
-                           text_color=COLOR_BLUE_BTN, fg_color="transparent", anchor="center").pack(fill="x")
+    customtkinter.CTkLabel(menu, text=f"JIMI · {BUILTIN_APP_VERSION}", font=FONT_SUB,
+                           text_color=COLOR_TEXT_SUB, anchor="center").pack(fill="x", pady=(4, 10))
 
 
 # 桌面审阅：账号页把头像、昵称、改密及退出/注销集中呈现；请求线程回调仍共享全局当前账号，需要单独审视切号时序。
@@ -5982,7 +6718,7 @@ def build_account_frame():
 
         def _task():
             try:
-                data = requests.post(f"{SERVER_URL}/api/change_nickname",
+                data = requests.post(f"{DESKTOP_API_URL}/api/change_nickname",
                                      json={"phone": CURRENT_PHONE, "new_nickname": new_name}, timeout=8).json()
                 if data.get("status") != "success":
                     raise RuntimeError(data.get("msg", "修改失败"))
@@ -6024,20 +6760,11 @@ def build_account_frame():
         if not old_pwd or not new_pwd:
             show_inline_status(account_status_lbl, "当前密码和新密码都必须填写", True)
             return
-        def _task():
-            try:
-                data = requests.post(f"{SERVER_URL}/api/change_password",
-                                     json={"phone": CURRENT_PHONE, "old_password": old_pwd,
-                                           "new_password": new_pwd}, timeout=8).json()
-                if data.get("status") != "success":
-                    raise RuntimeError(data.get("msg", "修改失败"))
-                with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                    json.dump({"phone": CURRENT_PHONE, "password": new_pwd}, f)
-                root.after(0, lambda: [old_entry.delete(0, "end"), new_entry.delete(0, "end"),
-                                       show_inline_status(account_status_lbl, "密码已更新")])
-            except Exception as exc:
-                root.after(0, lambda error=str(exc): show_inline_status(account_status_lbl, error, True))
-        threading.Thread(target=_task, daemon=True).start()
+        def changed():
+            old_entry.delete(0, "end")
+            new_entry.delete(0, "end")
+            show_inline_status(account_status_lbl, "密码已更新")
+        change_desktop_password(old_pwd, new_pwd, changed, lambda msg: show_inline_status(account_status_lbl, msg, True))
 
     customtkinter.CTkButton(pwd_row, text="提交", width=76, height=40, font=FONT_BTN,
                             fg_color=COLOR_BLUE_BTN, hover_color=COLOR_BLUE_HOVER,
@@ -6051,22 +6778,48 @@ def build_account_frame():
     customtkinter.CTkButton(actions, text="注销账户", width=180, height=42, font=FONT_BTN,
                             fg_color="transparent", hover_color=COLOR_DANGER_HOVER, text_color="#EF4444",
                             border_width=1, border_color="#EF4444",
-                            command=lambda: show_delete_account_card(scroll)).pack(pady=6)
+                            command=lambda: show_delete_account_card(scroll, old_entry)).pack(pady=6)
 
 
-# 桌面审阅：退出移除本地登录配置并销毁主界面、清空部分聊天缓存；后台线程/定时轮询保留，后续依靠 CURRENT_PHONE 判定是否工作。
-# 桌面审阅：这里没有账号代次取消令牌；已经发出的请求与排队回调可能在重新登录后继续返回。
+# 退出先清除持久化凭据，再使账号关联的回调失效。
 def logout_from_account():
     global CURRENT_PHONE, CURRENT_NICKNAME, CURRENT_AVATAR
-    global active_chat_friend_phone, active_chat_friend_nickname, active_chat_cache_key
+    global DESKTOP_SESSION, DESKTOP_LOGIN, DESKTOP_FLAGS
+    global desktop_private_chat, desktop_ai_service, desktop_ai_pending, desktop_ai_context_files
+    global desktop_personalization
+    global active_chat_friend_phone, active_chat_friend_nickname, active_chat_cache_key, active_group_info
     global contact_structure_signature
     global current_frame, is_animating, animation_state, pending_frame, pending_source_widget
     global active_nav_button, page_cache_ready, main_app_ready
-    if os.path.exists(CONFIG_FILE):
-        os.remove(CONFIG_FILE)
+    try:
+        desktop_login_store.forget()
+    except OSError:
+        QMessageBox.warning(root, "退出账号", "无法清除本机的登录信息，请检查用户目录的写入权限后重试")
+        return
+    if desktop_private_chat is not None:
+        desktop_private_chat.close()
+        desktop_private_chat = None
+    if desktop_personalization is not None:
+        desktop_personalization.stop()
+        desktop_personalization = None
+    desktop_ai_service = None
+    desktop_ai_pending = None
+    desktop_ai_context_files = []
+    for key in ("desktop_feed", "desktop_life"):
+        if _widget_exists(globals().get(key + "_frame")):
+            globals()[key + "_view"].deactivate()
     CURRENT_PHONE = CURRENT_NICKNAME = CURRENT_AVATAR = ""
+    DESKTOP_SESSION = None
+    DESKTOP_LOGIN = {}
+    DESKTOP_FLAGS = normalize_flags(None)
+    desktop_feature_widgets.clear()
+    for dialog in root.findChildren(QDialog):
+        dialog.close()
     active_chat_friend_phone = active_chat_friend_nickname = None
     active_chat_cache_key = None
+    active_group_info = None
+    group_detail_cache.clear()
+    group_detail_loading.clear()
     chat_view_cache.clear()
     prefetched_chat_messages.clear()
     prefetch_requested_keys.clear()
@@ -6092,8 +6845,10 @@ def logout_from_account():
     page_positions.clear()
     nav_page_map.clear()
     page_transition_sources.clear()
-    if _widget_exists(globals().get("sidebar")) and _widget_exists(sidebar.master):
-        sidebar.master.destroy()
+    if _widget_exists(globals().get("sidebar")):
+        sidebar_host = sidebar.parentWidget()
+        if _widget_exists(sidebar_host):
+            sidebar_host.destroy()
     if _widget_exists(globals().get("main_container")):
         main_container.destroy()
     show_auth_frame()
@@ -6103,7 +6858,7 @@ def logout_from_account():
                             auth_status_lbl.configure(text="账号已退出", text_color="#10B981")])
 
 
-def show_delete_account_card(parent):
+def show_delete_account_card(parent, current_password_entry):
     existing = getattr(show_delete_account_card, "card", None)
     if existing is not None and existing.winfo_exists():
         existing.destroy()
@@ -6119,21 +6874,46 @@ def show_delete_account_card(parent):
     customtkinter.CTkButton(row, text="取消", width=90, fg_color=COLOR_INPUT_BG, hover_color=COLOR_HOVER_SURFACE,
                             text_color=COLOR_TEXT_MAIN, border_width=1, border_color=COLOR_BORDER,
                             command=card.destroy).pack(side="left", padx=5)
-    customtkinter.CTkButton(row, text="确认注销", width=100, fg_color="#EF4444", hover_color="#DC2626",
-                            command=lambda: delete_account_confirmed(card)).pack(side="left", padx=5)
+    phone, session = CURRENT_PHONE, DESKTOP_SESSION
+    confirm = customtkinter.CTkButton(row, text="确认注销", width=100, fg_color="#EF4444", hover_color="#DC2626",
+        command=lambda: delete_account_confirmed(confirm, current_password_entry, phone, session))
+    confirm.pack(side="left", padx=5)
 
 
-# 桌面审阅：注销请求成功才调用本地退出清理；只是按账号发请求，不在此层增加新的身份验证策略。
-def delete_account_confirmed(card):
+# Only use a password the user entered in this interaction, never a saved auto-login credential.
+def delete_account_confirmed(confirm, password_entry, phone, session):
+    from jimi_server_connection import DIRECT_SERVER_URL, LEGACY_SERVER_URL
+    if DESKTOP_SESSION is not session or not phone or not _widget_exists(confirm) or not confirm.isEnabled():
+        return
+    endpoint = DIRECT_SERVER_URL if DESKTOP_API_URL == LEGACY_SERVER_URL else DESKTOP_API_URL
+    if not endpoint.startswith("https://"):
+        show_inline_status(account_status_lbl, "请连接 HTTPS 服务端后再注销账号", True)
+        return
+    password = password_entry.get()
+    if not password:
+        password, accepted = QInputDialog.getText(
+            root, "确认注销账号", f"请输入账号 {phone} 的当前密码", QLineEdit.EchoMode.Password)
+        if DESKTOP_SESSION is not session or not accepted or not password or not _widget_exists(confirm):
+            return
+    password_entry.clear()
+    confirm.configure(state="disabled")
+    request = desktop_request_for(phone, session, base_url=endpoint)
+
+    def retry(message):
+        if _widget_exists(confirm):
+            confirm.configure(state="normal")
+            show_inline_status(account_status_lbl, message, True)
+
     def _task():
         try:
-            data = requests.post(f"{SERVER_URL}/api/delete_account", json={"phone": CURRENT_PHONE},
-                                 timeout=10).json()
-            if data.get("status") != "success":
-                raise RuntimeError(data.get("msg", "注销失败"))
-            root.after(0, logout_from_account)
-        except Exception as exc:
-            root.after(0, lambda error=str(exc): [card.destroy(), show_inline_status(account_status_lbl, error, True)])
+            data = request("POST", "/api/delete_account", json={"phone": phone, "password": password},
+                           timeout=10).json()
+            if isinstance(data, dict) and data.get("status") == "success":
+                after_desktop_session(session, logout_from_account)
+            else:
+                after_desktop_session(session, lambda: retry("注销未完成，请确认当前账号密码后重试"))
+        except (requests.RequestException, RuntimeError, ValueError):
+            after_desktop_session(session, lambda: retry("无法确认注销结果，请检查连接后重新登录核对"))
     threading.Thread(target=_task, daemon=True).start()
 
 
@@ -6156,6 +6936,20 @@ def build_appearance_frame():
     _set_pack_content_margins(content, left=24, top=2, right=24, bottom=20)
     content.pack(fill="both", expand=True, padx=30, pady=(0, 18))
 
+    def choose_style():
+        identifiers = tuple(DESKTOP_STYLES)
+        names = tuple(DESKTOP_STYLES.values())
+        name, accepted = QInputDialog.getItem(root, "界面风格", "选择外观", list(names),
+                                              identifiers.index(DESKTOP_STYLE), False)
+        if accepted:
+            apply_desktop_style(identifiers[names.index(name)])
+            style_button.configure(text=f"界面风格　{DESKTOP_STYLES[DESKTOP_STYLE]}")
+
+    style_button = customtkinter.CTkButton(
+        content, text=f"界面风格　{DESKTOP_STYLES[DESKTOP_STYLE]}", height=46, corner_radius=16,
+        fg_color=COLOR_CARD_GLASS, hover_color=COLOR_HOVER_SURFACE, text_color=COLOR_TEXT_MAIN,
+        font=FONT_BTN, command=choose_style)
+    style_button.pack(fill="x", padx=5, pady=(8, 2))
     mode_card = customtkinter.CTkFrame(content, fg_color=COLOR_BG_BASE, corner_radius=14, border_width=1,
                                        border_color=COLOR_BORDER)
     _set_pack_content_margins(mode_card, left=20, top=15, right=20, bottom=15)
@@ -6466,7 +7260,7 @@ def upload_account_avatar(path):
     def _upload():
         try:
             with open(path, "rb") as image_file:
-                response = requests.post(f"{SERVER_URL}/api/set_avatar", data={"phone": CURRENT_PHONE},
+                response = requests.post(f"{DESKTOP_API_URL}/api/set_avatar", data={"phone": CURRENT_PHONE},
                                          files={"image": (_safe_upload_name(path), image_file,
                                                            _image_mime_type(path))}, timeout=30)
             data = _json_response(response, "头像上传失败")
@@ -6524,7 +7318,7 @@ def open_group_creator(source_widget=None):
 
     def _fetch():
         try:
-            response = requests.post(f"{SERVER_URL}/api/get_friends", json={"phone": CURRENT_PHONE}, timeout=8)
+            response = requests.post(f"{DESKTOP_API_URL}/api/get_friends", json={"phone": CURRENT_PHONE}, timeout=8)
             data = _json_response(response, "读取好友失败")
             # /api/get_friends 的兼容响应只有 friends/groups，没有 status；
             # 只有服务端明确返回失败时才阻止创建群聊。
@@ -6577,7 +7371,7 @@ def create_group_submit():
 
     def _task():
         try:
-            response = requests.post(f"{SERVER_URL}/api/create_group",
+            response = requests.post(f"{DESKTOP_API_URL}/api/create_group",
                                      json={"owner": CURRENT_PHONE, "name": name, "members": members},
                                      timeout=10)
             data = _json_response(response, "创建群聊失败")
@@ -6637,20 +7431,18 @@ def open_group_info(source_widget=None):
     show_inline_status(group_info_status_lbl, "正在读取群成员...", clear_after=0)
     navigate_to(group_info_frame, source_widget=source_widget or chat_menu_btn)
 
-    def _task():
-        try:
-            data = requests.post(f"{SERVER_URL}/api/group_info",
-                                 json={"phone": CURRENT_PHONE, "group_id": group_id},
-                                 timeout=8).json()
-            if data.get("status") != "success":
-                raise RuntimeError(data.get("msg", "读取失败"))
-            def _finish():
-                if active_chat_type == "group" and str(active_chat_friend_phone) == str(group_id):
-                    render_group_info(data.get("group", {}))
-            root.after(0, _finish)
-        except Exception as exc:
-            root.after(0, lambda error=str(exc): show_inline_status(group_info_status_lbl, error, True))
-    threading.Thread(target=_task, daemon=True).start()
+    def still_selected():
+        return active_chat_type == "group" and str(active_chat_friend_phone) == str(group_id)
+
+    def loaded(group):
+        if still_selected():
+            render_group_info(group)
+
+    def failed(message):
+        if still_selected():
+            show_inline_status(group_info_status_lbl, message, True)
+
+    _request_group_details(group_id, loaded, failed)
 
 
 def render_group_info(group):
@@ -6667,6 +7459,12 @@ def render_group_info(group):
         chat_friend_lbl.configure(text=f"{group.get('name', '群聊')} ({count}人)")
     group_info_status_lbl.configure(text="")
     owner = group.get("owner")
+    if CURRENT_PHONE == owner and desktop_feature_enabled("group_assistant"):
+        assistant_button = customtkinter.CTkButton(
+            group_info_scroll, text="群助手设置", width=125, height=36, font=FONT_BTN,
+            fg_color=COLOR_BLUE_BTN, hover_color=COLOR_BLUE_HOVER,
+            command=lambda: edit_desktop_group_assistant(group))
+        assistant_button.pack(anchor="w", padx=8, pady=(6, 8))
     customtkinter.CTkLabel(group_info_scroll, text="群内成员", font=FONT_BTN,
                            text_color=COLOR_TEXT_MAIN, anchor="w").pack(fill="x", padx=8, pady=(6, 4))
     for member in group.get("member_details", []):
@@ -6740,6 +7538,48 @@ def render_group_info(group):
 
 
 # 桌面审阅：解散群先显示确认卡，再由确认按钮触发业务请求；请求成功后退出活动群会话并刷新联系人。
+def edit_desktop_group_assistant(group):
+    if CURRENT_PHONE != group.get("owner") or not desktop_feature_enabled("group_assistant"):
+        return
+    session = DESKTOP_SESSION
+    phone, group_id = CURRENT_PHONE, group.get("id")
+    name, accepted = QInputDialog.getText(root, "群助手设置", "群助手名称", text=group.get("ai_name") or "小基米")
+    if not accepted or DESKTOP_SESSION is not session:
+        return
+    modes = ["单次询问", "聊天模式（Plus）"]
+    selected, accepted = QInputDialog.getItem(root, "群助手设置", "对话模式", modes,
+                                             int(group.get("ai_mode") == "chat"), False)
+    if not accepted or DESKTOP_SESSION is not session:
+        return
+    request = desktop_request_for(phone, session)
+    payload = {"phone": phone, "group_id": group_id, "ai_name": name.strip()}
+    mode = "chat" if selected == modes[1] else "single"
+    if mode != group.get("ai_mode", "single"):
+        payload["ai_mode"] = mode
+
+    def finish(updated=None, error=""):
+        if DESKTOP_SESSION is not session or active_chat_type != "group" or active_chat_friend_phone != group_id:
+            return
+        if error:
+            show_inline_status(group_info_status_lbl, error, True)
+        else:
+            merged = dict(active_group_info or group)
+            merged.update(updated)
+            render_group_info(merged)
+            show_inline_status(group_info_status_lbl, "群助手设置已保存")
+
+    def work():
+        try:
+            reply = _json_response(request("POST", "/api/set_group_ai_settings", json=payload), "保存失败")
+            if reply.get("status") != "success" or not isinstance(reply.get("group"), dict):
+                raise RuntimeError(str(reply.get("msg") or "保存失败"))
+            root.after(0, lambda: finish(reply["group"]))
+        except (requests.RequestException, ValueError, RuntimeError) as exc:
+            root.after(0, lambda error=str(exc): finish(error=error))
+
+    threading.Thread(target=work, daemon=True).start()
+
+
 def show_disband_group_card():
     existing = getattr(show_disband_group_card, "card", None)
     if existing is not None and existing.winfo_exists():
@@ -6767,7 +7607,7 @@ def disband_active_group(confirm_card):
 
     def _task():
         try:
-            response = requests.post(f"{SERVER_URL}/api/group_disband",
+            response = requests.post(f"{DESKTOP_API_URL}/api/group_disband",
                                      json={"owner": CURRENT_PHONE, "group_id": group_id}, timeout=10)
             data = _json_response(response, "解散群聊失败")
             if data.get("status") != "success":
@@ -6791,7 +7631,7 @@ def finish_group_disband(confirm_card, group_id):
 def kick_group_member(member):
     def _task():
         try:
-            data = requests.post(f"{SERVER_URL}/api/group_kick",
+            data = requests.post(f"{DESKTOP_API_URL}/api/group_kick",
                                  json={"owner": CURRENT_PHONE, "group_id": active_chat_friend_phone,
                                        "member": member}, timeout=8).json()
             if data.get("status") != "success":
@@ -6809,7 +7649,7 @@ def invite_group_members(variables):
         return
     def _task():
         try:
-            data = requests.post(f"{SERVER_URL}/api/group_invite",
+            data = requests.post(f"{DESKTOP_API_URL}/api/group_invite",
                                  json={"owner": CURRENT_PHONE, "group_id": active_chat_friend_phone,
                                        "members": selected}, timeout=8).json()
             if data.get("status") != "success":
@@ -6830,7 +7670,7 @@ def build_share_select_frame():
     header.pack(fill="x", padx=(40, 34), pady=(20, 10))
     customtkinter.CTkButton(header, text="返回", width=70, fg_color="transparent", hover_color=COLOR_BG_BASE,
                             text_color=COLOR_BLUE_BTN, font=FONT_BTN,
-                            command=lambda: navigate_to(history_frame)).pack(side="left")
+                            command=go_back_from_share).pack(side="left")
     customtkinter.CTkLabel(header, text="分享记录", font=FONT_TITLE, text_color=COLOR_TEXT_MAIN).pack(
         side="left", expand=True, padx=(0, 70))
     share_status_lbl = customtkinter.CTkLabel(
@@ -6862,6 +7702,17 @@ def build_shared_record_data(record):
     """生成完整分享内容，同时保留旧客户端可读的纯文本备用消息。"""
     title = str(record.get("title") or "未命名记录").strip()
     record_type = str(record.get("type") or "search")
+    if record_type == "oxygen_share":
+        from jimi_anime_card import anime_card
+        post = record.get("oxygen_post") or {}
+        if post.get("kind") == "anime":
+            card = anime_card(post)
+            if card:
+                return card, title[:200]
+        post_id = str(post.get("id") or "")
+        if re.fullmatch(r"[1-9][0-9]{0,18}", post_id):
+            return {"kind": "oxygen_post", "post_id": post_id, "title": title[:100],
+                    "query": "Oxygen 首页", "content": "点击查看帖子", "url": ""}, title[:100]
     messages = record.get("messages") if isinstance(record.get("messages"), list) else []
     if messages:
         lines = []
@@ -6908,7 +7759,8 @@ def build_shared_record_data(record):
 
 
 def open_share_picker(record, source_widget=None):
-    global share_pending_record
+    global share_pending_record, share_origin
+    share_origin = current_frame
     share_pending_record = record
     share_target_vars.clear()
     for child in share_select_scroll.winfo_children():
@@ -6943,6 +7795,9 @@ def send_shared_record():
         return
     record = share_pending_record or {}
     share_data, fallback_message = build_shared_record_data(record)
+    session = DESKTOP_SESSION
+    phone = CURRENT_PHONE
+    request = desktop_request_for(phone, session)
     show_inline_status(share_status_lbl, "正在发送...", clear_after=0)
 
     def _task():
@@ -6950,8 +7805,8 @@ def send_shared_record():
         for key in selected:
             target_type, target_id = key.split(":", 1)
             try:
-                data = requests.post(f"{SERVER_URL}/api/send_msg", json={
-                    "sender": CURRENT_PHONE, "receiver": target_id, "target_id": target_id,
+                data = request("POST", "/api/send_msg", json={
+                    "sender": phone, "receiver": target_id, "target_id": target_id,
                     "target_type": target_type, "content_type": "share", "msg": fallback_message,
                     "share_data": share_data
                 }, timeout=10)
@@ -6962,24 +7817,39 @@ def send_shared_record():
                 errors.append(str(exc))
 
         def _finish():
+            if DESKTOP_SESSION is not session:
+                return
+            if record.get("type") == "oxygen_share" and len(errors) < len(selected) and desktop_personalization is not None:
+                desktop_personalization.feed("share", record.get("oxygen_post", {}))
             if errors:
                 show_inline_status(share_status_lbl, "部分发送失败：" + errors[0], True)
                 return
-            navigate_to(history_frame)
-            show_inline_status(history_status_lbl, f"已分享给 {len(selected)} 个会话")
+            go_back_from_share()
+            if record.get("type") == "oxygen_share":
+                QMessageBox.information(root, "分享", f"已分享给 {len(selected)} 个会话")
+            else:
+                show_inline_status(history_status_lbl, f"已分享给 {len(selected)} 个会话")
         root.after(0, _finish)
     threading.Thread(target=_task, daemon=True).start()
 
 
+def go_back_from_share():
+    target = globals().get("share_origin")
+    navigate_to(target if _widget_exists(target) else history_frame)
+
+
 # 桌面审阅：非阻塞锁避免通讯录请求重叠；结构签名将计数变化与列表重建分开，减少重绘，但返回时未校验登录账号代次。
 def refresh_friends_list():
-    if not CURRENT_PHONE or not contact_refresh_lock.acquire(blocking=False):
+    phone, session, profile = CURRENT_PHONE, DESKTOP_SESSION, desktop_personalization
+    if not phone or session is None or not contact_refresh_lock.acquire(blocking=False):
         return
 
     def _fetch():
         try:
-            response = requests.post(f"{SERVER_URL}/api/get_friends", json={"phone": CURRENT_PHONE},
+            response = requests.post(f"{DESKTOP_API_URL}/api/get_friends", json={"phone": phone},
                                      timeout=5).json()
+            if DESKTOP_SESSION is not session:
+                return
             friends, groups = response.get("friends", []), response.get("groups", [])
             structure = {
                 "friends": [{key: value for key, value in friend.items() if key != "unread_count"}
@@ -6988,12 +7858,18 @@ def refresh_friends_list():
                            for group in groups]
             }
             new_structure_signature = json.dumps(structure, ensure_ascii=False, sort_keys=True)
-            contact_cache["friends"], contact_cache["groups"] = friends, groups
-            if new_structure_signature != contact_structure_signature:
-                root.after(0, lambda f=friends, g=groups: run_after_animation(lambda: render_friends_ui(f, g)))
-            else:
-                root.after(0, lambda f=friends, g=groups: update_contact_badges(f, g))
-            threading.Thread(target=prefetch_contact_messages, args=(friends, groups), daemon=True).start()
+
+            def publish():
+                contact_cache["friends"], contact_cache["groups"] = friends, groups
+                if new_structure_signature != contact_structure_signature:
+                    run_after_animation(lambda: render_friends_ui(friends, groups)
+                                        if DESKTOP_SESSION is session else None)
+                else:
+                    update_contact_badges(friends, groups)
+                threading.Thread(target=prefetch_contact_messages,
+                                 args=(friends, groups, phone, session, profile), daemon=True).start()
+
+            after_desktop_session(session, publish)
         except Exception as exc:
             _record_runtime_error("刷新通讯录", exc)
         finally:
@@ -7182,22 +8058,31 @@ def activate_chat_cache(target_id, target_type):
 
 
 # 桌面审阅：每个目标首次预取成功后不再预取，失败则撤销标记允许重试；后续实时性由活动会话拉取补齐。
-def prefetch_contact_messages(friends, groups):
+def prefetch_contact_messages(friends, groups, phone, session, profile):
     targets = [("friend", friend.get("phone")) for friend in friends]
     targets += [("group", group.get("id")) for group in groups]
     for target_type, target_id in targets:
+        if DESKTOP_SESSION is not session:
+            return
         key = chat_cache_key(target_id, target_type)
         if not target_id or key in prefetch_requested_keys:
             continue
         prefetch_requested_keys.add(key)
         try:
-            response = requests.post(f"{SERVER_URL}/api/get_msg", json={
-                "p1": CURRENT_PHONE, "p2": target_id, "target_id": target_id, "target_type": target_type
+            response = requests.post(f"{DESKTOP_API_URL}/api/get_msg", json={
+                "p1": phone, "p2": target_id, "target_id": target_id, "target_type": target_type
             }, timeout=5)
             data = _json_response(response, "预载消息失败")
-            prefetched_chat_messages[key] = data.get("messages", [])
+            if DESKTOP_SESSION is not session:
+                return
+            messages = data.get("messages", [])
+            after_desktop_session(session, lambda key=key, messages=messages:
+                                  prefetched_chat_messages.__setitem__(key, messages))
+            if profile is not None:
+                profile.observe_chat(target_type, target_id, messages)
         except Exception:
-            prefetch_requested_keys.discard(key)
+            if DESKTOP_SESSION is session:
+                prefetch_requested_keys.discard(key)
 
 
 def select_chat(f_phone, f_nickname, target_type="friend", group_data=None):
@@ -7246,20 +8131,29 @@ def net_pull_messages():
     if not active_chat_friend_phone or is_pulling_msg:
         return
     target_id, target_type = active_chat_friend_phone, active_chat_type
+    session, phone, profile = DESKTOP_SESSION, CURRENT_PHONE, desktop_personalization
     is_pulling_msg = True
     try:
-        response = requests.post(f"{SERVER_URL}/api/get_msg",
-                                 json={"p1": CURRENT_PHONE, "p2": target_id,
+        response = requests.post(f"{DESKTOP_API_URL}/api/get_msg",
+                                 json={"p1": phone, "p2": target_id,
                                        "target_id": target_id, "target_type": target_type}, timeout=5)
         data = _json_response(response, "读取消息失败")
         messages = data.get("messages", [])
-        requests.post(f"{SERVER_URL}/api/mark_read", json={
-            "phone": CURRENT_PHONE, "target_id": target_id, "target_type": target_type
+        if DESKTOP_SESSION is not session:
+            return
+        if profile is not None:
+            profile.observe_chat(target_type, target_id, messages)
+        requests.post(f"{DESKTOP_API_URL}/api/mark_read", json={
+            "phone": phone, "target_id": target_id, "target_type": target_type
         }, timeout=5)
 
+        def current():
+            return (DESKTOP_SESSION is session and active_chat_friend_phone == target_id
+                    and active_chat_type == target_type)
+
         def _render_if_current():
-            if active_chat_friend_phone == target_id and active_chat_type == target_type:
-                run_after_animation(lambda: render_chat_messages(messages))
+            if current():
+                run_after_animation(lambda: render_chat_messages(messages) if current() else None)
                 refresh_friends_list()
         root.after(0, _render_if_current)
     except Exception:
@@ -7294,13 +8188,21 @@ def render_chat_messages(messages):
             continue
         body = widget_info.get("body")
         message_type = message.get("type", "text")
-        if body and body.winfo_exists() and message_type in ("text", "ai_typing"):
+        if message_type == "recalled" and _widget_exists(widget_info.get("bubble")):
+            bubble = widget_info["bubble"]
+            for child in bubble.winfo_children():
+                child.destroy()
+            bubble.setContextMenuPolicy(Qt.ContextMenuPolicy.DefaultContextMenu)
+            body = customtkinter.CTkLabel(bubble, text=message.get("msg") or "撤回了一条消息",
+                                          font=FONT_SUB, text_color=COLOR_TEXT_SUB)
+            _pack_chat_bubble_content(bubble, body)
+            widget_info["body"] = body
+        elif body and body.winfo_exists() and message_type in ("text", "ai_typing"):
             if message_type == "ai_typing":
                 body.configure(text="正在哈气中…", text_color=COLOR_BLUE_BTN,
                                font=("Microsoft YaHei", 13, "italic"))
             else:
-                body.configure(text=message.get("msg", ""), text_color=COLOR_TEXT_MAIN,
-                               font=FONT_MAIN, justify="left", wraplength=320)
+                body.configure(text=message.get("msg", ""), text_color=COLOR_TEXT_MAIN, font=FONT_MAIN)
         widget_info.update({"digest": digest, "type": message_type})
 
     if signature == cache["signature"]:
@@ -7335,14 +8237,21 @@ def render_chat_messages(messages):
         message_type = message.get("type", "text")
         body = None
         if message_type == "ai_typing":
-            body = customtkinter.CTkLabel(bubble, text="正在哈气中…", text_color=COLOR_BLUE_BTN,
-                                          font=("Microsoft YaHei", 13, "italic"), justify="left")
+            body = ChatTextLabel(bubble, text="正在哈气中…", text_color=COLOR_BLUE_BTN,
+                                 font=("Microsoft YaHei", 13, "italic"))
             _pack_chat_bubble_content(bubble, body)
         elif message_type == "image" and message.get("media_url"):
             body = customtkinter.CTkLabel(bubble, text="图片加载中...", text_color=COLOR_TEXT_SUB,
                                           width=220, height=140)
             _pack_chat_bubble_content(bubble, body, 8, 8)
             set_chat_image(body, message.get("media_url"))
+        elif message_type in ("audio", "video", "file") and isinstance(message.get("attachment"), dict):
+            media_name = attachment_filename(message["attachment"])
+            body = customtkinter.CTkButton(
+                bubble, text=f"保存 · {media_name[:45]}", font=FONT_SUB,
+                fg_color=COLOR_BLUE_BTN, hover_color=COLOR_BLUE_HOVER,
+                command=lambda record=message: save_desktop_attachment(record))
+            _pack_chat_bubble_content(bubble, body, 8, 8)
         elif message_type == "share" and isinstance(message.get("share_data"), dict):
             shared = message.get("share_data")
             share_card = customtkinter.CTkFrame(bubble, fg_color=COLOR_INPUT_BG, corner_radius=8,
@@ -7358,11 +8267,25 @@ def render_chat_messages(messages):
             customtkinter.CTkLabel(share_card, text=str(shared_content)[:2400], font=FONT_SUB,
                                    text_color=COLOR_TEXT_SUB, wraplength=280, justify="left").pack(
                 fill="x")
+            kind = shared.get("kind")
+            if kind == "anime_subject":
+                from jimi_anime_card import anime_card
+                if card := anime_card(shared):
+                    customtkinter.CTkButton(
+                        share_card, text="观看", height=32, font=FONT_SUB,
+                        command=lambda ref=card: open_desktop_anime(
+                            ref["subject_id"], ref.get("episode_id"), ref["title"])).pack(anchor="w", pady=(6, 0))
+            elif kind == "oxygen_post":
+                post_id = str(shared.get("post_id") or "")
+                if re.fullmatch(r"[1-9][0-9]{0,18}", post_id):
+                    customtkinter.CTkButton(
+                        share_card, text="查看帖子", height=32, font=FONT_SUB,
+                        command=lambda identifier=post_id: open_desktop_oxygen_post(identifier)).pack(anchor="w", pady=(6, 0))
         else:
-            body = customtkinter.CTkLabel(bubble, text=message.get("msg", ""), text_color=COLOR_TEXT_MAIN,
-                                          font=FONT_MAIN, justify="left", wraplength=320)
+            body = ChatTextLabel(bubble, text=message.get("msg", ""), text_color=COLOR_TEXT_MAIN, font=FONT_MAIN)
             _pack_chat_bubble_content(bubble, body)
-        widget_info = {"row": row_frame, "body": body, "type": message_type,
+        bind_desktop_recall(bubble, message, active_chat_friend_phone, active_chat_type)
+        widget_info = {"row": row_frame, "bubble": bubble, "body": body, "type": message_type,
                        "digest": _chat_message_digest(message), "status": "server"}
         cache["rows"].append(row_frame)
         cache["widgets"][message_id] = widget_info
@@ -7420,7 +8343,7 @@ def update_announcement_text(text):
 def fetch_announcement():
     while not APP_STOP_EVENT.is_set():
         try:
-            resp = requests.get(f"{SERVER_URL}/api/announcement", timeout=5)
+            resp = requests.get(f"{DESKTOP_API_URL}/api/announcement", timeout=5)
             if resp.status_code == 200:
                 txt = resp.json().get("text", "").strip()
                 if txt:
@@ -7530,12 +8453,42 @@ def open_ai_history(record_item, source_widget=None):
     navigate_to(history_detail_frame, source_widget=source_widget)
 
 
+def open_desktop_web_search():
+    if not CURRENT_PHONE or not desktop_feature_enabled("web_search"):
+        return
+    try:
+        address = DesktopLibrary(USER_DATA_DIR, CURRENT_PHONE).search_url(home_search_box.get())
+    except ValueError as exc:
+        show_inline_status(home_warning_lbl, str(exc), True)
+        return
+    webbrowser.open(address)
+    if desktop_personalization is not None:
+        desktop_personalization.record("search", home_search_box.get())
+
+
+def save_desktop_search_result(title, url):
+    if not CURRENT_PHONE or not desktop_feature_enabled("favorites"):
+        return
+    try:
+        new = DesktopLibrary(USER_DATA_DIR, CURRENT_PHONE).add_favorite(title, url)
+    except (ValueError, OSError) as exc:
+        QMessageBox.warning(root, "收藏", str(exc))
+        return
+    if new and desktop_personalization is not None:
+        desktop_personalization.record("favorite", title)
+    QMessageBox.information(root, "收藏", "已添加到收藏" if new else "这条结果已在收藏中")
+
+
 def do_search(event=None):
+    if not desktop_feature_enabled("local_search"):
+        return
     keyword = home_search_box.get()
     if keyword == "":
         home_warning_lbl.configure(text="请输入要搜索的内容")
         root.after(2500, lambda: home_warning_lbl.configure(text=""))
         return
+    if desktop_personalization is not None:
+        desktop_personalization.record("search", keyword)
 
     search_record = next((item for item in history_list
                           if isinstance(item, dict) and item.get("type", "search") == "search"
@@ -7569,6 +8522,12 @@ def do_search(event=None):
                                         font=FONT_BTN,
                                         command=lambda u=url, t=record_title: click_and_record(u, t)).pack(side="right",
                                                                                                            padx=15)
+                if desktop_feature_enabled("favorites"):
+                    customtkinter.CTkButton(card, text="收藏", width=65, height=34, corner_radius=8, font=FONT_BTN,
+                                           fg_color=COLOR_BG_BASE, text_color=COLOR_BLUE_BTN,
+                                           hover_color=COLOR_HOVER_SURFACE, border_width=1, border_color=COLOR_BORDER,
+                                           command=lambda t=record_title, u=url: save_desktop_search_result(t, u)).pack(
+                        side="right", padx=(8, 0))
             break
 
     if not found:
@@ -7677,15 +8636,88 @@ def render_history_view():
 
 
 def open_history():
+    if not desktop_feature_enabled("history"):
+        return
     # 页面切换与数据同步分离；通常这里只会复用已经预渲染好的历史页。
     navigate_to(history_frame)
     run_after_animation(render_history_view)
 
 
 # 桌面审阅：新 AI 会话立即写入历史并替换全局上下文；请求未结束前仍需防止其他入口重设同一组全局状态。
+desktop_ai_service = None
+desktop_ai_pending = None
+desktop_ai_context_files = []
+
+
+def get_desktop_ai():
+    global desktop_ai_service
+    if not CURRENT_PHONE or DESKTOP_SESSION is None:
+        raise ValueError("请先登录")
+    session = DESKTOP_SESSION
+    if desktop_ai_service is None or desktop_ai_service[0] is not session:
+        from jimi_desktop_ai import DesktopAI
+        desktop_ai_service = (session, DesktopAI(USER_DATA_DIR, CURRENT_PHONE, DESKTOP_API_URL,
+            still_current=lambda: DESKTOP_SESSION is session and desktop_feature_enabled("ai_search")))
+    return desktop_ai_service[1]
+
+
+def open_desktop_ai_preferences():
+    if not desktop_feature_enabled("ai_model"):
+        return
+    try:
+        from jimi_desktop_ai import show_desktop_ai_preferences
+        show_desktop_ai_preferences(root, get_desktop_ai())
+    except (ValueError, OSError, RuntimeError) as exc:
+        QMessageBox.warning(root, "AI 模型", str(exc))
+
+
+def open_desktop_assistant(prompt=""):
+    global ai_chat_context, current_ai_history_record, desktop_ai_context_files
+    if not desktop_feature_enabled("ai_search") or desktop_ai_pending:
+        return
+    current_ai_history_record = None
+    ai_chat_context = [{"role": "system", "content": jimi_system_prompt()}]
+    desktop_ai_context_files = []
+    ai_attachment_button.configure(text="附件 · Plus")
+    ai_textbox.configure(state="normal")
+    ai_textbox.delete("0.0", "end")
+    ai_textbox.insert("end", "有什么我能帮你的吗？")
+    ai_textbox.configure(state="disabled")
+    ai_followup_box.delete(0, "end")
+    if prompt:
+        ai_followup_box.insert(0, prompt)
+    navigate_to(ai_frame)
+
+
+def choose_desktop_ai_files():
+    global desktop_ai_context_files
+    if not desktop_feature_enabled("ai_search") or desktop_ai_pending:
+        return
+    if desktop_ai_context_files:
+        options = ["更换附件", "移除附件"]
+        choice, accepted = QInputDialog.getItem(root, "AI 附件", "附件操作", options, 0, False)
+        if not accepted:
+            return
+        if choice == options[1]:
+            desktop_ai_context_files = []
+            ai_attachment_button.configure(text="附件 · Plus")
+            return
+    names, _ = QFileDialog.getOpenFileNames(root, "选择照片或文档", "",
+        "照片和文档 (*.png *.jpg *.jpeg *.webp *.gif *.pdf *.docx *.pptx *.xlsx *.txt *.md *.csv *.epub)")
+    if names:
+        try:
+            from jimi_desktop_ai import prepare_ai_attachments
+            desktop_ai_context_files = prepare_ai_attachments(names)
+            ai_attachment_button.configure(text=f"{len(names)} 个附件")
+        except (ValueError, OSError, RuntimeError) as exc:
+            QMessageBox.warning(root, "AI 附件", str(exc))
+
+
 def start_ask_ai():
     global ai_chat_context, current_ai_history_record
-    keyword = home_search_box.get()
+    if not desktop_feature_enabled("ai_search") or desktop_ai_pending:
+        return
+    keyword = home_search_box.get().strip()
     if keyword == "":
         home_warning_lbl.configure(text="指令参数错误")
         root.after(2500, lambda: home_warning_lbl.configure(text=""))
@@ -7708,16 +8740,29 @@ def start_ask_ai():
     loading_bar.pack(pady=(15, 8), anchor="center")
     loading_lbl.pack(anchor="center")
     start_qt_progress_animation(loading_bar)
-    threading.Thread(target=fetch_ai_chat_backend, daemon=True).start()
+    launch_desktop_ai([], keyword, "search")
 
 
 def start_followup_ai():
-    followup_text = ai_followup_box.get()
-    if followup_text == "": return
+    global current_ai_history_record
+    if not desktop_feature_enabled("ai_search") or desktop_ai_pending:
+        return
+    followup_text = ai_followup_box.get().strip()
+    if not followup_text:
+        if not desktop_ai_context_files:
+            return
+        followup_text = "请分析我选中的附件。"
 
-    if current_ai_history_record is not None:
-        current_ai_history_record.setdefault("messages", []).append({"role": "user", "content": followup_text})
-        save_history()
+    if current_ai_history_record is None:
+        current_ai_history_record = {"type": "ai_chat", "created_at": int(time.time() * 1000),
+                                     "title": followup_text[:80], "url": "AI聊天记录", "messages": []}
+        history_list.append(current_ai_history_record)
+        mark_history_changed()
+        ai_textbox.configure(state="normal")
+        ai_textbox.delete("0.0", "end")
+        ai_textbox.configure(state="disabled")
+    current_ai_history_record.setdefault("messages", []).append({"role": "user", "content": followup_text})
+    save_history()
 
     ai_chat_context.append({"role": "user", "content": followup_text})
     ai_followup_box.delete(0, "end")
@@ -7726,27 +8771,46 @@ def start_followup_ai():
     ai_followup_box.configure(state="disabled")
     ai_loading_bar.pack(before=ai_input_layout, pady=(0, 8), anchor="center")
     start_qt_progress_animation(ai_loading_bar)
-    threading.Thread(target=fetch_ai_chat_backend, daemon=True).start()
+    launch_desktop_ai(desktop_ai_context_files, followup_text, "assistant")
 
 
-# 桌面审阅：SDK 请求和历史写入发生在工作线程；返回时使用全局上下文/历史记录而非请求快照，不能天然隔离切换后的新会话。
-def fetch_ai_chat_backend():
+def launch_desktop_ai(files, question, interest_action):
+    global desktop_ai_pending
     try:
-        current_query = ai_chat_context[-1]["content"] if ai_chat_context else "启动"
-        response = client.chat.completions.create(
-            model="glm-4-flash",
-            messages=ai_chat_context,
-            tools=web_search_tools(current_query),
-            tool_choice="auto"
-        )
-        answer_text = response.choices[0].message.content
-        ai_chat_context.append({"role": "assistant", "content": answer_text})
-        if current_ai_history_record is not None:
-            current_ai_history_record.setdefault("messages", []).append({"role": "assistant", "content": answer_text})
-            save_history()
-        root.after(0, show_ai_chat_result, answer_text)
-    except Exception as e:
-        root.after(0, show_ai_chat_error, str(e))
+        service = get_desktop_ai()
+    except (RuntimeError, ValueError, OSError) as exc:
+        show_ai_chat_error(str(exc))
+        return
+    session = DESKTOP_SESSION
+    pending = desktop_ai_pending = object()
+    record = current_ai_history_record
+    history = [dict(message) for message in ai_chat_context if message.get("role") in ("user", "assistant")]
+    attachments = [dict(attachment) for attachment in files]
+
+    def finish(answer="", error=""):
+        global desktop_ai_pending
+        if DESKTOP_SESSION is not session or desktop_ai_pending is not pending:
+            return
+        desktop_ai_pending = None
+        if error:
+            show_ai_chat_error(error)
+            return
+        if desktop_personalization is not None:
+            desktop_personalization.record(interest_action, question)
+        record.setdefault("messages", []).append({"role": "assistant", "content": answer})
+        save_history()
+        if current_ai_history_record is record:
+            ai_chat_context.append({"role": "assistant", "content": answer})
+            show_ai_chat_result(answer)
+
+    def work():
+        try:
+            result = service.ask(history, system_prompt=jimi_system_prompt(), attachments=attachments or None)
+            root.after(0, lambda: finish(answer=result["answer"]))
+        except (RuntimeError, ValueError, OSError, requests.RequestException) as exc:
+            root.after(0, lambda error=str(exc): finish(error=error))
+
+    threading.Thread(target=work, daemon=True).start()
 
 
 def show_ai_chat_result(answer_text):
@@ -7945,7 +9009,7 @@ def show_update_ui(display_version, target_filename, release_id):
         try:
             downloaded = 0
             with requests.get(
-                    f"{SERVER_URL}/api/download_update",
+                    f"{DESKTOP_API_URL}/api/download_update",
                     params={
                         "platform": "desktop",
                         "release_id": str(release_id),
@@ -8001,12 +9065,12 @@ def show_update_ui(display_version, target_filename, release_id):
 
 
 # 桌面审阅：启动先按发布批次检查更新，再尝试配置中的自动登录；失败才解锁手动输入，不把服务端展示版本写成内置版本。
-def start_app_logic():
+def start_app_logic(session):
     global INSTALLED_RELEASE_ID, INSTALLED_DISPLAY_VERSION
-    root.after(0, lambda: auth_status_lbl.configure(text="登录中...", text_color=COLOR_TEXT_SUB))
+    after_desktop_session(session, lambda: auth_status_lbl.configure(text="登录中...", text_color=COLOR_TEXT_SUB))
     try:
         response = requests.get(
-            f"{SERVER_URL}/api/check_update",
+            f"{DESKTOP_API_URL}/api/check_update",
             params={
                 "platform": "desktop",
                 "release_tracking": "1",
@@ -8050,34 +9114,21 @@ def start_app_logic():
     except:
         pass
 
-    root.after(0, lambda: auth_status_lbl.configure(text="登录中...", text_color=COLOR_TEXT_SUB))
-    if os.path.exists(CONFIG_FILE):
+    if DESKTOP_SESSION is not session:
+        return
+    saved = desktop_login_store.load()
+    if saved:
+        phone, pwd = saved
         try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                conf = json.load(f)
-            phone, pwd = conf.get("phone"), conf.get("password")
-            if phone and pwd:
-                for _ in range(30):
-                    if SERVER_ONLINE: break
-                    time.sleep(0.1)
-
-                if SERVER_ONLINE:
-                    resp = requests.post(f"{SERVER_URL}/api/login", json={"phone": phone, "password": pwd},
-                                         timeout=5).json()
-                    if resp.get("status") == "success":
-                        global CURRENT_PHONE, CURRENT_NICKNAME, CURRENT_AVATAR
-                        CURRENT_PHONE = phone
-                        CURRENT_NICKNAME = resp.get("nickname", phone)
-                        CURRENT_AVATAR = resp.get("avatar", "")
-                        root.after(0, lambda: [
-                            auth_frame.destroy() if auth_frame and auth_frame.winfo_exists() else None,
-                            show_main_app()
-                        ])
-                        return
-        except:
+            resp = desktop_request_for(phone, session)("POST", "/api/login",
+                       json={"phone": phone, "password": pwd}, timeout=5).json()
+            if isinstance(resp, dict) and resp.get("status") == "success":
+                after_desktop_session(session, lambda: finish_desktop_login(phone, pwd, resp, session))
+                return
+        except (requests.RequestException, RuntimeError, ValueError):
             pass
 
-    root.after(0, lambda: [
+    after_desktop_session(session, lambda: [
         auth_status_lbl.configure(text="请提供身份访问密钥", text_color=COLOR_TEXT_MAIN),
         entry_nickname.configure(state="normal"),
         entry_phone.configure(state="normal"),
@@ -8088,14 +9139,14 @@ def start_app_logic():
 
 
 # 桌面审阅：此启动钩子由 Qt 延时触发：确认上一批次后再开工作线程检查更新，不要为静态审查执行它。
-def finish_startup_and_check_update():
+def finish_startup_and_check_update(session):
     """主界面事件循环已运行后，再确认上一次更新并开始联网检查。"""
     finalize_successful_update()
-    threading.Thread(target=start_app_logic, daemon=True).start()
+    threading.Thread(target=start_app_logic, args=(session,), daemon=True).start()
 
 
 show_auth_frame()
-root.after(600, finish_startup_and_check_update)
+root.after(600, lambda session=DESKTOP_SESSION: finish_startup_and_check_update(session))
 
 
 # =====================================================================
