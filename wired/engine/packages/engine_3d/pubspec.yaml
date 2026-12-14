@@ -1,0 +1,16 @@
+name: engine_3d
+description: Lightweight, interactive low-poly mesh rendering for Flutter.
+version: 0.10.0
+publish_to: none
+environment:
+  sdk: '>=3.6.0 <4.0.0'
+  flutter: '>=3.44.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  vector_math: ^2.2.0
+  engine_core:
+    path: ../engine_core
+dev_dependencies:
+  flutter_test:
+    sdk: flutter

@@ -1,0 +1,42 @@
+name: engine_acceptance
+version: 0.13.0+24
+publish_to: none
+description: A minimal Android acceptance host for the wired engine packages.
+environment:
+  sdk: '>=3.7.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  engine_interop:
+    path: ../packages/engine_interop
+  engine_interop_android:
+    path: ../packages/engine_interop_android
+  engine_performance:
+    path: ../packages/engine_performance
+  engine_character:
+    path: ../packages/engine_character
+  engine_3d:
+    path: ../packages/engine_3d
+  engine_core:
+    path: ../packages/engine_core
+  engine_motion:
+    path: ../packages/engine_motion
+  crypto: ^3.0.0
+  engine_vault:
+    path: ../packages/engine_vault
+  engine_vault_android:
+    path: ../packages/engine_vault_android
+  engine_usage:
+    path: ../packages/engine_usage
+  engine_usage_android:
+    path: ../packages/engine_usage_android
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/earthrise.jpg
+    - assets/gallery/
+    - assets/model/portrait.jpg
+    - assets/model/dusk.webp

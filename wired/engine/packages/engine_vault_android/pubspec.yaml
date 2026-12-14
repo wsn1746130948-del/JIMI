@@ -1,0 +1,16 @@
+name: engine_vault_android
+description: Flutter adapter for the host's Android secure vault.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: '>=3.7.0 <4.0.0'
+dependencies:
+  engine_vault:
+    path: ../engine_vault
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  engine_core:
+    path: ../engine_core
+  flutter_test:
+    sdk: flutter

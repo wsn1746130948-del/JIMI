@@ -1,0 +1,14 @@
+name: engine_usage_android
+description: Flutter MethodChannel adapter for Android usage access and foreground totals.
+version: 0.4.0
+publish_to: none
+environment:
+  sdk: '>=3.7.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  engine_usage:
+    path: ../engine_usage
+dev_dependencies:
+  flutter_test:
+    sdk: flutter

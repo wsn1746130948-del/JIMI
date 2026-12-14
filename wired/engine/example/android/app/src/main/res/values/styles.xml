@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="EngineWindowBase" parent="@android:style/Theme.Light.NoTitleBar" />
+    <style name="EngineWindow" parent="@style/EngineWindowBase" />
+    <style name="LaunchTheme" parent="@style/EngineWindow">
+        <item name="android:windowBackground">@drawable/launch_background</item>
+    </style>
+    <style name="NormalTheme" parent="@style/EngineWindow">
+        <item name="android:windowBackground">?android:colorBackground</item>
+    </style>
+</resources>

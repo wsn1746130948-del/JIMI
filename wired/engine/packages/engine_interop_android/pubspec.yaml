@@ -1,0 +1,14 @@
+name: engine_interop_android
+description: Flutter channel adapter for foreground Android BLE sessions.
+version: 0.9.0
+publish_to: none
+environment:
+  sdk: '>=3.7.0 <4.0.0'
+dependencies:
+  engine_interop:
+    path: ../engine_interop
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter

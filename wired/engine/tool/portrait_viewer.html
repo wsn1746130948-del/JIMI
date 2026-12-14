@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; connect-src 'none'; base-uri 'none'">
+<title>海边留影 · Jimi Engine</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:#fff}
+body{margin:0;overflow:hidden;overscroll-behavior:none;user-select:none;-webkit-user-select:none}
+main{position:relative;isolation:isolate;overflow:hidden;height:100vh;height:100dvh;display:grid;grid-template-rows:auto 1fr auto;
+ padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+ background:linear-gradient(#15243d 0%,#b58c7a 43%,#364258 45%,#281e1d)}
+#shore,main::before,main::after{position:absolute;pointer-events:none}
+#shore{height:calc(100% + 24px);width:max(calc(100% + 24px),69vh);left:50%;top:-12px;transform:translateX(-50%);
+ filter:blur(clamp(2px,.5vh,7px));z-index:-2}
+main.full #shore{filter:blur(clamp(1px,.17vh,3px))}
+main::before{content:"";inset:0;z-index:-1;background:radial-gradient(ellipse at 52% 41%,#efc3a63d,transparent 48%),
+ linear-gradient(#060f2470,transparent 27%,transparent 75%,#120f1866)}
+main::after{content:"";inset:0;z-index:1;background:linear-gradient(transparent 75%,#050a1466 94%,#080f1caa)}
+header,footer{display:flex;align-items:center;position:relative;z-index:2;pointer-events:none}
+header div,#tip{text-shadow:0 2px 8px #0f132977}
+header{display:grid;grid-template-columns:1fr auto 1fr;padding:clamp(16px,3.7vh,42px) clamp(20px,5vw,84px) 0;gap:10px}
+#spin{justify-self:end}
+header small{font-size:10px;letter-spacing:2.4px;font-weight:650;color:#d9e3f6}
+h1{margin:2px 0 0;font-size:clamp(26px,3.5vw,42px);letter-spacing:.06em;font-weight:650}
+button,.dock{font:inherit;color:inherit;background:#f5f7ff24;box-shadow:inset 0 0 0 1px #fff5,0 6px 23px #130c1917;pointer-events:auto;
+ border:none;border-radius:50px;backdrop-filter:blur(20px);-webkit-backdrop-filter:blur(20px);display:flex;align-items:center;justify-content:center;gap:7px}
+button{cursor:pointer;min-height:46px;font-size:14px;font-weight:600;padding:0 17px;touch-action:manipulation;white-space:nowrap}
+button:hover{background:#fff4}button[aria-pressed=true]{background:#ede6da;color:#252433}
+button:active{transform:scale(.95)}button:focus-visible,canvas:focus-visible{outline:3px solid #ffdfa9;outline-offset:-3px}
+svg{width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
+#stage{position:absolute;inset:0;overflow:hidden}
+canvas{display:block;width:100%;height:100%;position:absolute;inset:0;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+#shadow{position:absolute;inset:0;pointer-events:none}
+#shadow i{position:absolute;transform:translate(-50%,-50%);background:radial-gradient(ellipse closest-side,#090713e3,#0a071385 50%,transparent)}
+#shadow i:first-child{background:radial-gradient(ellipse closest-side,#10091692,#130d1942 50%,transparent)}
+footer{grid-row:3;flex-direction:column;gap:14px;padding:0 6px clamp(18px,4vh,46px)}
+.dock{padding:4px;gap:0;background:#1b1d28a8}
+.dock button{background:transparent;backdrop-filter:none;box-shadow:none;border-radius:40px;padding:0 clamp(8px,3vw,15px);min-width:44px}
+.dock button:hover{background:#ffffff30}
+#expression{background:#1f273e66;justify-self:center;text-shadow:none}
+#expression button{min-width:78px;min-height:44px}
+#expression button[aria-pressed=true]{background:#f7f4ef;color:#272839;box-shadow:0 2px 8px #0f132938}
+@media(max-width:540px){
+ header{grid-template-columns:1fr auto}
+ #expression{grid-column:1/-1;grid-row:2}
+}
+output{min-width:56px;text-align:center;font-size:15px;font-variant-numeric:tabular-nums;font-weight:600}
+.sep{height:22px;width:1px;background:#ffffff4a;margin:0 6px}
+#tip{font-size:13px;color:#fcf8f3;display:flex;align-items:center;gap:10px}
+#tip i{width:3px;height:3px;border-radius:50%;background:currentColor}
+#touch{display:none}
+@media(pointer:coarse){#wheel{display:none}#touch{display:inline}}
+@media(max-height:490px){header{padding:8px 16px 0}h1{margin:0;font-size:22px}header small,#tip{display:none}footer{padding:0 0 8px}button{min-height:40px}.dock{padding:1px}}
+</style>
+<main>
+<img id="shore" alt="">
+<header>
+ <div><small>JIMI &nbsp; / &nbsp; 3D</small><h1>海边留影</h1></div>
+ <div class="dock" id="expression" role="group" aria-label="表情">
+  <button id="smile" aria-pressed="true">笑脸</button>
+  <button id="serious" aria-pressed="false">严肃</button>
+ </div>
+ <button id="spin" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.4 6.8M20 5v6h-6"/></svg><span>自动旋转</span></button>
+</header>
+<div id="stage">
+ <div id="shadow" aria-hidden="true"><i></i><i></i><i></i></div>
+ <canvas tabindex="0" aria-label="海边留影三维模型，拖动或用方向键旋转，加减键缩放，Home 键复位"></canvas>
+</div>
+<footer>
+ <div class="dock">
+  <button id="less" aria-label="缩小"><svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg></button>
+  <output id="scale">100%</output>
+  <button id="more" aria-label="放大"><svg viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></svg></button>
+  <span class="sep"></span>
+  <button id="portrait">全身</button>
+  <button id="reset"><svg viewBox="0 0 24 24"><path d="M3 9V4h5M21 9V4h-5M3 15v5h5M21 15v5h-5"/><circle cx="12" cy="12" r="3"/></svg>复位</button>
+ </div>
+ <div id="tip"><span>拖动旋转</span><i></i><span id="wheel">滚轮缩放</span><span id="touch">双指缩放</span><i></i><span>双击复位</span></div>
+</footer>
+</main>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+const canvas=document.querySelector("canvas"), stage=$("stage"), shadow=$("shadow");
+const clamp=(x,a,b)=>Math.min(b,Math.max(x,a));
+// Read the two original GLBs, including variants with different topology.
+// Both use the same world frame, bounds and atlas. No pose is re-centred
+// when the user changes expression.
+const stride=12;
+let reference,atlas=null,xr=0,yr=0,totalVertices=0;
+function decodeMesh(base64){
+ const bytes=Uint8Array.from(atob(base64),x=>x.charCodeAt(0));
+ const jsonSize=new DataView(bytes.buffer).getUint32(12,true),bin=28+jsonSize;
+ const doc=JSON.parse(new TextDecoder().decode(bytes.subarray(20,20+jsonSize)));
+ if(!reference)reference=doc.extras;
+ const {focus,radius}=reference;
+ const parts=doc.meshes[0].primitives;
+ const positions=p=>doc.accessors[p.attributes.POSITION];
+ const count=parts.reduce((n,p)=>n+positions(p).count,0);
+ const v=new Float32Array(count*stride);
+ let dst=0;
+ for(const p of parts){
+  const pos=positions(p),view=doc.bufferViews[pos.bufferView],srcStride=view.byteStride/4;
+  const src=new Float32Array(bytes.buffer,bin+view.byteOffset,view.byteLength/4);
+  for(let i=0;i<src.length;i+=srcStride,dst+=stride){
+   for(let k=0;k<3;k++){
+    v[dst+k]=(src[i+k]-focus[k])/radius;
+    v[dst+k+3]=src[i+k+3];
+    const x=src[i+k+6];
+    v[dst+k+6]=x<=.0031308?12.92*x:1.055*Math.pow(x,1/2.4)-.055;
+   }
+   v[dst+9]=srcStride===12?src[i+9]:-1;
+   v[dst+10]=srcStride===12?src[i+10]:-1;
+   v[dst+11]=srcStride===12?src[i+11]:0;
+   xr=Math.max(xr,Math.hypot(v[dst],v[dst+2]));
+   yr=Math.max(yr,Math.abs(v[dst+1]));
+  }
+ }
+ if(!atlas&&doc.images){
+   const file=doc.images[0],view=doc.bufferViews[file.bufferView];
+   const start=bin+view.byteOffset,stream=bytes.subarray(start,start+view.byteLength);
+   atlas=new Blob([stream],{type:file.mimeType});
+ }
+ const first=totalVertices;totalVertices+=count;
+ return {v,count,first,soles:[[],[]]};
+}
+const shapes={
+ smile:decodeMesh("%%SMILE_GLB%%"),
+ serious:decodeMesh("%%SERIOUS_GLB%%")
+};
+const {focus,radius,ground}=reference;
+let {v,count,first,soles}=shapes.smile;
+function selectExpression(name){
+ ({v,count,first,soles}=shapes[name]);
+ for(const key of Object.keys(shapes))$(key).setAttribute('aria-pressed',String(key===name));
+ invalidate();
+}
+for(const key of Object.keys(shapes))$(key).onclick=()=>selectExpression(key);
+// Rotate about the face in close-up. The full figure and the portrait
+// share one mesh and one perspective camera, not a separate image overlay.
+const faceY=(5.5-focus[1])/radius, faceZ=(.12-focus[2])/radius, faceRadius=.88/radius;
+let closeUp=true;
+const shore=$('shore');
+const backdrop=Uint8Array.from(atob("%%DUSK_WEBP%%"),x=>x.charCodeAt(0));
+const shoreURL=URL.createObjectURL(new Blob([backdrop],{type:'image/webp'}));
+shore.onload=shore.onerror=()=>URL.revokeObjectURL(shoreURL);
+shore.src=shoreURL;
+async function atlasImage(){
+ if(!atlas)return null;
+ const url=URL.createObjectURL(atlas);
+ try{
+   const img=new Image();
+   await new Promise((ok,failed)=>{img.onload=ok;img.onerror=failed;img.src=url});
+   if(gl){
+     const limit=gl.getParameter(gl.MAX_TEXTURE_SIZE);
+     const scale=Math.min(1,limit/Math.max(img.naturalWidth,img.naturalHeight));
+     if(scale<1){
+       const small=document.createElement('canvas');
+       small.width=Math.max(1,Math.floor(img.naturalWidth*scale));
+       small.height=Math.max(1,Math.floor(img.naturalHeight*scale));
+       small.getContext('2d').drawImage(img,0,0,small.width,small.height);
+       return small;
+     }
+   }
+   return img;
+ }finally{URL.revokeObjectURL(url)}
+}
+function gpu(gl,img){
+ const prog=gl.createProgram();
+ function shader(type,source){
+  const s=gl.createShader(type);gl.shaderSource(s,source);gl.compileShader(s);
+  if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));
+  gl.attachShader(prog,s);
+ }
+ shader(gl.VERTEX_SHADER,`
+ attribute vec3 pos,normal,color;
+ attribute vec2 uv;
+ attribute float cover;
+ uniform vec4 camera,frame;
+ uniform vec2 pivot;
+ varying vec3 n,frontLight,backLight;
+ varying vec2 texCoord;
+ vec3 orbit(vec3 p){
+   float z=p.z*camera.x-p.x*camera.y;
+   return vec3(p.x*camera.x+p.z*camera.y,p.y*camera.z-z*camera.w,z*camera.z+p.y*camera.w);
+ }
+ // Vertex exposure in the same 8-bit overlay space as engine_3d.
+ vec3 portraitLight(vec3 a){
+   float wrap=clamp((dot(a,vec3(-.56,.58,.59))+.34)/1.34,0.,1.);
+   float sky=clamp(.5+.5*a.y,0.,1.);
+   float side=clamp(dot(a,vec3(.82,.42,-.21)),0.,1.);
+   float edge=1.-min(1.,abs(a.z));
+   float rim=edge*edge*(.25+.75*side);
+   float spec=pow(clamp(dot(a,vec3(-.313,.326,.892)),0.,1.),20.);
+   vec3 lamp=vec3(.694,.681,.689)+sky*vec3(.088,.110,.153)+wrap*vec3(.414,.377,.312)
+            +side*vec3(.057,.082,.112)+rim*vec3(.299,.347,.411)
+            +spec*vec3(.051,.048,.047)-cover*vec3(.157,.174,.171);
+   return floor(clamp(lamp*color*127.5,0.,255.)+.5)/127.5;
+ }
+ void main(){
+   vec3 q=orbit(pos-vec3(0.,pivot));
+   n=orbit(normal);frontLight=color;backLight=color;texCoord=uv;
+   if(uv.x>=0.){
+      frontLight=portraitLight(n);
+      backLight=portraitLight(-n);
+   }
+   float w=1.0-q.z/5.6;
+   gl_Position=vec4(q.xy*frame.xy+frame.zw*w,-q.z*.15,w);
+ }`);
+ shader(gl.FRAGMENT_SHADER,`
+ precision highp float;
+ uniform sampler2D atlas;
+ varying vec3 n,frontLight,backLight;
+ varying vec2 texCoord;
+ void main(){
+   if(texCoord.x>=0.){
+     vec3 rgb=texture2D(atlas,texCoord).rgb;
+     vec3 e=gl_FrontFacing?frontLight:backLight;
+     // Overlay scales shadows and limits reflections to remaining headroom.
+     gl_FragColor=vec4(rgb*min(e,1.)+(1.-rgb)*max(e-1.,0.),1.);
+     return;
+   }
+   vec3 a=normalize(gl_FrontFacing?n:-n);
+   float k=max(dot(a,vec3(-.48,.68,.55)),0.0);
+   float f=max(dot(a,vec3(.86,.42,-.29)),0.0);
+   float rim=pow(1.0-clamp(a.z,0.0,1.0),3.0)*f;
+   float lit=.665+.43*k+.13*f+.067*a.y;
+   vec3 highlights=rim*vec3(40.,39.,58.)+vec3(0.,2.*k,12.*(1.-k));
+   gl_FragColor=vec4(frontLight*lit+highlights/255.0,1.);
+ }`);
+ gl.linkProgram(prog);
+ if(!gl.getProgramParameter(prog,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(prog));
+ gl.useProgram(prog);gl.enable(gl.DEPTH_TEST);gl.disable(gl.CULL_FACE);
+ const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+ gl.bufferData(gl.ARRAY_BUFFER,totalVertices*stride*4,gl.STATIC_DRAW);
+ for(const mesh of Object.values(shapes)){
+   gl.bufferSubData(gl.ARRAY_BUFFER,mesh.first*stride*4,mesh.v);
+ }
+ [["pos",3,0],["normal",3,3],["color",3,6],["uv",2,9],["cover",1,11]].forEach(([name,size,offset])=>{
+  const loc=gl.getAttribLocation(prog,name);gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,size,gl.FLOAT,false,4*stride,offset*4);
+ });
+ const tex=gl.createTexture();
+ gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,tex);
+ // UV (0,0) is the upper left in both the model and the decoded image.
+ gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+ if(img)gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+ else gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,1,1,0,gl.RGBA,gl.UNSIGNED_BYTE,new Uint8Array([255,255,255,255]));
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+ gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+ gl.uniform1i(gl.getUniformLocation(prog,'atlas'),0);
+ const camera=gl.getUniformLocation(prog,'camera'),frame=gl.getUniformLocation(prog,'frame');
+ const pivot=gl.getUniformLocation(prog,'pivot');
+ return (ca,sa,cb,sb,s,x,y,cy)=>{
+   gl.viewport(0,0,canvas.width,canvas.height);
+   gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+   gl.uniform4f(camera,ca,sa,cb,sb);
+   gl.uniform4f(frame,2*s/canvas.width,2*s/canvas.height,2*x/canvas.width-1,1-2*y/canvas.height);
+   gl.uniform2f(pivot,cy,closeUp?faceZ:0);gl.drawArrays(gl.TRIANGLES,first,count);
+ };
+}
+// Depth buffer with perspective-correct bilinear sampling for software mode.
+function software(img){
+ const ctx=canvas.getContext("2d"),q=new Float64Array(9),uv=new Float64Array(6),intensity=new Float64Array(9);
+ function portraitLight(i,j,x,y,z,inv){
+   const wrap=clamp((-.56*x+.58*y+.59*z+.34)/1.34,0,1),sky=clamp(.5+.5*y,0,1);
+   const side=clamp(.82*x+.42*y-.21*z,0,1),edge=1-Math.min(1,Math.abs(z));
+   const rim=edge*edge*(.25+.75*side),cover=v[i+11];
+   const h=clamp(-.313*x+.326*y+.892*z,0,1),h2=h*h,h4=h2*h2,h8=h4*h4,spec=h8*h8*h4;
+   const r=.694+.088*sky+.414*wrap+.057*side+.299*rim+.051*spec-.157*cover;
+   const g=.681+.110*sky+.377*wrap+.082*side+.347*rim+.048*spec-.174*cover;
+   const b=.689+.153*sky+.312*wrap+.112*side+.411*rim+.047*spec-.171*cover;
+   intensity[3*j]=Math.round(r*v[i+6]*127.5)*inv/127.5;
+   intensity[3*j+1]=Math.round(g*v[i+7]*127.5)*inv/127.5;
+   intensity[3*j+2]=Math.round(b*v[i+8]*127.5)*inv/127.5;
+ }
+ let image,zbuf,pixels,tw,th;
+ if(img){
+   const temp=document.createElement('canvas');
+   tw=temp.width=img.naturalWidth;th=temp.height=img.naturalHeight;
+   const decoder=temp.getContext('2d');
+   decoder.drawImage(img,0,0);
+   pixels=decoder.getImageData(0,0,tw,th).data;
+   temp.width=temp.height=1;
+ }
+ return (ca,sa,cb,sb,s,x,y,pivot)=>{
+  const w=canvas.width,h=canvas.height;
+  if(!image||image.width!==w||image.height!==h){
+    image=ctx.createImageData(w,h);zbuf=new Float32Array(w*h);
+  }
+  const data=image.data;data.fill(0);zbuf.fill(-Infinity);
+  for(let t=0;t<v.length;t+=3*stride){
+   const mapped=v[t+9]>=0;
+   for(let j=0;j<3;j++){
+    const i=t+stride*j,pz=v[i+2]-(closeUp?faceZ:0),z=ca*pz-sa*v[i],py=v[i+1]-pivot;
+    const depth=z*cb+py*sb,inv=1/(1-depth/5.6);
+    q[3*j]=x+(v[i]*ca+pz*sa)*s*inv;
+    q[3*j+1]=y-(py*cb-z*sb)*s*inv;q[3*j+2]=depth*inv;
+   }
+   const ax=q[0],ay=q[1],bx=q[3],by=q[4],cx=q[6],cy=q[7];
+   if(Math.max(ax,bx,cx)<0||Math.max(ay,by,cy)<0||Math.min(ax,bx,cx)>w||Math.min(ay,by,cy)>h)continue;
+   const ar=(bx-ax)*(cy-ay)-(by-ay)*(cx-ax);if(Math.abs(ar)<1e-6)continue;
+   const sign=ar>0?-1:1,zz=ca*v[t+5]-sa*v[t+3];
+   if(mapped){
+     for(let j=0;j<3;j++){
+       const i=t+stride*j,inv=1+q[3*j+2]/5.6;
+       uv[j*2]=v[i+9]*inv*tw;uv[j*2+1]=v[i+10]*inv*th;
+       const zz=ca*v[i+5]-sa*v[i+3];
+       portraitLight(i,j,sign*(ca*v[i+3]+sa*v[i+5]),sign*(cb*v[i+4]-sb*zz),sign*(sb*v[i+4]+cb*zz),inv);
+     }
+   }
+   const nx=sign*(ca*v[t+3]+sa*v[t+5]),ny=sign*(cb*v[t+4]-sb*zz),nz=sign*(sb*v[t+4]+cb*zz);
+   const k=Math.max(0,-.48*nx+.68*ny+.55*nz),f=Math.max(0,.86*nx+.42*ny-.29*nz);
+   const rim=(1-clamp(nz,0,1))**3*f,lit=255*(.665+.43*k+.13*f+.067*ny);
+   const red=v[t+6]*lit+rim*40,green=v[t+7]*lit+rim*39+2*k,blue=v[t+8]*lit+rim*58+12*(1-k);
+   const left=Math.max(0,Math.floor(Math.min(ax,bx,cx))),right=Math.min(w,Math.ceil(Math.max(ax,bx,cx)));
+   const bottom=Math.min(h,Math.ceil(Math.max(ay,by,cy)));
+   for(let row=Math.max(0,Math.floor(Math.min(ay,by,cy)));row<bottom;row++){
+    for(let col=left;col<right;col++){
+     const px=col+.5-ax,py=row+.5-ay;
+     const u=(px*(cy-ay)-py*(cx-ax))/ar,l=(py*(bx-ax)-px*(by-ay))/ar;
+     if(u<0||l<0||u+l>1)continue;
+     const d=q[2]+u*(q[5]-q[2])+l*(q[8]-q[2]),p=row*w+col;
+     if(d<=zbuf[p])continue;
+     zbuf[p]=d;data[4*p+3]=255;
+     if(!mapped){data[4*p]=red;data[4*p+1]=green;data[4*p+2]=blue;continue}
+     const z=1/(1+d/5.6);
+     const sx=clamp(z*(uv[0]+u*(uv[2]-uv[0])+l*(uv[4]-uv[0]))-.5,0,tw-1);
+     const sy=clamp(z*(uv[1]+u*(uv[3]-uv[1])+l*(uv[5]-uv[1]))-.5,0,th-1);
+     const ix=Math.floor(sx),iy=Math.floor(sy),fx=sx-ix,fy=sy-iy;
+     const a=4*(iy*tw+ix),b=ix===tw-1?a:a+4,delta=iy===th-1?0:4*tw;
+     for(let i=0;i<3;i++){
+       const a0=pixels[a+i]*(1-fx)+pixels[b+i]*fx;
+       const a1=pixels[a+i+delta]*(1-fx)+pixels[b+i+delta]*fx;
+       const rgb=a0*(1-fy)+a1*fy;
+       const light=z*((1-u-l)*intensity[i]+u*intensity[3+i]+l*intensity[6+i]);
+       data[4*p+i]=light<=1?rgb*light:rgb+(255-rgb)*(light-1);
+     }
+    }
+   }
+  }
+  ctx.putImageData(image,0,0);
+ };
+}
+const gl=canvas.getContext('webgl',{alpha:true,depth:true,antialias:true,stencil:false});
+let draw=null;
+atlasImage().then(img=>{
+ draw=gl?gpu(gl,img):software(img);
+ canvas.addEventListener('webglcontextlost',e=>e.preventDefault());
+ canvas.addEventListener('webglcontextrestored',()=>{draw=gpu(gl,img);invalidate()});
+ invalidate();
+}).catch(error=>{
+ $('tip').textContent='模型读取失败，请在支持 JavaScript 的浏览器中打开完整文件。';
+ console.error(error);
+});
+// Find the two contact patches directly from the shoe vertices and project
+// them with the same camera as the mesh. The larger penumbra stays soft.
+const floorY=(ground-focus[1])/radius;
+if(ground!==null){
+ for(const {v,soles} of Object.values(shapes)){
+  for(let i=0;i<v.length;i+=stride){
+    if(v[i+1]<=floorY+.024)soles[v[i]<0?0:1].push(i);
+  }
+ }
+}
+function shadeFloor(ca,sa,cb,sb,s,x,y){
+ shadow.hidden=closeUp||ground===null||sb<-.19;
+ if(shadow.hidden)return;
+ shadow.style.opacity=clamp(1+sb*5,0,1);
+ function spot(j,cx,cy,rx,ry){
+   shadow.children[j].style.cssText='left:'+cx+'px;top:'+cy+'px;width:'+2*rx+'px;height:'+2*ry+'px';
+ }
+ const gy=y-floorY*cb*s/(1-floorY*sb/5.6);
+ spot(0,x+.08*s,gy,.58*s,s*(.08+.28*Math.abs(sb)));
+ for(let j=0;j<soles.length;j++){
+   shadow.children[j+1].hidden=!soles[j].length;
+   if(!soles[j].length)continue;
+   let l=Infinity,r=-Infinity,t=Infinity,b=-Infinity;
+   for(const i of soles[j]){
+     const z=ca*v[i+2]-sa*v[i],scale=s/(1-(z*cb+floorY*sb)/5.6);
+     const px=x+(ca*v[i]+sa*v[i+2])*scale,py=y-(floorY*cb-z*sb)*scale;
+     l=Math.min(l,px);r=Math.max(r,px);t=Math.min(t,py);b=Math.max(b,py);
+   }
+   spot(j+1,(l+r)*.5,(t+b)*.5,(r-l)*.8+.014*s,(b-t)*.66+.02*s);
+ }
+}
+let width,height,sceneHeight,sceneCenter,dpr,yaw,pitch,zoom,ox,oy,spin=false,last=0,requested=0;
+function centerY(){return closeUp?height*.444:sceneCenter}
+function invalidate(){if(!requested)requested=requestAnimationFrame(paint)}
+function paint(now){
+ requested=0;
+ if(!draw||width<=0||height<=0)return;
+ if(spin){yaw+=Math.max(0,Math.min(50,now-last))*.00048;last=now;invalidate()}
+ const framing=closeUp?Math.min(.46*sceneHeight/faceRadius,.43*width/(faceRadius*.52)):
+  Math.min(.442*sceneHeight/yr,.425*width/xr);
+ const s=framing*zoom,x=width*.5+ox,y=centerY()+oy;
+ const ca=Math.cos(yaw),sa=Math.sin(yaw),cb=Math.cos(pitch),sb=Math.sin(pitch);
+ draw(ca,sa,cb,sb,s*dpr,x*dpr,y*dpr,closeUp?faceY:0);
+ shadeFloor(ca,sa,cb,sb,s,x,y);
+ $('scale').textContent=Math.round(zoom*100)+'%';
+}
+function auto(on){
+ spin=on;last=performance.now();
+ $('spin').setAttribute('aria-pressed',String(on));
+ $('spin').querySelector('span').textContent=on?'暂停旋转':'自动旋转';invalidate();
+}
+function frame(near){
+ closeUp=near;zoom=1;ox=oy=0;
+ document.querySelector('main').classList.toggle('full',!near);
+ $('portrait').textContent=near?'全身':'近景';
+ auto(false);
+}
+function reset(){yaw=.235;pitch=.055;frame(true)}
+$('portrait').onclick=()=>frame(!closeUp);
+function move(dx,dy){
+ const room=Math.max(0,zoom-1);
+ ox=clamp(ox+dx,-width*.4*room,width*.4*room);
+ oy=clamp(oy+dy,-height*.43*room,height*.43*room);invalidate()
+}
+function magnify(f,x=width*.5,y=closeUp?centerY():sceneCenter-.35*sceneHeight){
+ const next=clamp(zoom*f,.65,4.5), ratio=next/zoom;zoom=next;
+ move((x-width*.5-ox)*(1-ratio),(y-centerY()-oy)*(1-ratio));
+}
+function resize(){
+ width=stage.clientWidth;height=stage.clientHeight;
+ const top=document.querySelector('header').getBoundingClientRect().bottom;
+ sceneHeight=Math.max(1,document.querySelector('footer').getBoundingClientRect().top-top);
+ sceneCenter=top+.482*sceneHeight;
+ dpr=Math.min(gl?2.5:1.6,devicePixelRatio||1,Math.sqrt((gl?4600000:1400000)/(width*height)));
+ canvas.width=Math.max(1,Math.round(width*dpr));canvas.height=Math.max(1,Math.round(height*dpr));move(0,0)
+}
+function rotate(dx,dy){auto(false);yaw+=dx;pitch=clamp(pitch+dy,-1.35,1.35);invalidate()}
+const contacts=new Map();
+let lastTap=0, possibleTap=false;
+function pair(){
+ const [a,b]=contacts.values(),bounds=canvas.getBoundingClientRect();
+ return [(a.clientX+b.clientX)*.5-bounds.left,(a.clientY+b.clientY)*.5-bounds.top,
+ Math.max(2,Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY))];
+}
+canvas.onpointerdown=e=>{
+ if(e.button!==0||contacts.size>1)return;
+ auto(false);canvas.setPointerCapture(e.pointerId);contacts.set(e.pointerId,e);
+ possibleTap=contacts.size===1;
+};
+canvas.onpointermove=e=>{
+ const prev=contacts.get(e.pointerId);if(!prev)return;
+ possibleTap=false;
+ if(contacts.size===2){
+   const a=pair();contacts.set(e.pointerId,e);const b=pair();
+   magnify(b[2]/a[2],a[0],a[1]);move(b[0]-a[0],b[1]-a[1]);
+ }else{
+   const dx=e.clientX-prev.clientX,dy=e.clientY-prev.clientY,speed=3.5/Math.min(width,height);
+   if(e.shiftKey)move(dx,dy);else rotate(dx*speed,dy*speed);
+   contacts.set(e.pointerId,e);
+ }
+};
+canvas.onpointerup=e=>{
+ if(contacts.delete(e.pointerId)&&possibleTap){
+  if(e.timeStamp-lastTap<325&&lastTap){reset();lastTap=0}else lastTap=e.timeStamp;
+ }
+ possibleTap=false;
+};
+canvas.onpointercancel=canvas.onlostpointercapture=e=>{contacts.delete(e.pointerId);possibleTap=false};
+canvas.addEventListener('wheel',e=>{
+ e.preventDefault();magnify(Math.exp(clamp(-e.deltaY*.0018,-.5,.5)),e.offsetX,e.offsetY);
+},{passive:false});
+$('spin').onclick=()=>auto(!spin);
+$('reset').onclick=reset;
+$('less').onclick=()=>magnify(1/1.24);$('more').onclick=()=>magnify(1.24);
+window.addEventListener('keydown',e=>{
+ if(e.ctrlKey||e.altKey||e.metaKey)return;
+ const actions={ArrowLeft:()=>rotate(-.17,0),ArrowRight:()=>rotate(.17,0),ArrowUp:()=>rotate(0,-.15),ArrowDown:()=>rotate(0,.15),
+  Home:reset,'+':$('more').onclick,'=':$('more').onclick,'-':$('less').onclick};
+ if(Object.hasOwn(actions,e.key)){e.preventDefault();actions[e.key]()}
+});
+reset();resize();new ResizeObserver(resize).observe(stage);
+</script>
+</html>
