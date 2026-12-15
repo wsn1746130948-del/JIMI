@@ -94,6 +94,7 @@ public class RigHomeActivity extends FlutterActivity {
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
         if (focus && navigation != null) navigation.apply();
+        if (!focus && voice != null) voice.cancel();
     }
 
     @Override protected void onDestroy() {
@@ -240,8 +241,16 @@ public class RigHomeActivity extends FlutterActivity {
                     ai.cancel();
                     result.success(true);
                     return;
+                case "consumeAssist":
+                    if (this instanceof RigAssistActivity) {
+                        ((RigAssistActivity) this).consumeAssist(result);
+                    } else result.success(false);
+                    return;
                 case "listenStart":
                     voice.start(result);
+                    return;
+                case "listenEndpoint":
+                    voice.awaitEndpoint(result);
                     return;
                 case "listenStop":
                     voice.stop(result);

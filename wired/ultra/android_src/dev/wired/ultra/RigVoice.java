@@ -2,6 +2,7 @@ package dev.wired.ultra;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.KeyguardManager;
 import android.content.pm.PackageManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
@@ -26,9 +27,9 @@ import java.util.concurrent.Executors;
 import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.plugin.common.MethodChannel;
 
-/** Foreground push-to-talk. Only the two bundled, pinned model files go to disk. */
+/** One foreground utterance. Only the two bundled, pinned model files go to disk. */
 final class RigVoice {
-    private static final int RATE = 16000, TIME_LIMIT = 12000;
+    private static final int RATE = 16000, TIME_LIMIT = 10000;
     private static final int CAPACITY = RATE * 2 * TIME_LIMIT / 1000;
     private static final String ASSETS = "flutter_assets/packages/jimi_update_native/assets/voice_models/";
     private final Activity activity;
@@ -46,7 +47,9 @@ final class RigVoice {
 
     private static final class Session {
         final byte[] audio = new byte[CAPACITY];
-        MethodChannel.Result starting, stopping;
+        final RigSpeechGate gate = new RigSpeechGate();
+        MethodChannel.Result starting, stopping, endpoint;
+        boolean ended, endpointDelivered;
         volatile boolean stop, cancelled;
         int used;
         AudioRecord recorder;
@@ -71,8 +74,10 @@ final class RigVoice {
     }
 
     void start(MethodChannel.Result reply) {
-        if (closed || activity.isFinishing() || activity.isDestroyed() || !activity.hasWindowFocus()) {
-            reply.error("voice_inactive", "请在桌面前台开始录音", null);
+        KeyguardManager guard = activity.getSystemService(KeyguardManager.class);
+        if (closed || activity.isFinishing() || activity.isDestroyed() || !activity.hasWindowFocus()
+                || guard == null || guard.isDeviceLocked() || guard.isKeyguardLocked()) {
+            reply.error("voice_inactive", "请在解锁后打开助手", null);
             return;
         }
         if (current != null) {
@@ -114,8 +119,11 @@ final class RigVoice {
             while (!s.stop && s.used < CAPACITY && SystemClock.elapsedRealtime() < deadline) {
                 int count = source.read(s.audio, s.used, Math.min(3200, CAPACITY - s.used),
                         AudioRecord.READ_NON_BLOCKING);
-                if (count > 0) s.used += count;
-                else if (count == 0) SystemClock.sleep(15);
+                if (count > 0) {
+                    int offset = s.used;
+                    s.used += count;
+                    if (s.gate.accept(s.audio, offset, count)) break;
+                } else if (count == 0) SystemClock.sleep(15);
                 else if (!s.stop) throw new IllegalStateException();
             }
         } catch (RuntimeException error) {
@@ -124,6 +132,40 @@ final class RigVoice {
             s.halt();
             if (source != null) source.release();
             if (s.cancelled) Arrays.fill(s.audio, (byte) 0);
+            // Release the recorder before Flutter requests recognition, even
+            // if a slow first frame delayed the endpoint subscription.
+            main.post(() -> {
+                if (current != s || s.stopping != null) return;
+                s.ended = true;
+                resolveEndpoint(s);
+            });
+        }
+    }
+
+    void awaitEndpoint(MethodChannel.Result reply) {
+        Session s = current;
+        if (s == null || s.stopping != null || s.endpoint != null || s.endpointDelivered) {
+            reply.success(null);
+            return;
+        }
+        s.endpoint = reply;
+        if (s.ended) resolveEndpoint(s);
+    }
+
+    private void resolveEndpoint(Session s) {
+        MethodChannel.Result reply = s.endpoint;
+        s.endpoint = null;
+        if (reply == null) return;
+        if (s.stopping != null) {
+            reply.success(null);
+        } else if (s.gate.heardSpeech()) {
+            s.endpointDelivered = true;
+            reply.success(true);
+        } else {
+            current = null;
+            deadlines.removeCallbacksAndMessages(null);
+            Arrays.fill(s.audio, (byte) 0);
+            reply.success(false);
         }
     }
 
@@ -135,13 +177,14 @@ final class RigVoice {
         }
         s.stopping = reply;
         s.halt();
+        resolveEndpoint(s);
         deadlines.postDelayed(() -> fail(s, "voice_timeout", "离线识别超时"), 32000);
         // Submission to the same executor waits for capture to release the microphone.
         worker.execute(() -> {
             try {
                 if (s.cancelled) return;
-                if (s.used < RATE / 5) {
-                    main.post(() -> fail(s, "voice_short", "录音时间过短"));
+                if (!s.gate.heardSpeech()) {
+                    main.post(() -> fail(s, "voice_silent", "没有检测到说话声"));
                     return;
                 }
                 File dir = new File(activity.getCacheDir(), "rig_voice_ctc");
@@ -200,6 +243,7 @@ final class RigVoice {
         s.halt();
         worker.execute(() -> Arrays.fill(s.audio, (byte) 0));
         if (s.starting != null) s.starting.error(code, message, null);
+        if (s.endpoint != null) s.endpoint.error(code, message, null);
         if (s.stopping != null) s.stopping.error(code, message, null);
     }
 

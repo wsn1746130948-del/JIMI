@@ -52,9 +52,28 @@ class DeviceBrain extends ChangeNotifier {
     notifyListeners();
   }
 
+  // Only the native assistant can consume a fresh power-button invocation.
+  // A delayed focus grant must not replace an interaction already in progress.
+  Future<void> listenOnAssist() async {
+    if (_closed) return;
+    final turn = _turn;
+    try {
+      final ready = await _channel.invokeMethod<bool>('consumeAssist');
+      if (ready == true && _current(turn)) await startListening();
+    } on PlatformException {
+      // An unavailable system gesture leaves manual input available.
+    } on MissingPluginException {
+      // Older hosts only support the microphone button.
+    }
+  }
+
+  bool _voiceActive = false;
+  bool get voiceActive => _voiceActive;
+
   Future<void> startListening() async {
     if (_closed || state == 'listening' || state == 'thinking') return;
     final turn = ++_turn;
+    _voiceActive = true;
     problem = '';
     transcript = '';
     _set(turn, 'thinking', '正在准备麦克风…');
@@ -62,17 +81,38 @@ class DeviceBrain extends ChangeNotifier {
       final ok = await _channel.invokeMethod<bool>('listenStart');
       if (!_current(turn)) return;
       if (ok != true) {
+        _voiceActive = false;
         _set(turn, 'error', '没有开始录音，请检查麦克风权限。');
         return;
       }
-      _set(turn, 'listening', '我在听，点一下结束。');
+      _set(turn, 'listening', '');
       _timeout = Timer(const Duration(seconds: 10), () {
         if (_current(turn)) unawaited(stopListening());
       });
+      unawaited(_watchEndpoint(turn));
     } on PlatformException catch (e) {
       _speechError(turn, e.code);
     } catch (_) {
+      if (_current(turn)) _voiceActive = false;
       _set(turn, 'error', '麦克风不可用，请检查权限，或使用键盘。');
+    }
+  }
+
+  Future<void> _watchEndpoint(int turn) async {
+    try {
+      final speech = await _channel.invokeMethod<bool>('listenEndpoint');
+      if (!_current(turn) || state != 'listening' || speech == null) return;
+      if (speech) {
+        await stopListening();
+      } else {
+        _timeout?.cancel();
+        _voiceActive = false;
+        _set(turn, 'idle', '');
+      }
+    } on PlatformException catch (e) {
+      if (_current(turn) && state == 'listening') _speechError(turn, e.code);
+    } on MissingPluginException {
+      // Keep the hard timeout and manual stop on older hosts.
     }
   }
 
@@ -88,6 +128,7 @@ class DeviceBrain extends ChangeNotifier {
               ?.trim() ??
           '';
       if (!_current(turn)) return;
+      _voiceActive = false;
       if (text.isEmpty) {
         _set(turn, 'idle', '没听清，请再说一次。');
       } else {
@@ -96,17 +137,25 @@ class DeviceBrain extends ChangeNotifier {
     } on PlatformException catch (e) {
       _speechError(turn, e.code);
     } catch (_) {
+      if (_current(turn)) _voiceActive = false;
       _set(turn, 'error', '本机识别未完成，请重试或输入文字。');
     }
   }
 
   void _speechError(int turn, String code) {
+    if (!_current(turn)) return;
+    _timeout?.cancel();
+    _voiceActive = false;
+    if (code == 'voice_silent' || code == 'voice_cancelled') {
+      _set(turn, 'idle', '');
+      return;
+    }
     _set(
         turn,
         'error',
         switch (code) {
           'microphone_permission' => '允许麦克风权限后，请再点一次麦克风。',
-          'voice_short' => '录音太短，点麦克风说完再点一次。',
+          'voice_short' => '录音太短，请再说一次。',
           'voice_busy' => '上次识别还在结束，请稍后再试。',
           'voice_timeout' => '语音识别超时，请再说一次或打字。',
           'voice_record' => '无法录音，请检查麦克风权限和占用情况。',
@@ -403,6 +452,7 @@ class DeviceBrain extends ChangeNotifier {
 
   void cancel() {
     _turn++;
+    _voiceActive = false;
     _timeout?.cancel();
     if (_asking) {
       _cancelCloud();

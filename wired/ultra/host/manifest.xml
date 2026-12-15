@@ -36,6 +36,7 @@
     </activity>
     <activity android:name="dev.wired.ultra.RigAssistActivity"
         android:label="Jimi" android:icon="@drawable/rig_orbit"
+          android:permission="android.permission.STATUS_BAR_SERVICE"
         android:process=":rig_home" android:exported="true"
         android:launchMode="singleTask" android:taskAffinity="${applicationId}.rig.assist"
         android:excludeFromRecents="true" android:theme="@style/RigAssistTheme"

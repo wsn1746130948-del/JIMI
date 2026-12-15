@@ -79,6 +79,8 @@ class _Device {
   Completer<void>? pendingPreferences;
   Completer<Map<String, dynamic>>? pendingSnapshot;
   String spoken = '设备状态';
+  bool powerPress = false;
+  Completer<bool>? endpoint;
   Map<String, Object> controlReply = {'ok': true, 'message': '系统已确认操作。'};
   int systemPops = 0;
   String answer = '潮汐受月球和太阳引力的影响。';
@@ -234,6 +236,12 @@ class _Device {
         return true;
       case 'icon':
         return null;
+      case 'consumeAssist':
+        final grant = powerPress;
+        powerPress = false;
+        return grant;
+      case 'listenEndpoint':
+        return endpoint?.future;
       case 'listenStart':
         return canLaunch;
       case 'aiStatus':
@@ -1864,9 +1872,7 @@ void main() {
     expect(device.args('aiAsk'), isEmpty);
   });
 
-  _homeTest(
-      'ASSIST opens only a conversation, dismisses back to the previous app',
-      (t) async {
+  Future<void> openAssist(WidgetTester t) async {
     await configureViewport(t, const Size(360, 720));
     await startRigHome(arguments: const [
       'rig-assist-v1',
@@ -1878,6 +1884,98 @@ void main() {
     ]);
     await _frames(t);
     await _frames(t);
+  }
+
+  _homeTest(
+      'A power invocation listens once and dispatches one local utterance',
+      (t) async {
+    device.powerPress = true;
+    device.spoken = '调亮一些';
+    final end = device.endpoint = Completer<bool>();
+    await openAssist(t);
+    expect(find.text('正在聆听'), findsOneWidget);
+    expect(device.args('listenStart'), hasLength(1));
+    expect(device.args('listenStop'), isEmpty);
+    end.complete(true);
+    await _frames(t);
+    expect(device.args('listenStop'), hasLength(1));
+    expect(device.args('control'), [
+      {'target': 'brightness', 'operation': 'up'}
+    ]);
+    expect(find.text('系统已确认操作。'), findsOneWidget);
+    await device.emit('assist');
+    await t.pump(const Duration(seconds: 11));
+    await _frames(t);
+    expect(device.args('listenStart'), hasLength(1));
+    expect(device.args('listenStop'), hasLength(1));
+    expect(device.args('aiAsk'), isEmpty);
+  });
+
+  _homeTest('Silence closes the mic, only a fresh power invocation reopens it',
+      (t) async {
+    device.powerPress = true;
+    final silence = device.endpoint = Completer<bool>();
+    await openAssist(t);
+    silence.complete(false);
+    await _frames(t);
+    expect(find.text('设备助手'), findsOneWidget);
+    expect(device.args('listenStop'), isEmpty);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _frames(t);
+    expect(device.args('listenStart'), hasLength(1));
+    device.powerPress = true;
+    final lateEnd = device.endpoint = Completer<bool>();
+    await device.emit('assist');
+    await _frames(t);
+    expect(device.args('listenStart'), hasLength(2));
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    lateEnd.complete(true);
+    await _frames(t);
+    expect(device.args('listenCancel'), hasLength(1));
+    expect(device.args('listenStop'), isEmpty);
+    expect(device.args('aiAsk'), isEmpty);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _frames(t);
+    expect(device.args('listenStart'), hasLength(2));
+  });
+
+  _homeTest('Manual end and a late speech boundary cannot dispatch twice',
+      (t) async {
+    device.powerPress = true;
+    device.spoken = '调暗一些';
+    final end = device.endpoint = Completer<bool>();
+    await openAssist(t);
+    await _tab(t, 'rig-mic');
+    end.complete(true);
+    await _frames(t);
+    expect(device.args('listenStop'), hasLength(1));
+    expect(device.args('control'), hasLength(1));
+    expect(device.args('aiAsk'), isEmpty);
+  });
+
+  _homeTest('Dismissing a listening sheet does not process buffered speech',
+      (t) async {
+    device.powerPress = true;
+    final end = device.endpoint = Completer<bool>();
+    await openAssist(t);
+    await t.tap(find.byTooltip('关闭助手'));
+    await t.pump();
+    end.complete(true);
+    await _frames(t);
+    expect(device.args('listenCancel'), hasLength(1));
+    expect(device.args('listenStop'), isEmpty);
+    expect(device.args('aiAsk'), isEmpty);
+  });
+
+  _homeTest(
+      'ASSIST opens only a conversation, dismisses back to the previous app',
+      (t) async {
+    await openAssist(t);
     expect(find.text('设备助手'), findsOneWidget);
     expect(find.byKey(const Key('desktop')), findsNothing);
     expect(device.args('apps'), isEmpty);

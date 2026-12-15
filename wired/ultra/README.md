@@ -64,7 +64,11 @@ Android 端通过 [WifiManager](https://developer.android.com/reference/android/
 
 ## 设备助手与数据边界
 
-点桌面角色或从 Android 唤起默认数字助理，两者共用同一个对话组件、角色偏好和本机指令处理器。系统入口使用独立的透明窗口，关闭后回到原来的应用。它不会预先加载桌面应用列表，不接收外部 Intent 里的指令、界面内容或录音参数。麦克风只在主动点击后启动，锁屏时不能从这个窗口控制设备。两个窗口各自管理临时对话。
+点桌面角色或从 Android 唤起默认数字助理，两者共用同一个对话组件、角色偏好和本机指令处理器。系统入口使用独立的透明窗口，关闭后回到原来的应用。它不会预先加载桌面应用列表，也不使用外部传入的指令、界面内容或录音。两个窗口各自管理临时对话。
+
+在 MIX 2 上长按电源键，助手显示「正在聆听」后即可说话。每次唤起只听一句。点桌面角色打开助手时仍用麦克风按钮开始。锁屏、切到后台、失去窗口焦点或关闭助手会取消收音，普通返回前台不会重新开麦。
+
+系统入口要求调用方具有 `android.permission.STATUS_BAR_SERVICE`。只在 Jimi 持有默认数字助理角色、手机已解锁、录音已授权且助手窗口获焦时，才接受 [LineageOS 20 的电源长按标记](https://github.com/LineageOS/android_frameworks_base/blob/lineage-20.0/core/java/com/android/internal/app/AssistUtils.java#L39-L54)及[本次调用的系统时间戳](https://github.com/LineageOS/android_frameworks_base/blob/lineage-20.0/packages/SystemUI/src/com/android/systemui/assist/AssistManager.java#L203-L216)。`consumeAssist` 仅消费一次，拒绝历史任务、窗口重建和超过 4 秒的请求。其他 ROM 缺少这些标记时可手动点麦克风。
 
 助手的「⋯」菜单提供设备状态、使用说明等入口。下拉控制中心，在右上角「⋯」的「更多设置」中查看默认助手、应用权限、自动校时和「修改系统设置」状态。全局侧栏是独立可选项，电源键和桌面角色均可在关闭侧栏时使用。
 
@@ -83,11 +87,15 @@ Android 端通过 [WifiManager](https://developer.android.com/reference/android/
 
 ### MIX 2 的电源键
 
-本机为 LineageOS 20（Android 13）。系统默认数字助理指向 Jimi。长按电源键约 3 秒唤起助手，短按仍熄屏。电源键与音量上键同时按下打开电源菜单，这会取代原来的组合键静音。系统按键配置独立于安装包，普通安装不会改写其他手机的按键。
+本机为 LineageOS 20（Android 13）。亮屏解锁后，在桌面或其他应用按住电源键约 1 秒即可唤起 Jimi 设备助手。系统触发时间已从 3000 毫秒缩短为 700 毫秒。短按仍熄屏，电源键与音量上键同时按下打开电源菜单。组合键会取代原来的静音操作。锁屏时请先解锁。系统按键配置独立于安装包，普通安装不会改写其他手机的按键。
+
+排查时先在默认应用里确认数字助理是 Jimi。在这台 MIX 2 上，`adb shell dumpsys window policy` 应显示 `LONG_PRESS_POWER_ASSISTANT` 和 `mLongPressOnPowerAssistantTimeoutMs=700`。若只需恢复此前的 3 秒等待时间，确认设备和其余按键配置不变后，执行 `adb shell settings put global power_button_long_press_duration_ms 3000`。
 
 本机部署前已记录原有默认助手、按键配置及修改系统设置授权。若要还原，先在系统按键设置中将长按电源键改回电源菜单，再取消默认数字助理及「修改系统设置」授权。只有在确认原值均为空且尚未另作更改时，才可对这台 MIX 2 删除 `power_button_long_press`、`power_button_long_press_duration_ms` 和 `key_chord_power_volume_up` 三项全局覆盖值，恢复系统默认行为。授权和按键配置均无需刷机或常驻管理员进程。
 
-按麦克风开始讲话，再按一次结束。录音保存在内存中，10 秒自动结束，识别走本机 Sherpa。也可直接打字。试试「设备状态」「还剩多少电」「打开声音设置」「打开聊天」「换成芙莉莲」「换回小助手」。本机指令在桌面执行。其他问题由用户提交后送到已登录的 Jimi AI，直接在对话页显示结果。不会因为系统联网检测未通过而阻断请求。
+一次录音最长 10 秒。开麦后约 4.5 秒无人讲话会静默关麦，检测到说话后连续约 0.9 秒安静便结束，也可以点停止提前收尾。原生端先释放麦克风，再由 `listenEndpoint` 通知 Flutter。无语音直接丢弃，有语音调用一次 `listenStop`，内存中的音频交给本机 Sherpa 识别。停顿检测依据声音能量和变化，附近的人声或电视声也可能触发识别。
+
+语音识别后自动处理，也可以打字提交。试试「调亮一些」「还剩多少电」「打开声音设置」「打开聊天」「换成芙莉莲」「换回小助手」。本机指令在桌面执行。其他问题的文字送到已登录的 Jimi AI，沿用账号额度。不会因为系统联网检测未通过而阻断请求。
 
 对话随机编号只在当前对话使用。AI 最多保留前四轮上下文，切换账号、模型或模式后清空。新对话更换编号，界面最多保留五条问答。本机指令不拼入模型上下文。问题发布前最多等待 15 秒让本机服务就绪，发布后最多等待 9 秒认领，整个请求上限为 105 秒。停止等待不会自动重发，已送到云端的请求可能已产生用量。氧模式开启原有云端自动朗读并选定声线后，助手复用该设置。嘴型跟随播放状态，尚无逐音素口型。
 
@@ -110,6 +118,7 @@ Android 端通过 [WifiManager](https://developer.android.com/reference/android/
 | android_src 下的 RigAssistActivity、RigControls | 系统助理窗口、手电筒回调、媒体音量和显示设置读写 |
 | lib/anime_companion.dart、figure.dart | 立绘、关节绘制、表情、拖拽和静置调度 |
 | android_src 下的 RigHomeEntry、RigHomeActivity、RigApps、RigDevice、RigVoice | HOME 入口、应用列表、启动、设备信息、录音和识别 |
+| android_src 下的 RigSpeechGate | 逐帧分析 16 kHz 单声道 PCM 的声音变化，判断是否开口和何时收尾 |
 | lib/wallpaper.dart、android_src 下的 RigWallpaper | 预先补偿系统缩放，一次写入共用壁纸，核对壁纸编号和构图 |
 | lib/shared_art.dart | 保留角色触摸区域，仅绘制玻璃取样所需的画面，运动时恢复完整场景 |
 | android_src 下的 RigLockController、RigLockActivity | 锁屏偏好、事件监听、原生时钟、充电状态、预览和系统解锁入口 |
@@ -119,6 +128,14 @@ Android 端通过 [WifiManager](https://developer.android.com/reference/android/
 | tools/rig.py | 核对原始输入，生成独立双入口应用、签名并检查 APK |
 
 [角色与场景素材、生成提示和动画验收](ARTWORK.md) 随源码保留。桌面空闲时在动作间停帧。省电模式、系统热状态达到中等、电池温度达到 40 °C 或未充电且电量不高于 15% 时停止自动待机动作，降低活跃动画频率。后台停止角色和读数刷新。桌面和控制中心每 30 秒以内更新一次基础状态并对齐分钟。控制中心打开时读取开关和滑杆，拖动预览数值，松手后只写入一次。内存、存储等详细读数在询问设备状态时读取。语音播放只检查缓存中的空标志文件。
+
+## 2026 年 12 月 15 日 · 电源键和语音收尾
+
+本轮安装包为 `build/JimiRig-0.4.0-handsfree-arm64.apk`，SHA-256 为 `d5313f3e2065733140d53df80088a7d1b2a166cc37fd16d303f333f416d37012`。签名和 74 个客户端条目核验通过，覆盖安装后 MIX 2 的 base.apk 哈希一致。较早验收记录中的 3000 毫秒为旧设置。
+
+- 将系统等待时间调至 700 毫秒后，用户确认实体电源键可唤出 Jimi。安装后复查默认助理与等待时间均保留。从显示设置页模拟长按，系统记录助手启动并开始使用麦克风。立即返回后录音占用结束，此次约 105 毫秒，显示设置页恢复。
+- 94 项 Flutter 测试、59 项离线工具测试通过。使用合成 PCM 及离线生成的五句中文测试收音边界，覆盖按键声、背景噪声、开口即说、短暂停顿和持续讲话。模拟录音器验证无语音时不调用识别、重复或迟到的回调不产生第二次提交。上述离线测试不衡量真人识别率。
+- 复测时在解锁状态长按电源键。先不说话，确认约 4.5 秒后恢复待命。再次唤起，说「还剩多少电」，停顿后应只处理一次。按返回键、切后台和重新进入时检查麦克风指示。可通过 `adb shell cmd appops get dev.wired.jimirig RECORD_AUDIO` 查看占用和用时，无需保存录音。
 
 ## 2026 年 12 月 15 日 · 无线开关状态验收
 

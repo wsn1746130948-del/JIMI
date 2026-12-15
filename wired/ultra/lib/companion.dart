@@ -364,7 +364,9 @@ class _FoxPainter extends CustomPainter {
 
 class _Conversation extends StatefulWidget {
   const _Conversation(this.host, this.info, this.character, this.onCharacter,
-      this.reading, this.onRoute);
+      this.reading, this.onRoute,
+      {required this.system});
+  final bool system;
   final Future<bool> Function(String) onRoute;
   final ValueListenable<bool> reading;
   final RigHost host;
@@ -378,6 +380,7 @@ class _Conversation extends StatefulWidget {
 class _ConversationState extends State<_Conversation>
     with WidgetsBindingObserver {
   late final DeviceBrain _brain;
+  StreamSubscription<String>? _assistEvents;
   final _text = TextEditingController();
   String _transcript = '';
   String _notice = '', _access = '';
@@ -392,7 +395,29 @@ class _ConversationState extends State<_Conversation>
     _brain = DeviceBrain(widget.host,
         changeCharacter: widget.onCharacter, onRoute: widget.onRoute)
       ..addListener(_update);
+    if (widget.system) {
+      _assistEvents = widget.host.events.listen((event) {
+        if (event == 'assist') _beginInvocation();
+      });
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      // Do not record through the sheet's dismiss animation.
+      ModalRoute.of(context)?.popped.then((_) {
+        if (mounted && _brain.voiceActive) _brain.cancel();
+      });
+      if (widget.system) _beginInvocation();
+    });
     _checkAccess();
+  }
+
+  void _beginInvocation() {
+    if (mounted &&
+        ModalRoute.of(context)?.isCurrent == true &&
+        _text.text.isEmpty &&
+        !widget.reading.value) {
+      unawaited(_brain.listenOnAssist());
+    }
   }
 
   Future<void> _checkAccess() async {
@@ -438,7 +463,7 @@ class _ConversationState extends State<_Conversation>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) _checkAccess();
     if (state == AppLifecycleState.paused) _brain.forgetTarget();
-    if (state == AppLifecycleState.paused && _brain.state == 'listening') {
+    if (state != AppLifecycleState.resumed && _brain.voiceActive) {
       _brain.cancel();
       setState(() => _notice = '');
     }
@@ -447,6 +472,7 @@ class _ConversationState extends State<_Conversation>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _assistEvents?.cancel();
     _brain.removeListener(_update);
     _brain.dispose();
     _scroll.dispose();
@@ -573,11 +599,13 @@ class _ConversationState extends State<_Conversation>
       child: Container(
         key: const Key('assistant-surface'),
         constraints: BoxConstraints(
-            maxHeight:
-                (_history.isEmpty && mode == 'idle' && _brain.answer.isEmpty
-                        ? 474.0
-                        : 580.0) +
-                    MediaQuery.paddingOf(context).bottom,
+            maxHeight: (_history.isEmpty &&
+                        (mode == 'listening' ||
+                            _brain.voiceActive ||
+                            mode == 'idle' && _brain.answer.isEmpty)
+                    ? 474.0
+                    : 580.0) +
+                MediaQuery.paddingOf(context).bottom,
             maxWidth: 590),
         decoration: const BoxDecoration(
           borderRadius: BorderRadius.vertical(top: Radius.circular(32)),

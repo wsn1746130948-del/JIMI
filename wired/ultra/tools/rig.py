@@ -319,6 +319,7 @@ def verify():
         launcher = components['dev.wired.ultra.RigHomeActivity']
         assistant = components['dev.wired.ultra.RigAssistActivity']
         if (not assistant.get('exported') or not assistant.get('excludeFromRecents')
+                or assistant.get('permission') != 'android.permission.STATUS_BAR_SERVICE'
                 or assistant.get('process') != ':rig_home'
                 or assistant.get('taskAffinity') == launcher.get('taskAffinity')):
             raise ValueError('Unexpected system assistant task configuration')

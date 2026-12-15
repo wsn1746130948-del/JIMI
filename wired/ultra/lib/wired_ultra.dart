@@ -297,7 +297,8 @@ class _SurfaceState extends State<_Surface>
         builder: (sheetContext) {
           _sheetContext = sheetContext;
           return _Conversation(host, _info, _character, _setCharacter, _playing,
-              _conversationRoute);
+              _conversationRoute,
+              system: widget.assistant);
         },
       );
     } finally {
