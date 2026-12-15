@@ -11,17 +11,25 @@ const _sections = <String, (String, IconData)>{
 };
 
 extension _Personalize on _SurfaceState {
-  Future<void> _loadAppearance() async {
-    try {
-      final p = await host.preferences();
-      if (!mounted) return;
-      if (_sections.containsKey(p['left'])) _setLeft(p['left']!);
-      _character.value = p['character'] == 'anime' ? 'anime' : 'fox';
-    } on PlatformException {
-      _tip('桌面偏好暂时无法读取');
-    } on MissingPluginException {
-      // A host without preferences still supports the original assistant.
+  Future<String> _syncWallpapers() async {
+    final size = MediaQuery.sizeOf(context);
+    final ratio = MediaQuery.devicePixelRatioOf(context);
+    final extension = math.max(14.0, MediaQuery.paddingOf(context).bottom) +
+        _dockTrackHeight +
+        _dockPadding.vertical;
+    final box = _figureKey.currentContext?.findRenderObject();
+    Rect? figure;
+    if (box is RenderBox && box.hasSize && box.size.height > extension) {
+      figure = box.localToGlobal(Offset.zero) &
+          Size(box.size.width, box.size.height - extension);
     }
+    final images = await renderRigWallpapers(
+        size: size,
+        pixelRatio: ratio,
+        anime: _character.value == 'anime',
+        figure: figure);
+    if (!mounted) return 'failed';
+    return host.applyWallpaper(images);
   }
 
   Future<bool> _setCharacter(String value) async {
@@ -39,6 +47,8 @@ extension _Personalize on _SurfaceState {
   Future<void> _personalize() async {
     if (_editing || !mounted) return;
     _edit(true);
+    var saving = false;
+    String? status;
     HapticFeedback.selectionClick();
     try {
       await showModalBottomSheet<void>(
@@ -51,10 +61,39 @@ extension _Personalize on _SurfaceState {
         builder: (sheet) {
           _sheetContext = sheet;
           return StatefulBuilder(builder: (ctx, refresh) {
-            var saving = false;
+            Future<void> systemChange(String action,
+                [bool enabled = false]) async {
+              if (saving) return;
+              refresh(() {
+                saving = true;
+                status = action == 'wallpaper' ? '正在绘制两张壁纸…' : null;
+              });
+              try {
+                if (action == 'wallpaper') {
+                  status = switch (await _syncWallpapers()) {
+                    'ok' => '已更新主屏和锁屏壁纸',
+                    'homeOnly' => '主屏已更新，系统未接受锁屏壁纸',
+                    _ => '壁纸设置失败，请检查系统限制后重试',
+                  };
+                } else if (action == 'preview') {
+                  if (!await host.previewLock()) status = '无法预览锁屏';
+                } else if (await host.customLock(enabled)) {
+                  _customLock = enabled;
+                } else {
+                  status = '无法更改锁屏设置';
+                }
+              } catch (_) {
+                status = '设置失败，请稍后重试';
+              } finally {
+                saving = false;
+                if (ctx.mounted) refresh(() {});
+              }
+            }
+
             Future<void> change(String key, String v) async {
               if (saving) return;
               saving = true;
+              status = null;
               bool ok = false;
               try {
                 ok = key == 'left'
@@ -156,6 +195,43 @@ extension _Personalize on _SurfaceState {
                         const SizedBox(height: 14),
                         const Text('点伙伴后按麦克风，说“换成芙莉莲”或“换回小助手”。',
                             style: TextStyle(color: _muted, height: 1.5)),
+                        const Divider(height: 32, color: Colors.white12),
+                        SwitchListTile(
+                          key: const Key('custom-lock'),
+                          contentPadding: EdgeInsets.zero,
+                          activeThumbColor: _mint,
+                          title: const Text('Jimi 锁屏'),
+                          subtitle: const Text('由系统验证解锁，可随时返回系统锁屏',
+                              style: TextStyle(color: _muted, fontSize: 13)),
+                          value: _customLock,
+                          onChanged:
+                              saving ? null : (v) => systemChange('lock', v),
+                        ),
+                        const SizedBox(height: 10),
+                        Wrap(spacing: 8, children: [
+                          FilledButton.tonalIcon(
+                              key: const Key('sync-wallpaper'),
+                              onPressed: saving
+                                  ? null
+                                  : () => systemChange('wallpaper'),
+                              icon:
+                                  const Icon(Icons.wallpaper_rounded, size: 19),
+                              label: const Text('同步主屏和锁屏壁纸')),
+                          TextButton(
+                              key: const Key('preview-lock'),
+                              onPressed:
+                                  saving ? null : () => systemChange('preview'),
+                              child: const Text('预览锁屏')),
+                        ]),
+                        if (status != null)
+                          Padding(
+                              padding: const EdgeInsets.only(top: 8),
+                              child: Text(status!,
+                                  style: const TextStyle(color: _mint))),
+                        const SizedBox(height: 5),
+                        const Text('同步会替换两张系统壁纸。更换伙伴后可再次同步。',
+                            style: TextStyle(
+                                color: _muted, fontSize: 12, height: 1.5)),
                       ]),
                 ));
           });

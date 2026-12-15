@@ -1,4 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.SET_WALLPAPER" />
   <queries>
     <intent>
       <action android:name="android.intent.action.MAIN" />
@@ -13,6 +14,7 @@
     <activity android:name="dev.wired.ultra.RigHomeActivity"
         android:label="Jimi" android:process=":rig_home"
         android:exported="true" android:launchMode="singleTask"
+        android:excludeFromRecents="true"
         android:taskAffinity="${applicationId}.rig.home"
         android:theme="@style/RigHomeTheme"
         android:icon="@drawable/rig_orbit"
@@ -23,12 +25,25 @@
         <category android:name="android.intent.category.HOME" />
         <category android:name="android.intent.category.DEFAULT" />
       </intent-filter>
+      <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/RigHomeTheme"/>
+    </activity>
+    <activity android:name="dev.wired.ultra.RigHomeEntry"
+        android:label="Jimi" android:icon="@drawable/rig_orbit"
+        android:process=":rig_home" android:exported="true"
+        android:taskAffinity="${applicationId}.rig.home.icon"
+        android:noHistory="true" android:excludeFromRecents="true"
+        android:theme="@android:style/Theme.NoDisplay">
       <intent-filter>
         <action android:name="android.intent.action.MAIN" />
         <category android:name="android.intent.category.LAUNCHER" />
       </intent-filter>
-      <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/RigHomeTheme"/>
     </activity>
+    <activity android:name="dev.wired.ultra.RigLockActivity"
+        android:label="Jimi" android:process=":rig_home"
+        android:exported="false" android:launchMode="singleTask"
+        android:taskAffinity="${applicationId}.rig.lock"
+        android:theme="@style/RigHomeTheme" android:showWhenLocked="true"
+        android:excludeFromRecents="true" android:hardwareAccelerated="true" />
     <service android:name="dev.wired.ultra.RigGlobalService"
         android:label="@string/rig_global_label"
         android:description="@string/rig_global_description"

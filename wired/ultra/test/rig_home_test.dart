@@ -74,6 +74,8 @@ class _Device {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   bool inventoryReady = true;
   final Map<String, String> preferences = {'left': 'life', 'character': 'fox'};
+  Completer<void>? pendingPreferences;
+  Completer<Map<String, dynamic>>? pendingSnapshot;
   String spoken = '设备状态';
   String answer = '潮汐受月球和太阳引力的影响。';
   String aiError = '';
@@ -98,10 +100,16 @@ class _Device {
     calls.add(call);
     switch (call.method) {
       case 'getPreferences':
+        if (pendingPreferences != null) await pendingPreferences!.future;
         return preferences;
       case 'preference':
         final values = call.arguments as Map;
         preferences[values['key'] as String] = values['value'] as String;
+        return true;
+      case 'customLock':
+        preferences['customLock'] = (call.arguments as bool) ? 'on' : 'off';
+        return true;
+      case 'previewLock':
         return true;
       case 'route':
         return true;
@@ -158,6 +166,8 @@ class _Device {
           {'id': 'invalid'},
         ];
       case 'snapshot':
+        final pending = pendingSnapshot;
+        if (pending != null) return pending.future;
         return {
           'model': 'Mi MIX 2',
           if (validated != null) 'online': validated,
@@ -285,15 +295,38 @@ void main() {
     device.mess.setMockMethodCallHandler(SystemChannels.platform, null);
   });
 
-  Future<void> mount(WidgetTester t, {Size size = const Size(432, 864)}) async {
+  Future<void> configureViewport(WidgetTester t, Size size) async {
     t.view.devicePixelRatio = 1;
     t.view.physicalSize = size;
     addTearDown(t.view.resetPhysicalSize);
     addTearDown(t.view.resetDevicePixelRatio);
     await t.pump();
+  }
+
+  Future<void> mount(WidgetTester t, {Size size = const Size(432, 864)}) async {
+    await configureViewport(t, size);
     await startRigHome();
     await _frames(t);
   }
+
+  _homeTest('The first HOME frame uses the saved character and left tab',
+      (t) async {
+    await configureViewport(t, const Size(432, 864));
+    device.preferences.addAll({'character': 'anime', 'left': 'anime'});
+    final pending = device.pendingPreferences = Completer<void>();
+    final starting = startRigHome();
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 32));
+    expect(device.args('getPreferences'), hasLength(1));
+    expect(find.byType(RigHome), findsNothing);
+    expect(find.text('和我说话'), findsNothing);
+    pending.complete();
+    await starting;
+    await t.pump(Duration.zero);
+    expect(find.byKey(const Key('frieren')), findsOneWidget);
+    expect(find.text('动漫'), findsOneWidget);
+    expect(find.text('和我说话'), findsNothing);
+  });
 
   _homeTest('Only the wallpaper extends behind the Android navigation area',
       (t) async {
@@ -395,6 +428,33 @@ void main() {
     expect(colors(), controls);
   });
 
+  _homeTest('Glass samples the visible dock while dragging the artwork up',
+      (t) async {
+    device.preferences['character'] = 'anime';
+    const bars = FakeViewPadding(top: 28, bottom: 24);
+    t.view.viewPadding = bars;
+    t.view.padding = bars;
+    addTearDown(t.view.resetPadding);
+    addTearDown(t.view.resetViewPadding);
+    await mount(t);
+    final tabs = find.byType(GlassBottomTabs);
+    final resting = t.getRect(tabs);
+    final finger = await t.startGesture(const Offset(68, 610));
+    await finger.moveBy(const Offset(0, -36));
+    await finger.moveBy(const Offset(0, -145));
+    await t.pump();
+    final moving = t.getRect(tabs);
+    expect(moving.top, lessThan(resting.top));
+    final visible = moving.intersect(const Rect.fromLTWH(0, 0, 432, 864));
+    expect(visible.isEmpty, isFalse);
+    final region = t.widget<GlassScene>(find.byType(GlassScene)).captureRegion;
+    expect(region, isNotNull);
+    expect(region!.intersect(visible), visible);
+    expect(region.height, lessThan(864));
+    await finger.up();
+    await _frames(t);
+  });
+
   _homeTest('Home opens JimiRig and sends the pressed activity bounds',
       (t) async {
     await mount(t);
@@ -434,7 +494,7 @@ void main() {
     expect(device.pins, [_dialer, _notes]);
     expect(device.args('launch'), isEmpty);
     await device.emit('home');
-    await _frames(t);
+    await t.pump();
     expect(field, findsNothing);
     expect(find.text('笔记测试'), findsOneWidget);
     device.pins = [];
@@ -772,16 +832,71 @@ void main() {
     expect(device.args('snapshot'), hasLength(initial + 1));
   });
 
+  _homeTest('Resume ignores a snapshot completed while backgrounded',
+      (t) async {
+    await mount(t);
+    final stale = device.pendingSnapshot = Completer<Map<String, dynamic>>();
+    final before = device.args('snapshot').length;
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    expect(device.args('snapshot').length, greaterThan(before));
+    expect(find.text('Mi MIX 2'), findsOneWidget);
+
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    stale.complete({'model': '过期设备'});
+    await t.idle();
+    final fresh = device.pendingSnapshot = Completer<Map<String, dynamic>>();
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pump();
+    expect(find.text('过期设备'), findsNothing);
+    expect(find.text('Mi MIX 2'), findsOneWidget);
+    fresh.complete({'model': '当前设备'});
+    await _frames(t);
+    expect(find.text('当前设备'), findsOneWidget);
+  });
+
   _homeTest('Interrupted transition returns cleanly to HOME', (t) async {
     await mount(t);
     await t.flingFrom(const Offset(175, 125), const Offset(0, 230), 1200);
     await t.pump();
     await t.pump(const Duration(milliseconds: 85));
+    expect(find.byKey(const Key('shade-grip')), findsOneWidget);
     await device.emit('home');
-    await _frames(t);
+    await t.pump();
+    expect(find.byKey(const Key('shade-grip')), findsNothing);
     expect(find.text('JimiRig'), findsOneWidget);
     expect(find.text('全局侧栏'), findsNothing);
     expect(device.args('action'), isEmpty);
+  });
+
+  _homeTest('Previewing and toggling the Jimi lock screen preserve wallpapers',
+      (t) async {
+    device.global = true;
+    device.preferences['customLock'] = 'on';
+    await mount(t);
+    await t.tap(find.byTooltip('桌面偏好'));
+    await _frames(t);
+    final toggle = find.byKey(const Key('custom-lock'));
+    final preview = find.byKey(const Key('preview-lock'));
+    bool enabled() => t.widget<SwitchListTile>(toggle).value;
+    expect(enabled(), isTrue);
+    await t.ensureVisible(preview);
+    await t.tap(preview);
+    await _frames(t);
+    expect(device.args('previewLock'), hasLength(1));
+    expect(device.args('customLock'), isEmpty);
+    expect(enabled(), isTrue);
+
+    for (final value in [false, true]) {
+      await t.ensureVisible(toggle);
+      await t.tap(toggle);
+      await _frames(t);
+      expect(enabled(), value);
+      expect(device.preferences['customLock'], value ? 'on' : 'off');
+    }
+    expect(device.args('customLock'), [false, true]);
+    expect(device.args('previewLock'), hasLength(1));
+    expect(device.args('applyWallpaper'), isEmpty);
   });
 
   _homeTest('Desktop routes, personalization and hidden pull-down controls',
@@ -1313,9 +1428,9 @@ void main() {
     await _tab(t, 'rig-ask');
     expect(device.args('aiAsk'), hasLength(1));
     await device.emit('home');
-    await _frames(t);
-    await _frames(t);
+    await t.pump();
     expect(find.byKey(const Key('rig-text')), findsNothing);
+    await _frames(t);
     expect(device.args('aiCancel'), hasLength(1));
     reply.complete({'answer': '不应再次显示的内容', 'error': ''});
     await _frames(t);

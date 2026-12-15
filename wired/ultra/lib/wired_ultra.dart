@@ -30,18 +30,32 @@ Future<void> startRigHome({String? assetPackage}) async {
   // The Android HOME engine owns this window. Let the wallpaper reach behind
   // the gesture handle while SafeArea keeps the dock above the system controls.
   await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-  late final WiredSession<Widget> session;
-  session = await WiredHost<Widget>.custom(
+  final session = await WiredHost<RigHost>.custom(
     modules: [RigHostModule()],
-    build: (engine) => RigHome(
-        host: engine.service<RigHost>(),
-        onDispose: () => unawaited(session.stop())),
+    build: (engine) => engine.service<RigHost>(),
   ).start();
-  runApp(session.root);
+  // The window is backed by the system wallpaper until the saved scene is ready.
+  Map<String, String> appearance;
+  try {
+    appearance = await session.root
+        .preferences()
+        .timeout(const Duration(milliseconds: 450));
+  } on Object {
+    appearance = const {};
+  }
+  runApp(RigHome(
+      host: session.root,
+      appearance: appearance,
+      onDispose: () => unawaited(session.stop())));
 }
 
 class RigHome extends StatelessWidget {
-  const RigHome({super.key, required this.host, this.onDispose});
+  const RigHome(
+      {super.key,
+      required this.host,
+      this.onDispose,
+      this.appearance = const {}});
+  final Map<String, String> appearance;
   final RigHost host;
   final VoidCallback? onDispose;
   @override
@@ -56,12 +70,13 @@ class RigHome extends StatelessWidget {
           snackBarTheme:
               const SnackBarThemeData(behavior: SnackBarBehavior.floating),
         ),
-        home: _Surface(host, onDispose),
+        home: _Surface(host, onDispose, appearance),
       );
 }
 
 class _Surface extends StatefulWidget {
-  const _Surface(this.host, this.onDispose);
+  const _Surface(this.host, this.onDispose, this.appearance);
+  final Map<String, String> appearance;
   final RigHost host;
   final VoidCallback? onDispose;
   @override
@@ -84,6 +99,9 @@ class _SurfaceState extends State<_Surface>
   bool _inConversation = false;
   String _left = 'life';
   int _tab = 1;
+  bool _customLock = false, _warming = false;
+  final _figureKey = GlobalKey();
+  int _lastMinute = DateTime.now().millisecondsSinceEpoch ~/ 60000;
   final _panelKey = GlobalKey<_DailyState>();
 
   void _openTab(int index) {
@@ -144,16 +162,25 @@ class _SurfaceState extends State<_Surface>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    final prefs = widget.appearance;
+    if (_sections.containsKey(prefs['left'])) _left = prefs['left']!;
+    if (prefs['character'] == 'anime') _character.value = 'anime';
+    _customLock = prefs['customLock'] == 'on';
     _events = host.events.listen((name) {
       if (name == 'home') {
         final sheet = _sheetContext;
-        if (sheet != null &&
-            sheet.mounted &&
-            ModalRoute.isCurrentOf(sheet) == true) {
-          Navigator.of(sheet).pop();
+        if (sheet != null && sheet.mounted) {
+          final route = ModalRoute.of(sheet);
+          if (route != null && route.isCurrent)
+            Navigator.of(sheet).removeRoute(route);
         }
-        _tab = 1;
-        _select(1);
+        if (_index != 1 || _tab != 1 || _page.value != 1 || _page.isAnimating) {
+          FocusManager.instance.primaryFocus?.unfocus();
+          _query.clear();
+          _page.value = 1;
+          setState(() => _index = _tab = 1);
+          if (_pulse?.isActive == true) _scheduleSnapshot();
+        }
       }
       if (name == 'appsChanged') {
         _icons.clear();
@@ -161,8 +188,25 @@ class _SurfaceState extends State<_Surface>
       }
     });
     _loadApps();
-    _loadAppearance();
     _resume();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_warming && Platform.isAndroid && _character.value == 'anime') {
+      _warming = true;
+      final binding = WidgetsBinding.instance;
+      binding.deferFirstFrame();
+      unawaited(Future.wait([
+        for (final name in ['dusk', 'frieren-full'])
+          precacheImage(
+              AssetImage('assets/$name.png', package: rigAssetPackage), context,
+              onError: (_, __) {}),
+      ])
+          .timeout(const Duration(milliseconds: 550), onTimeout: () => [])
+          .whenComplete(binding.allowFirstFrame));
+    }
   }
 
   // A fresh snapshot is useful when opening the controls. The desktop
@@ -198,6 +242,7 @@ class _SurfaceState extends State<_Surface>
   // Only an empty, fresh heartbeat file marks actual JIMI audio playback.
   // The desktop has no access to text, account tokens, or audio through it.
   Future<void> _playback() async {
+    if (_tab != 1 || _index != 1 || _editing) return;
     final marker = File('${Directory.systemTemp.path}/rig-playing');
     final modified = (await marker.stat()).modified;
     final age = DateTime.now().difference(modified).inMilliseconds;
@@ -212,6 +257,7 @@ class _SurfaceState extends State<_Surface>
     if (state == AppLifecycleState.resumed) {
       _resume();
     } else {
+      ++_snapshotGeneration;
       _pulse?.cancel();
       _audioPulse?.cancel();
       _playing.value = false;
@@ -241,7 +287,18 @@ class _SurfaceState extends State<_Surface>
       status = {};
     }
     if (mounted && request == _snapshotGeneration) {
-      setState(() => _info = status);
+      final minute = DateTime.now().millisecondsSinceEpoch ~/ 60000;
+      final redraw = _index == 0 ||
+          _lastMinute != minute ||
+          _info['home'] != status['home'] ||
+          conservePower(_info) != conservePower(status) ||
+          (_character.value == 'fox' &&
+              (_info['charging'] != status['charging'] ||
+                  _info['battery'] != status['battery'] ||
+                  _info['temp'] != status['temp']));
+      _lastMinute = minute;
+      _info = status;
+      if (redraw) setState(() {});
     }
   }
 
@@ -439,22 +496,7 @@ class _SurfaceState extends State<_Surface>
                     fit: BoxFit.cover,
                     filterQuality: FilterQuality.low),
                 const DecoratedBox(
-                    decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [
-                      Color(0x55051a38),
-                      Color(0x00051836),
-                      Color(0x00051836),
-                      Color(0xb008162c),
-                    ],
-                            stops: [
-                      0,
-                      .35,
-                      .61,
-                      1
-                    ]))),
+                    decoration: BoxDecoration(gradient: rigDuskGradient)),
               ])
             : const SizedBox.expand(child: CustomPaint(painter: Aurora())),
       );
@@ -478,18 +520,29 @@ class _SurfaceState extends State<_Surface>
     final portrait = art ? _homeLayout(true, bottomExtension: extension) : null;
     return LayoutBuilder(builder: (context, constraints) {
       final size = constraints.biggest;
-      // Only sample the strip required by the moving lens on this screen.
-      // Other pages also have glass controls outside the dock.
-      final strip = Rect.fromLTRB(0,
-          math.max(0.0, size.height - extension - 48), size.width, size.height);
+      // Keep page widgets stable throughout a drag. A state update (apps,
+      // telemetry, insets or preferences) creates a fresh layout and cache.
+      final pages = <int, Widget>{};
+      final height = math.min(size.height, extension + 48);
+      final travel =
+          size.height - math.max(8.0, MediaQuery.paddingOf(context).top);
+      final theme = GlassControlTheme(
+          sampleScale: conservePower(_info) ? .34 : .50,
+          tint: const Color(0xaa14263e));
       return AnimatedBuilder(
         animation: _page,
         builder: (context, _) {
           final position = _page.value;
+          // The dock moves up with the drawer and down offscreen with
+          // controls. Sampling the full display on every tick stalls Adreno.
+          final top =
+              (size.height - height - math.max(0.0, position - 1) * travel)
+                  .clamp(0.0, size.height - height);
           return GlassScene(
-            theme: const GlassControlTheme(
-                sampleScale: .6, tint: Color(0xaa14263e)),
-            captureRegion: art && position == 1 ? strip : null,
+            theme: theme,
+            captureRegion: art || _tab != 1
+                ? Rect.fromLTWH(0, top, size.width, height)
+                : null,
             backdrop: Stack(fit: StackFit.expand, children: [
               wallpaper,
               _tintPage(),
@@ -507,7 +560,8 @@ class _SurfaceState extends State<_Surface>
                         left: false,
                         right: false,
                         minimum: const EdgeInsets.only(bottom: 14),
-                        child: _route(i, art, keyboard),
+                        child: pages.putIfAbsent(
+                            i, () => _route(i, art, keyboard)),
                       )),
             ])),
           );
@@ -523,12 +577,10 @@ class _SurfaceState extends State<_Surface>
       ignoring: i != _index,
       child: FractionalTranslation(
         translation: Offset(0, dy),
-        child: Opacity(
-            opacity: 1 - dy.abs() * .75,
-            child: Transform.scale(
-              scale: 1 - .07 * dy.abs(),
-              child: RepaintBoundary(child: child),
-            )),
+        child: TickerMode(
+          enabled: dy == 0,
+          child: RepaintBoundary(child: child),
+        ),
       ),
     );
   }

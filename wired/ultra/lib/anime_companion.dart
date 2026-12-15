@@ -1,10 +1,14 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:typed_data' show Uint8List;
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 
+import 'aurora.dart' show Aurora;
+
 part 'figure.dart';
+part 'wallpaper.dart';
 
 /// In the joint build the launcher is a Flutter package. In its own tests
 /// it is the root application. Both load the same immutable assets.

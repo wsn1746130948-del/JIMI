@@ -100,6 +100,10 @@ def stage():
     for icon in icons:
         icon.set(A+'targetActivity', bridge)
     extra = ET.parse(ROOT/'host/manifest.xml')
+    existing = {p.get(A+'name') for p in manifest.findall('uses-permission')}
+    for permission in extra.findall('uses-permission'):
+        if permission.get(A+'name') not in existing:
+            manifest.insert(0, permission)
     app.extend(extra.find('application'))
     manifest.find('queries').extend(extra.find('queries'))
     ET.indent(manifest)
@@ -220,15 +224,27 @@ def verify():
         prefix = b'JIMI-AXML-SEMANTICS-1\0'
         if not parsed.startswith(prefix):
             raise ValueError('Bad binary Android manifest')
-        components = {}
+        components, permissions = {}, set()
         for item in json.loads(parsed[len(prefix):]):
-            if item[0] != 0x102 or item[2] not in ('activity','activity-alias','provider','service'):
+            if item[0] != 0x102 or item[2] not in ('activity','activity-alias','provider','service','uses-permission'):
                 continue
             attrs = {v[1]:v[4][1] for v in item[3] if v[0]=='http://schemas.android.com/apk/res/android'}
+            if item[2] == 'uses-permission':
+                permissions.add(attrs.get('name'))
+                continue
             components[attrs.get('name')] = attrs
             if item[2]=='provider' and not str(attrs.get('authorities','')).startswith(ID+'.'):
                 raise ValueError('Unexpected shared provider identity')
         launcher = components['dev.wired.ultra.RigHomeActivity']
+        lock = components['dev.wired.ultra.RigLockActivity']
+        entry = components['dev.wired.ultra.RigHomeEntry']
+        if ('android.permission.SET_WALLPAPER' not in permissions
+                or lock.get('exported') != 0 or not lock.get('showWhenLocked')
+                or lock.get('process') != ':rig_home' or not entry.get('noHistory')
+                or entry.get('process') != ':rig_home' or not entry.get('exported')
+                or not all(x.get('excludeFromRecents') for x in (entry, lock, launcher))
+                or len({x.get('taskAffinity') for x in (entry, lock, launcher)}) != 3):
+            raise ValueError('Unexpected desktop or lock screen task configuration')
         if launcher.get('label') != 'Jimi':
             raise ValueError('Default desktop must be named Jimi')
         service = components['dev.wired.ultra.RigGlobalService']

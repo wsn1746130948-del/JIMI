@@ -32,6 +32,7 @@ extension _Panels on _SurfaceState {
       final short = size.maxHeight - bottomExtension < 560 ||
           MediaQuery.textScalerOf(context).scale(14) > 17;
       final companion = TickerMode(
+        key: illustrated ? _figureKey : null,
         enabled: !_inConversation && !_editing && _index == 1,
         child: ValueListenableBuilder<bool>(
           valueListenable: _playing,
@@ -113,18 +114,7 @@ extension _Panels on _SurfaceState {
               const IgnorePointer(
                 child: DecoratedBox(
                   decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      stops: [.58, .71, .82, .94, 1],
-                      colors: [
-                        Color(0x00061524),
-                        Color(0x3d061524),
-                        Color(0x900b1c31),
-                        Color(0x5c0b1c31),
-                        Color(0x660b1c31),
-                      ],
-                    ),
+                    gradient: rigFigureGradient,
                   ),
                 ),
               ),

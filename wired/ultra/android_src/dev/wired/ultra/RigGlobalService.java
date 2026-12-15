@@ -246,11 +246,7 @@ public final class RigGlobalService extends AccessibilityService {
         boolean ok;
         try {
             if ("rig".equals(command)) {
-                startActivity(new Intent(this, RigHomeActivity.class)
-                        .setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP
-                                | Intent.FLAG_ACTIVITY_SINGLE_TOP));
-                ok = true;
+                ok = RigHomeEntry.open(this);
             } else if ("jimi".equals(command)) {
                 ok = RigHomeActivity.launchJimi(this);
             } else if ("settings".equals(command)) {

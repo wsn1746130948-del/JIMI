@@ -25,6 +25,9 @@ abstract interface class RigHost {
   Future<void> cancelPanel();
   Future<Map<String, String>> preferences();
   Future<bool> preference(String key, String value);
+  Future<bool> customLock(bool enabled);
+  Future<bool> previewLock();
+  Future<String> applyWallpaper(Map<String, Uint8List> images);
 }
 
 /// This module is only mounted in the Ultra Android host. The JIMI Python
@@ -147,6 +150,13 @@ class _AndroidHost implements RigHost {
   @override
   Future<bool> preference(String key, String value) =>
       _call('preference', {'key': key, 'value': value});
+  @override
+  Future<bool> customLock(bool enabled) => _call('customLock', enabled);
+  @override
+  Future<bool> previewLock() => _call('previewLock');
+  @override
+  Future<String> applyWallpaper(Map<String, Uint8List> images) async =>
+      await _channel.invokeMethod<String>('applyWallpaper', images) ?? 'failed';
 
   Future<bool> _call(String method, [Object? arg]) async =>
       await _channel.invokeMethod<bool>(method, arg) ?? false;

@@ -9,8 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.content.pm.ActivityInfo;
-import android.content.pm.ResolveInfo;
+import android.graphics.PixelFormat;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -29,6 +28,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import io.flutter.embedding.android.FlutterActivity;
+import io.flutter.embedding.android.FlutterSurfaceView;
 import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
@@ -53,6 +53,13 @@ public final class RigHomeActivity extends FlutterActivity {
 
     @Override public String getDartEntrypointFunctionName() { return "rigHome"; }
 
+    @Override public void onFlutterSurfaceViewCreated(FlutterSurfaceView view) {
+        // An opaque SurfaceView gets a black resize layer on Android 13. Let
+        // the wallpaper show until the first buffer after a HOME transition.
+        // Keep the SurfaceView below the decor and on the direct render path.
+        view.getHolder().setFormat(PixelFormat.TRANSLUCENT);
+    }
+
     @Override protected void onCreate(Bundle state) {
         // An exported HOME receives intents from other apps. Never forward
         // Flutter engine IDs, shell flags, routes or data from those callers.
@@ -69,6 +76,7 @@ public final class RigHomeActivity extends FlutterActivity {
 
     @Override public void configureFlutterEngine(FlutterEngine engine) {
         // Intentionally skip FlutterActivity's generated registrant for the JIMI engine.
+        RigLockController.watch(this);
         apps = new RigApps(getApplicationContext());
         voice = new RigVoice(this, engine);
         ai = new RigAi(getApplicationContext());
@@ -188,8 +196,22 @@ public final class RigHomeActivity extends FlutterActivity {
                 case "route":
                     result.success(RigRoutes.open(this, call.arguments));
                     return;
-                case "getPreferences":
-                    result.success(RigRoutes.preferences(pins()));
+                case "getPreferences": {
+                    Map<String, String> prefs = RigRoutes.preferences(pins());
+                    prefs.put("customLock", RigLockController.enabled(this) ? "on" : "off");
+                    result.success(prefs);
+                    return;
+                }
+                case "customLock":
+                    result.success(call.arguments instanceof Boolean &&
+                            RigLockController.setEnabled(this, Boolean.TRUE.equals(call.arguments)));
+                    return;
+                case "previewLock":
+                    RigLockController.preview(this);
+                    result.success(true);
+                    return;
+                case "applyWallpaper":
+                    execute(inventory, result, () -> RigWallpaper.apply(getApplicationContext(), call.arguments));
                     return;
                 case "preference":
                     result.success(RigRoutes.save(pins(), call.arguments));
@@ -207,7 +229,7 @@ public final class RigHomeActivity extends FlutterActivity {
                     return;
                 }
                 case "jimi":
-                    result.success(launchJimi(this, call.arguments));
+                    result.success(launchJimi(this));
                     return;
                 case "action":
                     result.success(action((String) call.arguments));
@@ -261,20 +283,7 @@ public final class RigHomeActivity extends FlutterActivity {
     }
 
     static boolean launchJimi(Context context) {
-        return launchJimi(context, null);
-    }
-
-    private static boolean launchJimi(Context context, Object bounds) {
-        String own = context.getPackageName();
-        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(own);
-        for (ResolveInfo item : context.getPackageManager().queryIntentActivities(launcher, 0)) {
-            ActivityInfo info = item.activityInfo;
-            if (info == null || !own.equals(info.packageName)) continue;
-            String target = info.targetActivity != null ? info.targetActivity : info.name;
-            if (RigHomeActivity.class.getName().equals(target)) continue;
-            return open(context, Intent.makeMainActivity(new ComponentName(own, info.name)), bounds);
-        }
-        return false;
+        return RigRoutes.ordinary(context) || RigRoutes.restore(context);
     }
 
     private boolean action(String name) {
@@ -311,10 +320,10 @@ public final class RigHomeActivity extends FlutterActivity {
     private static boolean open(Context context, Intent intent, Object bounds) {
         try {
             Bundle options = null;
-            if (context instanceof Activity) {
+            if (context instanceof Activity && bounds instanceof Map) {
                 View view = ((Activity) context).getWindow().getDecorView();
                 float density = context.getResources().getDisplayMetrics().density;
-                Map<?, ?> map = bounds instanceof Map ? (Map<?, ?>) bounds : java.util.Collections.emptyMap();
+                Map<?, ?> map = (Map<?, ?>) bounds;
                 int w = Math.max(1, px(map, "w", density, Math.round(52 * density)));
                 int h = Math.max(1, px(map, "h", density, w));
                 int left = px(map, "x", density, (view.getWidth() - w) / 2);
