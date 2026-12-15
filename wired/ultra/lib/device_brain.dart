@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:math' show Random;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'device_command.dart';
+import 'device_navigation.dart';
 import 'rig_host.dart';
 
 /// Device commands stay local. One explicit question can start one AI call.
@@ -22,8 +24,18 @@ class DeviceBrain extends ChangeNotifier {
 
   String _thread = _newThread();
   bool _asking = false;
+  String? _previous;
+  Timer? _forget;
+  bool hasCloudHistory = false;
+  void forgetTarget() {
+    _forget?.cancel();
+    _previous = null;
+  }
+
   void clearConversation() {
     cancel();
+    forgetTarget();
+    hasCloudHistory = false;
     _thread = _newThread();
     transcript = answer = problem = '';
     notifyListeners();
@@ -57,6 +69,8 @@ class DeviceBrain extends ChangeNotifier {
       _timeout = Timer(const Duration(seconds: 10), () {
         if (_current(turn)) unawaited(stopListening());
       });
+    } on PlatformException catch (e) {
+      _speechError(turn, e.code);
     } catch (_) {
       _set(turn, 'error', '麦克风不可用，请检查权限，或使用键盘。');
     }
@@ -79,9 +93,41 @@ class DeviceBrain extends ChangeNotifier {
       } else {
         await ask(text);
       }
+    } on PlatformException catch (e) {
+      _speechError(turn, e.code);
     } catch (_) {
       _set(turn, 'error', '本机识别未完成，请重试或输入文字。');
     }
+  }
+
+  void _speechError(int turn, String code) {
+    _set(
+        turn,
+        'error',
+        switch (code) {
+          'microphone_permission' => '允许麦克风权限后，请再点一次麦克风。',
+          'voice_short' => '录音太短，点麦克风说完再点一次。',
+          'voice_busy' => '上次识别还在结束，请稍后再试。',
+          'voice_timeout' => '语音识别超时，请再说一次或打字。',
+          'voice_record' => '无法录音，请检查麦克风权限和占用情况。',
+          'voice_model' || 'voice_unavailable' => '本机语音识别暂不可用，请先打字。',
+          _ => '语音识别未完成，请再试一次或打字。',
+        });
+  }
+
+  Future<void> _control(int turn, DeviceCommand command) async {
+    if (command.hint != null) {
+      _set(turn, 'idle', command.hint!);
+      return;
+    }
+    final reply = await host.control(command.target, command.operation,
+        value: command.value);
+    if (!_current(turn)) return;
+    if (reply.ok) {
+      _previous = command.target;
+      _forget = Timer(const Duration(seconds: 30), forgetTarget);
+    }
+    _set(turn, reply.ok ? 'idle' : 'error', reply.message);
   }
 
   Future<void> ask(String text) async {
@@ -90,9 +136,9 @@ class DeviceBrain extends ChangeNotifier {
     final turn = ++_turn;
     problem = '';
     transcript = text.trim();
-    final key = transcript
-        .replaceAll(RegExp(r'[\s，。？！,.?!]'), '')
-        .replaceFirst(RegExp(r'^(请帮我|帮我|麻烦你|请)'), '');
+    final key = devicePhrase(transcript);
+    final previous = _previous;
+    forgetTarget();
     _set(turn, 'thinking', '正在查看设备…');
     try {
       // A change requires an explicit request. Mere mention of a character
@@ -114,10 +160,39 @@ class DeviceBrain extends ChangeNotifier {
           return;
         }
       }
-      if (const {'你能做什么', '你会什么', '你能干什么', '有什么指令', '设备指令', '使用帮助'}
-          .contains(key)) {
+      if (const {
+        '你能做什么',
+        '你会什么',
+        '你能干什么',
+        '有什么指令',
+        '设备指令',
+        '使用帮助',
+        '能控制什么',
+        '控制哪些设置'
+      }.contains(key)) {
         _set(turn, 'idle',
-            '我能查电量、温度、网络和存储，打开应用或系统设置，也能切换桌面伙伴。试试“设备状态”“打开声音设置”或“换成芙莉莲”。登录后可以直接问 AI、继续追问。');
+            '试试“帮我开灯”“声音小一点”“把亮度调到一半”“关闭自动旋转”。还可以查电量、换角色、打开应用或锁屏。说“开热点”“关蓝牙”会打开对应设置，由你确认开关。');
+        return;
+      }
+      if (RegExp(
+              r'^(?:你|助手|设备|手机|应用)?(?:有|拥有|获得了|有了)?(?:哪些|什么|多少)?权限(?:状态|情况)?$')
+          .hasMatch(key)) {
+        final d = await host.snapshot();
+        const abilities = {
+          'home': '默认桌面',
+          'assistant': '默认助手',
+          'global': '全局侧栏',
+          'writeSettings': '修改系统设置',
+          'camera': '相机',
+          'microphone': '麦克风',
+        };
+        final rows = [
+          for (final item in abilities.entries)
+            if (d[item.key] is bool)
+              '${item.value} · ${d[item.key] == true ? '已启用' : '未启用'}',
+          if (d['permissions'] is String) d['permissions'],
+        ];
+        _set(turn, 'idle', rows.isEmpty ? '请下拉控制中心查看权限。' : rows.join('\n'));
         return;
       }
       final route = const {
@@ -138,37 +213,31 @@ class DeviceBrain extends ChangeNotifier {
         _set(turn, ok ? 'idle' : 'error', ok ? '已请求打开。' : '请检查 JimiRig 的登录状态。');
         return;
       }
-      final action = const {
-        '打开蓝牙设置': 'bluetooth',
-        '打开蓝牙': 'bluetooth',
-        '打开显示设置': 'display',
-        '打开设置': 'settings',
-        '打开系统设置': 'settings',
-        '打开桌面设置': 'homeSettings',
-        '打开声音设置': 'sound',
-        '打开音量设置': 'sound',
-        '打开电池设置': 'battery',
-        '打开省电设置': 'battery',
-        '打开无障碍设置': 'accessibility',
-        '打开拨号': 'phone',
-        '打开电话': 'phone',
-        '打开wifi': 'wifi',
-        '打开wifi设置': 'wifi',
-        '打开无线网络': 'wifi',
-        '打开网络设置': 'wifi',
-        '打开无线网络设置': 'wifi',
-        '打开相机': 'camera',
-        '打开控制中心': 'quickSettings',
-        '打开通知栏': 'notifications',
-        '打开最近任务': 'recents',
-        '打开闹钟': 'clock',
-        '打开时钟': 'clock',
-        '打开日期设置': 'dateSettings',
-        '打开权限设置': 'permissions',
-      }[key.toLowerCase()];
+      final action = deviceAction(key);
+      // Explicit system pages take precedence over a mention of “声音” or “夜灯”.
+      if (action == null) {
+        final command = DeviceCommand.parse(transcript, previous: previous);
+        if (command != null) {
+          await _control(turn, command);
+          return;
+        }
+      }
       if (action != null) {
         final ok = await host.action(action);
-        _set(turn, ok ? 'idle' : 'error', ok ? '已请求打开。' : '暂不可用，请检查全局侧栏和系统权限。');
+        final global = const {
+          'notifications',
+          'quickSettings',
+          'recents',
+          'lock'
+        }.contains(action);
+        _set(
+            turn,
+            ok ? 'idle' : 'error',
+            ok
+                ? deviceActionReply(action)
+                : global
+                    ? '请先在无障碍设置中启用 JimiRig 全局侧栏。'
+                    : '当前系统无法打开这个入口。');
         return;
       }
       if (const {'打开jimi', '打开jimirig', '打开小基米', '打开基米', '打开鸡米'}
@@ -178,13 +247,18 @@ class DeviceBrain extends ChangeNotifier {
             ok ? '已打开 JimiRig。' : 'JimiRig 暂时无法打开。');
         return;
       }
-      if (key.startsWith('打开') && key.length > 2 && key.length <= 24) {
+      if (key.startsWith('打开') &&
+          key.length > 2 &&
+          key.length <= 40 &&
+          !RegExp(r'如何|怎么|为什么|什么|以前|以后|之后|会|应该|需要|有用|能不能|吗$|没$|没有$')
+              .hasMatch(key)) {
         final apps = await host.apps();
         if (!_current(turn)) return;
-        final matches = apps
-            .where(
-                (a) => a.name.toLowerCase() == key.substring(2).toLowerCase())
-            .toList();
+        String label(String value) =>
+            value.toLowerCase().replaceAll(RegExp(r'[\s·.\-]'), '');
+        final requested = label(key.substring(2));
+        final matches =
+            apps.where((app) => label(app.name) == requested).toList();
         if (matches.length == 1) {
           final ok = await host.launch(
               matches.first.id, const Rect.fromLTWH(0, 0, 1, 1));
@@ -192,16 +266,17 @@ class DeviceBrain extends ChangeNotifier {
               ok ? '已打开' + matches.first.name : '应用无法启动。');
           return;
         }
-        if (key.length <= 14 &&
-            !RegExp('如何|怎么|为什么|什么|以后|之后|会|应该|需要|有什么|能不能').hasMatch(key)) {
-          _set(
-              turn,
-              'error',
-              matches.length > 1
-                  ? '有多个同名应用，请上滑后选择要打开的应用。'
-                  : '没有找到这个应用或设置，请使用应用列表里的名称。');
-          return;
-        }
+        _set(
+            turn,
+            'error',
+            matches.length > 1
+                ? '有多个同名应用，请上滑后选择要打开的应用。'
+                : '没有找到这个应用或设置，请使用应用列表里的名称。');
+        return;
+      }
+      if (key.startsWith('关闭') && !RegExp(r'怎么|如何|为什么|会|吗$').hasMatch(key)) {
+        _set(turn, 'idle', '这个操作还不能直接执行。可以说“打开系统设置”。');
+        return;
       }
       // A topic like “时间旅行” or “网络协议” isn't a device query.
       if (!_isDeviceQuery(key)) {
@@ -301,6 +376,7 @@ class DeviceBrain extends ChangeNotifier {
       final response = (reply?['answer'] as String?)?.trim() ?? '';
       problem = (reply?['error'] as String?)?.trim() ?? '';
       if (problem.isEmpty && response.isNotEmpty) {
+        hasCloudHistory = true;
         _set(turn, 'idle', response);
       } else {
         _set(
@@ -339,6 +415,7 @@ class DeviceBrain extends ChangeNotifier {
 
   @override
   void dispose() {
+    forgetTarget();
     cancel();
     _closed = true;
     super.dispose();

@@ -34,12 +34,13 @@ import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 
 /** Separate Flutter entry point. This process must never boot Flet or register its plugins. */
-public final class RigHomeActivity extends FlutterActivity {
+public class RigHomeActivity extends FlutterActivity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService inventory = Executors.newSingleThreadExecutor();
     private final ExecutorService icons = Executors.newFixedThreadPool(2);
     private RigApps apps;
     private RigVoice voice;
+    private RigControls controls;
     private RigAi ai;
     private RigPanels panels;
     private MethodChannel channel;
@@ -83,6 +84,9 @@ public final class RigHomeActivity extends FlutterActivity {
     }
 
     private Intent homeIntent(Intent incoming) {
+        if (this instanceof RigAssistActivity) {
+            return new Intent(this, RigAssistActivity.class).setAction(Intent.ACTION_ASSIST);
+        }
         return new Intent(this, RigHomeActivity.class)
                 .setAction(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_HOME)
@@ -94,6 +98,7 @@ public final class RigHomeActivity extends FlutterActivity {
         RigLockController.watch(this);
         apps = new RigApps(getApplicationContext());
         voice = new RigVoice(this, engine);
+        controls = new RigControls(this);
         ai = new RigAi(getApplicationContext());
         panels = new RigPanels(this);
         channel = new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), "dev.wired.ultra/host");
@@ -110,7 +115,7 @@ public final class RigHomeActivity extends FlutterActivity {
 
     @Override protected void onResume() {
         super.onResume();
-        RigLockController.homeResumed(this);
+        if (!(this instanceof RigAssistActivity)) RigLockController.homeResumed(this);
     }
 
     @Override protected void onPause() {
@@ -134,6 +139,8 @@ public final class RigHomeActivity extends FlutterActivity {
         ai = null;
         if (voice != null) voice.close();
         voice = null;
+        if (controls != null) controls.close();
+        controls = null;
         if (listening) unregisterReceiver(changes);
         listening = false;
         if (channel != null) channel.setMethodCallHandler(null);
@@ -146,7 +153,9 @@ public final class RigHomeActivity extends FlutterActivity {
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(homeIntent(intent));
-        if (channel != null && Intent.ACTION_MAIN.equals(intent.getAction())) {
+        if (channel != null && this instanceof RigAssistActivity) {
+            channel.invokeMethod("assist", null);
+        } else if (channel != null && Intent.ACTION_MAIN.equals(intent.getAction())) {
             channel.invokeMethod("home", null);
         }
     }
@@ -260,6 +269,15 @@ public final class RigHomeActivity extends FlutterActivity {
                 case "jimi":
                     result.success(launchJimi(this));
                     return;
+                case "control":
+                    if (controls == null || !hasWindowFocus() || isFinishing() || isDestroyed()
+                            || panels == null || !panels.unlocked()) {
+                        result.error("inactive", "请回到桌面再试", null);
+                    } else {
+                        controls.run(call.argument("target"), call.argument("operation"),
+                                call.argument("value"), result);
+                    }
+                    return;
                 case "action":
                     result.success(action((String) call.arguments));
                     return;
@@ -323,10 +341,28 @@ public final class RigHomeActivity extends FlutterActivity {
             case "dateSettings": target = new Intent(Settings.ACTION_DATE_SETTINGS); break;
             case "wifi": target = new Intent(Settings.ACTION_WIFI_SETTINGS); break;
             case "bluetooth": target = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS); break;
+            case "hotspot": target = new Intent("android.settings.TETHER_SETTINGS"); break;
+            case "airplane": target = new Intent(Settings.ACTION_AIRPLANE_MODE_SETTINGS); break;
+            case "mobileData": target = new Intent(Settings.ACTION_DATA_ROAMING_SETTINGS); break;
+            case "location": target = new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS); break;
+            case "nfc": target = new Intent(Settings.ACTION_NFC_SETTINGS); break;
+            case "cast": target = new Intent(Settings.ACTION_CAST_SETTINGS); break;
+            case "vpn": target = new Intent(Settings.ACTION_VPN_SETTINGS); break;
+            case "dnd": target = new Intent("android.settings.ZEN_MODE_SETTINGS"); break;
+            case "night": target = new Intent(Settings.ACTION_NIGHT_DISPLAY_SETTINGS); break;
+            case "dark": target = new Intent("android.settings.DARK_THEME_SETTINGS"); break;
+            case "storage": target = new Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS); break;
+            case "appsSettings": target = new Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS); break;
+            case "notificationSettings": target = new Intent("android.settings.NOTIFICATION_SETTINGS"); break;
+            case "security": target = new Intent(Settings.ACTION_SECURITY_SETTINGS); break;
+            case "keyboard": target = new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS); break;
             case "display": target = new Intent(Settings.ACTION_DISPLAY_SETTINGS); break;
             case "battery": target = new Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS); break;
             case "sound": target = new Intent(Settings.ACTION_SOUND_SETTINGS); break;
             case "homeSettings": target = new Intent(Settings.ACTION_HOME_SETTINGS); break;
+            case "assistantSettings": target = new Intent(Settings.ACTION_VOICE_INPUT_SETTINGS); break;
+            case "writeSettings": target = new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                    Uri.parse("package:" + getPackageName())); break;
             case "accessibility": target = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS); break;
             case "clock": target = new Intent(AlarmClock.ACTION_SHOW_ALARMS); break;
             case "camera": target = new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA); break;

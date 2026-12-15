@@ -388,6 +388,12 @@ extension _Panels on _SurfaceState {
         const SizedBox(height: 14),
         _panel(Column(children: [
           Row(children: [
+            _shortcut(Icons.flashlight_on_outlined, '手电筒', 'torch'),
+            _shortcut(Icons.wifi_tethering_rounded, '热点', 'hotspot'),
+            _shortcut(Icons.do_not_disturb_on_outlined, '勿扰', 'dnd'),
+          ]),
+          const SizedBox(height: 12),
+          Row(children: [
             _shortcut(Icons.wifi_rounded, '无线网络', 'wifi'),
             _shortcut(Icons.bluetooth_rounded, '蓝牙', 'bluetooth'),
             _shortcut(Icons.volume_up_rounded, '声音', 'sound')
@@ -402,10 +408,26 @@ extension _Panels on _SurfaceState {
         const SizedBox(height: 14),
         _panel(Column(children: [
           _setting(
+              '默认助手',
+              d['assistant'] == true
+                  ? d['assistPowerMs'] is int
+                      ? 'Jimi · 长按电源键 ${(d["assistPowerMs"] as int) / 1000} 秒，或轻点桌面角色'
+                      : 'Jimi · 可从其他应用唤起'
+                  : '在系统的数字助理设置中选择 Jimi',
+              'assistantSettings',
+              d['assistant'] == true),
+          const Divider(color: Colors.white12, height: 24),
+          _setting(
+              '修改系统设置',
+              d['writeSettings'] == true ? '已允许调节屏幕亮度和自动旋转' : '允许后可调节亮度和自动旋转',
+              'writeSettings',
+              d['writeSettings'] == true),
+          const Divider(color: Colors.white12, height: 24),
+          _setting(
               '全局侧栏',
               enabled
                   ? (d['overlayReady'] == false ? '已连接，侧栏当前不可见' : '轻触展开，拖动调整位置')
-                  : '在无障碍中启用「JimiRig 全局侧栏」',
+                  : '可选 · 在屏幕边缘显示可拖动的快捷菜单',
               'accessibility',
               enabled),
           if (enabled)
@@ -424,7 +446,16 @@ extension _Panels on _SurfaceState {
               'homeSettings', d['home'] == true),
           const Divider(color: Colors.white12, height: 24),
           _setting(
-              '应用权限', d['permissions'] ?? '查看已授予的权限', 'permissions', false),
+              '应用权限',
+              [
+                if (d['microphone'] is bool)
+                  d['microphone'] == true ? '麦克风已允许' : '麦克风未授权',
+                if (d['camera'] is bool)
+                  d['camera'] == true ? '相机已允许' : '相机未授权',
+                d['permissions'] ?? '查看已授予的权限'
+              ].join(' · '),
+              'permissions',
+              false),
           const Divider(color: Colors.white12, height: 24),
           _setting('自动校时', d['autoTime'] == true ? '已开启 · 使用系统网络时间' : '检查日期与时间',
               'dateSettings', d['autoTime'] == true),
@@ -457,7 +488,7 @@ extension _Panels on _SurfaceState {
       );
   Widget _shortcut(IconData icon, String label, String name) => Expanded(
           child: InkWell(
-        onTap: () => _action(name),
+        onTap: name == 'torch' ? _toggleTorch : () => _action(name),
         borderRadius: BorderRadius.circular(16),
         child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 6),

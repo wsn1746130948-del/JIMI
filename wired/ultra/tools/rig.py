@@ -295,9 +295,16 @@ def verify():
             if item[2]=='provider' and not str(attrs.get('authorities','')).startswith(ID+'.'):
                 raise ValueError('Unexpected shared provider identity')
         launcher = components['dev.wired.ultra.RigHomeActivity']
+        assistant = components['dev.wired.ultra.RigAssistActivity']
+        if (not assistant.get('exported') or not assistant.get('excludeFromRecents')
+                or assistant.get('process') != ':rig_home'
+                or assistant.get('taskAffinity') == launcher.get('taskAffinity')):
+            raise ValueError('Unexpected system assistant task configuration')
         lock = components['dev.wired.ultra.RigLockActivity']
         entry = components['dev.wired.ultra.RigHomeEntry']
-        if ('android.permission.SET_WALLPAPER' not in permissions
+        required = {'android.permission.' + name for name in
+                    ('SET_WALLPAPER', 'CAMERA', 'MODIFY_AUDIO_SETTINGS', 'WRITE_SETTINGS')}
+        if (not required.issubset(permissions)
                 or lock.get('exported') != 0 or not lock.get('showWhenLocked')
                 or lock.get('process') != ':rig_home' or not entry.get('noHistory')
                 or entry.get('process') != ':rig_home' or not entry.get('exported')

@@ -1,5 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <uses-permission android:name="android.permission.SET_WALLPAPER" />
+  <uses-permission android:name="android.permission.CAMERA" />
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+  <uses-permission android:name="android.permission.WRITE_SETTINGS" />
   <queries>
     <intent>
       <action android:name="android.intent.action.MAIN" />
@@ -28,6 +31,19 @@
         <category android:name="android.intent.category.DEFAULT" />
       </intent-filter>
       <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/RigHomeTheme"/>
+    </activity>
+    <activity android:name="dev.wired.ultra.RigAssistActivity"
+        android:label="Jimi" android:icon="@drawable/rig_orbit"
+        android:process=":rig_home" android:exported="true"
+        android:launchMode="singleTask" android:taskAffinity="${applicationId}.rig.assist"
+        android:excludeFromRecents="true" android:theme="@style/RigAssistTheme"
+        android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+        android:hardwareAccelerated="true" android:windowSoftInputMode="adjustResize">
+      <intent-filter>
+        <action android:name="android.intent.action.ASSIST" />
+        <category android:name="android.intent.category.DEFAULT" />
+      </intent-filter>
+      <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/RigAssistTheme"/>
     </activity>
     <activity android:name="dev.wired.ultra.RigHomeEntry"
         android:label="Jimi" android:icon="@drawable/rig_orbit"

@@ -1,6 +1,7 @@
 package dev.wired.ultra;
 
 import android.app.ActivityManager;
+import android.app.role.RoleManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -29,6 +30,25 @@ final class RigDevice {
     static Map<String, Object> snapshot(Context context, boolean connected) {
         Map<String, Object> data = new HashMap<>();
         data.put("global", connected);
+        data.put("writeSettings", Settings.System.canWrite(context));
+        data.put("microphone", context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED);
+        data.put("camera", context.checkSelfPermission(android.Manifest.permission.CAMERA)
+                == PackageManager.PERMISSION_GRANTED);
+        if (Build.VERSION.SDK_INT >= 29) {
+            RoleManager roles = context.getSystemService(RoleManager.class);
+            if (roles != null && roles.isRoleAvailable(RoleManager.ROLE_ASSISTANT))
+                data.put("assistant", roles.isRoleHeld(RoleManager.ROLE_ASSISTANT));
+        }
+        // Only report the key binding if the ROM exposes both settings.
+        // HOME or assistant role alone cannot tell which gesture is assigned.
+        try {
+            if (Settings.Global.getInt(context.getContentResolver(), "power_button_long_press", -1) == 5) {
+                int delay = Settings.Global.getInt(context.getContentResolver(),
+                        "power_button_long_press_duration_ms", 0);
+                if (delay > 0) data.put("assistPowerMs", delay);
+            }
+        } catch (SecurityException ignored) { /* Not readable on all Android versions. */ }
         data.put("autoTime", Settings.Global.getInt(context.getContentResolver(), Settings.Global.AUTO_TIME, 0) == 1);
         ConnectivityManager network = context.getSystemService(ConnectivityManager.class);
         if (network != null) {

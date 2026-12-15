@@ -79,6 +79,8 @@ class _Device {
   Completer<void>? pendingPreferences;
   Completer<Map<String, dynamic>>? pendingSnapshot;
   String spoken = '设备状态';
+  Map<String, Object> controlReply = {'ok': true, 'message': '系统已确认操作。'};
+  int systemPops = 0;
   String answer = '潮汐受月球和太阳引力的影响。';
   String aiError = '';
   String status = 'ready';
@@ -108,6 +110,8 @@ class _Device {
       case 'getPreferences':
         if (pendingPreferences != null) await pendingPreferences!.future;
         return preferences;
+      case 'control':
+        return controlReply;
       case 'preference':
         final values = call.arguments as Map;
         preferences[values['key'] as String] = values['value'] as String;
@@ -208,6 +212,10 @@ class _Device {
           'model': 'Mi MIX 2',
           if (validated != null) 'online': validated,
           'autoTime': true,
+          'assistant': true,
+          'writeSettings': false,
+          'microphone': true,
+          'camera': true,
           'android': '13',
           'battery': 71,
           'temp': 28.5,
@@ -320,6 +328,7 @@ void main() {
     device.mess.setMockMethodCallHandler(_channel, device.handle);
     // Simulate the Android embedder's acknowledgement before runApp.
     device.mess.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemNavigator.pop') device.systemPops++;
       if (call.method == 'SystemChrome.setEnabledSystemUIMode') {
         device.systemUiModes.add(call.arguments);
       }
@@ -1572,6 +1581,147 @@ void main() {
       await session.stop();
     }
   }
+
+  testWidgets('Controls are local, scoped to one conversation and expire',
+      (t) async {
+    await withBrain((brain) async {
+      await brain.ask('几米，能不能帮我把手电打开一下？');
+      await brain.ask('关掉他');
+      await brain.ask('音量调到五成');
+      await brain.ask('再小一点');
+      await brain.ask('帮我把屏幕调亮点');
+      await brain.ask('开启自动旋转');
+      await brain.ask('手电筒开着吗');
+      expect(device.args('control'), [
+        {'target': 'torch', 'operation': 'on'},
+        {'target': 'torch', 'operation': 'off'},
+        {'target': 'volume', 'operation': 'set', 'value': 50},
+        {'target': 'volume', 'operation': 'down'},
+        {'target': 'brightness', 'operation': 'up'},
+        {'target': 'rotation', 'operation': 'on'},
+        {'target': 'torch', 'operation': 'query'},
+      ]);
+      await t.pump(const Duration(seconds: 31));
+      await brain.ask('关掉它');
+      expect(device.args('control'), hasLength(7));
+      await brain.ask('开灯');
+      brain.clearConversation();
+      await brain.ask('把它关了');
+      await brain.ask('别开手电筒');
+      await brain.ask('音量调到200%');
+      await brain.ask('手电筒打开再关上');
+      expect(device.args('control'), hasLength(8));
+      expect(device.args('aiAsk'), isEmpty);
+      expect(device.args('apps'), isEmpty);
+      await brain.ask('为什么手电筒会发热？');
+      expect(device.args('control'), hasLength(8));
+      expect(device.args('aiAsk'), hasLength(1));
+    });
+  });
+
+  testWidgets('Settings navigation is distinct from confirmed hardware changes',
+      (t) async {
+    await withBrain((brain) async {
+      await brain.ask('权限状态');
+      expect(brain.answer, contains('默认助手 · 已启用'));
+      expect(brain.answer, contains('修改系统设置 · 未启用'));
+      await brain.ask('麻烦你把热点打开一下');
+      expect(brain.answer, contains('手动确认'));
+      await brain.ask('关蓝牙');
+      await brain.ask('能帮我打开声音设置吗');
+      await brain.ask('锁屏');
+      expect(device.args('action'), ['hotspot', 'bluetooth', 'sound', 'lock']);
+      expect(device.args('control'), isEmpty);
+      device.controlReply = {'ok': false, 'message': '请允许修改系统设置。'};
+      await brain.ask('屏幕暗一点');
+      expect(brain.state, 'error');
+      expect(brain.answer, '请允许修改系统设置。');
+      await brain.ask('再暗点');
+      expect(device.args('control'), hasLength(1));
+      expect(device.args('aiAsk'), isEmpty);
+    });
+  });
+
+  _homeTest(
+      'Both companions use the same press-to-talk, keyboard and torch buttons offline',
+      (t) async {
+    device.status = 'login';
+    await mount(t);
+    await _tab(t, 'companion');
+    await _tab(t, 'rig-control-0');
+    expect(find.text('系统已确认操作。'), findsOneWidget);
+    device.spoken = '换成芙莉莲';
+    await _tab(t, 'rig-mic');
+    await _tab(t, 'rig-mic');
+    device.spoken = '帮我关掉手电筒';
+    await _tab(t, 'rig-mic');
+    await _tab(t, 'rig-mic');
+    await t.enterText(find.byKey(const Key('rig-text')), '把音量调到百分之四十');
+    await _tab(t, 'rig-ask');
+    await _tab(t, 'rig-control-1');
+    expect(device.args('control'), [
+      {'target': 'torch', 'operation': 'on'},
+      {'target': 'torch', 'operation': 'off'},
+      {'target': 'volume', 'operation': 'set', 'value': 40},
+      {'target': 'torch', 'operation': 'off'},
+    ]);
+    expect(device.args('jimi'), isEmpty);
+    expect(device.args('aiAsk'), isEmpty);
+  });
+
+  _homeTest(
+      'ASSIST opens only a conversation, dismisses back to the previous app',
+      (t) async {
+    await configureViewport(t, const Size(360, 720));
+    await startRigHome(arguments: const [
+      'rig-assist-v1',
+      'rig-appearance-v1',
+      'life',
+      'anime',
+      'off',
+      ''
+    ]);
+    await _frames(t);
+    await _frames(t);
+    expect(find.text('设备助手'), findsOneWidget);
+    expect(find.byKey(const Key('desktop')), findsNothing);
+    expect(device.args('apps'), isEmpty);
+    expect(device.args('listenStart'), isEmpty);
+    expect(device.args('control'), isEmpty);
+    final off = find.byKey(const Key('rig-control-1'));
+    final before = t.getCenter(off);
+    await _tab(t, 'rig-control-0');
+    expect(t.getCenter(off), before);
+    await _tab(t, 'rig-control-1');
+    expect(device.args('control'), hasLength(2));
+    await t.tap(find.byTooltip('关闭助手'));
+    await _frames(t);
+    expect(device.systemPops, 1);
+    expect(device.args('aiAsk'), isEmpty);
+  });
+
+  _homeTest(
+      'Pull-down torch and special access shortcuts work without the AI panel',
+      (t) async {
+    await mount(t);
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    await t.tap(find.text('手电筒'));
+    await _frames(t);
+    expect(device.args('control'), [
+      {'target': 'torch', 'operation': 'toggle'}
+    ]);
+    expect(find.text('系统已确认操作。'), findsOneWidget);
+    await t.pump(const Duration(seconds: 3));
+    for (final page in ['默认助手', '修改系统设置']) {
+      await t.ensureVisible(find.text(page));
+      await _frames(t);
+      await t.tap(find.text(page));
+      await _frames(t);
+    }
+    expect(device.args('action'), ['assistantSettings', 'writeSettings']);
+    expect(device.args('aiAsk'), isEmpty);
+  });
 
   testWidgets(
       'Unvalidated network still permits explicit questions, never '

@@ -15,6 +15,8 @@ abstract interface class RigHost {
   Future<bool> launch(String id, Rect bounds);
   Future<bool> jimi(Rect bounds);
   Future<bool> action(String name);
+  Future<({bool ok, String message})> control(String target, String operation,
+      {int? value});
   Future<bool> route(String destination);
   Future<List<Map<String, dynamic>>> tasks();
   Future<bool> saveTask(String id, String text, bool done);
@@ -110,6 +112,22 @@ class _AndroidHost implements RigHost {
       };
   @override
   Future<bool> action(String name) => _call('action', name);
+  @override
+  Future<({bool ok, String message})> control(String target, String operation,
+      {int? value}) async {
+    final response =
+        await _channel.invokeMapMethod<String, dynamic>('control', {
+      'target': target,
+      'operation': operation,
+      if (value != null) 'value': value,
+    }).timeout(const Duration(seconds: 5));
+    if (response case {'ok': bool ok, 'message': String message}
+        when message.isNotEmpty) {
+      return (ok: ok, message: message);
+    }
+    return (ok: false, message: '系统没有返回操作结果。');
+  }
+
   @override
   Future<bool> route(String destination) => _call('route', destination);
   @override

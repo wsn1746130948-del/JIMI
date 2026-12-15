@@ -63,10 +63,12 @@ Future<void> startRigHome(
     build: (engine) => engine.service<RigHost>(),
   ).start();
   // The window is backed by the system wallpaper until the saved scene is ready.
-  final appearance =
-      await rigHomeAppearance(arguments, session.root.preferences);
+  final assistant = arguments.length == 6 && arguments.first == 'rig-assist-v1';
+  final appearance = await rigHomeAppearance(
+      assistant ? arguments.sublist(1) : arguments, session.root.preferences);
   runApp(RigHome(
       host: session.root,
+      assistant: assistant,
       appearance: appearance,
       onDispose: () => unawaited(session.stop())));
 }
@@ -75,9 +77,11 @@ class RigHome extends StatelessWidget {
   const RigHome(
       {super.key,
       required this.host,
+      this.assistant = false,
       this.onDispose,
       this.appearance = const {}});
   final Map<String, String> appearance;
+  final bool assistant;
   final RigHost host;
   final VoidCallback? onDispose;
   @override
@@ -92,12 +96,13 @@ class RigHome extends StatelessWidget {
           snackBarTheme:
               const SnackBarThemeData(behavior: SnackBarBehavior.floating),
         ),
-        home: _Surface(host, onDispose, appearance),
+        home: _Surface(host, onDispose, appearance, assistant),
       );
 }
 
 class _Surface extends StatefulWidget {
-  const _Surface(this.host, this.onDispose, this.appearance);
+  const _Surface(this.host, this.onDispose, this.appearance, this.assistant);
+  final bool assistant;
   final Map<String, String> appearance;
   final RigHost host;
   final VoidCallback? onDispose;
@@ -119,6 +124,7 @@ class _SurfaceState extends State<_Surface>
   Map<String, dynamic> _info = {};
   bool _loading = true, _failed = false, _saving = false, _busy = false;
   bool _inConversation = false;
+  bool _floating = false;
   String _left = 'life';
   int _tab = 1;
   bool _customLock = false, _warming = false;
@@ -244,6 +250,10 @@ class _SurfaceState extends State<_Surface>
   Future<bool> _conversationRoute(String target) async {
     final modal = _sheetContext;
     if (!mounted || modal == null || !modal.mounted) return false;
+    if (_floating) {
+      setState(() => _floating = false);
+      _loadApps();
+    }
     Navigator.of(modal).pop();
     if (target == 'anime' || target == 'video') return _openMedia(target);
     if (target != 'chat' && target != 'life') return false;
@@ -286,6 +296,7 @@ class _SurfaceState extends State<_Surface>
     } finally {
       _sheetContext = null;
       if (mounted) setState(() => _inConversation = false);
+      if (mounted && _floating) await SystemNavigator.pop();
     }
   }
 
@@ -300,7 +311,12 @@ class _SurfaceState extends State<_Surface>
     if (_sections.containsKey(prefs['left'])) _left = prefs['left']!;
     if (prefs['character'] == 'anime') _character.value = 'anime';
     _customLock = prefs['customLock'] == 'on';
+    _floating = widget.assistant;
     _events = host.events.listen((name) {
+      if (name == 'assist' && widget.assistant && !_inConversation) {
+        setState(() => _floating = true);
+        _talk();
+      }
       if (name == 'home') {
         _cancelLaunch();
         final sheet = _sheetContext;
@@ -320,19 +336,28 @@ class _SurfaceState extends State<_Surface>
           if (_pulse?.isActive == true) _scheduleSnapshot();
         }
       }
-      if (name == 'appsChanged') {
+      if (name == 'appsChanged' && !_floating) {
         _icons.clear();
         _loadApps();
       }
     });
-    _loadApps();
+    if (_floating) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _talk();
+      });
+    } else {
+      _loadApps();
+    }
     _resume();
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!_warming && Platform.isAndroid && _character.value == 'anime') {
+    if (!_floating &&
+        !_warming &&
+        Platform.isAndroid &&
+        _character.value == 'anime') {
       _warming = true;
       final binding = WidgetsBinding.instance;
       binding.deferFirstFrame();
@@ -394,6 +419,7 @@ class _SurfaceState extends State<_Surface>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _resume();
+      if (Platform.isAndroid && !_editing) unawaited(_refreshCharacter());
       if (_sharedArt.isNotEmpty) unawaited(_refreshSharedArt());
     } else {
       _chatCache.clear();
@@ -406,6 +432,21 @@ class _SurfaceState extends State<_Surface>
       _pulse?.cancel();
       _audioPulse?.cancel();
       _playing.value = false;
+    }
+  }
+
+  // The Android assistant window and HOME share preferences but have
+  // separate Flutter engines. Re-read only on resume, never during a drag.
+  Future<void> _refreshCharacter() async {
+    final before = _character.value;
+    try {
+      final value = (await host.preferences())['character'];
+      if (mounted &&
+          !_editing &&
+          _character.value == before &&
+          (value == 'anime' || value == 'fox')) _character.value = value!;
+    } on PlatformException {
+      // Keep the current appearance if Android is still attaching the host.
     }
   }
 
@@ -534,6 +575,11 @@ class _SurfaceState extends State<_Surface>
   }
 
   void _action(String name) => _run(() => host.action(name));
+  void _toggleTorch() => _run(() async {
+        final result = await host.control('torch', 'toggle');
+        _tip(result.message);
+        return true;
+      }, '无法确认手电筒状态，请查看系统快捷开关。');
   void _select(int index) {
     if (index != 2) {
       FocusManager.instance.primaryFocus?.unfocus();
@@ -608,6 +654,7 @@ class _SurfaceState extends State<_Surface>
 
   @override
   Widget build(BuildContext context) {
+    if (_floating) return const SizedBox.expand();
     final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
     return JimiSystemBars(
       backgroundBrightness: Brightness.dark,
@@ -616,7 +663,7 @@ class _SurfaceState extends State<_Surface>
         canPop: !_launchingAnime &&
             _index == 1 &&
             _tab == 1 &&
-            _info['home'] == false,
+            (widget.assistant || _info['home'] == false),
         onPopInvokedWithResult: (popped, _) {
           if (popped) return;
           if (_launchingAnime) {

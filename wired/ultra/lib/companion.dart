@@ -424,7 +424,7 @@ class _ConversationState extends State<_Conversation>
     final check = ++_checkId;
     final access = await _brain.availability();
     if (!mounted || check != _checkId) return;
-    if (access == 'login' && _history.isNotEmpty) {
+    if (access == 'login' && _brain.hasCloudHistory) {
       _history.clear();
       _text.clear();
       _brain.clearConversation();
@@ -434,7 +434,7 @@ class _ConversationState extends State<_Conversation>
 
   void _update() {
     if (!mounted) return;
-    if (_brain.transcript != _transcript) {
+    if (_brain.transcript != _transcript || _brain.state == 'thinking') {
       _transcript = _brain.transcript;
       if (_transcript.isNotEmpty) _fill(_transcript);
     }
@@ -462,6 +462,7 @@ class _ConversationState extends State<_Conversation>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) _checkAccess();
+    if (state == AppLifecycleState.paused) _brain.forgetTarget();
     if (state == AppLifecycleState.paused && _brain.state == 'listening') {
       _brain.cancel();
       setState(() => _notice = '已停止录音');
@@ -514,6 +515,42 @@ class _ConversationState extends State<_Conversation>
       default:
         _brain.startListening();
     }
+  }
+
+  Widget _controls(bool busy) {
+    const commands = [
+      (Icons.flashlight_on_rounded, '开灯', '打开手电筒'),
+      (Icons.flashlight_off_rounded, '关灯', '关闭手电筒'),
+      (Icons.volume_down_rounded, '音量−', '声音小一点'),
+      (Icons.volume_up_rounded, '音量+', '声音大一点'),
+      (Icons.brightness_low_rounded, '调暗', '屏幕暗一点'),
+      (Icons.brightness_high_rounded, '调亮', '屏幕亮一点'),
+      (Icons.brightness_auto_rounded, '自动亮度', '开启自动亮度'),
+      (Icons.help_outline_rounded, '指令示例', '设备指令'),
+    ];
+    return SizedBox(
+      height: 48,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        itemCount: commands.length,
+        separatorBuilder: (_, __) => const SizedBox(width: 7),
+        itemBuilder: (_, i) {
+          final (icon, label, phrase) = commands[i];
+          return Center(
+              child: TextButton.icon(
+            key: ValueKey('rig-control-$i'),
+            style: TextButton.styleFrom(
+                foregroundColor: _mint,
+                backgroundColor: const Color(0x263b8395),
+                padding: const EdgeInsets.symmetric(horizontal: 12)),
+            onPressed: busy ? null : () => _ask(phrase),
+            icon: Icon(icon, size: 17),
+            label: Text(label),
+          ));
+        },
+      ),
+    );
   }
 
   @override
@@ -584,6 +621,23 @@ class _ConversationState extends State<_Conversation>
                             overflow: TextOverflow.ellipsis,
                             style:
                                 const TextStyle(color: _mint, fontSize: 16))),
+                    if (_history.isNotEmpty && !compact) ...[
+                      IconButton(
+                        tooltip: '复制回答',
+                        icon: const Icon(Icons.copy_rounded, size: 18),
+                        onPressed: _copy,
+                      ),
+                      TextButton(
+                        onPressed: busy
+                            ? null
+                            : () {
+                                _history.clear();
+                                _text.clear();
+                                _brain.clearConversation();
+                              },
+                        child: const Text('新对话'),
+                      ),
+                    ],
                     IconButton(
                         tooltip: '关闭助手',
                         icon: const Icon(Icons.close),
@@ -615,7 +669,7 @@ class _ConversationState extends State<_Conversation>
                           child: Text(
                             _brain.answer.isNotEmpty
                                 ? _brain.answer
-                                : '今天想聊点什么？',
+                                : '可以说“帮我开灯”或“音量调到一半”',
                             textAlign: TextAlign.center,
                             style: const TextStyle(fontSize: 17, height: 1.5),
                           )),
@@ -664,8 +718,8 @@ class _ConversationState extends State<_Conversation>
                           runSpacing: 5,
                           children: [
                             for (final command in [
-                              '电量',
                               '设备状态',
+                              '权限状态',
                               widget.character.value == 'anime'
                                   ? '换回小助手'
                                   : '换成芙莉莲',
@@ -684,6 +738,8 @@ class _ConversationState extends State<_Conversation>
                   ],
                 ),
               ),
+              if (constraints.maxHeight >= 375 && keyboard == 0)
+                _controls(busy),
               Padding(
                 padding: const EdgeInsets.fromLTRB(14, 6, 14, 4),
                 child: Row(children: [
@@ -731,36 +787,14 @@ class _ConversationState extends State<_Conversation>
                 ]),
               ),
               if (constraints.maxHeight > 155)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
-                  child: Column(children: [
-                    if (_history.isNotEmpty && !compact)
-                      Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            TextButton.icon(
-                                icon: const Icon(Icons.copy_rounded, size: 16),
-                                onPressed: _copy,
-                                label: const Text('复制回答')),
-                            TextButton.icon(
-                                icon: const Icon(Icons.add_comment_outlined,
-                                    size: 16),
-                                onPressed: busy
-                                    ? null
-                                    : () {
-                                        _history.clear();
-                                        _text.clear();
-                                        _brain.clearConversation();
-                                      },
-                                label: const Text('新对话')),
-                          ]),
-                    const Text('设备指令在本机处理，其他问题使用 Jimi AI 和账号额度。',
-                        textAlign: TextAlign.center,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                            color: _muted, fontSize: 11.5, height: 1.35)),
-                  ]),
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(16, 2, 16, 10),
+                  child: Text('设备指令在本机处理，其他问题使用 Jimi AI 和账号额度。',
+                      textAlign: TextAlign.center,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          color: _muted, fontSize: 11.5, height: 1.35)),
                 ),
             ]);
           }),
