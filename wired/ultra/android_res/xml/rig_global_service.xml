@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- No accessibility event types, screen capture, gesture injection or window access. -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/rig_global_description"
+    android:accessibilityFeedbackType="feedbackVisual"
+    android:canRetrieveWindowContent="false"
+    android:canPerformGestures="false" />

@@ -1,0 +1,1372 @@
+import 'dart:async';
+import 'dart:ui' as ui;
+
+import 'package:engine_core/host.dart';
+import 'package:engine_motion/glass.dart' show GlassBottomTabs, GlassScene;
+import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:wired_ultra/rig_host.dart';
+import 'package:wired_ultra/system_bars.dart';
+import 'package:wired_ultra/device_brain.dart';
+import 'package:wired_ultra/wired_ultra.dart';
+
+const _channel = MethodChannel('dev.wired.ultra/host');
+const _dialer = 'org.test.dialer/.Call';
+const _notes = 'org.test.notes/.Notes';
+const _avatarId = 'c72142d69bf447d59ae1bb6a5678a119';
+
+// Make an actual PNG entirely in the test engine. No file or remote avatar.
+Future<Uint8List> _avatarPng(WidgetTester t) async {
+  final png = await t.runAsync(() async {
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    canvas.drawCircle(const Offset(16, 16), 16, Paint()..color = Colors.indigo);
+    final face = Paint()..color = Colors.amber;
+    canvas.drawCircle(const Offset(16, 12), 6, face);
+    canvas.drawOval(const Rect.fromLTWH(6, 19, 20, 10), face);
+    final picture = recorder.endRecording();
+    final image = await picture.toImage(32, 32);
+    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+    image.dispose();
+    picture.dispose();
+    return bytes!.buffer.asUint8List();
+  });
+  return png!;
+}
+
+Finder _avatarImages(Uint8List png) => find.byWidgetPredicate((widget) {
+      if (widget is! Image) return false;
+      final provider = widget.image;
+      final source =
+          provider is ResizeImage ? provider.imageProvider : provider;
+      return source is MemoryImage && listEquals(source.bytes, png);
+    });
+
+Map<String, dynamic> _message(String id, String text, {String? avatar}) => {
+      'id': id,
+      'mine': false,
+      'text': text,
+      'time': '08:00',
+      if (avatar != null) 'avatar': avatar,
+    };
+
+Map<String, dynamic> _page(
+  List<Map<String, dynamic>> rows, {
+  int before = 0,
+  bool offline = false,
+}) =>
+    {
+      'items': rows,
+      'before': before,
+      'hasMore': before > 0,
+      'offline': offline,
+      'error': '',
+    };
+
+/// Only the platform boundary is substituted. The launcher, module registration,
+/// channel codec, gesture recognizers and native event handler are exercised.
+class _Device {
+  final calls = <MethodCall>[];
+  final systemUiModes = <Object?>[];
+  final mess =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  bool inventoryReady = true;
+  final Map<String, String> preferences = {'left': 'life', 'character': 'fox'};
+  String spoken = '设备状态';
+  String answer = '潮汐受月球和太阳引力的影响。';
+  String aiError = '';
+  String status = 'ready';
+  Completer<Map<String, String>>? reply;
+  bool? validated;
+  bool global = false;
+  bool canLaunch = true;
+  bool signedIn = false;
+  final tasks = <String, Map<String, dynamic>>{};
+  final avatars = <String, Uint8List>{};
+  final chats = <Map<String, dynamic>>[
+    {'id': 'local-1', 'title': '测试会话', 'unread': 3}
+  ];
+  final pages = <(String, int), FutureOr<Map<String, dynamic>>>{};
+  final history = <Map<String, dynamic>>[_message('msg-a', '一条未读的测试消息')];
+  Completer<void>? pendingSend;
+  List<Map> get panels => args('panelRequest').cast<Map>();
+  List<String> pins = [_dialer, 'removed/.Old'];
+
+  Future<Object?> handle(MethodCall call) async {
+    calls.add(call);
+    switch (call.method) {
+      case 'getPreferences':
+        return preferences;
+      case 'preference':
+        final values = call.arguments as Map;
+        preferences[values['key'] as String] = values['value'] as String;
+        return true;
+      case 'route':
+        return true;
+      case 'getTasks':
+        return tasks.values.toList();
+      case 'saveTask':
+        final item = Map<String, dynamic>.from(call.arguments as Map);
+        if (item['id'] == '') item['id'] = 'task-${tasks.length}';
+        tasks[item['id']] = item;
+        return true;
+      case 'removeTask':
+        return tasks.remove(call.arguments) != null;
+      case 'panelAvatar':
+        return avatars[call.arguments];
+      case 'panelRequest':
+        if (!signedIn) return {'error': 'login', 'items': []};
+        final request = call.arguments as Map;
+        switch (request['action']) {
+          case 'favorites':
+            return {
+              'items': [
+                {'title': '测试收藏', 'text': '仅在模拟设备上可用'}
+              ]
+            };
+          case 'chats':
+            return {'items': chats};
+          case 'messages':
+            final key =
+                (request['thread'] as String, request['before'] as int? ?? 0);
+            if (pages.containsKey(key)) return pages[key]!;
+            return _page(history);
+          case 'send':
+            if (pendingSend != null) await pendingSend!.future;
+            final row = {
+              'id': 'msg-${history.length}',
+              'mine': true,
+              'text': request['text'],
+              'time': '08:01'
+            };
+            history.add(row);
+            return {
+              'items': [row]
+            };
+          default:
+            throw MissingPluginException(request['action']);
+        }
+      case 'panelCancel':
+        return true;
+      case 'apps':
+        if (!inventoryReady) throw PlatformException(code: 'android');
+        return [
+          {'id': _dialer, 'name': '拨号测试', 'packageName': 'org.test.dialer'},
+          {'id': _notes, 'name': '笔记测试', 'packageName': 'org.test.notes'},
+          {'id': 'invalid'},
+        ];
+      case 'snapshot':
+        return {
+          'model': 'Mi MIX 2',
+          if (validated != null) 'online': validated,
+          'autoTime': true,
+          'android': '13',
+          'battery': 71,
+          'temp': 28.5,
+          'hz': 60.0,
+          'ramFree': 3 << 30,
+          'ramTotal': 6 << 30,
+          'global': global,
+          'home': false,
+        };
+      case 'getPins':
+        return pins;
+      case 'setPins':
+        pins = List<String>.from(call.arguments);
+        return true;
+      case 'icon':
+        return null;
+      case 'listenStart':
+        return canLaunch;
+      case 'aiStatus':
+        return status;
+      case 'aiAsk':
+        final waiting = reply;
+        if (waiting != null) return waiting.future;
+        return {'answer': aiError.isEmpty ? answer : '', 'error': aiError};
+      case 'aiCancel':
+        return null;
+      case 'listenStop':
+        return spoken;
+      case 'listenCancel':
+        return null;
+      case 'jimi':
+      case 'launch':
+      case 'action':
+        return canLaunch;
+      default:
+        throw MissingPluginException(call.method);
+    }
+  }
+
+  List<Object?> args(String method) => [
+        for (final c in calls)
+          if (c.method == method) c.arguments
+      ];
+
+  Future<void> emit(String method) => mess.handlePlatformMessage(
+        _channel.name,
+        _channel.codec.encodeMethodCall(MethodCall(method)),
+        (_) {},
+      );
+}
+
+Future<void> _frames(WidgetTester t) async {
+  await t.pump();
+  await t.pump(const Duration(milliseconds: 500));
+  await t.pump();
+}
+
+Future<void> _tab(WidgetTester t, String key) async {
+  await t.tap(find.byKey(Key(key)));
+  await _frames(t);
+}
+
+Future<void> _checkLocalPanels(WidgetTester t, _Device device) async {
+  final opened = device.args('jimi').length;
+  void checkNavigation() {
+    for (final key in ['left', 'desktop', 'chat']) {
+      expect(find.byKey(Key(key)), findsOneWidget);
+    }
+    expect(device.args('jimi'), hasLength(opened));
+    expect(device.args('route'), isEmpty);
+    expect(device.args('aiAsk'), isEmpty);
+  }
+
+  await _tab(t, 'left');
+  expect(find.text('今日待办'), findsOneWidget);
+  expect(device.args('getTasks'), isNotEmpty);
+  checkNavigation();
+  await _tab(t, 'chat');
+  expect(find.text('登录 JimiRig'), findsOneWidget);
+  expect(device.args('panelRequest'), isNotEmpty);
+  expect(
+      device
+          .args('panelRequest')
+          .cast<Map>()
+          .every((m) => !m.containsKey('text')),
+      isTrue);
+  checkNavigation();
+  await _tab(t, 'desktop');
+  expect(find.byKey(const Key('companion')), findsOneWidget);
+  checkNavigation();
+}
+
+// Unmount the continuously animated root inside each test's fake clock.
+void _homeTest(String description, WidgetTesterCallback check) {
+  testWidgets(description, (t) async {
+    try {
+      await check(t);
+    } finally {
+      await t.pumpWidget(const SizedBox.shrink());
+      await t.pump();
+    }
+  });
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late _Device device;
+  setUp(() {
+    device = _Device();
+    device.mess.setMockMethodCallHandler(_channel, device.handle);
+    // Simulate the Android embedder's acknowledgement before runApp.
+    device.mess.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemChrome.setEnabledSystemUIMode') {
+        device.systemUiModes.add(call.arguments);
+      }
+      return null;
+    });
+  });
+  tearDown(() {
+    device.mess.setMockMethodCallHandler(_channel, null);
+    device.mess.setMockMethodCallHandler(SystemChannels.platform, null);
+  });
+
+  Future<void> mount(WidgetTester t, {Size size = const Size(432, 864)}) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = size;
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    await t.pump();
+    await startRigHome();
+    await _frames(t);
+  }
+
+  _homeTest('Only the wallpaper extends behind the Android navigation area',
+      (t) async {
+    addTearDown(t.view.resetPadding);
+    addTearDown(t.view.resetViewPadding);
+    const size = Size(432, 864);
+    await mount(t, size: size);
+    expect(device.systemUiModes, ['SystemUiMode.edgeToEdge']);
+    final scene = find.byType(GlassScene);
+    final region = t.widget<AnnotatedRegion<SystemUiOverlayStyle>>(find
+        .ancestor(
+            of: scene,
+            matching: find.byType(AnnotatedRegion<SystemUiOverlayStyle>))
+        .first);
+    expect(region.value.systemNavigationBarColor, Colors.transparent);
+    expect(region.value.statusBarColor, Colors.transparent);
+    expect(region.value.statusBarIconBrightness, Brightness.light);
+    expect(region.value.systemStatusBarContrastEnforced, isFalse);
+    expect(region.value.systemNavigationBarDividerColor, Colors.transparent);
+    expect(region.value.systemNavigationBarContrastEnforced, isFalse);
+    for (final bottom in [24.0, 48.0]) {
+      final bars = FakeViewPadding(top: 24, bottom: bottom);
+      t.view.viewPadding = bars;
+      t.view.padding = bars;
+      await _frames(t);
+      for (final tab in ['desktop', 'left', 'chat', 'desktop']) {
+        await _tab(t, tab);
+        final background = t.widget<GlassScene>(scene).backdrop;
+        expect(t.getRect(find.byWidget(background)), Offset.zero & size);
+        final dock = t.getRect(find.byType(GlassBottomTabs));
+        expect(dock.bottom, closeTo(size.height - bottom - 10, .1));
+      }
+    }
+  });
+
+  testWidgets('The full client startup icons adapt to the boot background',
+      (t) async {
+    for (final light in [true, false]) {
+      final background = light ? Brightness.light : Brightness.dark;
+      await t.pumpWidget(MediaQuery(
+        data: MediaQueryData(platformBrightness: background),
+        child: const JimiSystemBars(child: SizedBox.expand()),
+      ));
+      final style = t
+          .widget<AnnotatedRegion<SystemUiOverlayStyle>>(
+              find.byType(AnnotatedRegion<SystemUiOverlayStyle>))
+          .value;
+      expect(style.statusBarIconBrightness,
+          light ? Brightness.dark : Brightness.light);
+      expect(style.statusBarBrightness, background);
+      expect(style.statusBarColor, Colors.transparent);
+      expect(style.systemStatusBarContrastEnforced, isFalse);
+      expect(style.systemNavigationBarColor, isNull);
+    }
+  });
+
+  _homeTest('The page tint covers system insets and tracks the vertical swipe',
+      (t) async {
+    const bars = FakeViewPadding(top: 28, bottom: 24);
+    t.view.viewPadding = bars;
+    t.view.padding = bars;
+    addTearDown(t.view.resetPadding);
+    addTearDown(t.view.resetViewPadding);
+    await mount(t);
+    final tint = find.byKey(const Key('page-tint'));
+    List<Color> colors() {
+      expect(t.getRect(tint), const Rect.fromLTWH(0, 0, 432, 864));
+      final paint = t.widget<DecoratedBox>(tint).decoration as BoxDecoration;
+      return paint.gradient!.colors;
+    }
+
+    final home = colors();
+    expect(home.first.a, greaterThan(home.last.a));
+    await _tab(t, 'left');
+    final life = colors();
+    expect(life.first.a, greaterThan(home.first.a));
+    await _tab(t, 'chat');
+    expect(colors(), life);
+    await _tab(t, 'desktop');
+    expect(colors(), home);
+    final finger = await t.startGesture(const Offset(60, 206));
+    await finger.moveBy(const Offset(0, 36));
+    await finger.moveBy(const Offset(0, 150));
+    await t.pump();
+    final midway = colors();
+    expect(midway.first.a, greaterThan(home.first.a));
+    await finger.moveBy(const Offset(0, 252));
+    await finger.up();
+    await _frames(t);
+    expect(find.byKey(const Key('shade-grip')), findsOneWidget);
+    final controls = colors();
+    expect(controls.first.a, greaterThan(midway.first.a));
+    expect(controls.first, controls.last);
+    await _tab(t, 'shade-grip');
+    expect(colors(), home);
+    await t.flingFrom(const Offset(68, 610), const Offset(0, -390), 1200);
+    await _frames(t);
+    expect(find.byKey(const Key('search')), findsOneWidget);
+    expect(colors(), controls);
+  });
+
+  _homeTest('Home opens JimiRig and sends the pressed activity bounds',
+      (t) async {
+    await mount(t);
+    expect(find.text('拨号测试'), findsOneWidget);
+    expect(find.text('笔记测试'), findsNothing);
+    expect(device.args('icon'), [_dialer]);
+    expect(device.args('action'), isEmpty);
+    expect(device.args('jimi'), isEmpty);
+    for (final item in {'jimi': 'jimi', 'launch': 'app-$_dialer'}.entries) {
+      final target = find.byKey(Key(item.value));
+      final box = t.getRect(target);
+      await t.tap(target);
+      await _frames(t);
+      final sent = device.args(item.key).single as Map;
+      if (item.key == 'launch') expect(sent['id'], _dialer);
+      expect(sent['x'], closeTo(box.left, 1));
+      expect(sent['y'], closeTo(box.top, 1));
+      expect(sent['w'], closeTo(box.width, 1));
+      expect(sent['h'], closeTo(box.height, 1));
+    }
+  });
+
+  _homeTest('Swipe up, search by package, pin, return HOME and refresh',
+      (t) async {
+    await mount(t);
+    await t.dragFrom(const Offset(160, 635), const Offset(0, -440));
+    await _frames(t);
+    final field = find.byKey(const Key('search'));
+    await t.enterText(field, 'absent');
+    await t.pump();
+    expect(find.text('未找到应用'), findsOneWidget);
+    await t.enterText(field, '  ORG.TEST.NOTES ');
+    await t.pump();
+    expect(find.text('拨号测试'), findsNothing);
+    await t.longPress(find.text('笔记测试'));
+    await _frames(t);
+    expect(device.pins, [_dialer, _notes]);
+    expect(device.args('launch'), isEmpty);
+    await device.emit('home');
+    await _frames(t);
+    expect(field, findsNothing);
+    expect(find.text('笔记测试'), findsOneWidget);
+    device.pins = [];
+    await device.emit('appsChanged');
+    await _frames(t);
+    expect(find.text('笔记测试'), findsNothing);
+    expect(device.args('apps'), hasLength(2));
+  });
+
+  _homeTest('Real telemetry and user-enabled global actions only', (t) async {
+    await mount(t);
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    for (final value in ['Mi MIX 2', '71%', '28.5°C', '60 Hz', '3.0 GiB 可用']) {
+      expect(find.text(value), findsOneWidget);
+    }
+    expect(find.text('最近任务'), findsNothing);
+    await t.tap(find.text('无线网络'));
+    await t.pump();
+    expect(device.args('action'), ['wifi']);
+    await t.ensureVisible(find.text('全局侧栏'));
+    await t.tap(find.text('全局侧栏'));
+    await t.pump();
+    expect(device.args('action'), ['wifi', 'accessibility']);
+    device.global = true;
+    await t.pump(const Duration(seconds: 11));
+    await t.pump();
+    await t.ensureVisible(find.text('最近任务'));
+    await t.tap(find.text('最近任务'));
+    await t.pump();
+    expect(device.args('action').last, 'recents');
+    await t.ensureVisible(find.text('自动校时'));
+    await t.pump();
+    await t.tap(find.text('应用权限'));
+    await t.pump();
+    await t.tap(find.text('自动校时'));
+    await t.pump();
+    expect(device.args('action').skip(3), ['permissions', 'dateSettings']);
+  });
+
+  _homeTest('Reduced motion keeps the companion static and tappable',
+      (t) async {
+    t.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(t.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    await mount(t);
+    await t.pumpAndSettle(const Duration(milliseconds: 50),
+        EnginePhase.sendSemanticsUpdate, const Duration(seconds: 2));
+    await t.tap(find.byKey(const Key('companion')));
+    await _frames(t);
+    expect(find.byKey(const Key('rig-text')), findsOneWidget);
+    expect(device.args('listenStart'), isEmpty);
+  });
+
+  for (final size in [const Size(432, 864), const Size(320, 568)]) {
+    _homeTest(
+        'Illustrated desktop keeps all controls usable at '
+        '${size.width.toInt()} × ${size.height.toInt()}', (t) async {
+      await mount(t, size: size);
+      final prefs = find.byTooltip('桌面偏好');
+      final companion = find.byKey(const Key('companion'));
+      final portrait = find.byKey(const Key('frieren'));
+
+      Future<void> choose(String key) async {
+        await t.tap(prefs);
+        await _frames(t);
+        expect(find.text('芙莉莲'), findsOneWidget);
+        expect(find.text('小助手'), findsOneWidget);
+        for (final choice in ['fox', 'anime']) {
+          expect(find.byKey(Key('character-$choice')), findsOneWidget);
+        }
+        final option = find.byKey(Key('character-$key'));
+        await t.ensureVisible(option);
+        await t.tap(option);
+        await _frames(t);
+        expect(device.preferences['character'], key);
+        await t.ensureVisible(find.text('完成'));
+        await t.tap(find.text('完成'));
+        await _frames(t);
+        expect(t.takeException(), isNull);
+      }
+
+      await choose('anime');
+      expect(portrait, findsOneWidget);
+      expect(find.bySemanticsLabel('和芙莉莲说话'), findsOneWidget);
+      expect(find.text('和芙莉莲说话'), findsNothing);
+      final clock = find.textContaining(RegExp(r'^\d{2}:\d{2}$'));
+      final jimi = find.text('Jimi');
+      final home = find.byKey(const Key('desktop'));
+      expect(t.getCenter(jimi).dx, lessThan(size.width / 2));
+      expect(t.getCenter(jimi).dy, lessThan(t.getCenter(clock).dy));
+      expect(t.getBottomLeft(companion).dy, size.height);
+      expect(t.getBottomLeft(home).dy, lessThan(size.height));
+      final scene = t.widget<GlassScene>(find.byType(GlassScene));
+      final source = find.byWidget(scene.backdrop);
+      expect(find.descendant(of: source, matching: portrait), findsOneWidget);
+      expect(find.descendant(of: source, matching: home), findsNothing);
+      expect(scene.captureRegion!.contains(t.getCenter(home)), isTrue);
+      await t.tap(clock);
+      await _frames(t);
+      expect(device.args('action'), ['clock']);
+      await t.tap(jimi);
+      await _frames(t);
+      expect(device.args('jimi'), hasLength(1));
+      await _checkLocalPanels(t, device);
+      await t.tap(companion);
+      await _frames(t);
+      expect(find.byKey(const Key('rig-text')), findsOneWidget);
+      expect(device.args('aiAsk'), isEmpty);
+      await t.tap(find.byTooltip('关闭助手'));
+      await _frames(t);
+      await choose('fox');
+      expect(portrait, findsNothing);
+      expect(find.text('和我说话'), findsOneWidget);
+      expect(device.args('preference'), [
+        {'key': 'character', 'value': 'anime'},
+        {'key': 'character', 'value': 'fox'},
+      ]);
+      expect(device.args('aiAsk'), isEmpty);
+    });
+
+    _homeTest(
+        'Face drags use the body pose and desktop vertical gestures at '
+        '${size.width.toInt()} × ${size.height.toInt()}', (t) async {
+      device.preferences['character'] = 'anime';
+      await mount(t, size: size);
+      expect(find.byKey(const Key('head-touch')), findsNothing);
+      expect(find.byKey(const Key('head-response')), findsNothing);
+      final figure = find.byKey(const Key('rig-full-body'));
+      final bounds = t.getRect(figure);
+      // Start at the face, in the upper fifth of the portrait. The separate
+      // torso test below starts at 40% of the same height.
+      final face = Offset(bounds.center.dx, bounds.top + bounds.height * .2);
+      final pose = find.byKey(const Key('figure-pose'));
+      double angle() =>
+          t.widget<ValueListenableBuilder<double>>(pose).valueListenable.value;
+      expect(angle(), closeTo(0, 1e-6));
+      final drag = await t.startGesture(face);
+      await drag.moveBy(const Offset(26, 0));
+      await t.pump();
+      await drag.moveBy(const Offset(45, 2));
+      await t.pump(const Duration(milliseconds: 34));
+      expect(angle().abs(), greaterThan(0));
+      await drag.up();
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 1800));
+      expect(angle(), closeTo(0, .01));
+      expect(find.byKey(const Key('rig-text')), findsNothing);
+
+      await t.dragFrom(face, Offset(0, size.height * .43));
+      await _frames(t);
+      expect(find.byKey(const Key('shade-grip')), findsOneWidget);
+      await _tab(t, 'shade-grip');
+      // Use a fling so the gesture ends inside the display even on short
+      // screens, where the face is close to the top.
+      await t.flingFrom(face, Offset(0, -face.dy * .8), 1200);
+      await _frames(t);
+      expect(find.byKey(const Key('search')), findsOneWidget);
+      await _tab(t, 'drawer-return');
+      expect(figure, findsOneWidget);
+      expect(find.byKey(const Key('rig-text')), findsNothing);
+      expect(device.args('launch'), isEmpty);
+      expect(device.args('action'), isEmpty);
+      expect(device.args('aiAsk'), isEmpty);
+    });
+
+    _homeTest(
+        'Full-body desktop separates drag, tap and pinned apps at '
+        '${size.width.toInt()} × ${size.height.toInt()}', (t) async {
+      device.preferences['character'] = 'anime';
+      await mount(t, size: size);
+      final figure = find.byKey(const Key('rig-full-body'));
+      final pose = find.byKey(const Key('figure-pose'));
+      final assistant = find.byKey(const Key('rig-text'));
+      final dialer = find.byKey(const Key('app-$_dialer'));
+      final icon = find.descendant(
+          of: dialer, matching: find.byIcon(Icons.apps_rounded));
+      final bounds = t.getRect(figure);
+      final pinned = t.getCenter(icon);
+      // Use the icon center rather than the tile's bottom or its caption.
+      // A separate app row below the figure would fail this assertion.
+      final dock = t.getRect(find.byType(GlassBottomTabs));
+      expect(bounds.bottom, size.height);
+      expect(pinned.dy, inInclusiveRange(dock.top - 107, dock.top - 11));
+      expect(bounds.contains(pinned), isTrue);
+      expect(bounds.contains(dock.center), isTrue);
+      final torso = Offset(bounds.center.dx, bounds.top + bounds.height * .4);
+      double angle() =>
+          t.widget<ValueListenableBuilder<double>>(pose).valueListenable.value;
+      expect(angle(), closeTo(0, 1e-6));
+      final drag = await t.startGesture(torso);
+      await drag.moveBy(const Offset(26, 0));
+      await t.pump();
+      await drag.moveBy(const Offset(45, 2));
+      await t.pump(const Duration(milliseconds: 34));
+      expect(angle().abs(), greaterThan(0));
+      expect(t.getCenter(icon), pinned);
+      await drag.up();
+      await _frames(t);
+      expect(assistant, findsNothing);
+      expect(device.args('launch'), isEmpty);
+      expect(device.args('aiAsk'), isEmpty);
+      await t.pump(const Duration(seconds: 2));
+      expect(angle(), closeTo(0, .01));
+
+      await t.tapAt(torso);
+      await _frames(t);
+      expect(assistant, findsOneWidget);
+      await t.tap(find.byTooltip('关闭助手'));
+      await _frames(t);
+      expect(assistant, findsNothing);
+
+      // Start both vertical drags on the portrait, never on an empty margin.
+      await t.dragFrom(torso, Offset(0, size.height * .43));
+      await _frames(t);
+      expect(find.byKey(const Key('shade-grip')), findsOneWidget);
+      await _tab(t, 'shade-grip');
+      await t.dragFrom(torso, Offset(0, -size.height * .43));
+      await _frames(t);
+      expect(find.byKey(const Key('search')), findsOneWidget);
+      await _tab(t, 'drawer-return');
+      expect(assistant, findsNothing);
+
+      await t.tapAt(pinned);
+      await _frames(t);
+      expect((device.args('launch').single as Map)['id'], _dialer);
+      await t.longPressAt(pinned);
+      await _frames(t);
+      expect(dialer, findsNothing);
+      expect(device.pins, isEmpty);
+      expect(device.args('launch'), hasLength(1));
+      expect(assistant, findsNothing);
+      expect(device.args('listenStart'), isEmpty);
+      expect(device.args('aiAsk'), isEmpty);
+      expect(t.takeException(), isNull);
+    });
+  }
+
+  for (final reduced in [true, false]) {
+    _homeTest(
+        'Illustrated companion does not keep scheduling frames '
+        '${reduced ? "with reduced motion" : "while backgrounded"}', (t) async {
+      device.preferences['character'] = 'anime';
+      t.platformDispatcher.accessibilityFeaturesTestValue =
+          FakeAccessibilityFeatures(disableAnimations: reduced);
+      addTearDown(t.platformDispatcher.clearAccessibilityFeaturesTestValue);
+      await mount(t);
+      await t.pumpAndSettle(const Duration(milliseconds: 50),
+          EnginePhase.sendSemanticsUpdate, const Duration(seconds: 2));
+
+      // Observe the actual rendered frame source as well as Flutter's queue.
+      // A background app cannot submit frames but an uncancelled timer could
+      // still mutate the model, work that the scheduler alone would miss.
+      final frames = t
+          .widget<ValueListenableBuilder<int>>(find.descendant(
+            of: find.byKey(const Key('frieren')),
+            matching: find.byType(ValueListenableBuilder<int>),
+          ))
+          .valueListenable;
+      var changes = 0;
+      void changed() => changes++;
+      frames.addListener(changed);
+      try {
+        if (!reduced) {
+          // Normal idle holds a still frame for a while before blinking.
+          await t.pump(const Duration(seconds: 1));
+          expect(changes, 0);
+          expect(t.binding.hasScheduledFrame, isFalse);
+          await t.pump(const Duration(seconds: 3));
+          expect(changes, greaterThan(0));
+          for (final state in [
+            AppLifecycleState.inactive,
+            AppLifecycleState.hidden,
+            AppLifecycleState.paused
+          ]) {
+            t.binding.handleAppLifecycleStateChanged(state);
+          }
+          await t.pump();
+        }
+        changes = 0;
+        await t.pump(const Duration(seconds: 8));
+        expect(changes, 0);
+        expect(t.binding.transientCallbackCount, 0);
+        expect(t.binding.hasScheduledFrame, isFalse);
+      } finally {
+        frames.removeListener(changed);
+        if (!reduced) {
+          for (final state in [
+            AppLifecycleState.hidden,
+            AppLifecycleState.inactive,
+            AppLifecycleState.resumed
+          ]) {
+            t.binding.handleAppLifecycleStateChanged(state);
+          }
+          await _frames(t);
+        }
+      }
+    });
+  }
+
+  _homeTest('Small phone handles inventory retry and a denied launch',
+      (t) async {
+    device.inventoryReady = false;
+    await mount(t, size: const Size(320, 568));
+    await t.dragFrom(const Offset(151, 326), const Offset(0, -265));
+    await _frames(t);
+    device.inventoryReady = true;
+    await t.tap(find.text('重新读取应用'));
+    await _frames(t);
+    device.canLaunch = false;
+    await t.tap(find.text('笔记测试'));
+    await _frames(t);
+    expect(find.text('无法打开 笔记测试'), findsOneWidget);
+    // The drawer exits independently of the desktop tab strip.
+    await _tab(t, 'drawer-return');
+    expect(find.text('JimiRig'), findsOneWidget);
+    await t.pump(const Duration(seconds: 3));
+    await _frames(t);
+    expect(find.text('无法打开 笔记测试'), findsNothing);
+  });
+
+  testWidgets('Telemetry pauses in background and refreshes on resume',
+      (t) async {
+    await mount(t);
+    final initial = device.args('snapshot').length;
+    expect(initial, greaterThan(0));
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await t.pump(const Duration(seconds: 31));
+    expect(device.args('snapshot'), hasLength(initial));
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _frames(t);
+    expect(device.args('snapshot'), hasLength(initial + 1));
+    await t.pumpWidget(const SizedBox.shrink());
+    await t.pump(const Duration(seconds: 11));
+    expect(device.args('snapshot'), hasLength(initial + 1));
+  });
+
+  _homeTest('Interrupted transition returns cleanly to HOME', (t) async {
+    await mount(t);
+    await t.flingFrom(const Offset(175, 125), const Offset(0, 230), 1200);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 85));
+    await device.emit('home');
+    await _frames(t);
+    expect(find.text('JimiRig'), findsOneWidget);
+    expect(find.text('全局侧栏'), findsNothing);
+    expect(device.args('action'), isEmpty);
+  });
+
+  _homeTest('Desktop routes, personalization and hidden pull-down controls',
+      (t) async {
+    await mount(t);
+    expect(find.text('Jimi'), findsOneWidget);
+    expect(find.textContaining('wired Ultra'), findsNothing);
+    expect(find.text('控制'), findsNothing);
+    expect(find.text('应用'), findsNothing);
+    expect(find.text('生活'), findsOneWidget);
+    expect(find.text('聊天'), findsOneWidget);
+    await _checkLocalPanels(t, device);
+    await t.tap(find.byTooltip('桌面偏好'));
+    await _frames(t);
+    await t.tap(find.byKey(const Key('choose-anime')).first);
+    await _frames(t);
+    await t.tap(find.text('完成'));
+    await _frames(t);
+    expect(find.text('动漫'), findsOneWidget);
+    await _tab(t, 'left');
+    expect(device.args('route').last, 'anime');
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    expect(find.text('控制中心'), findsOneWidget);
+    expect(find.text('聊天'), findsNothing);
+    await t.drag(find.byKey(const Key('shade-grip')), const Offset(0, -410));
+    await _frames(t);
+    expect(find.text('动漫'), findsOneWidget);
+  });
+
+  _homeTest('Life persists local tasks without uploading them to favorites',
+      (t) async {
+    device.signedIn = true;
+    await mount(t);
+    await _tab(t, 'left');
+    expect(find.text('测试收藏'), findsOneWidget);
+    final input = find.byKey(const Key('task-input'));
+    await t.enterText(input, '  整理测试用例  ');
+    await _frames(t);
+    expect(device.tasks, isEmpty);
+    await _tab(t, 'add-task');
+    expect(device.tasks.values.single['text'], '整理测试用例');
+    expect(find.text('0 / 1'), findsOneWidget);
+    await t.tap(find.text('整理测试用例'));
+    await _frames(t);
+    expect(device.tasks.values.single['done'], isTrue);
+    expect(find.text('1 / 1'), findsOneWidget);
+    await _tab(t, 'desktop');
+    device.signedIn = false;
+    await _tab(t, 'left');
+    expect(find.text('测试收藏'), findsNothing);
+    expect(find.text('整理测试用例'), findsOneWidget);
+    expect(find.text('1 / 1'), findsOneWidget);
+    await t.tap(find.byTooltip('删除待办'));
+    await _frames(t);
+    expect(device.args('removeTask'), ['task-0']);
+    expect(device.tasks, isEmpty);
+    expect(find.text('0 / 0'), findsOneWidget);
+    expect(device.panels,
+        everyElement(equals({'action': 'favorites', 'thread': ''})));
+    expect(device.args('aiAsk'), isEmpty);
+    expect(device.args('route'), isEmpty);
+  });
+
+  _homeTest('Browsing chats and drafts is read only until explicit send',
+      (t) async {
+    device.signedIn = true;
+    await mount(t);
+    expect(device.panels, isEmpty);
+    await _tab(t, 'chat');
+    expect(find.text('3'), findsOneWidget);
+    await t.tap(find.text('测试会话'));
+    await _frames(t);
+    expect(find.text('一条未读的测试消息'), findsOneWidget);
+    final compose = find.byKey(const Key('chat-compose'));
+    await t.enterText(compose, '  模拟发送内容  ');
+    await t.testTextInput.receiveAction(TextInputAction.newline);
+    await t.pump(const Duration(seconds: 16));
+    await _frames(t);
+    expect(device.panels, [
+      {'action': 'chats', 'thread': ''},
+      {'action': 'messages', 'thread': 'local-1'},
+    ]);
+    expect(device.history, hasLength(1));
+    final ack = device.pendingSend = Completer<void>();
+    await _tab(t, 'send-message');
+    await _tab(t, 'send-message');
+    expect(device.panels.last,
+        {'action': 'send', 'thread': 'local-1', 'text': '模拟发送内容'});
+    ack.complete();
+    await _frames(t);
+    expect(device.history, hasLength(2));
+    expect(find.text('模拟发送内容'), findsOneWidget);
+    expect(t.widget<TextField>(compose).controller!.text, isEmpty);
+    await t.pump(const Duration(seconds: 16));
+    await _frames(t);
+    expect(find.text('模拟发送内容'), findsOneWidget);
+    expect(device.panels.where((m) => m['action'] == 'messages'), hasLength(1));
+    expect(device.panels.where((m) => m['action'] == 'send'), hasLength(1));
+    expect(device.panels.where((m) => m.containsKey('text')), hasLength(1));
+    expect(device.args('jimi'), isEmpty);
+    expect(device.args('route'), isEmpty);
+    expect(device.args('aiAsk'), isEmpty);
+  });
+
+  _homeTest(
+      'Avatar bytes reach the list, title and incoming bubble, '
+      'and the no-avatar friend never inherits the previous photo', (t) async {
+    final png = await _avatarPng(t);
+    device.signedIn = true;
+    device.avatars[_avatarId] = png;
+    device.chats.first['avatar'] = _avatarId;
+    device.chats.add({'id': 'friend-2', 'title': '林同学', 'unread': 0});
+    device.pages[('local-1', 0)] = _page([
+      _message('cached-A', '缓存消息', avatar: _avatarId),
+    ]);
+    final remote = Completer<Map<String, dynamic>>();
+    device.pages[('friend-2', 0)] = remote.future;
+    await mount(t);
+    await _tab(t, 'chat');
+    expect(device.args('panelAvatar'), isNotEmpty);
+    expect(_avatarImages(png), findsOneWidget);
+    expect(find.text('林'), findsOneWidget);
+    await t.tap(find.text('测试会话'));
+    await _frames(t);
+    expect(find.text('缓存消息'), findsOneWidget);
+    expect(_avatarImages(png), findsNWidgets(2));
+    expect(device.panels.last, {'action': 'messages', 'thread': 'local-1'});
+    await t.tap(find.byTooltip('会话列表'));
+    await _frames(t);
+    await t.tap(find.text('林同学'));
+    await _frames(t);
+    expect(_avatarImages(png), findsNothing);
+    expect(find.text('缓存消息'), findsNothing);
+    expect(find.text('还没有聊天记录'), findsNothing);
+    expect(device.panels.last, {'action': 'messages', 'thread': 'friend-2'});
+    remote.complete(_page([_message('server-X', '首次获取的历史记录')]));
+    await _frames(t);
+    expect(find.text('首次获取的历史记录'), findsOneWidget);
+    expect(find.text('林'), findsWidgets);
+    expect(_avatarImages(png), findsNothing);
+    expect(device.args('panelAvatar'), everyElement(_avatarId));
+    expect(device.panels.where((m) => m['action'] == 'messages'), hasLength(2));
+    expect(device.panels.every((m) => !m.containsKey('text')), isTrue);
+  });
+
+  _homeTest(
+      'An older page uses its numeric cursor and drops only duplicate '
+      'message identifiers, keeping chronological order', (t) async {
+    device.signedIn = true;
+    final boundary = _message('opaque-zz', '分页交界处');
+    device.pages[('local-1', 0)] = _page(
+      [boundary, _message('opaque-b', '当前最新一条')],
+      before: 731,
+    );
+    device.pages[('local-1', 731)] = _page([
+      _message('opaque-x', '更早的同一内容'),
+      _message('opaque-y', '更早的同一内容'),
+      boundary,
+    ]);
+    await mount(t);
+    await _tab(t, 'chat');
+    await t.tap(find.text('测试会话'));
+    await _frames(t);
+    expect(find.text('当前最新一条'), findsOneWidget);
+    expect(find.text('分页交界处'), findsOneWidget);
+    final older = find.byKey(const Key('chat-older'));
+    await t.ensureVisible(older);
+    await _tab(t, 'chat-older');
+    expect(device.panels.last,
+        {'action': 'messages', 'thread': 'local-1', 'before': 731});
+    expect(older, findsNothing);
+    final previous = find.text('更早的同一内容');
+    final unique = find.text('分页交界处');
+    final latest = find.text('当前最新一条');
+    expect(previous, findsNWidgets(2));
+    expect(unique, findsOneWidget);
+    expect(latest, findsOneWidget);
+    for (final item in [previous.first, previous.last]) {
+      expect(t.getCenter(item).dy, lessThan(t.getCenter(unique).dy));
+    }
+    expect(t.getCenter(unique).dy, lessThan(t.getCenter(latest).dy));
+    await t.pump(const Duration(seconds: 35));
+    await _frames(t);
+    expect(previous, findsNWidgets(2));
+    expect(device.panels.where((m) => m['action'] == 'messages'), hasLength(2));
+  });
+
+  _homeTest('An older page removes recalls without losing unrelated messages',
+      (t) async {
+    device.signedIn = true;
+    device.pages[('local-1', 0)] = _page([
+      _message('withdrawn', '另一台设备撤回的消息'),
+      _message('keep', '仍然可见的消息'),
+    ], before: 9);
+    device.pages[('local-1', 9)] = {
+      ..._page([_message('older', '最初的消息')]),
+      'recalled': ['withdrawn'],
+    };
+    await mount(t);
+    await _tab(t, 'chat');
+    await t.tap(find.text('测试会话'));
+    await _frames(t);
+    expect(find.text('另一台设备撤回的消息'), findsOneWidget);
+    await _tab(t, 'chat-older');
+    expect(find.text('另一台设备撤回的消息'), findsNothing);
+    expect(find.text('仍然可见的消息'), findsOneWidget);
+    expect(find.text('最初的消息'), findsOneWidget);
+    expect(device.panels.where((m) => m['action'] == 'send'), isEmpty);
+  });
+
+  _homeTest('An expired account clears the thread, draft and portrait',
+      (t) async {
+    final png = await _avatarPng(t);
+    device.signedIn = true;
+    device.avatars[_avatarId] = png;
+    device.chats.first['avatar'] = _avatarId;
+    await mount(t);
+    await _tab(t, 'chat');
+    await t.tap(find.text('测试会话'));
+    await _frames(t);
+    final compose = find.byKey(const Key('chat-compose'));
+    await t.enterText(compose, '临时草稿');
+    expect(_avatarImages(png), findsWidgets);
+    device.signedIn = false;
+    await t.tap(find.byTooltip('刷新'));
+    await _frames(t);
+    expect(find.text('登录 JimiRig'), findsOneWidget);
+    expect(find.text('一条未读的测试消息'), findsNothing);
+    expect(find.text('临时草稿'), findsNothing);
+    expect(compose, findsNothing);
+    expect(_avatarImages(png), findsNothing);
+    expect(device.panels.where((m) => m['action'] == 'send'), isEmpty);
+  });
+
+  _homeTest('Offline history preserves local rows and refresh is explicit',
+      (t) async {
+    device.signedIn = true;
+    const page = ('local-1', 0);
+    final cached = _message('cached-only', '保留的本机记录');
+    device.pages[page] = _page([cached], offline: true);
+    await mount(t);
+    await _tab(t, 'chat');
+    await t.tap(find.text('测试会话'));
+    await _frames(t);
+    expect(find.text('保留的本机记录'), findsOneWidget);
+    expect(find.textContaining('离线'), findsWidgets);
+    expect(find.text('还没有聊天记录'), findsNothing);
+    device.pages[page] = _page([cached, _message('remote-only', '连接恢复后的消息')]);
+    await t.pump(const Duration(seconds: 35));
+    await _frames(t);
+    expect(find.text('连接恢复后的消息'), findsNothing);
+    expect(device.panels.where((m) => m['action'] == 'messages'), hasLength(1));
+    await t.tap(find.byTooltip('刷新'));
+    await _frames(t);
+    expect(find.text('连接恢复后的消息'), findsOneWidget);
+    expect(find.text('保留的本机记录'), findsOneWidget);
+    expect(find.textContaining('离线'), findsNothing);
+    expect(device.panels.where((m) => m['action'] == 'messages'), hasLength(2));
+    expect(device.panels.every((m) => !m.containsKey('text')), isTrue);
+  });
+
+  _homeTest('A successful empty history has its own empty state', (t) async {
+    device.signedIn = true;
+    device.pages[('local-1', 0)] = _page([]);
+    await mount(t);
+    await _tab(t, 'chat');
+    await t.tap(find.text('测试会话'));
+    await _frames(t);
+    expect(find.text('还没有聊天记录'), findsOneWidget);
+    expect(find.textContaining('离线'), findsNothing);
+    expect(find.byKey(const Key('chat-older')), findsNothing);
+    expect(find.byKey(const Key('chat-compose')), findsOneWidget);
+  });
+
+  _homeTest(
+      'Spoken appearance request persists and returns to the original robot',
+      (t) async {
+    await mount(t);
+    await t.tap(find.byKey(const Key('companion')));
+    await _frames(t);
+    expect(find.text('换成芙莉莲'), findsOneWidget);
+    for (final command in {'换成芙莉莲': 'anime', '换回小助手': 'fox'}.entries) {
+      device.spoken = command.key;
+      await _tab(t, 'rig-mic');
+      await _tab(t, 'rig-mic');
+      expect(device.preferences['character'], command.value);
+      expect(device.args('aiAsk'), isEmpty);
+    }
+  });
+
+  _homeTest(
+      'Login entry is manual and returning from Jimi refreshes access '
+      'without sending the draft', (t) async {
+    device.status = 'login';
+    await mount(t);
+    await _tab(t, 'companion');
+    expect(find.text('登录 JimiRig'), findsOneWidget);
+    expect(device.args('jimi'), isEmpty);
+    await t.enterText(find.byKey(const Key('rig-text')), '仅输入，不发送');
+    await t.pump();
+    await _tab(t, 'rig-account');
+    expect(device.args('jimi'), hasLength(1));
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    device.status = 'ready';
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _frames(t);
+    expect(find.byKey(const Key('rig-account')), findsNothing);
+    expect(find.text('仅输入，不发送'), findsOneWidget);
+    expect(device.args('aiAsk'), isEmpty);
+  });
+
+  testWidgets('Host rejects malformed rows and closes its native event stream',
+      (t) async {
+    final session = await WiredHost<RigHost>.custom(
+        modules: [RigHostModule()],
+        build: (core) => core.service<RigHost>()).start();
+    expect((await session.root.apps()).map((a) => a.id), [_dialer, _notes]);
+    final events = session.root.events.toList();
+    await device.emit('home');
+    await session.stop();
+    await session.stop();
+    expect(await events, ['home']);
+  });
+
+  _homeTest(
+      'Life shortcuts target weather, video and anime without changing edition',
+      (t) async {
+    await mount(t);
+    await _tab(t, 'left');
+    for (final name in ['life', 'video', 'anime']) {
+      await _tab(t, 'quick-$name');
+    }
+    expect(device.args('route'), ['life', 'video', 'anime']);
+    expect(device.args('preference'), isEmpty);
+    expect(device.args('jimi'), isEmpty);
+    expect(device.args('aiAsk'), isEmpty);
+  });
+
+  _homeTest('Spoken media and weather commands are local routes', (t) async {
+    await mount(t);
+    await _tab(t, 'companion');
+    for (final name in ['打开天气', '打开番剧', '打开视频']) {
+      device.spoken = name;
+      await _tab(t, 'rig-mic');
+      await _tab(t, 'rig-mic');
+    }
+    expect(device.args('route'), ['life', 'anime', 'video']);
+    expect(device.args('preference'), isEmpty);
+    expect(device.args('jimi'), isEmpty);
+    expect(device.args('aiAsk'), isEmpty);
+  });
+
+  Future<void> withBrain(Future<void> Function(DeviceBrain) check) async {
+    final session = await WiredHost<RigHost>.custom(
+        modules: [RigHostModule()],
+        build: (core) => core.service<RigHost>()).start();
+    final brain = DeviceBrain(session.root);
+    try {
+      await check(brain);
+    } finally {
+      brain.dispose();
+      await session.stop();
+    }
+  }
+
+  testWidgets(
+      'Unvalidated network still permits explicit questions, never '
+      'sends device commands or silence to AI', (t) async {
+    device.validated = false;
+    await withBrain((brain) async {
+      await brain.ask('网络状态');
+      expect(brain.answer, contains('尚未确认'));
+      expect(brain.answer, isNot(contains('没有可用网络')));
+      await brain.ask('校时');
+      expect(brain.answer, contains('已开启自动校时'));
+      await brain.ask('打开 JimiRig');
+      expect(device.args('jimi'), hasLength(1));
+      await brain.ask('打开笔记测试');
+      expect((device.args('launch').single as Map)['id'], _notes);
+      await brain.ask('打开聊天');
+      expect(device.args('route'), ['chat']);
+      await brain.ask('  ');
+      device.spoken = ' ';
+      await brain.startListening();
+      await brain.stopListening();
+      expect(device.args('aiAsk'), isEmpty);
+      await brain.ask('为什么会有潮汐？');
+      expect(brain.answer, device.answer);
+      expect((device.args('aiAsk').single as Map)['text'], '为什么会有潮汐？');
+    });
+  });
+
+  _homeTest('Desktop sends only on submit and shows AI replies in one thread',
+      (t) async {
+    await mount(t);
+    await t.tap(find.byKey(const Key('companion')));
+    await _frames(t);
+    expect(device.args('listenStart'), isEmpty);
+    await t.tap(find.text('打开蓝牙设置'));
+    await _frames(t);
+    expect(device.args('action'), ['bluetooth']);
+    final mic = find.byKey(const Key('rig-mic'));
+    await t.tap(mic);
+    await _frames(t);
+    expect(find.byTooltip('结束录音'), findsOneWidget);
+    await t.tap(mic);
+    await _frames(t);
+    expect(find.textContaining('电量 71%'), findsOneWidget);
+    expect(find.text('交给 Jimi'), findsNothing);
+    expect(find.byKey(const Key('rig-handoff')), findsNothing);
+    await t.enterText(find.byKey(const Key('rig-text')), ' 为什么会有潮汐？ ');
+    await t.pump(const Duration(seconds: 12));
+    expect(device.args('aiAsk'), isEmpty);
+    await _tab(t, 'rig-ask');
+    expect(find.textContaining(device.answer), findsOneWidget);
+    final first = device.args('aiAsk').single as Map;
+    expect(first.keys, unorderedEquals(['thread', 'text']));
+    expect(first['text'], '为什么会有潮汐？');
+    expect(first['thread'],
+        isA<String>().having((s) => s.length, 'length', greaterThan(0)));
+    device.answer = '月球离地球更近。';
+    device.spoken = '哪个影响更大？';
+    await _tab(t, 'rig-mic');
+    await _tab(t, 'rig-mic');
+    expect(find.textContaining(device.answer), findsOneWidget);
+    expect(device.args('aiAsk'), [
+      first,
+      {'thread': first['thread'], 'text': device.spoken},
+    ]);
+    expect(device.args('jimi'), isEmpty);
+    expect(device.args('route'), isEmpty);
+    expect(device.args('askJimi'), isEmpty);
+    await t.pump(const Duration(seconds: 15));
+    await _frames(t);
+    expect(device.args('aiAsk'), hasLength(2));
+    await t.tap(find.text('新对话'));
+    await _frames(t);
+    expect(find.textContaining(device.answer), findsNothing);
+    expect(find.textContaining('为什么会有潮汐'), findsNothing);
+    expect(device.args('aiAsk'), hasLength(2));
+    final cancelled = device.args('listenCancel').length;
+    await t.tap(mic);
+    await _frames(t);
+    await device.emit('home');
+    await _frames(t);
+    await _frames(t);
+    expect(mic, findsNothing);
+    expect(device.args('listenCancel'), hasLength(cancelled + 1));
+    expect(device.args('aiAsk'), hasLength(2));
+  });
+
+  testWidgets(
+      'Cancelling a pending answer rejects stale data after a local '
+      'command', (t) async {
+    await withBrain((brain) async {
+      final reply = device.reply = Completer<Map<String, String>>();
+      final slow = brain.ask('写一首诗');
+      await t.pump();
+      expect(device.args('aiAsk'), hasLength(1));
+      expect(brain.state, 'thinking');
+      brain.cancel();
+      await t.pump();
+      expect(device.args('aiCancel'), hasLength(1));
+      expect(brain.state, isNot('thinking'));
+      await brain.ask('电量');
+      final local = brain.answer;
+      expect(local, contains('71%'));
+      reply.complete({'answer': '迟到的回答', 'error': ''});
+      await slow;
+      expect(brain.answer, local);
+      expect(device.args('aiAsk'), hasLength(1));
+    });
+  });
+
+  testWidgets(
+      'Clearing a conversation rotates the thread, but a follow-up '
+      'after a local command stays in the previous thread', (t) async {
+    await withBrain((brain) async {
+      await brain.ask('为什么高海拔地区的水沸腾温度更低？');
+      final first = device.args('aiAsk').single as Map;
+      expect(first['text'], '为什么高海拔地区的水沸腾温度更低？');
+      await brain.ask('手机还有多少电');
+      expect(brain.answer, contains('71%'));
+      await brain.ask('换个更简单的说法');
+      expect((device.args('aiAsk')[1] as Map)['thread'], first['thread']);
+      brain.clearConversation();
+      expect(brain.transcript, isEmpty);
+      expect(brain.answer, isEmpty);
+      expect(device.args('aiAsk'), hasLength(2));
+      await brain.ask('新的问题');
+      expect(
+          (device.args('aiAsk').last as Map)['thread'], isNot(first['thread']));
+    });
+  });
+
+  testWidgets(
+      'A stalled native call times out once and stale completion '
+      'does not replace the error', (t) async {
+    final reply = device.reply = Completer<Map<String, String>>();
+    await withBrain((brain) async {
+      await brain.ask('字' * 2049);
+      expect(device.args('aiAsk'), isEmpty);
+      expect(brain.state, 'error');
+      final asked = brain.ask('雨后为什么会有彩虹？');
+      await t.pump();
+      expect(brain.state, 'thinking');
+      await t.pump(const Duration(seconds: 111));
+      await asked;
+      expect(brain.answer, contains('超时'));
+      expect(device.args('aiCancel'), hasLength(1));
+      reply.complete({'answer': '迟到的回答', 'error': ''});
+      await t.pump(const Duration(minutes: 1));
+      expect(brain.answer, contains('超时'));
+      expect(device.args('aiAsk'), hasLength(1));
+    });
+  });
+
+  _homeTest('Returning HOME cancels an unfinished desktop question', (t) async {
+    final reply = device.reply = Completer<Map<String, String>>();
+    await mount(t);
+    await _tab(t, 'companion');
+    await t.enterText(find.byKey(const Key('rig-text')), '写一首诗');
+    await t.pump();
+    await _tab(t, 'rig-ask');
+    expect(device.args('aiAsk'), hasLength(1));
+    await device.emit('home');
+    await _frames(t);
+    await _frames(t);
+    expect(find.byKey(const Key('rig-text')), findsNothing);
+    expect(device.args('aiCancel'), hasLength(1));
+    reply.complete({'answer': '不应再次显示的内容', 'error': ''});
+    await _frames(t);
+    await _tab(t, 'companion');
+    expect(find.textContaining('不应再次显示的内容'), findsNothing);
+    expect(device.args('aiAsk'), hasLength(1));
+  });
+
+  testWidgets(
+      'Login, start and timeout failures do not retry or launch Jimi '
+      'and an explicit retry still works', (t) async {
+    await withBrain((brain) async {
+      var sent = 0;
+      for (final error in ['login', 'start', 'timeout']) {
+        device.aiError = error;
+        await brain.ask('为什么会有潮汐？');
+        expect(brain.state, anyOf('error', 'offline'));
+        expect(brain.answer, isNotEmpty);
+        expect(brain.problem, error);
+        if (error == 'login') expect(brain.answer, contains('登录'));
+        if (error == 'start') expect(brain.answer, contains('启动'));
+        if (error == 'timeout') expect(brain.answer, contains('超时'));
+        await t.pump(const Duration(minutes: 2));
+        expect(device.args('aiAsk'), hasLength(++sent));
+        expect(device.args('jimi'), isEmpty);
+        expect(device.args('route'), isEmpty);
+      }
+      device.aiError = '';
+      await brain.ask('为什么会有潮汐？');
+      expect(brain.answer, device.answer);
+      expect(device.args('aiAsk'), hasLength(sent + 1));
+    });
+  });
+
+  _homeTest(
+      'Compact companion keeps typed queries available when microphone fails',
+      (t) async {
+    device.canLaunch = false;
+    await mount(t, size: const Size(320, 568));
+    await t.tap(find.byKey(const Key('companion')));
+    await _frames(t);
+    await t.tap(find.byKey(const Key('rig-mic')));
+    await _frames(t);
+    expect(find.textContaining('麦克风权限'), findsOneWidget);
+    t.view.viewInsets = const FakeViewPadding(bottom: 225);
+    addTearDown(t.view.resetViewInsets);
+    await t.enterText(find.byKey(const Key('rig-text')), '电量');
+    await t.pump();
+    await t.tap(find.byKey(const Key('rig-ask')));
+    await _frames(t);
+    expect(find.textContaining('电量 71%'), findsOneWidget);
+    expect(device.args('aiAsk'), isEmpty);
+  });
+}

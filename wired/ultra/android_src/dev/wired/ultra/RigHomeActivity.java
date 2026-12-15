@@ -1,0 +1,330 @@
+package dev.wired.ultra;
+
+import android.app.Activity;
+import android.app.ActivityOptions;
+import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
+import android.content.pm.ResolveInfo;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.AlarmClock;
+import android.provider.MediaStore;
+import android.provider.Settings;
+import android.view.View;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import io.flutter.embedding.android.FlutterActivity;
+import io.flutter.embedding.engine.FlutterEngine;
+import io.flutter.plugin.common.MethodCall;
+import io.flutter.plugin.common.MethodChannel;
+
+/** Separate Flutter entry point. This process must never boot Flet or register its plugins. */
+public final class RigHomeActivity extends FlutterActivity {
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService inventory = Executors.newSingleThreadExecutor();
+    private final ExecutorService icons = Executors.newFixedThreadPool(2);
+    private RigApps apps;
+    private RigVoice voice;
+    private RigAi ai;
+    private RigPanels panels;
+    private MethodChannel channel;
+    private boolean listening;
+    private final BroadcastReceiver changes = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            apps.invalidate();
+            if (channel != null) channel.invokeMethod("appsChanged", null);
+        }
+    };
+
+    @Override public String getDartEntrypointFunctionName() { return "rigHome"; }
+
+    @Override protected void onCreate(Bundle state) {
+        // An exported HOME receives intents from other apps. Never forward
+        // Flutter engine IDs, shell flags, routes or data from those callers.
+        setIntent(homeIntent(getIntent()));
+        super.onCreate(state);
+    }
+
+    private Intent homeIntent(Intent incoming) {
+        return new Intent(this, RigHomeActivity.class)
+                .setAction(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_HOME)
+                .setFlags(incoming == null ? 0 : incoming.getFlags());
+    }
+
+    @Override public void configureFlutterEngine(FlutterEngine engine) {
+        // Intentionally skip FlutterActivity's generated registrant for the JIMI engine.
+        apps = new RigApps(getApplicationContext());
+        voice = new RigVoice(this, engine);
+        ai = new RigAi(getApplicationContext());
+        panels = new RigPanels(getApplicationContext());
+        channel = new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), "dev.wired.ultra/host");
+        channel.setMethodCallHandler(this::handle);
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_PACKAGE_ADDED);
+        filter.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        filter.addAction(Intent.ACTION_PACKAGE_CHANGED);
+        filter.addDataScheme("package");
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(changes, filter, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(changes, filter);
+        listening = true;
+    }
+
+    @Override protected void onPause() {
+        if (panels != null) panels.cancel();
+        if (voice != null) voice.cancel();
+        super.onPause();
+    }
+
+    @Override protected void onStop() {
+        if (panels != null) panels.cancel();
+        if (ai != null) ai.cancel();
+        super.onStop();
+    }
+
+    @Override public void cleanUpFlutterEngine(FlutterEngine engine) {
+        if (panels != null) panels.cancel();
+        panels = null;
+        if (ai != null) ai.cancel();
+        ai = null;
+        if (voice != null) voice.close();
+        voice = null;
+        if (listening) unregisterReceiver(changes);
+        listening = false;
+        if (channel != null) channel.setMethodCallHandler(null);
+        channel = null;
+        icons.shutdownNow();
+        inventory.shutdownNow();
+        main.removeCallbacksAndMessages(null);
+        super.cleanUpFlutterEngine(engine);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(homeIntent(intent));
+        if (channel != null && Intent.ACTION_MAIN.equals(intent.getAction())) {
+            channel.invokeMethod("home", null);
+        }
+    }
+
+    private void execute(ExecutorService executor, MethodChannel.Result result, Callable<?> work) {
+        MethodChannel active = channel;
+        executor.execute(() -> {
+            try {
+                Object value = work.call();
+                main.post(() -> { if (channel == active) result.success(value); });
+            } catch (Exception e) {
+                main.post(() -> {
+                    if (channel == active) result.error("android", e.getClass().getSimpleName(), null);
+                });
+            }
+        });
+    }
+
+    private void handle(MethodCall call, MethodChannel.Result result) {
+        try {
+            switch (call.method) {
+                case "getTasks":
+                    execute(inventory, result, panels::getTasks);
+                    return;
+                case "saveTask": {
+                    RigPanels store = panels;
+                    execute(inventory, result, () -> store.saveTask(call.arguments));
+                    return;
+                }
+                case "removeTask": {
+                    RigPanels store = panels;
+                    execute(inventory, result, () -> store.removeTask(call.arguments));
+                    return;
+                }
+                case "panelRequest":
+                    panels.request(call.arguments, hasWindowFocus() && !isFinishing(), result);
+                    return;
+                case "panelAvatar":
+                    panels.avatars.request(call.arguments,
+                            () -> hasWindowFocus() && !isFinishing() && !isDestroyed(), result);
+                    return;
+                case "panelCancel":
+                    panels.cancel();
+                    result.success(true);
+                    return;
+                case "aiStatus":
+                    ai.status(result);
+                    return;
+                case "aiAsk":
+                    ai.ask(call.arguments, hasWindowFocus() && !isFinishing(), result);
+                    return;
+                case "aiCancel":
+                    ai.cancel();
+                    result.success(true);
+                    return;
+                case "listenStart":
+                    voice.start(result);
+                    return;
+                case "listenStop":
+                    voice.stop(result);
+                    return;
+                case "listenCancel":
+                    voice.cancel();
+                    result.success(null);
+                    return;
+                case "askJimi":
+                    result.success(RigPrompt.deliver(this, (String) call.arguments));
+                    return;
+                case "route":
+                    result.success(RigRoutes.open(this, call.arguments));
+                    return;
+                case "getPreferences":
+                    result.success(RigRoutes.preferences(pins()));
+                    return;
+                case "preference":
+                    result.success(RigRoutes.save(pins(), call.arguments));
+                    return;
+                case "apps":
+                    execute(inventory, result, apps::list);
+                    return;
+                case "icon":
+                    execute(icons, result, () -> apps.icon((String) call.arguments));
+                    return;
+                case "launch": {
+                    String id = call.arguments instanceof Map ? call.argument("id") : (String) call.arguments;
+                    ComponentName component = apps.launchable(id);
+                    result.success(component != null && open(this, Intent.makeMainActivity(component), call.arguments));
+                    return;
+                }
+                case "jimi":
+                    result.success(launchJimi(this, call.arguments));
+                    return;
+                case "action":
+                    result.success(action((String) call.arguments));
+                    return;
+                case "snapshot": {
+                    boolean connected = RigGlobalService.isConnected();
+                    boolean visible = RigGlobalService.isVisible();
+                    execute(inventory, result, () -> {
+                        Map<String,Object> values = RigDevice.snapshot(getApplicationContext(), connected);
+                        values.put("overlayReady", visible);
+                        return values;
+                    });
+                    return;
+                }
+                case "getPins": {
+                    String value = pins().getString("order", null);
+                    if (value == null) result.success(null);
+                    else {
+                        List<String> ids = new ArrayList<>();
+                        if (!value.isEmpty()) java.util.Collections.addAll(ids, value.split("\n"));
+                        result.success(ids);
+                    }
+                    return;
+                }
+                case "setPins":
+                    result.success(savePins(call.arguments));
+                    return;
+                default:
+                    result.notImplemented();
+            }
+        } catch (RuntimeException e) {
+            result.error("android", e.getClass().getSimpleName(), null);
+        }
+    }
+
+    private SharedPreferences pins() {
+        return getSharedPreferences("wired.ultra.home", MODE_PRIVATE);
+    }
+
+    private boolean savePins(Object raw) {
+        if (!(raw instanceof List) || ((List<?>) raw).size() > 128) return false;
+        List<String> ids = new ArrayList<>();
+        for (Object value : (List<?>) raw) {
+            if (!(value instanceof String)) return false;
+            String id = (String) value;
+            if (id.isEmpty() || id.length() > 1024 || id.contains("\n")) return false;
+            if (!ids.contains(id)) ids.add(id);
+        }
+        pins().edit().putString("order", android.text.TextUtils.join("\n", ids)).apply();
+        return true;
+    }
+
+    static boolean launchJimi(Context context) {
+        return launchJimi(context, null);
+    }
+
+    private static boolean launchJimi(Context context, Object bounds) {
+        String own = context.getPackageName();
+        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(own);
+        for (ResolveInfo item : context.getPackageManager().queryIntentActivities(launcher, 0)) {
+            ActivityInfo info = item.activityInfo;
+            if (info == null || !own.equals(info.packageName)) continue;
+            String target = info.targetActivity != null ? info.targetActivity : info.name;
+            if (RigHomeActivity.class.getName().equals(target)) continue;
+            return open(context, Intent.makeMainActivity(new ComponentName(own, info.name)), bounds);
+        }
+        return false;
+    }
+
+    private boolean action(String name) {
+        Intent target;
+        switch (name) {
+            case "settings": target = new Intent(Settings.ACTION_SETTINGS); break;
+            case "permissions": target = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())); break;
+            case "dateSettings": target = new Intent(Settings.ACTION_DATE_SETTINGS); break;
+            case "wifi": target = new Intent(Settings.ACTION_WIFI_SETTINGS); break;
+            case "bluetooth": target = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS); break;
+            case "display": target = new Intent(Settings.ACTION_DISPLAY_SETTINGS); break;
+            case "battery": target = new Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS); break;
+            case "sound": target = new Intent(Settings.ACTION_SOUND_SETTINGS); break;
+            case "homeSettings": target = new Intent(Settings.ACTION_HOME_SETTINGS); break;
+            case "accessibility": target = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS); break;
+            case "clock": target = new Intent(AlarmClock.ACTION_SHOW_ALARMS); break;
+            case "camera": target = new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA); break;
+            case "phone": target = new Intent(Intent.ACTION_DIAL, Uri.parse("tel:")); break;
+            case "notifications": case "quickSettings": case "recents":
+            case "lock": case "back": case "home":
+                return RigGlobalService.perform(name);
+            default: return false;
+        }
+        return open(this, target, null);
+    }
+
+    private static int px(Map<?, ?> bounds, String key, float density, int fallback) {
+        Object raw = bounds.get(key);
+        if (!(raw instanceof Number)) return fallback;
+        float value = ((Number) raw).floatValue();
+        return Float.isFinite(value) ? Math.round(value * density) : fallback;
+    }
+
+    private static boolean open(Context context, Intent intent, Object bounds) {
+        try {
+            Bundle options = null;
+            if (context instanceof Activity) {
+                View view = ((Activity) context).getWindow().getDecorView();
+                float density = context.getResources().getDisplayMetrics().density;
+                Map<?, ?> map = bounds instanceof Map ? (Map<?, ?>) bounds : java.util.Collections.emptyMap();
+                int w = Math.max(1, px(map, "w", density, Math.round(52 * density)));
+                int h = Math.max(1, px(map, "h", density, w));
+                int left = px(map, "x", density, (view.getWidth() - w) / 2);
+                int top = px(map, "y", density, Math.max(0, view.getHeight() - 2 * h));
+                options = ActivityOptions.makeScaleUpAnimation(view, left, top, w, h).toBundle();
+            }
+            context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), options);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException | IllegalArgumentException e) {
+            return false;
+        }
+    }
+}

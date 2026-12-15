@@ -1,0 +1,12 @@
+/.local/
+/build/
+/coverage/
+.packages
+*.log
+*.p12
+*.zip
+*.apks
+*.orig
+*.pyc
+*.tmp
+/.idea/

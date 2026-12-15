@@ -1,0 +1,24 @@
+name: wired_ultra
+description: JimiRig device host for wired and Android.
+publish_to: none
+version: 0.4.0+400
+environment:
+  sdk: '>=3.6.0 <4.0.0'
+  flutter: '>=3.44.0'
+dependencies:
+  sherpa_onnx: 2.0.1
+  flutter:
+    sdk: flutter
+  engine_core:
+    path: ../wired_v0.13.0/packages/engine_core
+  engine_motion:
+    path: ../wired_v0.13.0/packages/engine_motion
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/frieren.png
+    - assets/frieren-full.png
+    - assets/dusk.png

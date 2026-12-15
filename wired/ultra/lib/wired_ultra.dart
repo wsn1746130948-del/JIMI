@@ -1,0 +1,564 @@
+library;
+
+import 'dart:async';
+import 'dart:io' show Directory, File, Platform;
+import 'dart:math' as math;
+import 'package:engine_core/host.dart';
+import 'package:engine_motion/glass.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/services.dart';
+
+import 'aurora.dart';
+import 'anime_companion.dart';
+import 'device_brain.dart';
+import 'rig_host.dart';
+import 'system_bars.dart';
+part 'companion.dart';
+part 'panels.dart';
+part 'daily.dart';
+part 'personalize.dart';
+
+const _mint = Color(0xffa1fff1);
+const _muted = Color(0xffbfcede);
+const _night = Color(0xff081424);
+
+/// Called by the Android AOT entrypoint instead of starting Python or accounts.
+Future<void> startRigHome({String? assetPackage}) async {
+  rigAssetPackage = assetPackage;
+  WidgetsFlutterBinding.ensureInitialized();
+  // The Android HOME engine owns this window. Let the wallpaper reach behind
+  // the gesture handle while SafeArea keeps the dock above the system controls.
+  await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  late final WiredSession<Widget> session;
+  session = await WiredHost<Widget>.custom(
+    modules: [RigHostModule()],
+    build: (engine) => RigHome(
+        host: engine.service<RigHost>(),
+        onDispose: () => unawaited(session.stop())),
+  ).start();
+  runApp(session.root);
+}
+
+class RigHome extends StatelessWidget {
+  const RigHome({super.key, required this.host, this.onDispose});
+  final RigHost host;
+  final VoidCallback? onDispose;
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+        title: 'Jimi',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData(
+          colorScheme: ColorScheme.fromSeed(
+              seedColor: _mint, brightness: Brightness.dark),
+          scaffoldBackgroundColor: _night,
+          useMaterial3: true,
+          snackBarTheme:
+              const SnackBarThemeData(behavior: SnackBarBehavior.floating),
+        ),
+        home: _Surface(host, onDispose),
+      );
+}
+
+class _Surface extends StatefulWidget {
+  const _Surface(this.host, this.onDispose);
+  final RigHost host;
+  final VoidCallback? onDispose;
+  @override
+  State<_Surface> createState() => _SurfaceState();
+}
+
+class _SurfaceState extends State<_Surface>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  final _query = TextEditingController();
+  late final _page =
+      AnimationController(vsync: this, lowerBound: 0, upperBound: 2, value: 1);
+  late final StreamSubscription<String> _events;
+  final Map<String, Future<Uint8List?>> _icons = {};
+  Timer? _pulse;
+  int _index = 1, _generation = 0, _snapshotGeneration = 0;
+  List<RigApp> _apps = [];
+  List<String> _pins = [];
+  Map<String, dynamic> _info = {};
+  bool _loading = true, _failed = false, _saving = false, _busy = false;
+  bool _inConversation = false;
+  String _left = 'life';
+  int _tab = 1;
+  final _panelKey = GlobalKey<_DailyState>();
+
+  void _openTab(int index) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    if (index == 0 && _left != 'life') {
+      _run(() => host.route(_left), '请在 JimiRig 中打开此页面');
+      return;
+    }
+    if (mounted && index != _tab) setState(() => _tab = index);
+    if (_index != 1) _select(1);
+  }
+
+  Future<bool> _conversationRoute(String target) async {
+    if (target != 'chat' && target != 'life') return host.route(target);
+    final modal = _sheetContext;
+    if (!mounted || modal == null || !modal.mounted) return false;
+    Navigator.of(modal).pop();
+    setState(() => _tab = target == 'chat' ? 2 : 0);
+    return true;
+  }
+
+  final _character = ValueNotifier<String>('fox');
+  bool _editing = false;
+  void _edit(bool editing) {
+    if (mounted) setState(() => _editing = editing);
+  }
+
+  BuildContext? _sheetContext;
+  RigHost get host => widget.host;
+  void _setLeft(String value) {
+    if (mounted && _left != value) setState(() => _left = value);
+  }
+
+  Future<void> _talk() async {
+    if (_inConversation || !mounted) return;
+    HapticFeedback.selectionClick();
+    setState(() => _inConversation = true);
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        useSafeArea: true,
+        isScrollControlled: true,
+        backgroundColor: Colors.transparent,
+        barrierColor: const Color(0xa8050a1b),
+        builder: (sheetContext) {
+          _sheetContext = sheetContext;
+          return _Conversation(host, _info, _character, _setCharacter, _playing,
+              _conversationRoute);
+        },
+      );
+    } finally {
+      _sheetContext = null;
+      if (mounted) setState(() => _inConversation = false);
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _events = host.events.listen((name) {
+      if (name == 'home') {
+        final sheet = _sheetContext;
+        if (sheet != null &&
+            sheet.mounted &&
+            ModalRoute.isCurrentOf(sheet) == true) {
+          Navigator.of(sheet).pop();
+        }
+        _tab = 1;
+        _select(1);
+      }
+      if (name == 'appsChanged') {
+        _icons.clear();
+        _loadApps();
+      }
+    });
+    _loadApps();
+    _loadAppearance();
+    _resume();
+  }
+
+  // A fresh snapshot is useful when opening the controls. The desktop
+  // otherwise needs just the next minute rollover and thermal checks.
+  void _scheduleSnapshot() {
+    _pulse?.cancel();
+    final now = DateTime.now();
+    final nextMinute = 60000 - now.second * 1000 - now.millisecond;
+    final period = _index == 0 ? 10000 : 30000;
+    _pulse =
+        Timer(Duration(milliseconds: math.min(period, nextMinute + 35)), () {
+      if (!mounted) return;
+      _sync();
+      _scheduleSnapshot();
+    });
+  }
+
+  void _resume() {
+    _pulse?.cancel();
+    _sync();
+    _scheduleSnapshot();
+    _audioPulse?.cancel();
+    if (Platform.isAndroid) {
+      _audioPulse =
+          Timer.periodic(const Duration(seconds: 1), (_) => _playback());
+      _playback();
+    }
+  }
+
+  Timer? _audioPulse;
+  final _playing = ValueNotifier<bool>(false);
+
+  // Only an empty, fresh heartbeat file marks actual JIMI audio playback.
+  // The desktop has no access to text, account tokens, or audio through it.
+  Future<void> _playback() async {
+    final marker = File('${Directory.systemTemp.path}/rig-playing');
+    final modified = (await marker.stat()).modified;
+    final age = DateTime.now().difference(modified).inMilliseconds;
+    final playing = age >= 0 && age < 1800;
+    if (mounted && _audioPulse?.isActive == true) {
+      _playing.value = playing;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _resume();
+    } else {
+      _pulse?.cancel();
+      _audioPulse?.cancel();
+      _playing.value = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _pulse?.cancel();
+    _audioPulse?.cancel();
+    _events.cancel();
+    _query.dispose();
+    _character.dispose();
+    _playing.dispose();
+    _page.dispose();
+    widget.onDispose?.call();
+    super.dispose();
+  }
+
+  Future<void> _sync() async {
+    final request = ++_snapshotGeneration;
+    Map<String, dynamic> status;
+    try {
+      status = await host.snapshot();
+    } catch (_) {
+      status = {};
+    }
+    if (mounted && request == _snapshotGeneration) {
+      setState(() => _info = status);
+    }
+  }
+
+  Future<void> _loadApps() async {
+    final request = ++_generation;
+    try {
+      final entries = await host.apps();
+      final saved = await host.getPins();
+      if (!mounted || request != _generation) return;
+      final ids = entries.map((item) => item.id).toSet();
+      final preferred = <String>{
+        for (final name in const ['dialer', 'messaging', 'camera', 'settings'])
+          for (final item in entries)
+            if (item.packageName.toLowerCase().endsWith(name)) item.id,
+        ...ids,
+      };
+      setState(() {
+        _apps = entries;
+        _pins =
+            (saved ?? preferred.toList()).where(ids.contains).take(4).toList();
+        _loading = false;
+        _failed = false;
+      });
+    } catch (_) {
+      if (mounted && request == _generation)
+        setState(() {
+          _failed = true;
+          _loading = false;
+        });
+    }
+  }
+
+  void _tip(String message) {
+    if (!mounted) return;
+    // The glass dock occupies 64 dp plus spacing inside the bottom safe area.
+    // Keep it interactive even while a launch error is visible.
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final bottom = keyboard
+        ? 12.0
+        : 94.0 + MediaQuery.paddingOf(context).bottom.clamp(14.0, 64.0);
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+          margin: EdgeInsets.fromLTRB(14, 0, 14, bottom),
+          duration: const Duration(seconds: 2),
+          content: Text(message)));
+  }
+
+  Future<void> _pin(RigApp app) async {
+    if (_saving) return;
+    final next = [..._pins];
+    final removed = next.remove(app.id);
+    if (!removed && next.length >= 4) {
+      _tip('桌面已满，长按已固定的应用可移除');
+      return;
+    }
+    if (!removed) next.add(app.id);
+    _saving = true;
+    HapticFeedback.mediumImpact();
+    try {
+      if (!await host.setPins(next)) throw StateError('pins');
+      if (!mounted) return;
+      setState(() => _pins = next);
+      _tip(removed ? '已从桌面移除 ' + app.name : '已固定 ' + app.name);
+    } catch (_) {
+      _tip('无法保存桌面布局');
+    } finally {
+      _saving = false;
+    }
+  }
+
+  Future<void> _run(Future<bool> Function() operation,
+      [String? failure]) async {
+    if (_busy) return;
+    _busy = true;
+    HapticFeedback.lightImpact();
+    try {
+      if (!await operation()) _tip(failure ?? '系统暂时无法执行此操作');
+    } catch (_) {
+      _tip(failure ?? '此功能暂不可用');
+    } finally {
+      _busy = false;
+    }
+  }
+
+  void _action(String name) => _run(() => host.action(name));
+  void _select(int index) {
+    if (index != 2) {
+      FocusManager.instance.primaryFocus?.unfocus();
+      _query.clear();
+    }
+    if (index != _index) HapticFeedback.selectionClick();
+    setState(() => _index = index);
+    if (index == 0) _sync();
+    if (_pulse?.isActive == true) _scheduleSnapshot();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _page.value = index.toDouble();
+    } else {
+      _page.animateTo(index.toDouble(),
+          duration: const Duration(milliseconds: 340),
+          curve: Curves.easeOutCubic);
+    }
+  }
+
+  void _drag(DragUpdateDetails d) {
+    final distance = MediaQuery.sizeOf(context).height * .55;
+    _page.value = (_page.value - d.delta.dy / distance)
+        .clamp(_index == 2 ? 1.0 : 0.0, _index == 0 ? 1.0 : 2.0);
+  }
+
+  void _endDrag(DragEndDetails d) {
+    final velocity = d.primaryVelocity ?? 0;
+    final value = _page.value;
+    final goal = velocity.abs() > 320
+        ? (velocity < 0 ? value.ceil() : value.floor())
+        : value.round();
+    _select(goal.clamp(0, 2));
+  }
+
+  Rect _bounds(BuildContext context) {
+    final box = context.findRenderObject() as RenderBox;
+    return box.localToGlobal(Offset.zero) & box.size;
+  }
+
+  Future<Uint8List?> _loadIcon(String id) async {
+    try {
+      return await host.icon(id);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // Keep the tint outside SafeArea so the clock and the page share one
+  // background. Tying it to the drag also handles an interrupted swipe.
+  Widget _tintPage() {
+    final progress = (_page.value - 1).abs();
+    const panel = Color(0x99061529);
+    final header =
+        _tab == 1 ? const Color(0x33061529) : const Color(0x99102039);
+    return DecoratedBox(
+      key: const Key('page-tint'),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: const FractionalOffset(.5, .16),
+          colors: [
+            Color.lerp(header, panel, progress)!,
+            panel.withValues(alpha: panel.a * progress),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
+    return JimiSystemBars(
+      backgroundBrightness: Brightness.dark,
+      transparentNavigation: true,
+      child: PopScope(
+        canPop: _index == 1 && _tab == 1 && _info['home'] == false,
+        onPopInvokedWithResult: (popped, _) {
+          if (popped) return;
+          if (_index != 1) {
+            _select(1);
+          } else if (_tab != 1 && _panelKey.currentState?.back() != true) {
+            _openTab(1);
+          }
+        },
+        child: Scaffold(
+          resizeToAvoidBottomInset: _tab != 1 && _index == 1,
+          body: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onVerticalDragStart: (_) => _page.stop(),
+            onVerticalDragUpdate: _drag,
+            onVerticalDragEnd: _endDrag,
+            onVerticalDragCancel: () => _select(_index),
+            child: ValueListenableBuilder<String>(
+              valueListenable: _character,
+              builder: (context, value, _) =>
+                  _scene(context, value == 'anime', keyboard),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _wallpaper(bool illustrated) => RepaintBoundary(
+        child: illustrated
+            ? Stack(fit: StackFit.expand, children: [
+                Image.asset('assets/dusk.png',
+                    package: rigAssetPackage,
+                    fit: BoxFit.cover,
+                    filterQuality: FilterQuality.low),
+                const DecoratedBox(
+                    decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                            begin: Alignment.topCenter,
+                            end: Alignment.bottomCenter,
+                            colors: [
+                      Color(0x55051a38),
+                      Color(0x00051836),
+                      Color(0x00051836),
+                      Color(0xb008162c),
+                    ],
+                            stops: [
+                      0,
+                      .35,
+                      .61,
+                      1
+                    ]))),
+              ])
+            : const SizedBox.expand(child: CustomPaint(painter: Aurora())),
+      );
+
+  // Use identical bounds for the two planes so the actor, icons and dock
+  // stay registered while a swipe is in progress. Only controls are inset.
+  Widget _viewport(Widget child) => SafeArea(
+      bottom: false,
+      minimum: const EdgeInsets.only(top: 8),
+      child: Center(
+          child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 590),
+        child: ClipRect(child: child),
+      )));
+
+  Widget _scene(BuildContext context, bool illustrated, bool keyboard) {
+    final art = illustrated && _tab == 1;
+    final safeBottom = math.max(14.0, MediaQuery.paddingOf(context).bottom);
+    final extension = safeBottom + _dockTrackHeight + _dockPadding.vertical;
+    final wallpaper = _wallpaper(illustrated);
+    final portrait = art ? _homeLayout(true, bottomExtension: extension) : null;
+    return LayoutBuilder(builder: (context, constraints) {
+      final size = constraints.biggest;
+      // Only sample the strip required by the moving lens on this screen.
+      // Other pages also have glass controls outside the dock.
+      final strip = Rect.fromLTRB(0,
+          math.max(0.0, size.height - extension - 48), size.width, size.height);
+      return AnimatedBuilder(
+        animation: _page,
+        builder: (context, _) {
+          final position = _page.value;
+          return GlassScene(
+            theme: const GlassControlTheme(
+                sampleScale: .6, tint: Color(0xaa14263e)),
+            captureRegion: art && position == 1 ? strip : null,
+            backdrop: Stack(fit: StackFit.expand, children: [
+              wallpaper,
+              _tintPage(),
+              if (portrait != null && (position - 1).abs() < 1)
+                _viewport(_slide(1, position, portrait)),
+            ]),
+            child: _viewport(Stack(fit: StackFit.expand, children: [
+              for (int i = 0; i < 3; i++)
+                if ((i - position).abs() < 1)
+                  _slide(
+                      i,
+                      position,
+                      SafeArea(
+                        top: false,
+                        left: false,
+                        right: false,
+                        minimum: const EdgeInsets.only(bottom: 14),
+                        child: _route(i, art, keyboard),
+                      )),
+            ])),
+          );
+        },
+      );
+    });
+  }
+
+  Widget _slide(int i, double position, Widget child) {
+    final dy = i - position;
+    return IgnorePointer(
+      key: ValueKey(i),
+      ignoring: i != _index,
+      child: FractionalTranslation(
+        translation: Offset(0, dy),
+        child: Opacity(
+            opacity: 1 - dy.abs() * .75,
+            child: Transform.scale(
+              scale: 1 - .07 * dy.abs(),
+              child: RepaintBoundary(child: child),
+            )),
+      ),
+    );
+  }
+
+  Widget _route(int i, bool art, bool keyboard) => switch (i) {
+        0 => Column(children: [
+            Expanded(child: _controls()),
+            _dismissHandle(controls: true),
+          ]),
+        2 => _drawer(keyboard),
+        _ => Column(children: [
+            Expanded(
+                child: _tab != 1
+                    ? _Daily(
+                        key: _panelKey,
+                        host: host,
+                        chat: _tab == 2,
+                        openAccount: () => _run(
+                            () => host.jimi(const Rect.fromLTWH(0, 0, 1, 1))))
+                    : art
+                        ? Align(
+                            alignment: Alignment.bottomCenter,
+                            child: Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 24),
+                              child: _pinnedApps(),
+                            ))
+                        : _homeLayout(false)),
+            if (!keyboard || _tab == 1)
+              Listener(behavior: HitTestBehavior.opaque, child: _navigation()),
+          ]),
+      };
+}

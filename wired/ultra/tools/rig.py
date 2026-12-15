@@ -1,0 +1,301 @@
+"""Build the dual-entry JimiRig host from an existing verified local JIMI full release."""
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+from assistant_overlay import patch_payload
+
+ROOT = Path(__file__).resolve().parents[1]
+JIMI = Path(os.environ.get('RIG_JIMI', r'D:\ai code')).resolve()
+BASE = JIMI / 'build/animeko-full/release-30123'
+WORK = Path(os.environ.get('RIG_WORK', r'D:\tmp\wired-rig-040')).resolve()
+JAVA = Path(os.environ.get('RIG_JDK', r'D:\tmp\jimi-animeko-6.4.1\jdk21'))
+HOST = WORK / 'host'
+APP = HOST / 'app/android'
+FLUTTER = WORK / 'flutter'
+SDK = Path(os.environ.get('ANDROID_HOME', Path.home() / 'AppData/Local/Android/Sdk'))
+ID = 'dev.wired.jimirig'
+KEYS = ROOT / '.local'
+OUTPUT = ROOT / 'build/JimiRig-0.4.0-arm64.apk'
+A = '{http://schemas.android.com/apk/res/android}'
+ET.register_namespace('android', A[1:-1])
+ET.register_namespace('tools', 'http://schemas.android.com/tools')
+
+
+def read(p):
+    return p.read_text(encoding='utf-8')
+
+
+def write(p, text):
+    if not p.exists() or read(p) != text:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding='utf-8', newline='\n')
+
+
+def replace_one(text, old, new):
+    if text.count(old) != 1:
+        raise ValueError('Upstream changed, check overlay for ' + old)
+    return text.replace(old, new)
+
+
+def check_base():
+    meta = json.loads(read(BASE / 'jimi-prepared.json'))
+    if meta['build_number'] != 30123 or meta['upstream'] != 'v6.4.1':
+        raise ValueError('Expected full 30123 Animeko host')
+    with zipfile.ZipFile(BASE / 'host/app/android/jimiRuntime/serious_python_android.aar') as aar:
+        with zipfile.ZipFile(io.BytesIO(aar.read('assets/app.zip'))) as payload:
+            for f in payload.namelist():
+                if '/' not in f and f.endswith('.py') and (JIMI / f).is_file():
+                    if (JIMI / f).read_bytes() != payload.read(f):
+                        raise ValueError('JIMI snapshot is stale: ' + f)
+            if not {'jimitalk_phone.py', 'jimi_assistant_speech.py', 'jimi_oxygen_anime.py'} <= set(payload.namelist()):
+                raise ValueError('Incomplete Python client')
+
+
+def stage():
+    check_base()
+    if not str(WORK).isascii() or WORK.is_relative_to(JIMI) or WORK.is_relative_to(ROOT.parent):
+        raise ValueError('Use a private standalone ASCII build workspace')
+    marker = WORK / '.rig-work'
+    if WORK.exists() and (not marker.is_file() or read(marker) != str(ROOT)):
+        raise ValueError('Refusing another workspace')
+    write(marker, str(ROOT))
+    source = BASE / 'host'
+    if not (WORK / '.staged').exists():
+        def ignore(d, names):
+            return {n for n in names if n in {'.git','.gradle','.kotlin','.idea','node_modules','__pycache__'}
+                    or (n == 'build' and 'src' not in Path(d).relative_to(source).parts)}
+        shutil.copytree(source, HOST, ignore=ignore, dirs_exist_ok=True)
+        write(WORK / '.staged', str(BASE))
+    if read(WORK / '.staged') != str(BASE):
+        raise ValueError('Use a new work folder for a different JIMI version')
+    src = source / 'app/android'
+    gradle = replace_one(read(src / 'build.gradle.kts'), 'applicationId = "com.flet.jimi"', f'applicationId = "{ID}"')
+    write(APP / 'build.gradle.kts', gradle)
+    manifest = ET.fromstring(read(src/'src/main/AndroidManifest.xml').replace('com.flet.jimi.MainActivity',ID+'.MainActivity'))
+    app = manifest.find('application')
+    for e in [app, *app.findall('activity-alias')]:
+        if e.get(A+'label') == 'JIMI':
+            e.set(A+'label','JimiRig')
+    # Keep the original private launcher (and notification target metadata).
+    # Android requires the alias target activity to precede its aliases.
+    icons = [e for e in app.findall('activity-alias')
+             if e.get(A+'targetActivity') == 'com.jimi.updatenative.LauncherEntryActivity']
+    if {e.get(A+'name') for e in icons} != {
+            '${applicationId}.JimiClassicIcon', '${applicationId}.JimiCatIcon'} or len(icons) != 2:
+        raise ValueError('Check the two ordinary JIMI icon aliases')
+    bridge = 'dev.wired.ultra.RigIconEntry'
+    app.insert(list(app).index(icons[0]), ET.Element('activity', {
+        A+'name':bridge, A+'exported':'false', A+'noHistory':'true',
+        A+'excludeFromRecents':'true', A+'taskAffinity':'${applicationId}.rig.icon',
+        A+'process':':rig_home', A+'theme':'@android:style/Theme.NoDisplay'}))
+    for icon in icons:
+        icon.set(A+'targetActivity', bridge)
+    extra = ET.parse(ROOT/'host/manifest.xml')
+    app.extend(extra.find('application'))
+    manifest.find('queries').extend(extra.find('queries'))
+    ET.indent(manifest)
+    write(APP/'src/main/AndroidManifest.xml', ET.tostring(manifest,encoding='unicode'))
+    kt = Path('src/main/kotlin/com/flet/jimi/MainActivity.kt')
+    write(APP/kt,replace_one(read(src/kt),'package com.flet.jimi','package '+ID))
+    for folder, dest in (('android_src','java'), ('android_res','res')):
+        for p in (ROOT/folder).rglob('*'):
+            if p.is_file() and p.suffix in ('.java','.xml') and 'build' not in p.relative_to(ROOT/folder).parts:
+                write(APP/'src/main'/dest/p.relative_to(ROOT/folder),read(p))
+    write(APP/'jimi-proguard.pro',read(src/'jimi-proguard.pro')+'\n-keep class dev.wired.ultra.** { *; }\n')
+    payload = 'jimiRuntime/serious_python_android.aar'
+    # Always begin with the pristine local full client.
+    shutil.copyfile(src/payload, APP/payload)
+    patch_payload(APP/payload)
+    print('Prepared isolated full JIMI + Ultra host',flush=True)
+
+
+def gradle(compile_only=False):
+    if not (JAVA/'bin/java.exe').exists():
+        raise ValueError('Missing JDK 21. Specify RIG_JDK')
+    KEYS.mkdir(exist_ok=True)
+    password = KEYS/'store.secret'
+    key = KEYS/'device.p12'
+    if not password.exists():
+        if key.exists():
+            raise ValueError('Missing device signing credentials')
+        password.write_text(secrets.token_urlsafe(32), encoding='ascii')
+    env = dict(os.environ, JAVA_HOME=str(JAVA), PATH=str(JAVA/'bin')+os.pathsep+os.environ['PATH'],
+               GRADLE_USER_HOME=str(BASE.parent/'gradle-cache'),
+               FLET_ANDROID_SIGNING_KEY_STORE=str(key), FLET_ANDROID_SIGNING_KEY_ALIAS='jimirig',
+               FLET_ANDROID_SIGNING_KEY_STORE_PASSWORD=read(password), FLET_ANDROID_SIGNING_KEY_PASSWORD=read(password))
+    cache = Path.home()/'.gradle/caches'
+    if (cache/'modules-2').exists():
+        env['GRADLE_RO_DEP_CACHE'] = str(cache)
+    if not key.exists():
+        subprocess.run([JAVA/'bin/keytool.exe','-genkeypair','-alias','jimirig','-keyalg','RSA','-keysize','3072',
+                        '-validity','10000','-dname','CN=JimiRig Local Device','-keystore',key,
+                        '-storepass:env','FLET_ANDROID_SIGNING_KEY_STORE_PASSWORD'],check=True,env=env)
+    task = 'minifyDefaultReleaseWithR8' if compile_only else 'assembleDefaultRelease'
+    subprocess.run([HOST/'gradlew.bat','--console=plain','--configure-on-demand','--offline',
+                    '-Pani.android.abis=arm64-v8a',':app:android:'+task], cwd=HOST, env=env, check=True)
+
+
+def flutter():
+    src = JIMI / 'build/flutter'
+    si = WORK / 'ultra'
+    for pk in ['engine_motion', 'engine_core']:
+        lib = Path('wired_v0.13.0/packages')/pk
+        shutil.copytree(ROOT.parent/lib, WORK/lib, dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns('build','.dart_tool','test','.git'))
+    for d in [ROOT, src]:
+        out = si if d == ROOT else FLUTTER
+        shutil.copytree(d/'lib', out/'lib', dirs_exist_ok=True)
+        shutil.copyfile(d/'pubspec.yaml', out/'pubspec.yaml')
+    shutil.copytree(ROOT/'assets', si/'assets', dirs_exist_ok=True)
+    shutil.copyfile(src/'pubspec.lock', FLUTTER/'pubspec.lock')
+    write(FLUTTER/'pubspec.yaml',replace_one(read(src/'pubspec.yaml'), 'dependencies:\n  cupertino_icons:',
+         'dependencies:\n  wired_ultra:\n    path: ../ultra\n  cupertino_icons:'))
+    # Limit the startup style to the temporary overlay. The full Flet view
+    # owns its status icons as soon as the selected JIMI theme is ready.
+    boot = 'JimiBootScreen(status: widget.status, errorBuilder: fallback)'
+    main = replace_one(read(src/'lib/main.dart'), f'return {boot};',
+                       f'return JimiSystemBars(child: {boot});')
+    write(FLUTTER/'lib/main.dart', """import 'package:wired_ultra/wired_ultra.dart' show startRigHome;
+import 'package:wired_ultra/system_bars.dart' show JimiSystemBars;
+import 'package:wired_ultra/rig_voice.dart' show installRigVoice;
+""" + main + """
+
+@pragma('vm:entry-point')
+Future<void> rigHome() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  installRigVoice();
+  await startRigHome(assetPackage: 'wired_ultra');
+}
+""")
+    write(FLUTTER/'lib/jimi_boot_screen.dart',
+          replace_one(read(src/'lib/jimi_boot_screen.dart'),"Text('JIMI',","Text('JimiRig',"))
+    sdk = shutil.which('flutter.bat')
+    if not sdk:
+        raise EnvironmentError('Flutter 3.44.8 must be on PATH')
+    stamp = read(Path(sdk).parent/'cache/engine.stamp').strip()
+    if stamp not in read(BASE / 'flutter-runtime/runtime.json'):
+        raise ValueError('Use Flutter SDK matching JIMI native engine')
+    subprocess.run([sdk, '--no-version-check', 'pub','get','--offline'],cwd=FLUTTER,check=True)
+    out = WORK/'aot'
+    subprocess.run([sdk,'--no-version-check','assemble','--output='+str(out),
+        '-dTargetFile=lib/main.dart','-dTargetPlatform=android','-dBuildMode=release',
+        '-dAndroidArchs=android-arm64','-dMinSdkVersion=27','-dTrackWidgetCreation=false',
+        '-dTreeShakeIcons=false','-dDartObfuscation=false',
+        'android_aot_bundle_release_android-arm64','aot_android_asset_bundle'],cwd=FLUTTER,check=True)
+    aot = out/'arm64-v8a/app.so'
+    if not aot.exists() or b'rigHome' not in aot.read_bytes():
+        raise ValueError('Dart AOT missing desktop entry')
+    shutil.copyfile(aot,APP/'jimiRuntime/jniLibs/arm64-v8a/libapp.so')
+    shutil.copytree(out/'flutter_assets',APP/'jimiRuntime/assets/flutter_assets',dirs_exist_ok=True)
+    print('JimiRig joint ARM64 AOT and assets ready',flush=True)
+
+
+def verify():
+    """Verify the signed artifact, private player boundaries and mobile payload."""
+    check_base()
+    sys.path.insert(0, str(JIMI))
+    from jimi_update_protocol import android_manifest_fingerprint
+    from build_apk import verify_native_browser_manifest, verify_apk_architectures
+    from assistant_overlay import _phone, _speech, mobile_runtime
+    candidates = list((APP/'build/outputs/apk/default/release').glob('*.apk'))
+    if len(candidates) != 1:
+        raise ValueError('Expected one local release APK')
+    apk = candidates[0]
+    signer = SDK/'build-tools/36.0.0/lib/apksigner.jar'
+    subprocess.run([JAVA/'bin/java.exe','-jar',signer,'verify','--verbose',apk],check=True)
+    with zipfile.ZipFile(apk) as opened:
+        manifest = opened.read('AndroidManifest.xml')
+        verify_native_browser_manifest(manifest, expected_package=ID)
+        verify_apk_architectures(opened, ('arm64-v8a',))
+        parsed = android_manifest_fingerprint(manifest)
+        prefix = b'JIMI-AXML-SEMANTICS-1\0'
+        if not parsed.startswith(prefix):
+            raise ValueError('Bad binary Android manifest')
+        components = {}
+        for item in json.loads(parsed[len(prefix):]):
+            if item[0] != 0x102 or item[2] not in ('activity','activity-alias','provider','service'):
+                continue
+            attrs = {v[1]:v[4][1] for v in item[3] if v[0]=='http://schemas.android.com/apk/res/android'}
+            components[attrs.get('name')] = attrs
+            if item[2]=='provider' and not str(attrs.get('authorities','')).startswith(ID+'.'):
+                raise ValueError('Unexpected shared provider identity')
+        launcher = components['dev.wired.ultra.RigHomeActivity']
+        if launcher.get('label') != 'Jimi':
+            raise ValueError('Default desktop must be named Jimi')
+        service = components['dev.wired.ultra.RigGlobalService']
+        if launcher.get('process') != ':rig_home' or service.get('process') != ':rig_home':
+            raise ValueError('Desktop process mismatch')
+        if service.get('permission') != 'android.permission.BIND_ACCESSIBILITY_SERVICE':
+            raise ValueError('Invalid system service binding')
+        bridge = 'dev.wired.ultra.RigIconEntry'
+        if (components[bridge].get('exported') != 0 or components[bridge].get('process') != ':rig_home'
+                or components['com.jimi.updatenative.LauncherEntryActivity'].get('exported') != 0
+                or any(components[ID+'.'+name].get('targetActivity') != bridge
+                       for name in ('JimiClassicIcon', 'JimiCatIcon'))):
+            raise ValueError('Invalid normal icon or private shortcut dispatcher')
+        alias = components['com.jimi.oxygen.animeko.FullAnimekoActivity']
+        if alias.get('exported') != 0 or components[alias['targetActivity']].get('process') != ':jimi_animeko':
+            raise ValueError('Bad Animeko private entry')
+        if ID+'.MainActivity' not in components:
+            raise ValueError('Missing JIMI client')
+        for name in ['assets/licenses/Animeko-AGPL-3.0.txt', 'assets/flutter_assets/NOTICES.Z',
+                     'assets/flutter_assets/packages/wired_ultra/assets/dusk.png',
+                     'assets/flutter_assets/packages/wired_ultra/assets/frieren.png',
+                     'assets/flutter_assets/packages/wired_ultra/assets/frieren-full.png',
+                     'assets/flutter_assets/packages/engine_motion/shaders/hydrogen_tabs.frag',
+                     'assets/flutter_assets/packages/jimi_update_native/assets/voice_models/model.int8.onnx',
+                     *('lib/arm64-v8a/'+x for x in ['libapp.so','libjimi_sherpa.so','libanitorrent.so',
+                                                   'libtorrent-rasterbar.so','libonnxruntime.so'])]:
+            if not opened.getinfo(name).file_size:
+                raise ValueError('Empty required file '+name)
+        aot = opened.read('lib/arm64-v8a/libapp.so')
+        if b'rigHome' not in aot or b'openFullAnimeko' not in aot or b'dev.wired.ultra/host' not in aot:
+            raise ValueError('Missing dual entry points')
+        with zipfile.ZipFile(BASE/'host/app/android/jimiRuntime/serious_python_android.aar') as aar, \
+             zipfile.ZipFile(io.BytesIO(aar.read('assets/app.zip'))) as before, \
+             zipfile.ZipFile(io.BytesIO(opened.read('assets/app.zip'))) as after:
+            if set(after.namelist()) != set(before.namelist()) | {'rig_assistant.py'}:
+                raise ValueError('Unexpected changes in JIMI mobile inventory')
+            for name in before.namelist():
+                expected = before.read(name)
+                if name == 'jimitalk_phone.py':
+                    expected = _phone(expected)
+                elif name == 'jimi_assistant_speech.py':
+                    expected = _speech(expected)
+                if after.read(name) != expected:
+                    raise ValueError('Diverged from full client: '+name)
+            if after.read('rig_assistant.py') != mobile_runtime():
+                raise ValueError('Stale or incomplete JimiRig mobile bridge')
+            print('Full mobile app payload verified:',len(after.namelist()),'members')
+    OUTPUT.parent.mkdir(exist_ok=True)
+    shutil.copyfile(apk,OUTPUT.with_suffix('.apk.tmp'))
+    OUTPUT.with_suffix('.apk.tmp').replace(OUTPUT)
+    with OUTPUT.open('rb') as data:
+        digest = hashlib.file_digest(data,'sha256').hexdigest()
+    write(OUTPUT.with_suffix('.apk.sha256'),digest+'  '+OUTPUT.name+'\n')
+    print('Verified',OUTPUT,OUTPUT.stat().st_size,digest)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('step', choices=['stage','compile','flutter','build','package','verify'])
+    command = parser.parse_args().step
+    if command in ('stage','compile','build'):
+        stage()
+    if command in ('flutter','build'):
+        flutter()
+    if command == 'compile':
+        gradle(True)
+    if command in ('build','package'):
+        gradle()
+    if command in ('build','package','verify'):
+        verify()

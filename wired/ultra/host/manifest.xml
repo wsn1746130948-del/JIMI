@@ -1,0 +1,41 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <queries>
+    <intent>
+      <action android:name="android.intent.action.MAIN" />
+      <category android:name="android.intent.category.LAUNCHER" />
+    </intent>
+    <intent>
+      <action android:name="android.intent.action.MAIN" />
+      <category android:name="android.intent.category.HOME" />
+    </intent>
+  </queries>
+  <application>
+    <activity android:name="dev.wired.ultra.RigHomeActivity"
+        android:label="Jimi" android:process=":rig_home"
+        android:exported="true" android:launchMode="singleTask"
+        android:taskAffinity="${applicationId}.rig.home"
+        android:theme="@style/RigHomeTheme"
+        android:icon="@drawable/rig_orbit"
+        android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+        android:hardwareAccelerated="true" android:windowSoftInputMode="adjustResize">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.HOME" />
+        <category android:name="android.intent.category.DEFAULT" />
+      </intent-filter>
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+      <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/RigHomeTheme"/>
+    </activity>
+    <service android:name="dev.wired.ultra.RigGlobalService"
+        android:label="@string/rig_global_label"
+        android:description="@string/rig_global_description"
+        android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+        android:exported="true" android:process=":rig_home">
+      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+      <meta-data android:name="android.accessibilityservice" android:resource="@xml/rig_global_service" />
+    </service>
+  </application>
+</manifest>
