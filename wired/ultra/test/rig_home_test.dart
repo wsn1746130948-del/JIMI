@@ -87,6 +87,10 @@ class _Device {
   bool global = false;
   bool canLaunch = true;
   bool signedIn = false;
+  String? mediaSession;
+  Completer<void>? pendingLibrary;
+  Completer<void>? pendingFavorites;
+  String mediaError = '';
   final tasks = <String, Map<String, dynamic>>{};
   final avatars = <String, Uint8List>{};
   final chats = <Map<String, dynamic>>[
@@ -128,11 +132,39 @@ class _Device {
         return tasks.remove(call.arguments) != null;
       case 'panelAvatar':
         return avatars[call.arguments];
+      case 'panelSession':
+        return signedIn ? mediaSession : null;
       case 'panelRequest':
         if (!signedIn) return {'error': 'login', 'items': []};
         final request = call.arguments as Map;
         switch (request['action']) {
+          case 'anime':
+          case 'playVideo':
+            if (request['action'] == 'anime') await pendingLibrary?.future;
+            return {
+              'session': mediaSession,
+              'error': mediaError,
+              'opened': mediaError.isEmpty
+            };
+          case 'videos':
+            final next = request['before'] == 42;
+            return {
+              'session': mediaSession,
+              'error': mediaError,
+              'items': [
+                {
+                  'id': '11111111111111111111111111111111',
+                  'title': '短片一',
+                  'text': '工作室'
+                },
+                if (next)
+                  {'id': '22222222222222222222222222222222', 'title': '短片二'}
+              ],
+              'before': next ? 0 : 42,
+              'hasMore': !next,
+            };
           case 'favorites':
+            if (pendingFavorites != null) await pendingFavorites!.future;
             return {
               'items': [
                 {'title': '测试收藏', 'text': '仅在模拟设备上可用'}
@@ -1085,8 +1117,10 @@ void main() {
     await t.tap(find.text('完成'));
     await _frames(t);
     expect(find.text('动漫'), findsOneWidget);
+    device.signedIn = true;
     await _tab(t, 'left');
-    expect(device.args('route').last, 'anime');
+    expect(device.panels.last['action'], 'anime');
+    expect(device.args('route'), isEmpty);
     await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
     await _frames(t);
     expect(find.text('控制中心'), findsOneWidget);
@@ -1398,27 +1432,130 @@ void main() {
   _homeTest(
       'Life shortcuts target weather, video and anime without changing edition',
       (t) async {
+    device.signedIn = true;
     await mount(t);
     await _tab(t, 'left');
-    for (final name in ['life', 'video', 'anime']) {
+    for (final name in ['life', 'anime', 'video']) {
       await _tab(t, 'quick-$name');
     }
-    expect(device.args('route'), ['life', 'video', 'anime']);
+    expect(device.args('route'), ['life']);
+    expect(device.panels.map((p) => p['action']),
+        ['favorites', 'anime', 'videos']);
+    expect(find.byKey(const Key('video-shelf')), findsOneWidget);
+    await t.binding.handlePopRoute();
+    await _frames(t);
+    expect(find.text('今日待办'), findsOneWidget);
     expect(device.args('preference'), isEmpty);
     expect(device.args('jimi'), isEmpty);
     expect(device.args('aiAsk'), isEmpty);
   });
 
   _homeTest('Spoken media and weather commands are local routes', (t) async {
+    device.signedIn = true;
+    device.mediaSession = _avatarId;
     await mount(t);
-    await _tab(t, 'companion');
     for (final name in ['打开天气', '打开番剧', '打开视频']) {
+      if (find.byKey(const Key('rig-mic')).evaluate().isEmpty)
+        await _tab(t, 'companion');
       device.spoken = name;
       await _tab(t, 'rig-mic');
       await _tab(t, 'rig-mic');
     }
-    expect(device.args('route'), ['life', 'anime', 'video']);
+    expect(device.args('route'), ['life']);
+    expect(device.panels.map((p) => p['action']), ['anime', 'videos']);
     expect(device.args('preference'), isEmpty);
+    expect(device.args('jimi'), isEmpty);
+    expect(device.args('aiAsk'), isEmpty);
+  });
+
+  _homeTest(
+      'The video shelf uses one scoped feed, returns from the player and revalidates',
+      (t) async {
+    device.preferences['left'] = 'video';
+    device.signedIn = true;
+    device.mediaSession = _avatarId;
+    await mount(t);
+    await _tab(t, 'left');
+    expect(find.text('短片一'), findsOneWidget);
+    await _tab(t, 'video-more');
+    expect(find.text('短片一'), findsOneWidget);
+    expect(find.text('短片二'), findsOneWidget);
+    expect(device.panels.last['before'], 42);
+    await _tab(t, 'video-22222222222222222222222222222222');
+    expect(device.panels.last, {
+      'action': 'playVideo',
+      'session': _avatarId,
+      'thread': '22222222222222222222222222222222'
+    });
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await t.pump();
+    expect(find.text('短片一'), findsNothing);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _frames(t);
+    expect(find.text('短片二'), findsOneWidget);
+    await _tab(t, 'desktop');
+    await _tab(t, 'left');
+    expect(device.panels, hasLength(3));
+    expect(find.text('短片二'), findsOneWidget);
+    await _tab(t, 'desktop');
+    device.signedIn = false;
+    await _tab(t, 'left');
+    expect(find.text('短片二'), findsNothing);
+    expect(find.text('登录'), findsOneWidget);
+    expect(device.args('route'), isEmpty);
+    expect(device.args('jimi'), isEmpty);
+  });
+
+  _homeTest(
+      'Animeko requests coalesce, cancel on HOME and do not fall through on denial',
+      (t) async {
+    device.preferences['left'] = 'anime';
+    device.signedIn = true;
+    final pending = device.pendingLibrary = Completer<void>();
+    await mount(t);
+    await _tab(t, 'left');
+    await _tab(t, 'left');
+    expect(device.panels, hasLength(1));
+    await device.emit('home');
+    await _frames(t);
+    expect(device.args('panelCancel'), hasLength(1));
+    pending.complete();
+    await _frames(t);
+    device.mediaError = 'denied';
+    await _tab(t, 'left');
+    expect(find.text('当前账号无法访问这项内容。'), findsOneWidget);
+    expect(device.args('route'), isEmpty);
+    expect(device.args('jimi'), isEmpty);
+    expect(device.args('preference'), isEmpty);
+  });
+
+  _homeTest(
+      'An explicit library selection takes priority over a cold favorites read',
+      (t) async {
+    device.signedIn = true;
+    final pending = device.pendingFavorites = Completer<void>();
+    await mount(t);
+    await _tab(t, 'left');
+    await _tab(t, 'quick-anime');
+    expect(device.args('panelCancel'), hasLength(1));
+    expect(device.panels.map((p) => p['action']), ['favorites', 'anime']);
+    pending.complete();
+    await _frames(t);
+    expect(find.text('测试收藏'), findsNothing);
+    expect(device.args('route'), isEmpty);
+    expect(device.args('jimi'), isEmpty);
+  });
+
+  _homeTest(
+      'A cold client does not put a launch prompt in front of local commands',
+      (t) async {
+    device.status = 'start';
+    await mount(t);
+    await _tab(t, 'companion');
+    expect(find.byKey(const Key('rig-account')), findsNothing);
+    await t.tap(find.text('打开蓝牙设置'));
+    await _frames(t);
+    expect(device.args('action'), ['bluetooth']);
     expect(device.args('jimi'), isEmpty);
     expect(device.args('aiAsk'), isEmpty);
   });

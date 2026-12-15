@@ -95,7 +95,7 @@ public final class RigHomeActivity extends FlutterActivity {
         apps = new RigApps(getApplicationContext());
         voice = new RigVoice(this, engine);
         ai = new RigAi(getApplicationContext());
-        panels = new RigPanels(getApplicationContext());
+        panels = new RigPanels(this);
         channel = new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), "dev.wired.ultra/host");
         channel.setMethodCallHandler(this::handle);
         IntentFilter filter = new IntentFilter();
@@ -121,12 +121,14 @@ public final class RigHomeActivity extends FlutterActivity {
 
     @Override protected void onStop() {
         if (panels != null) panels.cancel();
+        RigClientService.release(this);
         if (ai != null) ai.cancel();
         super.onStop();
     }
 
     @Override public void cleanUpFlutterEngine(FlutterEngine engine) {
         if (panels != null) panels.cancel();
+        RigClientService.release(this);
         panels = null;
         if (ai != null) ai.cancel();
         ai = null;
@@ -182,6 +184,9 @@ public final class RigHomeActivity extends FlutterActivity {
                 case "panelRequest":
                     panels.request(call.arguments, hasWindowFocus() && !isFinishing(), result);
                     return;
+                case "panelSession":
+                    panels.session(result);
+                    return;
                 case "panelAvatar":
                     panels.avatars.request(call.arguments,
                             () -> hasWindowFocus() && !isFinishing() && !isDestroyed(), result);
@@ -194,7 +199,7 @@ public final class RigHomeActivity extends FlutterActivity {
                     ai.status(result);
                     return;
                 case "aiAsk":
-                    ai.ask(call.arguments, hasWindowFocus() && !isFinishing(), result);
+                    ai.ask(call.arguments, hasWindowFocus() && !isFinishing() && panels.unlocked(), result);
                     return;
                 case "aiCancel":
                     ai.cancel();

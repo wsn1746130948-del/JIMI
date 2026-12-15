@@ -18,6 +18,8 @@ import 'system_bars.dart';
 part 'companion.dart';
 part 'panels.dart';
 part 'daily.dart';
+part 'chat_cache.dart';
+part 'media.dart';
 part 'personalize.dart';
 part 'shared_art.dart';
 
@@ -147,23 +149,108 @@ class _SurfaceState extends State<_Surface>
 
   int _lastMinute = DateTime.now().millisecondsSinceEpoch ~/ 60000;
   final _panelKey = GlobalKey<_DailyState>();
+  final _chatCache = _ChatCache();
+  final _videos = _VideoCache();
+  int? _videoOrigin;
+  bool _launchingAnime = false;
+  int _launchRequest = 0;
+
+  void _account() => _run(() => host.jimi(const Rect.fromLTWH(0, 0, 1, 1)));
+
+  void _cancelLaunch() {
+    if (!_launchingAnime) return;
+    _launchRequest++;
+    setState(() => _launchingAnime = false);
+    unawaited(host.cancelPanel());
+    if (WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      _panelKey.currentState?.resumeAfterLibrary();
+    }
+  }
+
+  void _closeVideos() {
+    setState(() {
+      _tab = _videoOrigin ?? 1;
+      _videoOrigin = null;
+    });
+  }
+
+  Future<bool> _openMedia(String target) async {
+    if (target == 'life') return host.route(target);
+    if (!mounted) return false;
+    if (target == 'video') {
+      _cancelLaunch();
+      setState(() {
+        _videoOrigin ??= _tab;
+        _tab = 0;
+      });
+      if (_index != 1) _select(1);
+      return true;
+    }
+    if (target != 'anime') return false;
+    if (_launchingAnime) return true;
+    final previous = _panelKey.currentState;
+    if (previous?.pauseForLibrary() == false) {
+      _tip('正在发送消息，请稍候。');
+      return true;
+    }
+    final request = ++_launchRequest;
+    setState(() => _launchingAnime = true);
+    HapticFeedback.selectionClick();
+    try {
+      final result = await host.panel('anime');
+      if (!mounted || request != _launchRequest) return true;
+      final error = result['error'] as String? ?? '';
+      if (result['opened'] != true) previous?.resumeAfterLibrary();
+      if (error == 'login' || error == 'policy') {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(
+            margin: const EdgeInsets.fromLTRB(18, 0, 18, 120),
+            content: Text(_mediaError(error)),
+            action: SnackBarAction(
+                label: error == 'login' ? '登录' : '查看', onPressed: _account),
+          ));
+      } else if (error != 'cancelled' && result['opened'] != true) {
+        _tip(_mediaError(error));
+      }
+    } on PlatformException {
+      if (mounted && request == _launchRequest) {
+        previous?.resumeAfterLibrary();
+        _tip('暂时无法打开番剧库。');
+      }
+    } finally {
+      if (mounted && request == _launchRequest)
+        setState(() => _launchingAnime = false);
+    }
+    return true;
+  }
 
   void _openTab(int index) {
     FocusManager.instance.primaryFocus?.unfocus();
     if (index == 0 && _left != 'life') {
-      _run(() => host.route(_left), '请在 JimiRig 中打开此页面');
+      unawaited(_openMedia(_left));
       return;
     }
-    if (mounted && index != _tab) setState(() => _tab = index);
+    _cancelLaunch();
+    if (mounted && (index != _tab || _videoOrigin != null)) {
+      setState(() {
+        _videoOrigin = null;
+        _tab = index;
+      });
+    }
     if (_index != 1) _select(1);
   }
 
   Future<bool> _conversationRoute(String target) async {
-    if (target != 'chat' && target != 'life') return host.route(target);
     final modal = _sheetContext;
     if (!mounted || modal == null || !modal.mounted) return false;
     Navigator.of(modal).pop();
-    setState(() => _tab = target == 'chat' ? 2 : 0);
+    if (target == 'anime' || target == 'video') return _openMedia(target);
+    if (target != 'chat' && target != 'life') return false;
+    setState(() {
+      _videoOrigin = null;
+      _tab = target == 'chat' ? 2 : 0;
+    });
     return true;
   }
 
@@ -215,6 +302,7 @@ class _SurfaceState extends State<_Surface>
     _customLock = prefs['customLock'] == 'on';
     _events = host.events.listen((name) {
       if (name == 'home') {
+        _cancelLaunch();
         final sheet = _sheetContext;
         if (sheet != null && sheet.mounted) {
           final route = ModalRoute.of(sheet);
@@ -225,7 +313,10 @@ class _SurfaceState extends State<_Surface>
           FocusManager.instance.primaryFocus?.unfocus();
           _query.clear();
           _page.value = 1;
-          setState(() => _index = _tab = 1);
+          setState(() {
+            _videoOrigin = null;
+            _index = _tab = 1;
+          });
           if (_pulse?.isActive == true) _scheduleSnapshot();
         }
       }
@@ -305,6 +396,12 @@ class _SurfaceState extends State<_Surface>
       _resume();
       if (_sharedArt.isNotEmpty) unawaited(_refreshSharedArt());
     } else {
+      _chatCache.clear();
+      _cancelLaunch();
+      if (state == AppLifecycleState.paused ||
+          state == AppLifecycleState.hidden) {
+        _videos.onBackground();
+      }
       ++_snapshotGeneration;
       _pulse?.cancel();
       _audioPulse?.cancel();
@@ -318,6 +415,8 @@ class _SurfaceState extends State<_Surface>
     _pulse?.cancel();
     _audioPulse?.cancel();
     _events.cancel();
+    _chatCache.clear();
+    _videos.clear();
     _query.dispose();
     _character.dispose();
     _moving.dispose();
@@ -514,11 +613,18 @@ class _SurfaceState extends State<_Surface>
       backgroundBrightness: Brightness.dark,
       transparentNavigation: true,
       child: PopScope(
-        canPop: _index == 1 && _tab == 1 && _info['home'] == false,
+        canPop: !_launchingAnime &&
+            _index == 1 &&
+            _tab == 1 &&
+            _info['home'] == false,
         onPopInvokedWithResult: (popped, _) {
           if (popped) return;
-          if (_index != 1) {
+          if (_launchingAnime) {
+            _cancelLaunch();
+          } else if (_index != 1) {
             _select(1);
+          } else if (_videoOrigin != null) {
+            _closeVideos();
           } else if (_tab != 1 && _panelKey.currentState?.back() != true) {
             _openTab(1);
           }
@@ -671,22 +777,31 @@ class _SurfaceState extends State<_Surface>
         2 => _drawer(keyboard),
         _ => Column(children: [
             Expanded(
-                child: _tab != 1
-                    ? _Daily(
-                        key: _panelKey,
+                child: _videoOrigin != null
+                    ? _VideoShelf(
                         host: host,
-                        chat: _tab == 2,
-                        openAccount: () => _run(
-                            () => host.jimi(const Rect.fromLTWH(0, 0, 1, 1))))
-                    : art
-                        ? Align(
-                            alignment: Alignment.bottomCenter,
-                            child: Padding(
-                              padding:
-                                  const EdgeInsets.symmetric(horizontal: 24),
-                              child: _pinnedApps(),
-                            ))
-                        : _homeLayout(false)),
+                        cache: _videos,
+                        onBack: _closeVideos,
+                        onAccount: _account)
+                    : _tab != 1
+                        ? _Daily(
+                            key: _panelKey,
+                            host: host,
+                            cache: _chatCache,
+                            onShortcut: _openMedia,
+                            chat: _tab == 2,
+                            openAccount: _account)
+                        : art
+                            ? Align(
+                                alignment: Alignment.bottomCenter,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 24),
+                                  child: _pinnedApps(),
+                                ))
+                            : _homeLayout(false)),
+            if (_launchingAnime)
+              const LinearProgressIndicator(minHeight: 2, color: _mint),
             if (!keyboard || _tab == 1)
               Listener(behavior: HitTestBehavior.opaque, child: _navigation()),
           ]),

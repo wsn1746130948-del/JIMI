@@ -11,6 +11,8 @@
     </intent>
   </queries>
   <application>
+    <service android:name="dev.wired.ultra.RigClientService"
+        android:exported="false" />
     <activity android:name="dev.wired.ultra.RigHomeActivity"
         android:label="Jimi" android:process=":rig_home"
         android:exported="true" android:launchMode="singleTask"

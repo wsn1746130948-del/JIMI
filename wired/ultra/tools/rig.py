@@ -46,6 +46,63 @@ def replace_one(text, old, new):
     return text.replace(old, new)
 
 
+def client_activity(source):
+    """The shared runtime belongs to the Ultra host only."""
+    source = replace_one(source, 'package com.flet.jimi', 'package ' + ID)
+    return replace_one(source, 'class MainActivity : FlutterActivity()', '''
+class MainActivity : FlutterActivity() {
+    override fun provideFlutterEngine(context: android.content.Context) =
+        dev.wired.ultra.RigClientService.forActivity(context)
+
+    override fun shouldDestroyEngineWithHost(): Boolean = false
+}'''.strip())
+
+
+# Flet connects its Python bridge from the widget tree. Until the first
+# Activity there is no Surface to deliver vsync, so drive bounded warm-up
+# frames without sending a single frame to the renderer. Reuse the same
+# BootHost, Python runtime and Flet session when the real window attaches.
+CLIENT_ENTRY = """
+@pragma('vm:entry-point')
+void rigClient() {
+  final binding = WidgetsFlutterBinding.ensureInitialized();
+  _ClientWarmup(binding).start();
+  main(const <String>[]);
+}
+
+class _ClientWarmup with WidgetsBindingObserver {
+  _ClientWarmup(this.binding);
+  final WidgetsBinding binding;
+  Timer? _frames;
+  int _settled = 0;
+
+  void start() {
+    if (binding.lifecycleState == AppLifecycleState.resumed) return;
+    binding.addObserver(this);
+    binding.deferFirstFrame();
+    _frames = Timer.periodic(const Duration(milliseconds: 100), (timer) {
+      // The first response may register additional Flet services.
+      if ((_bootStatus.value.done && ++_settled >= 8) || timer.tick >= 200) {
+        timer.cancel();
+        unawaited(const MethodChannel('dev.wired.ultra/client')
+            .invokeMethod<void>('prepared'));
+        return;
+      }
+      binding.scheduleWarmUpFrame();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed && state != AppLifecycleState.inactive) return;
+    binding.removeObserver(this);
+    _frames?.cancel();
+    binding.allowFirstFrame();
+  }
+}
+"""
+
+
 def check_base():
     meta = json.loads(read(BASE / 'jimi-prepared.json'))
     if meta['build_number'] != 30123 or meta['upstream'] != 'v6.4.1':
@@ -109,7 +166,7 @@ def stage():
     ET.indent(manifest)
     write(APP/'src/main/AndroidManifest.xml', ET.tostring(manifest,encoding='unicode'))
     kt = Path('src/main/kotlin/com/flet/jimi/MainActivity.kt')
-    write(APP/kt,replace_one(read(src/kt),'package com.flet.jimi','package '+ID))
+    write(APP/kt, client_activity(read(src/kt)))
     for folder, dest in (('android_src','java'), ('android_res','res')):
         for p in (ROOT/folder).rglob('*'):
             if p.is_file() and p.suffix in ('.java','.xml') and 'build' not in p.relative_to(ROOT/folder).parts:
@@ -168,10 +225,11 @@ def flutter():
     boot = 'JimiBootScreen(status: widget.status, errorBuilder: fallback)'
     main = replace_one(read(src/'lib/main.dart'), f'return {boot};',
                        f'return JimiSystemBars(child: {boot});')
-    write(FLUTTER/'lib/main.dart', """import 'package:wired_ultra/wired_ultra.dart' show startRigHome;
+    write(FLUTTER/'lib/main.dart', """import 'package:flutter/services.dart' show MethodChannel;
+import 'package:wired_ultra/wired_ultra.dart' show startRigHome;
 import 'package:wired_ultra/system_bars.dart' show JimiSystemBars;
 import 'package:wired_ultra/rig_voice.dart' show installRigVoice;
-""" + main + """
+""" + main + CLIENT_ENTRY + """
 
 @pragma('vm:entry-point')
 Future<void> rigHome(List<String> args) async {
@@ -196,8 +254,9 @@ Future<void> rigHome(List<String> args) async {
         '-dTreeShakeIcons=false','-dDartObfuscation=false',
         'android_aot_bundle_release_android-arm64','aot_android_asset_bundle'],cwd=FLUTTER,check=True)
     aot = out/'arm64-v8a/app.so'
-    if not aot.exists() or b'rigHome' not in aot.read_bytes():
-        raise ValueError('Dart AOT missing desktop entry')
+    image = aot.read_bytes()
+    if b'rigHome' not in image or b'rigClient' not in image:
+        raise ValueError('Dart AOT missing desktop or client entry')
     shutil.copyfile(aot,APP/'jimiRuntime/jniLibs/arm64-v8a/libapp.so')
     shutil.copytree(out/'flutter_assets',APP/'jimiRuntime/assets/flutter_assets',dirs_exist_ok=True)
     print('JimiRig joint ARM64 AOT and assets ready',flush=True)
@@ -248,6 +307,9 @@ def verify():
         if launcher.get('label') != 'Jimi':
             raise ValueError('Default desktop must be named Jimi')
         service = components['dev.wired.ultra.RigGlobalService']
+        client = components['dev.wired.ultra.RigClientService']
+        if client.get('exported') != 0 or client.get('process', ID) != ID:
+            raise ValueError('Client service must be private to the main process')
         if launcher.get('process') != ':rig_home' or service.get('process') != ':rig_home':
             raise ValueError('Desktop process mismatch')
         if service.get('permission') != 'android.permission.BIND_ACCESSIBILITY_SERVICE':
@@ -274,8 +336,9 @@ def verify():
             if not opened.getinfo(name).file_size:
                 raise ValueError('Empty required file '+name)
         aot = opened.read('lib/arm64-v8a/libapp.so')
-        if b'rigHome' not in aot or b'openFullAnimeko' not in aot or b'dev.wired.ultra/host' not in aot:
-            raise ValueError('Missing dual entry points')
+        if any(marker not in aot for marker in (
+                b'rigHome', b'rigClient', b'openFullAnimeko', b'dev.wired.ultra/host')):
+            raise ValueError('Missing desktop, shared client or player entry')
         with zipfile.ZipFile(BASE/'host/app/android/jimiRuntime/serious_python_android.aar') as aar, \
              zipfile.ZipFile(io.BytesIO(aar.read('assets/app.zip'))) as before, \
              zipfile.ZipFile(io.BytesIO(opened.read('assets/app.zip'))) as after:

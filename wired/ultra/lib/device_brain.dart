@@ -271,12 +271,12 @@ class DeviceBrain extends ChangeNotifier {
   }
 
   static const _errors = {
-    'start': '请先启动一次 JimiRig，等账号加载后回到桌面提问。',
+    'start': '本机账号服务启动失败，请稍后重试。',
     'login': '请先登录 JimiRig，再回到桌面提问。',
     'disabled': '当前账号的 AI 助手未启用。',
     'policy': '账号暂不可用或有待确认的协议，请在 JimiRig 查看。',
     'model': '请先在 JimiRig 选择一个可用的 AI 模型。',
-    'unavailable': 'AI 尚未就绪，请启动 JimiRig，等账号加载后回到桌面提问。',
+    'unavailable': '本机账号服务暂时不可用，请稍后再试。',
     'busy': '上一个问题仍在处理，请稍后再试。',
     'invalid': '请输入 1 至 2048 个字。',
     'timeout': '等待 AI 回答超时，未自动重试。',

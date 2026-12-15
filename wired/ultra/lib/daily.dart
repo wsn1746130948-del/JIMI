@@ -7,9 +7,13 @@ class _Daily extends StatefulWidget {
       {super.key,
       required this.host,
       required this.chat,
+      required this.cache,
+      required this.onShortcut,
       required this.openAccount});
   final RigHost host;
   final bool chat;
+  final _ChatCache cache;
+  final Future<bool> Function(String) onShortcut;
   final VoidCallback openAccount;
   @override
   State<_Daily> createState() => _DailyState();
@@ -24,8 +28,11 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
   int _request = 0, _before = 0;
   bool _offline = false, _opened = false;
   String _threadAvatar = '';
-  final _photos = <String, Future<Uint8List?>>{};
-  final _failedPhotos = <String>{};
+  String? _session;
+  bool _preview = false;
+  final _legacyPhotos = _ChatPhotos();
+  _ChatPhotos get _photos =>
+      _session == null ? _legacyPhotos : widget.cache.photos;
   static final _photoId = RegExp(r'^[a-f0-9]{32}$');
   Timer? _refresh;
 
@@ -49,8 +56,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _load();
-    } else if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden) {
+    } else {
       if (mounted) setState(_reset);
     }
   }
@@ -60,6 +66,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
     _request++;
     _refresh?.cancel();
     _forgetThread();
+    _session = null;
     _error = _taskError = '';
     _loading = _sending = false;
     _tasks = [];
@@ -86,6 +93,26 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
   void _load() {
     if (!widget.chat) _loadTasks();
     _fetch();
+  }
+
+  // A book or video selection has priority over refreshing a list.
+  // Never replace an in-flight send or lose its acknowledgement.
+  bool pauseForLibrary() {
+    if (_sending) return false;
+    _refresh?.cancel();
+    if (_loading) {
+      ++_request;
+      unawaited(widget.host.cancelPanel());
+      setState(() {
+        _loading = _preview = false;
+        _error = '';
+      });
+    }
+    return true;
+  }
+
+  void resumeAfterLibrary() {
+    if (mounted && !_sending && !_loading && _thread.isEmpty) _load();
   }
 
   Future<void> _loadTasks() async {
@@ -127,20 +154,69 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
     _items = [];
     _thread = _threadAvatar = _name = '';
     _before = 0;
-    _offline = _opened = false;
+    _offline = _opened = _preview = false;
     _text.clear();
-    _clearPhotos();
+    _legacyPhotos.clear();
   }
 
-  Future<void> _fetch({bool send = false, bool older = false}) async {
+  void _invalidate(String error) {
+    widget.cache.clear();
+    _session = null;
+    _forgetThread();
+    _error = error;
+  }
+
+  Future<String?> _currentSession() async {
+    try {
+      final marker = await widget.host.panelSession();
+      return marker == null || marker.isEmpty ? null : marker;
+    } on MissingPluginException {
+      // Older hosts can display fresh replies, never cached content.
+      return null;
+    }
+  }
+
+  void _previewRows() {
+    if (!widget.chat || _session == null) return;
+    if (_items.isNotEmpty) {
+      _preview = true;
+      return;
+    }
+    final cache = widget.cache;
+    if (_thread.isEmpty && cache.chats != null) {
+      _items = cache.chats!;
+      _preview = true;
+    } else if (_thread.isNotEmpty && cache.thread == _thread) {
+      _items = cache.messages;
+      _offline = cache.offline;
+      _preview = true;
+    }
+  }
+
+  // Do not poll messages or mark them read while checking for a sign-out.
+  Future<void> _checkThread(int token) async {
+    String? current;
+    try {
+      current = await _currentSession();
+    } on PlatformException {
+      current = null;
+    }
+    if (!mounted || token != _request) return;
+    if (current != _session) {
+      setState(() => _invalidate('session'));
+    } else {
+      _refresh = Timer(const Duration(seconds: 15), () => _checkThread(token));
+    }
+  }
+
+  static const _warmupDelays = [350, 700, 1200, 1800, 2500, 3000];
+
+  Future<void> _fetch(
+      {bool send = false, bool older = false, int retry = 0}) async {
     if (_sending || _loading || (older && _before <= 0)) return;
     final query = _text.text.trim();
-    if (send && (!_opened || _thread.isEmpty || query.isEmpty)) return;
-    if (!send && !older) {
-      for (final id in _failedPhotos) {
-        _photos.remove(id);
-      }
-      _failedPhotos.clear();
+    if (send && (!_opened || _preview || _thread.isEmpty || query.isEmpty)) {
+      return;
     }
     final token = ++_request;
     final action = send
@@ -154,27 +230,66 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
     setState(() {
       _loading = !send;
       _sending = send;
-      _error = '';
+      if (!send && !older) _opened = false;
+      if (retry == 0) _error = '';
     });
     try {
+      final expected = await _currentSession();
+      if (!mounted || token != _request) return;
+      if (_thread.isNotEmpty && expected != _session) {
+        _invalidate('session');
+        return;
+      }
+      widget.cache.bind(expected);
+      if (_session != expected) {
+        _items = [];
+        _legacyPhotos.clear();
+        _session = expected;
+      }
+      if (!send && !older) {
+        _photos.retryFailures();
+        setState(() {
+          _previewRows();
+          if (expected == null && _thread.isEmpty && _items.isEmpty) {
+            _error = 'warming';
+          }
+        });
+      }
       final reply = await widget.host.panel(action,
           thread: _thread,
+          session: expected,
           text: send ? query : null,
           before: older ? _before : null);
       if (!mounted || token != _request) return;
       final error = reply['error'] as String? ?? '';
       if (error.isNotEmpty) {
+        if (send) _opened = false;
         if (const {
           'login',
           'session',
           'policy',
           'disabled',
+          'locked',
+          'cancelled',
+          'warming',
           'start',
           'unavailable',
           'denied'
         }.contains(error)) {
-          _forgetThread();
-        } else if (_thread.isEmpty) {
+          _invalidate(error == 'warming' && retry >= _warmupDelays.length
+              ? '连接本机服务超时，请点击刷新。'
+              : error);
+          return;
+        }
+        if (expected != null) {
+          final current = await _currentSession();
+          if (!mounted || token != _request) return;
+          if (current != expected) {
+            _invalidate(send ? error : 'session');
+            return;
+          }
+        }
+        if (_thread.isEmpty) {
           _items = [];
         } else if (!send && !older) {
           _opened = false;
@@ -185,12 +300,27 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
         _error = error;
         return;
       }
+      final marker = reply['session'] as String?;
+      final confirmed = marker == '' ? null : marker;
+      // The service can become ready between a cold-start probe and the
+      // first list response. Only a fresh, unscoped list may bind this way.
+      final starting = expected == null && _thread.isEmpty;
+      if ((!starting && confirmed != expected) ||
+          (confirmed != null && await _currentSession() != confirmed)) {
+        if (mounted && token == _request) _invalidate('session');
+        return;
+      }
+      if (!mounted || token != _request) return;
+      widget.cache.bind(confirmed);
+      _session = confirmed;
+      _error = '';
       final rows = [
         for (final row in reply['items'] as List? ?? const [])
           if (row is Map) Map<String, dynamic>.from(row),
       ];
       if (_thread.isEmpty) {
         _items = rows;
+        if (widget.chat) widget.cache.rememberList(rows);
       } else {
         // Merge overlapping pages by identity, preserving repeated text. A
         // recall in this reply can also apply to a previously displayed row.
@@ -219,20 +349,30 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
               ? next
               : 0;
         }
+        widget.cache.rememberTail(_thread, _items,
+            isOffline: _offline, recalled: removed.isNotEmpty);
         if (!older && _scroll.hasClients) _scroll.jumpTo(0);
       }
     } catch (_) {
       if (mounted && token == _request) {
-        _error = send ? '结果尚未确认，请刷新会话核对后再操作。' : 'unavailable';
-        if (!send) _forgetThread();
+        _invalidate(send ? '结果尚未确认，请刷新会话核对后再操作。' : 'unavailable');
       }
     } finally {
       if (mounted && token == _request) {
         setState(() {
-          _loading = _sending = false;
+          _loading = _sending = _preview = false;
         });
-        if (widget.chat && _thread.isEmpty && _error.isEmpty) {
+        if (_error == 'warming' &&
+            !send &&
+            !older &&
+            retry < _warmupDelays.length) {
+          _refresh = Timer(Duration(milliseconds: _warmupDelays[retry]),
+              () => _fetch(retry: retry + 1));
+        } else if (widget.chat && _thread.isEmpty && _error.isEmpty) {
           _refresh = Timer(const Duration(seconds: 15), () => _fetch());
+        } else if (_thread.isNotEmpty && _session != null) {
+          _refresh =
+              Timer(const Duration(seconds: 15), () => _checkThread(token));
         }
       }
     }
@@ -259,7 +399,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
             key: Key(chat ? 'send-message' : 'add-task'),
             tooltip: chat ? '发送消息' : '添加待办',
             onPressed: chat
-                ? (!_opened || _loading || _sending
+                ? (!_opened || _preview || _loading || _sending
                     ? null
                     : () => _fetch(send: true))
                 : (_saving ? null : () => _editTask()),
@@ -271,11 +411,13 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
 
   Widget _feedback() {
     final reason = switch (_error) {
-      'start' || 'unavailable' => '账号服务还没启动。启动后回到这里就能查看。',
+      'warming' => '正在连接本机服务…',
+      'start' || 'unavailable' => '暂时连不上本机账号服务，请刷新重试。',
       'login' => '登录后可在这里查看自己的内容。',
       'disabled' => '当前账号尚未启用这项功能。',
       'policy' => '请先查看账号状态或确认用户协议。',
       'session' => '账号已切换，请重新加载。',
+      'locked' => '解锁后可再次查看会话。',
       'denied' => '此功能或会话不可用，请刷新列表。',
       'timeout' => '读取超时，请稍后刷新。',
       'cancelled' => '本次操作已停止。',
@@ -288,22 +430,19 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
           Text(reason,
               textAlign: TextAlign.center,
               style: const TextStyle(color: _muted, height: 1.55)),
-          if (const {'start', 'login', 'unavailable', 'policy'}
-              .contains(_error))
+          if (_error == 'login' || _error == 'policy')
             TextButton(
                 onPressed: widget.openAccount,
-                child: Text(_error == 'login'
-                    ? '登录 JimiRig'
-                    : _error == 'policy'
-                        ? '查看账号状态'
-                        : '启动 JimiRig')),
+                child: Text(_error == 'login' ? '登录 JimiRig' : '查看账号状态')),
+          if (_error == 'unavailable' || _error == 'start')
+            TextButton(onPressed: _load, child: const Text('重试')),
         ]));
   }
 
   Future<void> _shortcut(String route) async {
     FocusScope.of(context).unfocus();
     try {
-      if (await widget.host.route(route)) return;
+      if (await widget.onShortcut(route)) return;
     } on PlatformException {
       // Remain on the launcher if Android declined the activity.
     }
@@ -399,43 +538,6 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
         ]);
   }
 
-  void _evictPhoto(String id) {
-    _failedPhotos.remove(id);
-    final photo = _photos.remove(id);
-    if (photo != null) {
-      unawaited(photo.then((data) async {
-        if (data != null) await MemoryImage(data).evict();
-      }));
-    }
-  }
-
-  void _clearPhotos() {
-    for (final id in _photos.keys.toList()) {
-      _evictPhoto(id);
-    }
-  }
-
-  Future<Uint8List?> _photo(String id) {
-    final cached = _photos[id];
-    if (cached != null) return cached;
-    if (_photos.length >= 80) _evictPhoto(_photos.keys.first);
-    Future<Uint8List?> read() async {
-      try {
-        return await widget.host.panelAvatar(id);
-      } catch (_) {
-        return null;
-      }
-    }
-
-    final result = _photos[id] = read();
-    unawaited(result.then((bytes) {
-      if (_photos[id] == result && (bytes == null || bytes.isEmpty)) {
-        _failedPhotos.add(id);
-      }
-    }));
-    return result;
-  }
-
   Widget _avatar(String label, Object? id, {double size = 40}) {
     final fallback = CircleAvatar(
         radius: size / 2,
@@ -443,9 +545,11 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
         child: Text(label.isEmpty ? '·' : label.characters.first,
             style: const TextStyle(color: _mint, fontSize: 15)));
     if (id is! String || !_photoId.hasMatch(id)) return fallback;
+    final photo = _photos.get(id, widget.host);
     return FutureBuilder<Uint8List?>(
-        key: ValueKey(id),
-        future: _photo(id),
+        key: ObjectKey(photo),
+        initialData: photo.bytes,
+        future: photo.future,
         builder: (context, snapshot) {
           final bytes = snapshot.data;
           if (bytes == null || bytes.isEmpty) return fallback;
@@ -466,8 +570,9 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
               child: _feedback()));
     if (_items.isEmpty)
       return Center(
-          child: Text(_loading ? '正在读取会话…' : '这台手机上还没有可显示的会话。',
-              style: const TextStyle(color: _muted)));
+          child: _loading && !_preview
+              ? null
+              : const Text('这台手机上还没有可显示的会话。', style: TextStyle(color: _muted)));
     return ListView.builder(
         key: const Key('chat-list'),
         itemCount: _items.length,
@@ -490,7 +595,13 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
                   style: const TextStyle(fontSize: 12, color: _muted)),
               onTap: () {
                 final id = row['id'] as String? ?? '';
-                if (id.isEmpty || _loading) return;
+                if (id.isEmpty || (_loading && !_preview)) return;
+                if (_loading) {
+                  // Give an explicit open priority over the list refresh.
+                  ++_request;
+                  _loading = _preview = false;
+                  unawaited(widget.host.cancelPanel());
+                }
                 setState(() {
                   _thread = id;
                   _name = title;
@@ -569,8 +680,8 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
             child: _items.isEmpty && _before == 0
                 ? Center(
                     child: Text(
-                        _loading
-                            ? '正在加载聊天记录…'
+                        _loading && !_preview
+                            ? ''
                             : _error.isNotEmpty
                                 ? ''
                                 : _offline
@@ -637,8 +748,11 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
                       onPressed: _sending || _loading ? null : _load,
                       icon: const Icon(Icons.refresh_rounded, color: _muted)),
                 ])),
-            if (_loading || _sending)
-              const LinearProgressIndicator(minHeight: 2, color: _mint),
+            SizedBox(
+                height: 2,
+                child: (_loading && !_preview || _sending)
+                    ? const LinearProgressIndicator(minHeight: 2, color: _mint)
+                    : null),
             Expanded(
                 child: !widget.chat
                     ? _life()

@@ -13,7 +13,9 @@ import os
 from pathlib import Path
 import re
 import secrets
+import struct
 import time
+from urllib.parse import urlsplit
 
 
 def _files():
@@ -449,8 +451,8 @@ def _panel_gate(ui):
         return "unavailable", None
     flags = tuple(ui.feature_enabled(key) for key in (
         "chat", "friends", "groups", "send_messages", "favorites", "search",
-        "oxygen_anime", "oxygen_favorites"))
-    if not flags[4] and not (flags[0] and (flags[1] or flags[2])):
+        "oxygen_anime", "oxygen_favorites", "oxygen", "oxygen_feed", "oxygen_share"))
+    if not (flags[4] or (flags[0] and (flags[1] or flags[2])) or (flags[8] and flags[9])):
         return "disabled", None
     return "ready", (_identity(ui), flags, ui.oxygen_active)
 
@@ -472,6 +474,24 @@ def _panel_item(key, title, text, stamp="", mine=False, unread=0):
             "mine": bool(mine), "unread": max(0, min(9999, unread)) if type(unread) is int else 0}
 
 
+def _video_base(ui):
+    # The JIMI server ties every public media path to the same numeric post ID.
+    # Never pass arbitrary URLs, playback headers or account data to Android.
+    base = ui.api.base_url.rstrip("/")
+    parsed = urlsplit(base)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.query or parsed.fragment or "\\" in base or any(c.isspace() for c in base)
+            or parsed.path not in ("", "/")):
+        return ""
+    return base + "/api/oxygen/media/"
+
+
+def _video_text(value, limit):
+    if not isinstance(value, str) or "://" in value or "\0" in value:
+        return ""
+    return " ".join(value.split())[:limit]
+
+
 class _LocalPanels:
     """Read ordinary conversations only on demand. Never open a room or advance a read cursor."""
     PAGE = 24
@@ -479,11 +499,13 @@ class _LocalPanels:
     def __init__(self, ui, root):
         self.ui, self.root = ui, root
         self.scope = self.job = self.opened = None
+        self.read_request = None
         self.token = self.state = ""
         self.salt = b""
         self.checked = self.published = self.expires = 0
         self.seen, self.offered = {}, set()
         self.avatars = _PanelAvatars(self)
+        self.videos, self.video_cursor, self.video_before = {}, None, 0
         self.before = 0
         self.recalled = set()
 
@@ -498,6 +520,9 @@ class _LocalPanels:
 
     def reset(self):
         self.avatars.reset()
+        self.videos.clear()
+        self.read_request = None
+        self.video_cursor, self.video_before = None, 0
         self.before = 0
         self.recalled.clear()
         self.opened = self.scope = None
@@ -522,7 +547,7 @@ class _LocalPanels:
             if scope:
                 self.scope, self.token, self.salt = scope, secrets.token_hex(16), secrets.token_bytes(32)
         if changed or self.checked - self.published >= 20:
-            self.write("status.json", {"state": state})
+            self.write("status.json", {"state": state, "pid": os.getpid()})
             self.state, self.published = state, self.checked
 
     def opaque(self, name):
@@ -550,10 +575,10 @@ class _LocalPanels:
             before = row.get("before", 0)
             if (not _hex(key) or key in self.seen or type(ts) not in (float, int)
                     or not -3 <= time.time() - ts <= 15 or not self.active(key, self.token)
-                    or action not in ("chats", "messages", "send", "favorites")
+                    or action not in ("chats", "messages", "send", "favorites", "anime", "videos", "playVideo")
                     or type(before) is not int or not 0 <= before <= 2147483647
-                    or (before and action != "messages")
-                    or (not _hex(thread) if action in ("messages", "send") else thread != "")
+                    or (before and action not in ("messages", "videos"))
+                    or (not _hex(thread) if action in ("messages", "send", "playVideo") else thread != "")
                     or not isinstance(text, str) or len(text) > 2000 or "\0" in text
                     or (not text.strip() if action == "send" else text != "")):
                 return
@@ -566,6 +591,73 @@ class _LocalPanels:
             return
         finally:
             claim.unlink(missing_ok=True)
+
+    async def media(self, key, token, action, thread, before, scope):
+        ui = self.ui
+        if not _destination_allowed(ui, "anime" if action == "anime" else "video"):
+            raise PermissionError
+        if action == "anime":
+            share = (ui.feature_enabled("oxygen_share") and isinstance(scope, str)
+                     and re.fullmatch("[a-f0-9]{64}", scope))
+            return [], {"shareScope": scope} if share else {}
+        if action == "playVideo":
+            if thread not in self.videos:
+                raise PermissionError
+            post_id, title, source = self.videos[thread]
+            if not source or _video_base(ui) + post_id != source:
+                raise PermissionError
+            return [], {"mediaUrl": source, "mediaTitle": title}
+        if before and (before != self.video_before or not self.video_cursor):
+            raise PermissionError
+        if not _video_base(ui):
+            raise ConnectionError
+        from jimi_oxygen_feed import Feed, _LIMIT
+
+        owner = self
+
+        class PanelFeed(Feed):
+            # The launcher is independent of the active Hydrogen/Oxygen tab.
+            # Keep Feed.api's token, failover and post-request checks intact.
+            def current(self, flag="oxygen_feed"):
+                return (owner.active(key, token) and _destination_allowed(ui, "video")
+                        and ui.feature_enabled(flag))
+
+        feed = PanelFeed(ui)
+        query = {"phone": ui.phone, "ranked": 1, "limit": _LIMIT, "anime_mode": "local"}
+        if before:
+            query["cursor"] = self.video_cursor
+        result = await feed.api("feed", query=query)
+        if not feed.current():
+            raise PermissionError
+        base = _video_base(ui)
+        if not base:
+            raise ConnectionError
+        # Publish a complete page only after the account, flags and request
+        # marker have all been revalidated. Never serialize the server cursor.
+        offers = self.videos.copy() if before else {}
+        items = []
+        known = {post_id for post_id, _, _ in offers.values()}
+        rows = result.get("items", [])[:_LIMIT]
+        public = (row for row in rows if not _protected(row) and not row.get("nsfw"))
+        for row in _videos(feed, public, known):
+            post_id = row["id"]
+            source = base + post_id
+            if feed.media(row) != source:
+                continue
+            title = _video_text(row.get("title"), 190)
+            text = _video_text(row.get("text"), 180)
+            author = _video_text(row.get("author_name"), 64)
+            handle = self.opaque("video:" + post_id)
+            offers[handle] = post_id, title or text or "视频", source
+            items.append(_panel_item(handle, title or text or "视频", author or (text if title else ""),
+                                     row.get("created_at")))
+        cursor = result.get("next_cursor")
+        if (not isinstance(cursor, str) or not cursor or len(cursor) > 128
+                or cursor == query.get("cursor") or len(offers) >= 192):
+            cursor = None
+        self.videos, self.video_cursor = offers, cursor
+        self.video_before = secrets.randbelow(2147483647) + 1 if cursor else 0
+        return items, {"hasMore": bool(cursor), "before": self.video_before}
 
     def favorites(self):
         ui = self.ui
@@ -783,6 +875,8 @@ class _LocalPanels:
         try:
             if action == "favorites":
                 items = self.favorites()
+            elif action in ("anime", "videos", "playVideo"):
+                items, page = await self.media(key, token, action, thread, before, scope)
             else:
                 rooms = await self.rooms(scope)
                 if not self.active(key, token):
@@ -807,6 +901,9 @@ class _LocalPanels:
             if action == "messages":
                 error = ("暂时无法联网，本机没有这段聊天记录。" if isinstance(exc, ConnectionError)
                          else "无法获取聊天记录，请检查会话权限或刷新重试。")
+            elif action == "videos":
+                error = ("请连接 HTTPS 线路后观看视频。" if isinstance(exc, ConnectionError)
+                         else "视频暂时无法加载，请稍后刷新。")
             elif action != "send":
                 error = "暂时无法读取本机记录，请稍后再试。"
             elif getattr(exc, "code", "") in ("FEATURE_DISABLED", "MODERATION_UNAVAILABLE",
@@ -836,11 +933,122 @@ class _LocalPanels:
             if not self.job.cancelled():
                 self.job.exception()
             self.job = None
+        elif self.job and self.read_request and not self.active(*self.read_request):
+            # A cancelled read must not hold up the next tab for a whole
+            # network timeout. Never abandon an in-flight message send here.
+            self.job.cancel()
+            self.job = None
         if self.expires and now >= self.expires:
             self.path("reply.json").unlink(missing_ok=True)
             self.expires = 0
         if pending and not self.job and (args := self.take()):
+            self.read_request = args[:2] if args[2] != "send" else None
             self.job = asyncio.create_task(self.respond(*args))
+
+
+class _InboxWake:
+    """Wake the existing private inbox reader without polling more often.
+
+    The file protocol is authoritative. Unsupported runtimes, missed events
+    and queue overflow all fall back to the normal scheduled tick.
+    """
+    _WRITE = 0x00000008 | 0x00000080  # IN_CLOSE_WRITE | IN_MOVED_TO
+    _CREATE = 0x00000100
+    _IGNORED = 0x00008000
+    _EVENT = struct.Struct("=iIII")
+
+    def __init__(self, root):
+        self.root, self.loop = root, asyncio.get_running_loop()
+        self.fd, self.folder, self.session = -1, -1, -1
+        self.token, self.event = "", asyncio.Event()
+        if not hasattr(os, "O_NONBLOCK") or not hasattr(os, "O_CLOEXEC"):
+            return
+        try:
+            import ctypes
+            self.lib = ctypes.CDLL(None)
+            self.fd = self.lib.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+            if self.fd < 0:
+                return
+            self.root_watch = self._watch(root)
+            if self.root_watch < 0:
+                self.close()
+                return
+            self.loop.add_reader(self.fd, self._read)
+        except (ImportError, AttributeError, NotImplementedError, OSError, RuntimeError, ValueError):
+            self.close()
+
+    def _watch(self, directory):
+        # IN_ONLYDIR | IN_DONT_FOLLOW. No recursive scan of the files area.
+        return self.lib.inotify_add_watch(self.fd, os.fsencode(directory),
+                                          0x03000000 | self._WRITE | self._CREATE)
+
+    def _avatars(self, token):
+        if token != self.token:
+            if self.session >= 0:
+                self.lib.inotify_rm_watch(self.fd, self.session)
+            self.session, self.token = -1, token
+        base = self.root / "rig-panel-avatars"
+        if self.folder < 0:
+            self.folder = self._watch(base)
+        if self.folder >= 0 and self.session < 0 and _hex(self.token):
+            self.session = self._watch(base / self.token)
+
+    def _read(self):
+        try:
+            data = os.read(self.fd, 16384)
+        except BlockingIOError:
+            return
+        except OSError:
+            self.close()
+            return
+        offset = 0
+        while offset + self._EVENT.size <= len(data):
+            wd, mask, _, size = self._EVENT.unpack_from(data, offset)
+            offset += self._EVENT.size
+            name = data[offset:offset + size].split(b"\0", 1)[0]
+            offset += size
+            if wd < 0:
+                continue
+            if mask & self._IGNORED:
+                if wd == self.session:
+                    self.session = -1
+                if wd == self.folder:
+                    self.folder = -1
+                if wd == self.root_watch:
+                    self.close()
+                    return
+            elif wd == self.root_watch and mask & self._WRITE and name in (
+                    b"rig-panel-request.json", b"rig-ai-request.json"):
+                self.event.set()
+            elif ((wd == self.root_watch and name == b"rig-panel-avatars")
+                  or (wd == self.folder and name == self.token.encode("ascii"))):
+                # Android creates both directories lazily. Tick once now in
+                # case a marker arrived before we could subscribe to its parent.
+                self._avatars(self.token)
+                self.event.set()
+            elif wd == self.session and re.fullmatch(rb"[a-f0-9]{32}\.want", name):
+                self.event.set()
+
+    async def wait(self, seconds, token):
+        if self.fd < 0:
+            await asyncio.sleep(seconds)
+            return
+        if token != self.token:
+            self._avatars(token)
+        try:
+            await asyncio.wait_for(self.event.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+        self.event.clear()
+
+    def close(self):
+        if self.fd >= 0:
+            try:
+                self.loop.remove_reader(self.fd)
+            except (NotImplementedError, RuntimeError):
+                pass
+            os.close(self.fd)
+            self.fd = -1
 
 
 class _DesktopAI:
@@ -983,6 +1191,13 @@ class _DesktopAI:
                 self.speech.finished(key, answer)
 
     async def run(self):
+        wake = _InboxWake(self.root)
+        try:
+            await self._serve(wake)
+        finally:
+            wake.close()
+
+    async def _serve(self, wake):
         # Android HOME covers the JIMI Activity. PAUSE is expected, disconnect
         # and logout are not. No UI, feed, credentials or chat data are polled.
         while self.ui._rig_ai is self:
@@ -1017,7 +1232,7 @@ class _DesktopAI:
             except Exception:
                 self.close("unavailable")
                 return
-            await asyncio.sleep(1 if self.token or self.panels.token else 6)
+            await wake.wait(1 if self.token or self.panels.token else 6, self.panels.token)
 
 
 def start(ui):

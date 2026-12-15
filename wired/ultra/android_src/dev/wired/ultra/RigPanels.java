@@ -1,6 +1,6 @@
 package dev.wired.ultra;
 
-import android.app.ActivityManager;
+import android.app.Activity;
 import android.app.KeyguardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -37,13 +37,15 @@ final class RigPanels {
     private static final String UNKNOWN_SEND = "发送结果未确认，请在聊天记录核实，避免重复发送";
     private static Pending owner; // only accessed on the single IO thread
     private final Context app;
+    private final Activity host;
     private final File dir;
     final RigPanelAvatars avatars;
     private final Handler main = new Handler(Looper.getMainLooper());
     private volatile Pending current;
 
-    RigPanels(Context app) {
-        this.app = app;
+    RigPanels(Activity host) {
+        this.host = host;
+        this.app = host.getApplicationContext();
         dir = app.getFilesDir();
         avatars = new RigPanelAvatars(this, dir);
         IO.execute(() -> { if (owner == null) clear(); });
@@ -126,23 +128,25 @@ final class RigPanels {
 
     private static final class Pending {
         final String id = UUID.randomUUID().toString().replace("-", "");
-        final String action, thread;
+        final String action, thread, expected;
         final boolean send;
         final Long before;
         final Map<String, Object> page = new HashMap<>();
-        final long deadline;
+        final long readyBy = SystemClock.elapsedRealtime() + 15000;
+        long deadline;
+        RigMedia media;
+        int polls;
         final MethodChannel.Result result;
         String session;
         long sent;
         volatile boolean published;
-        Pending(String action, String thread, Long before, MethodChannel.Result result) {
+        Pending(String action, String thread, Long before, String expected, MethodChannel.Result result) {
             this.action = action;
+            this.expected = expected;
             this.thread = thread;
             this.before = before;
             this.result = result;
             send = "send".equals(action);
-            deadline = SystemClock.elapsedRealtime()
-                    + (send ? 30000 : "messages".equals(action) ? 28000 : 10000);
         }
     }
 
@@ -185,14 +189,8 @@ final class RigPanels {
                 "active.tmp", "request.json.tmp"}) file(name).delete();
     }
 
-    private boolean running() {
-        ActivityManager am = app.getSystemService(ActivityManager.class);
-        List<ActivityManager.RunningAppProcessInfo> list = am == null ? null : am.getRunningAppProcesses();
-        if (list == null || list.isEmpty()) return true;
-        for (ActivityManager.RunningAppProcessInfo process : list)
-            if (process.uid == android.os.Process.myUid() && app.getPackageName().equals(process.processName))
-                return true;
-        return false;
+    private boolean focused() {
+        return host.hasWindowFocus() && !host.isFinishing() && !host.isDestroyed() && unlocked();
     }
 
     boolean unlocked() {
@@ -204,13 +202,35 @@ final class RigPanels {
         return new JSONObject(read("status.json", 4096));
     }
 
-    // Avatar workers only. A cached image must never outlive its login scope.
+    // Revalidate before displaying a warm page. No cached content is shown
+    // under a previous login, a stale status file or an old binder.
+    void session(MethodChannel.Result result) {
+        if (!focused() || !RigClientService.connect(app)) {
+            result.success(null);
+            return;
+        }
+        IO.execute(() -> readSession(result, SystemClock.elapsedRealtime() + 350));
+    }
+
+    private void readSession(MethodChannel.Result result, long end) {
+        if (!RigClientService.connected() && SystemClock.elapsedRealtime() < end) {
+            IO.schedule(() -> readSession(result, end), 25, TimeUnit.MILLISECONDS);
+            return;
+        }
+        String value;
+        try { value = avatarSession(); } catch (Exception unavailable) { value = null; }
+        String session = value;
+        main.post(() -> result.success(focused() && RigClientService.connected() ? session : null));
+    }
+
+    // A cached image must never outlive its login scope.
     String avatarSession() throws Exception {
         if (!unlocked()) return null;
         JSONObject state = status();
         long age = now() - state.getLong("timestamp");
         Object token = state.opt("session");
-        return "ready".equals(state.opt("state")) && age >= -5 && age <= 60 && hex(token)
+        return RigClientService.matches(state.optInt("pid", -1))
+                && "ready".equals(state.opt("state")) && age >= -5 && age <= 60 && hex(token)
                 ? (String) token : null;
     }
 
@@ -222,40 +242,69 @@ final class RigPanels {
         Map<?, ?> input = raw instanceof Map ? (Map<?, ?>) raw : Collections.emptyMap();
         Object name = input.get("action"), thread = input.get("thread"), msg = input.get("text");
         Object before = input.get("before");
-        boolean listing = "chats".equals(name) || "favorites".equals(name);
+        Object expected = input.get("session");
+        boolean listing = "chats".equals(name) || "favorites".equals(name)
+                || "anime".equals(name) || "videos".equals(name);
         boolean send = "send".equals(name);
-        if ((!listing && !send && !"messages".equals(name))
-                || (before != null && (!"messages".equals(name) || !cursor(before)))
+        if ((!listing && !send && !"messages".equals(name) && !"playVideo".equals(name))
+                || (expected != null && !hex(expected))
+                || (("playVideo".equals(name) || send) && expected == null)
+                || (before != null && ((!"messages".equals(name) && !"videos".equals(name)) || !cursor(before)))
                 || (listing ? !"".equals(thread) : !hex(thread))
                 || (send ? !text(msg, 2000) : msg != null && !"".equals(msg))) {
             result.success(response("invalid", null));
             return;
         }
+        if (!RigClientService.connect(app)) {
+            result.success(response("start", null));
+            return;
+        }
         Pending job = current = new Pending((String) name, (String) thread,
-                before == null ? null : ((Number) before).longValue(), result);
+                before == null ? null : ((Number) before).longValue(), (String) expected, result);
         IO.execute(() -> submit(job, (String) msg));
     }
 
     private void submit(Pending job, String message) {
         if (current != job) return;
-        if (owner != null) { finish(job, "busy", null); return; }
-        owner = job;
-        try {
+        if (owner != null && owner != job) { finish(job, "busy", null); return; }
+        if (owner == null) {
+            owner = job;
             clear();
-            if (!running()) { finish(job, "start", null); return; }
-            JSONObject state = status();
-            String label = state.getString("state");
+        }
+        try {
+            if (!unlocked()) { finish(job, "cancelled", null); return; }
+            JSONObject state = null;
+            if (RigClientService.connected()) {
+                try { state = status(); } catch (JSONException | IOException starting) { /* cold boot */ }
+            }
+            long now = now();
+            boolean live = state != null && RigClientService.matches(state.optInt("pid", -1))
+                    && state.optLong("timestamp", 0) >= now - 60 && state.optLong("timestamp", 0) <= now + 5;
+            String label = live ? state.optString("state") : "";
+            if (!live || "unavailable".equals(label)) {
+                // A newly bound engine needs time to restore its account.
+                // Never retry a send, or reissue a request already published.
+                if (job.send || job.expected != null && live) {
+                    finish(job, "session", null);
+                } else if (SystemClock.elapsedRealtime() >= job.readyBy) {
+                    finish(job, "unavailable", null);
+                } else {
+                    IO.schedule(() -> submit(job, message), 100, TimeUnit.MILLISECONDS);
+                }
+                return;
+            }
             if (!"ready".equals(label)) {
                 finish(job, label.matches("login|policy|disabled") ? label : "unavailable", null);
                 return;
             }
             job.session = state.getString("session");
-            job.sent = now();
-            long age = job.sent - state.getLong("timestamp");
-            if (!hex(job.session) || age < -5 || age > 60) {
-                finish(job, "unavailable", null);
+            if (!hex(job.session) || job.expected != null && !job.expected.equals(job.session)) {
+                finish(job, "session", null);
                 return;
             }
+            job.sent = now;
+            job.deadline = SystemClock.elapsedRealtime() + (job.send ? 30000
+                    : "messages".equals(job.action) || "videos".equals(job.action) ? 28000 : 10000);
             JSONObject payload = new JSONObject().put("id", job.id).put("session", job.session)
                     .put("action", job.action).put("thread", job.thread).put("timestamp", job.sent);
             if (job.send) payload.put("text", message.trim());
@@ -273,7 +322,8 @@ final class RigPanels {
 
     private boolean valid(Pending job) throws Exception {
         JSONObject state = status();
-        return "ready".equals(state.optString("state")) && job.session.equals(state.optString("session"))
+        return RigClientService.matches(state.optInt("pid", -1))
+                && "ready".equals(state.optString("state")) && job.session.equals(state.optString("session"))
                 && job.id.equals(read("active", 32));
     }
 
@@ -302,7 +352,7 @@ final class RigPanels {
     }
 
     private static void page(Pending job, JSONObject row) throws JSONException {
-        if (!"messages".equals(job.action) && !job.send) return;
+        if (!"messages".equals(job.action) && !"videos".equals(job.action) && !job.send) return;
         Object before = row.opt("before");
         if (before != null && !cursor(before)) throw new JSONException("invalid cursor");
         job.page.put("before", before == null ? 0L : ((Number) before).longValue());
@@ -345,13 +395,14 @@ final class RigPanels {
                     } else {
                         List<Map<String, Object>> rows = items(job, row.getJSONArray("items"));
                         page(job, row);
+                        job.media = RigMedia.from(job.action, row);
                         if (!valid(job)) { finish(job, "session", null); return; }
                         finish(job, "", rows);
                     }
                     return;
                 }
             }
-            IO.schedule(() -> poll(job), Math.min(remaining, 200), TimeUnit.MILLISECONDS);
+            IO.schedule(() -> poll(job), Math.min(remaining, job.polls++ < 6 ? 32 : 160), TimeUnit.MILLISECONDS);
         } catch (Exception failure) {
             finish(job, "unavailable", null);
         }
@@ -375,7 +426,19 @@ final class RigPanels {
                 return;
             }
             Map<String, Object> data = response(outcome, items);
-            if (outcome.isEmpty()) data.putAll(job.page);
+            if (outcome.isEmpty()) {
+                if (!RigClientService.connected() || !focused()) {
+                    job.result.success(response(job.send ? UNKNOWN_SEND : "cancelled", null));
+                    return;
+                }
+                data.put("session", job.session);
+                data.putAll(job.page);
+                if (job.media != null) {
+                    boolean opened = job.media.open(host);
+                    data.put("opened", opened);
+                    if (!opened) data.put("error", "anime".equals(job.action) ? "catalog" : "player");
+                }
+            }
             job.result.success(data);
         });
     }

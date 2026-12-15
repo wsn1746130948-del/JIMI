@@ -19,8 +19,9 @@ abstract interface class RigHost {
   Future<List<Map<String, dynamic>>> tasks();
   Future<bool> saveTask(String id, String text, bool done);
   Future<bool> removeTask(String id);
+  Future<String?> panelSession();
   Future<Map<String, dynamic>> panel(String action,
-      {String thread = '', String? text, int? before});
+      {String thread = '', String? text, int? before, String? session});
   Future<Uint8List?> panelAvatar(String id);
   Future<void> cancelPanel();
   Future<Map<String, String>> preferences();
@@ -123,11 +124,18 @@ class _AndroidHost implements RigHost {
   @override
   Future<bool> removeTask(String id) => _call('removeTask', id);
   @override
+  Future<String?> panelSession() =>
+      _channel.invokeMethod<String>('panelSession');
+  @override
   Future<Map<String, dynamic>> panel(String action,
-          {String thread = '', String? text, int? before}) async =>
+          {String thread = '',
+          String? text,
+          int? before,
+          String? session}) async =>
       await _channel.invokeMapMethod<String, dynamic>('panelRequest', {
         'action': action,
         'thread': thread,
+        if (session != null && session.isNotEmpty) 'session': session,
         if (text != null) 'text': text,
         if (before != null && before > 0) 'before': before,
       }) ??

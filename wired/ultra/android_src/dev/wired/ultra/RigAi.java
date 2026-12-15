@@ -41,6 +41,7 @@ final class RigAi {
         final String thread;
         final MethodChannel.Result result;
         final long deadline = SystemClock.elapsedRealtime() + TIMEOUT_MS;
+        final long readyBy = SystemClock.elapsedRealtime() + 15000;
         long sent, claimDeadline;
         String session;
 
@@ -163,17 +164,32 @@ final class RigAi {
             result.success(response("", "invalid"));
             return;
         }
+        // Bind only for an explicit question. Opening the assistant or
+        // issuing a local device command does not start the client.
+        if (!RigClientService.connect(context)) {
+            result.success(response("", "start"));
+            return;
+        }
         Pending job = current = new Pending((String) thread, result);
         IO.execute(() -> submit(job, text));
     }
 
     private void submit(Pending job, String text) {
         if (current != job) return;
-        if (owner != null) { finish(job, "", "busy"); return; }
-        owner = job;
+        if (owner != null && owner != job) { finish(job, "", "busy"); return; }
         try {
-            clear();
-            String status = state();
+            if (owner == null) {
+                owner = job;
+                clear();
+            }
+            String status = RigClientService.connected() ? state() : "start";
+            // Only wait for the local session before publication. Never
+            // resubmit a claimed or potentially billed question.
+            if (("start".equals(status) || "unavailable".equals(status))
+                    && SystemClock.elapsedRealtime() < job.readyBy) {
+                IO.schedule(() -> submit(job, text), 180, TimeUnit.MILLISECONDS);
+                return;
+            }
             if (!"ready".equals(status)) { finish(job, "", status); return; }
             job.session = session();
             if (job.session.isEmpty()) { finish(job, "", "session"); return; }

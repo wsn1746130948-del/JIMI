@@ -544,7 +544,6 @@ class _ConversationState extends State<_Conversation>
       _ => '设备助手',
     };
     final accessHint = switch (_access) {
-      'start' || 'unavailable' => '启动 JimiRig',
       'login' => '登录 JimiRig',
       'model' => '选择模型',
       'policy' => '查看账号状态',
@@ -616,9 +615,7 @@ class _ConversationState extends State<_Conversation>
                           child: Text(
                             _brain.answer.isNotEmpty
                                 ? _brain.answer
-                                : (accessHint == '启动 JimiRig'
-                                    ? '本机指令可用，启动后也能在这里问 AI。'
-                                    : '今天想聊点什么？'),
+                                : '今天想聊点什么？',
                             textAlign: TextAlign.center,
                             style: const TextStyle(fontSize: 17, height: 1.5),
                           )),
