@@ -279,7 +279,6 @@ extension _Panels on _SurfaceState {
                 _header(
                     '应用',
                     Row(mainAxisSize: MainAxisSize.min, children: [
-                      const Text('长按固定或移除', style: TextStyle(color: _muted)),
                       IconButton(
                           key: const Key('drawer-return'),
                           tooltip: '返回桌面',
@@ -294,7 +293,7 @@ extension _Panels on _SurfaceState {
                 autocorrect: false,
                 enableSuggestions: false,
                 decoration: InputDecoration(
-                  hintText: '搜索应用或包名',
+                  hintText: '搜索应用',
                   filled: true,
                   fillColor: const Color(0xaa213449),
                   border: OutlineInputBorder(
@@ -343,191 +342,10 @@ extension _Panels on _SurfaceState {
         ),
       );
 
-  Widget _controls() {
-    final d = _info;
-    final enabled = d['global'] == true;
-    String format(String key, String unit, [double ratio = 1]) => d[key] is num
-        ? ((d[key] as num) / ratio)
-                .toStringAsFixed(ratio == 1 && key != 'temp' ? 0 : 1) +
-            unit
-        : '—';
-    const gb = 1073741824.0;
-    return ListView(
-      physics: const ClampingScrollPhysics(),
-      padding: const EdgeInsets.symmetric(horizontal: 20),
-      children: [
-        _header(
-            '控制中心',
-            IconButton(
-                icon: const Icon(Icons.settings_outlined),
-                tooltip: '系统设置',
-                onPressed: () => _action('settings'))),
-        _panel(Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            Expanded(
-                child: Text(d['model'] ?? '设备',
-                    style: const TextStyle(
-                        fontSize: 21, fontWeight: FontWeight.w600))),
-            Text('Android ${d['android'] ?? '—'}',
-                style: const TextStyle(color: _muted)),
-          ]),
-          const SizedBox(height: 16),
-          Row(children: [
-            _reading(
-                d['charging'] == true ? '充电中' : '电池', format('battery', '%')),
-            _reading('电池温度', format('temp', '°C')),
-            _reading('刷新率', format('hz', ' Hz')),
-          ]),
-          const Divider(color: Colors.white12, height: 28),
-          _gauge('内存', d['ramFree'], d['ramTotal'],
-              format('ramFree', ' GiB 可用', gb)),
-          const SizedBox(height: 12),
-          _gauge('存储', d['storageFree'], d['storageTotal'],
-              format('storageFree', ' GiB 可用', gb)),
-        ])),
-        const SizedBox(height: 14),
-        _panel(Column(children: [
-          Row(children: [
-            _shortcut(Icons.flashlight_on_outlined, '手电筒', 'torch'),
-            _shortcut(Icons.wifi_tethering_rounded, '热点', 'hotspot'),
-            _shortcut(Icons.do_not_disturb_on_outlined, '勿扰', 'dnd'),
-          ]),
-          const SizedBox(height: 12),
-          Row(children: [
-            _shortcut(Icons.wifi_rounded, '无线网络', 'wifi'),
-            _shortcut(Icons.bluetooth_rounded, '蓝牙', 'bluetooth'),
-            _shortcut(Icons.volume_up_rounded, '声音', 'sound')
-          ]),
-          const SizedBox(height: 12),
-          Row(children: [
-            _shortcut(Icons.brightness_6_rounded, '显示', 'display'),
-            _shortcut(Icons.battery_charging_full_rounded, '电池', 'battery'),
-            _shortcut(Icons.camera_alt_outlined, '相机', 'camera')
-          ]),
-        ])),
-        const SizedBox(height: 14),
-        _panel(Column(children: [
-          _setting(
-              '默认助手',
-              d['assistant'] == true
-                  ? d['assistPowerMs'] is int
-                      ? 'Jimi · 长按电源键 ${(d["assistPowerMs"] as int) / 1000} 秒，或轻点桌面角色'
-                      : 'Jimi · 可从其他应用唤起'
-                  : '在系统的数字助理设置中选择 Jimi',
-              'assistantSettings',
-              d['assistant'] == true),
-          const Divider(color: Colors.white12, height: 24),
-          _setting(
-              '修改系统设置',
-              d['writeSettings'] == true ? '已允许调节屏幕亮度和自动旋转' : '允许后可调节亮度和自动旋转',
-              'writeSettings',
-              d['writeSettings'] == true),
-          const Divider(color: Colors.white12, height: 24),
-          _setting(
-              '全局侧栏',
-              enabled
-                  ? (d['overlayReady'] == false ? '已连接，侧栏当前不可见' : '轻触展开，拖动调整位置')
-                  : '可选 · 在屏幕边缘显示可拖动的快捷菜单',
-              'accessibility',
-              enabled),
-          if (enabled)
-            Padding(
-                padding: const EdgeInsets.only(top: 12),
-                child: Row(children: [
-                  _shortcut(
-                      Icons.notifications_none_rounded, '通知', 'notifications'),
-                  _shortcut(Icons.dashboard_customize_outlined, '快捷设置',
-                      'quickSettings'),
-                  _shortcut(Icons.view_carousel_outlined, '最近任务', 'recents'),
-                  _shortcut(Icons.lock_outline_rounded, '锁屏', 'lock'),
-                ])),
-          const Divider(color: Colors.white12, height: 24),
-          _setting('默认桌面', d['home'] == true ? 'Jimi' : '在系统设置中选择桌面',
-              'homeSettings', d['home'] == true),
-          const Divider(color: Colors.white12, height: 24),
-          _setting(
-              '应用权限',
-              [
-                if (d['microphone'] is bool)
-                  d['microphone'] == true ? '麦克风已允许' : '麦克风未授权',
-                if (d['camera'] is bool)
-                  d['camera'] == true ? '相机已允许' : '相机未授权',
-                d['permissions'] ?? '查看已授予的权限'
-              ].join(' · '),
-              'permissions',
-              false),
-          const Divider(color: Colors.white12, height: 24),
-          _setting('自动校时', d['autoTime'] == true ? '已开启 · 使用系统网络时间' : '检查日期与时间',
-              'dateSettings', d['autoTime'] == true),
-        ])),
-        const SizedBox(height: 12),
-      ],
-    );
-  }
-
-  Widget _setting(String title, String detail, String action, bool enabled) =>
-      InkWell(
-        onTap: () => _action(action),
-        child: Row(children: [
-          Expanded(
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                Text(title,
-                    style: const TextStyle(
-                        fontSize: 16, fontWeight: FontWeight.w500)),
-                const SizedBox(height: 4),
-                Text(detail,
-                    style: const TextStyle(fontSize: 12, color: _muted)),
-              ])),
-          if (enabled)
-            const Icon(Icons.check_circle_outline_rounded,
-                color: _mint, size: 18),
-          const Icon(Icons.chevron_right_rounded, color: _muted),
-        ]),
-      );
-  Widget _shortcut(IconData icon, String label, String name) => Expanded(
-          child: InkWell(
-        onTap: name == 'torch' ? _toggleTorch : () => _action(name),
-        borderRadius: BorderRadius.circular(16),
-        child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            child: Column(children: [
-              Icon(icon, color: _mint),
-              const SizedBox(height: 6),
-              Text(label, style: const TextStyle(fontSize: 13)),
-            ])),
-      ));
-  Widget _reading(String label, String value) => Expanded(
-          child:
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text(label, style: const TextStyle(fontSize: 12, color: _muted)),
-        FittedBox(
-            child: Text(value,
-                style: const TextStyle(fontSize: 21, color: _mint))),
-      ]));
-  Widget _gauge(String title, dynamic free, dynamic total, String label) =>
-      Row(children: [
-        Text(title),
-        const SizedBox(width: 12),
-        Expanded(
-            child: free is num && total is num && total > 0
-                ? LinearProgressIndicator(
-                    value: (1 - free / total).clamp(0.0, 1.0),
-                    borderRadius: BorderRadius.circular(3),
-                    color: _mint,
-                    backgroundColor: Colors.white12,
-                  )
-                : const SizedBox.shrink()),
-        const SizedBox(width: 12),
-        Text(label, style: const TextStyle(fontSize: 12, color: _muted)),
-      ]);
-  Widget _panel(Widget content) => Container(
-        padding: const EdgeInsets.all(18),
-        decoration: BoxDecoration(
-            color: const Color(0xbc15263e),
-            border: Border.all(color: Colors.white12),
-            borderRadius: BorderRadius.circular(26)),
-        child: content,
-      );
+  Widget _controls() => _ControlCenter(
+      host: host,
+      info: _info,
+      active: _index == 0,
+      action: _action,
+      error: _tip);
 }

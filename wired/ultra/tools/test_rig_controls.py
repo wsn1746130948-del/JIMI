@@ -80,6 +80,8 @@ class Check {
                 break;
             case "blocked":
                 home.permitted = false;
+                run("torch", "query", null, false);
+                assert home.requests == 0 && camera.callback == null;
                 run("torch", "on", null, false);
                 assert home.requests == 1 && camera.callback == null;
                 home.permitted = true;
@@ -140,16 +142,32 @@ class Check {
                 r.allow = true;
                 r.failBrightness = true;
                 run("brightness", "set", 50, false);
-                assert r.get("mode") == 1; // auto restored when setting the level failed
+                assert r.get("mode") == 1; // even a failed level change keeps automatic mode
                 r.failBrightness = false;
                 assert run("brightness", "set", 50, true).get("value").equals(50);
-                assert r.get("mode") == 0 && r.get("level") == 128;
+                assert r.get("mode") == 1 && r.get("level") == 22;
+                run("brightness", "up", null, true);
+                assert r.get("mode") == 1 && r.get("level") > 22;
+                run("brightness", "manual", null, true);
+                run("brightness", "down", null, true);
+                assert r.get("mode") == 0 && r.get("level") == 22;
                 run("brightness", "down", 90, true);
                 assert r.get("level") == 1;
                 run("brightness", "up", null, true);
                 assert r.get("level") > 1;
                 run("brightness", "auto", null, true);
                 assert r.get("mode") == 1;
+                int last = 0;
+                for (int i = 0; i <= 100; i++) {
+                    run("brightness", "set", i, true);
+                    assert r.get("mode") == 1 && r.get("level") >= last;
+                    last = r.get("level");
+                }
+                assert last == 255;
+                r.put("level", 4);
+                assert run("brightness", "query", null, true).get("value").equals(19);
+                run("brightness", "up", null, true);
+                assert r.get("level") > 4 && r.get("mode") == 1;
                 assert run("rotation", "on", null, true).get("enabled").equals(true);
                 assert run("rotation", "off", null, true).get("enabled").equals(false);
                 home.focused = false;

@@ -3,13 +3,14 @@ part of 'anime_companion.dart';
 /// World-space pivots for the 1002 x 1569 standing cel. A single drawing
 /// continues under the dock. No per-frame decoding or image readback.
 class _Figure extends StatefulWidget {
-  const _Figure(this.frame, this.mode, this.reduced, this.enabled,
-      this.blinkOnly, this.bottomExtension, this.motion);
+  const _Figure(this.frame, this.mode, this.reduced, this.enabled, this.idle,
+      this.bottomExtension, this.motion);
   final ValueNotifier<bool>? motion;
   final double bottomExtension;
   final int frame;
   final String mode;
-  final bool reduced, enabled, blinkOnly;
+  final bool reduced, enabled;
+  final _IdleBeat? idle;
 
   @override
   State<_Figure> createState() => _FigureState();
@@ -109,7 +110,8 @@ class _FigureState extends State<_Figure> with SingleTickerProviderStateMixin {
             valueListenable: _pose,
             builder: (_, angle, child) => CustomPaint(
               painter: _FigurePainter(_cel?.image, angle, widget.frame,
-                  widget.mode, widget.blinkOnly, widget.bottomExtension),
+                  widget.mode, widget.reduced, widget.bottomExtension,
+                  idle: widget.idle, velocity: _pose.velocity),
               size: Size.infinite,
             ),
           ),
@@ -118,10 +120,12 @@ class _FigureState extends State<_Figure> with SingleTickerProviderStateMixin {
 }
 
 class _FigurePainter extends CustomPainter {
-  _FigurePainter(this.cel, this.angle, this.frame, this.mode, this.blinkOnly,
-      this.bottomExtension);
-  final double bottomExtension;
-  final bool blinkOnly;
+  _FigurePainter(this.cel, this.angle, this.frame, this.mode, this.reduced,
+      this.bottomExtension,
+      {this.idle, this.velocity = 0});
+  final double bottomExtension, velocity;
+  final bool reduced;
+  final _IdleBeat? idle;
   final ui.Image? cel;
   final double angle;
   final int frame;
@@ -319,6 +323,21 @@ class _FigurePainter extends CustomPainter {
   static final _backLegs = Path()
     ..addRect(const Rect.fromLTWH(350, 925, 280, 635));
 
+  // Each tail hangs from its own pivot behind the ear. A gust reaches the
+  // windward side first. Offset the two damped swings and smoothly return
+  // both to zero before yielding to the system's static artwork.
+  double _tail(double progress, bool right, double wind) {
+    if (wind == 0 || progress == 0) return 0;
+    final delay = right == (wind > 0) ? 0.0 : .095;
+    final phase = (progress - delay) / (1 - delay);
+    if (phase <= 0) return 0;
+    final envelope = math.sin(math.pi * phase);
+    return wind *
+        envelope *
+        envelope *
+        math.sin((right ? 2.35 : 2.15) * math.pi * phase - .63);
+  }
+
   @override
   void paint(Canvas c, Size size) {
     final image = cel;
@@ -332,12 +351,24 @@ class _FigurePainter extends CustomPainter {
     c.scale(s);
     final paint = Paint()..filterQuality = FilterQuality.low;
     final active = mode == 'speaking';
+    final beat = idle;
+    final progress = beat == null ? 0.0 : frame / _IdleBeat.frames;
+    final weight = .5 - .5 * math.cos(2 * math.pi * progress);
+    final breath = beat == _IdleBeat.breath;
     final t = frame * (active ? .14 : math.pi / 10);
-    final quiet =
-        frame == 0 || blinkOnly ? 0.0 : math.sin(t) * (1 - math.cos(t)) * .5;
+    final quiet = beat == null
+        ? math.sin(t) * (1 - math.cos(t)) * .5
+        : breath
+            ? weight
+            : 0.0;
     final swing = angle.clamp(-1.12, 1.12);
-    final lean = (swing * .038 + quiet * .01).clamp(-.04, .04);
-    final sway = swing * .045 - quiet * .031;
+    final shift = (beat?.lean ?? 0) * weight;
+    final lean = (swing * .038 + shift + (beat == null ? quiet * .01 : 0))
+        .clamp(-.04, .04);
+    final sway = swing * .045 - quiet * .031 + shift * .65;
+    // The drag spring gives its velocity to loose hair and jewellery on
+    // release. No separate ticker needs to run while a gesture is held.
+    final lag = reduced ? 0.0 : (velocity * .0032).clamp(-.032, .032);
     void joint(double x, double y, double a) {
       c.translate(x, y);
       c.rotate(a);
@@ -377,15 +408,17 @@ class _FigurePainter extends CustomPainter {
     joint(498, 635, -lean * .19);
     layer(_skirt);
     c.restore();
+    if (breath) c.translate(0, -3.2 * weight);
     joint(498, 632, lean);
     // Silver tails and cuffs rotate from different joints. The lower hem
     // counterbalances the upper body while the belt stays at the waist.
     for (final right in [false, true]) {
       final side = right ? 1 : -1;
-      sides(_hair, 351, 208, -lean * .75 + sway * .26 - side * quiet * .027,
-          right: right);
+      final wind = _tail(progress, right, beat?.wind ?? 0);
+      final hair = -lean * .75 + sway * .26 - side * quiet * .027 + lag + wind;
+      sides(_hair, 351, 208, hair.clamp(-.055, .055), right: right);
       sides(_arm, 341, 567,
-          -lean * .5 - side * (.034 * swing.abs() + .024 * quiet),
+          -lean * .5 - side * (.034 * swing.abs() + .024 * quiet + shift.abs()),
           right: right);
     }
     layer(_upperBody);
@@ -396,11 +429,11 @@ class _FigurePainter extends CustomPainter {
     layer(_belt);
     for (final right in [false, true]) {
       c.save();
-      joint(right ? 602 : 395, 231, -lean - sway * .85);
+      joint(right ? 602 : 395, 231, -lean - sway * .85 + lag * .6);
       layer(right ? _jewelR : _jewelL);
       c.restore();
     }
-    final blink = frame % 78;
+    final blink = beat == null ? frame % 78 : frame - (beat.blink ?? 78) + 6;
     if (blink >= 6 && blink <= 11 && swing.abs() < .04) {
       final amount = const [.3, .8, 1.0, 1.0, .65, .2][blink - 6];
       for (final x in [454.0, 543.0]) {
@@ -454,7 +487,9 @@ class _FigurePainter extends CustomPainter {
       cel != old.cel ||
       bottomExtension != old.bottomExtension ||
       angle != old.angle ||
+      velocity != old.velocity ||
       mode != old.mode ||
       frame != old.frame ||
-      blinkOnly != old.blinkOnly;
+      reduced != old.reduced ||
+      idle != old.idle;
 }

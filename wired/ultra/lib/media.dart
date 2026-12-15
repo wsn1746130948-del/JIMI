@@ -5,10 +5,10 @@ String _mediaError(String error) => switch (error) {
       'policy' => '请先查看账号状态或确认用户协议。',
       'disabled' || 'denied' => '当前账号无法访问这项内容。',
       'session' => '账号状态已改变，请重新打开。',
-      'player' => '播放器暂时无法打开。',
-      'catalog' => '本机番剧库暂时无法打开。',
+      'player' => '无法打开播放器',
+      'catalog' => '无法打开番剧库',
       'timeout' => '连接超时，请再试一次。',
-      'unavailable' || 'start' || 'warming' => '暂时连不上本机账号服务。',
+      'unavailable' || 'start' || 'warming' => '暂时无法连接账号服务',
       'busy' => '上一项操作还在进行中。',
       _ => error.isNotEmpty ? error : '暂时无法打开。'
     };
@@ -202,34 +202,25 @@ class _VideoShelfState extends State<_VideoShelf> with WidgetsBindingObserver {
         .whereType<String>()
         .where((s) => s.isNotEmpty)
         .join('   ·   ');
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Material(
-        color: const Color(0x67182c47),
-        borderRadius: BorderRadius.circular(20),
-        clipBehavior: Clip.antiAlias,
-        child: ListTile(
-          key: ValueKey('video-$id'),
-          contentPadding:
-              const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
-          leading: CircleAvatar(
-              backgroundColor: const Color(0x283adbc2),
-              child: _playing == id
-                  ? const SizedBox.square(
-                      dimension: 17,
-                      child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.play_arrow_rounded, color: _mint)),
-          title: Text(item['title'] as String? ?? '视频',
-              maxLines: 2, overflow: TextOverflow.ellipsis),
-          subtitle: subtitle.isEmpty
-              ? null
-              : Text(subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: _muted, fontSize: 12)),
-          onTap: _loading || _playing.isNotEmpty ? null : () => _read(play: id),
-        ),
-      ),
+    return ListTile(
+      key: ValueKey('video-$id'),
+      contentPadding: const EdgeInsets.symmetric(vertical: 7),
+      leading: CircleAvatar(
+          backgroundColor: Colors.white12,
+          child: _playing == id
+              ? const SizedBox.square(
+                  dimension: 17,
+                  child: CircularProgressIndicator(strokeWidth: 2))
+              : const Icon(Icons.play_arrow_rounded, color: Colors.white)),
+      title: Text(item['title'] as String? ?? '视频',
+          maxLines: 2, overflow: TextOverflow.ellipsis),
+      subtitle: subtitle.isEmpty
+          ? null
+          : Text(subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: _muted, fontSize: 12)),
+      onTap: _loading || _playing.isNotEmpty ? null : () => _read(play: id),
     );
   }
 
@@ -261,7 +252,7 @@ class _VideoShelfState extends State<_VideoShelf> with WidgetsBindingObserver {
         Padding(
             padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
             child: Column(children: [
-              Text(_mediaError(_error)),
+              if (_error != 'login') Text(_mediaError(_error)),
               if (_error == 'policy' || _error == 'login')
                 TextButton(
                     onPressed: widget.onAccount,
@@ -270,24 +261,30 @@ class _VideoShelfState extends State<_VideoShelf> with WidgetsBindingObserver {
                 TextButton(onPressed: () => _read(), child: const Text('重新加载'))
             ])),
       Expanded(
-          child: ListView.builder(
-              controller: _scroll,
-              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 4),
-              itemCount: items.length + 1,
-              itemBuilder: (_, index) {
-                if (index < items.length) return _row(items[index]);
-                return Column(children: [
-                  if (!_loading && items.isEmpty && _error.isEmpty)
-                    const Padding(
-                        padding: EdgeInsets.all(24),
-                        child: Text('这批推荐里还没有视频。')),
-                  if (_visible && cache.next > 0 && !_loading)
-                    TextButton(
-                        key: const Key('video-more'),
-                        onPressed: () => _read(more: true),
-                        child: const Text('加载更多')),
-                ]);
-              })),
+          child: Material(
+              type: MaterialType.transparency,
+              child: ListView.separated(
+                  separatorBuilder: (_, i) => i + 1 == items.length
+                      ? const SizedBox.shrink()
+                      : const Divider(
+                          height: 1, indent: 56, color: Colors.white12),
+                  controller: _scroll,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 18, vertical: 4),
+                  itemCount: items.length + 1,
+                  itemBuilder: (_, index) {
+                    if (index < items.length) return _row(items[index]);
+                    return Column(children: [
+                      if (!_loading && items.isEmpty && _error.isEmpty)
+                        const Padding(
+                            padding: EdgeInsets.all(24), child: Text('暂无推荐视频')),
+                      if (_visible && cache.next > 0 && !_loading)
+                        TextButton(
+                            key: const Key('video-more'),
+                            onPressed: () => _read(more: true),
+                            child: const Text('加载更多')),
+                    ]);
+                  }))),
     ]);
   }
 }

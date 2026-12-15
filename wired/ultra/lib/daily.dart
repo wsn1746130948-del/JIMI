@@ -25,6 +25,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
   List<Map<String, dynamic>> _tasks = [], _items = [];
   bool _loading = false, _sending = false, _saving = false;
   String _thread = '', _name = '', _error = '', _taskError = '';
+  String? _timeFor;
   int _request = 0, _before = 0;
   bool _offline = false, _opened = false;
   String _threadAvatar = '';
@@ -153,6 +154,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
   void _forgetThread() {
     _items = [];
     _thread = _threadAvatar = _name = '';
+    _timeFor = null;
     _before = 0;
     _offline = _opened = _preview = false;
     _text.clear();
@@ -277,7 +279,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
           'denied'
         }.contains(error)) {
           _invalidate(error == 'warming' && retry >= _warmupDelays.length
-              ? '连接本机服务超时，请点击刷新。'
+              ? '连接超时，请刷新。'
               : error);
           return;
         }
@@ -337,6 +339,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
         }
         _items = ordered.values.toList();
         if (send) {
+          _timeFor = null;
           _text.clear();
         } else {
           _opened = true;
@@ -394,7 +397,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
               borderRadius: BorderRadius.circular(23),
               borderSide: BorderSide.none),
           counterText: '',
-          hintText: chat ? '输入消息' : '添加一件事',
+          hintText: chat ? '输入消息' : '添加本机待办',
           suffixIcon: IconButton(
             key: Key(chat ? 'send-message' : 'add-task'),
             tooltip: chat ? '发送消息' : '添加待办',
@@ -411,25 +414,26 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
 
   Widget _feedback() {
     final reason = switch (_error) {
-      'warming' => '正在连接本机服务…',
-      'start' || 'unavailable' => '暂时连不上本机账号服务，请刷新重试。',
-      'login' => '登录后可在这里查看自己的内容。',
-      'disabled' => '当前账号尚未启用这项功能。',
+      'warming' => '连接中…',
+      'start' || 'unavailable' => '暂时无法连接账号服务',
+      'login' => '',
+      'disabled' => '当前账号未启用此功能',
       'policy' => '请先查看账号状态或确认用户协议。',
       'session' => '账号已切换，请重新加载。',
       'locked' => '解锁后可再次查看会话。',
       'denied' => '此功能或会话不可用，请刷新列表。',
       'timeout' => '读取超时，请稍后刷新。',
       'cancelled' => '本次操作已停止。',
-      'busy' => '还有一项操作正在处理，请稍后刷新。',
+      'busy' => '正在处理，请稍后刷新。',
       _ => _error,
     };
     return Padding(
         padding: const EdgeInsets.symmetric(vertical: 16),
         child: Column(children: [
-          Text(reason,
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: _muted, height: 1.55)),
+          if (reason.isNotEmpty)
+            Text(reason,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: _muted, height: 1.55)),
           if (_error == 'login' || _error == 'policy')
             TextButton(
                 onPressed: widget.openAccount,
@@ -455,9 +459,8 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
         key: const Key('life-content'),
         padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
         children: [
-          Text(
-              '${now.month} 月 ${now.day} 日   ·   星期${'一二三四五六日'[now.weekday - 1]}',
-              style: const TextStyle(color: _mint, letterSpacing: 1.1)),
+          Text('${now.month}月${now.day}日  星期${'一二三四五六日'[now.weekday - 1]}',
+              style: const TextStyle(color: _muted)),
           const SizedBox(height: 16),
           Row(children: [
             for (final entry in const [
@@ -471,13 +474,10 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
                       child: TextButton(
                           key: Key('quick-' + entry.$1),
                           style: TextButton.styleFrom(
-                              foregroundColor: Colors.white,
-                              backgroundColor: const Color(0x442f597a),
-                              shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(19))),
+                              foregroundColor: Colors.white),
                           onPressed: () => _shortcut(entry.$1),
                           child: Column(children: [
-                            Icon(entry.$3, color: _mint, size: 22),
+                            Icon(entry.$3, size: 24),
                             const SizedBox(height: 5),
                             Text(entry.$2)
                           ])))),
@@ -488,17 +488,14 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
                 child: Text('今日待办',
                     style:
                         TextStyle(fontSize: 22, fontWeight: FontWeight.w600))),
-            Text(
-                '${_tasks.where((row) => row['done'] == true).length} / ${_tasks.length}',
-                style: const TextStyle(color: _muted)),
+            if (_tasks.isNotEmpty)
+              Text(
+                  '${_tasks.where((row) => row['done'] == true).length} / ${_tasks.length}',
+                  style: const TextStyle(color: _muted)),
           ]),
           const SizedBox(height: 14),
           _input(chat: false),
           if (_taskError.isNotEmpty) Text(_taskError),
-          if (_tasks.isEmpty)
-            const Padding(
-                padding: EdgeInsets.symmetric(vertical: 18),
-                child: Text('待办只保存在这台手机上。', style: TextStyle(color: _muted))),
           for (final task in _tasks)
             ListTile(
                 contentPadding: EdgeInsets.zero,
@@ -526,7 +523,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
           else if (_items.isEmpty && !_loading)
             const Padding(
                 padding: EdgeInsets.only(top: 22),
-                child: Text('暂无可显示的本机收藏。', style: TextStyle(color: _muted))),
+                child: Text('暂无收藏', style: TextStyle(color: _muted))),
           for (final item in _items)
             ListTile(
                 contentPadding: EdgeInsets.zero,
@@ -572,7 +569,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
       return Center(
           child: _loading && !_preview
               ? null
-              : const Text('这台手机上还没有可显示的会话。', style: TextStyle(color: _muted)));
+              : const Text('暂无会话', style: TextStyle(color: _muted)));
     return ListView.builder(
         key: const Key('chat-list'),
         itemCount: _items.length,
@@ -591,8 +588,6 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(color: _muted)),
-              trailing: Text(row['time'] as String? ?? '',
-                  style: const TextStyle(fontSize: 12, color: _muted)),
               onTap: () {
                 final id = row['id'] as String? ?? '';
                 if (id.isEmpty || (_loading && !_preview)) return;
@@ -604,6 +599,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
                 }
                 setState(() {
                   _thread = id;
+                  _timeFor = null;
                   _name = title;
                   _threadAvatar = row['avatar'] as String? ?? '';
                   _before = 0;
@@ -617,6 +613,9 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
 
   Widget _bubble(BuildContext context, Map<String, dynamic> row) {
     final mine = row['mine'] == true;
+    final id = row['id'] as String? ?? '';
+    final time = row['time'] as String? ?? '';
+    void toggleTime() => setState(() => _timeFor = _timeFor == id ? null : id);
     final sender = row['title'] as String? ?? '';
     final portrait = row['avatar'] as String? ?? '';
     final avatar = _avatar(
@@ -655,11 +654,14 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
                                   style: const TextStyle(
                                       color: _mint, fontSize: 12)),
                             SelectableText(row['text'] as String? ?? '',
+                                onTap: id.isNotEmpty && time.isNotEmpty
+                                    ? toggleTime
+                                    : null,
                                 style: TextStyle(
                                     color: mine ? _night : Colors.white,
                                     fontSize: 16)),
-                            if ((row['time'] as String? ?? '').isNotEmpty)
-                              Text(row['time'] as String,
+                            if (_timeFor == id && time.isNotEmpty)
+                              Text(time,
                                   style: TextStyle(
                                       color: mine
                                           ? const Color(0x99081424)
@@ -674,8 +676,8 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
         if (_offline)
           const Padding(
               padding: EdgeInsets.only(bottom: 8),
-              child: Text('离线记录 · 刷新可重新连接',
-                  style: TextStyle(color: _muted, fontSize: 12))),
+              child:
+                  Text('离线记录', style: TextStyle(color: _muted, fontSize: 12))),
         Expanded(
             child: _items.isEmpty && _before == 0
                 ? Center(
@@ -711,14 +713,12 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
       ]);
 
   @override
-  Widget build(BuildContext context) => Container(
-      margin: const EdgeInsets.fromLTRB(12, 12, 12, 0),
-      decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(32),
-          color: const Color(0xe6102039),
-          border: Border.all(color: Colors.white.withAlpha(35))),
+  Widget build(BuildContext context) => Padding(
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
       child: Material(
-          type: MaterialType.transparency,
+          color: const Color(0xbf102039),
+          borderRadius: BorderRadius.circular(24),
+          clipBehavior: Clip.antiAlias,
           child: Column(children: [
             Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 10, 6),

@@ -27,9 +27,33 @@ import java.util.Map;
 final class RigDevice {
     private RigDevice() {}
 
-    static Map<String, Object> snapshot(Context context, boolean connected) {
+    static Map<String, Object> snapshot(Context context, boolean connected, Object scope) {
         Map<String, Object> data = new HashMap<>();
         data.put("global", connected);
+        ResolveInfo home = context.getPackageManager().resolveActivity(
+                new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY);
+        data.put("home", home != null && home.activityInfo != null &&
+                context.getPackageName().equals(home.activityInfo.packageName));
+        PowerManager power = context.getSystemService(PowerManager.class);
+        if (power != null) {
+            data.put("powerSave", power.isPowerSaveMode());
+            if (Build.VERSION.SDK_INT >= 29) data.put("thermal", power.getCurrentThermalStatus());
+        }
+        Intent charge = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (charge != null) {
+            int level = charge.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+            int scale = charge.getIntExtra(BatteryManager.EXTRA_SCALE, 0);
+            if (level >= 0 && scale > 0 && level <= scale) data.put("battery", Math.round(level * 100f / scale));
+            int status = charge.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN);
+            if (status != BatteryManager.BATTERY_STATUS_UNKNOWN) {
+                data.put("charging", status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                        status == BatteryManager.BATTERY_STATUS_FULL);
+            }
+            if (charge.hasExtra(BatteryManager.EXTRA_TEMPERATURE)) {
+                data.put("temp", charge.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10d);
+            }
+        }
+        if ("home".equals(scope)) return data;
         data.put("writeSettings", Settings.System.canWrite(context));
         data.put("microphone", context.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
                 == PackageManager.PERMISSION_GRANTED);
@@ -50,6 +74,7 @@ final class RigDevice {
             }
         } catch (SecurityException ignored) { /* Not readable on all Android versions. */ }
         data.put("autoTime", Settings.Global.getInt(context.getContentResolver(), Settings.Global.AUTO_TIME, 0) == 1);
+        if ("shade".equals(scope)) return data;
         ConnectivityManager network = context.getSystemService(ConnectivityManager.class);
         if (network != null) {
             NetworkCapabilities nc = network.getNetworkCapabilities(network.getActiveNetwork());
@@ -74,10 +99,6 @@ final class RigDevice {
         data.put("api", Build.VERSION.SDK_INT);
         data.put("cores", Runtime.getRuntime().availableProcessors());
         data.put("uptime", SystemClock.elapsedRealtime() / 1000L);
-        ResolveInfo home = context.getPackageManager().resolveActivity(
-                new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY);
-        data.put("home", home != null && home.activityInfo != null &&
-                context.getPackageName().equals(home.activityInfo.packageName));
         ActivityManager manager = context.getSystemService(ActivityManager.class);
         if (manager != null) {
             ActivityManager.MemoryInfo ram = new ActivityManager.MemoryInfo();
@@ -95,25 +116,6 @@ final class RigDevice {
             data.put("width", mode.getPhysicalWidth());
             data.put("height", mode.getPhysicalHeight());
             data.put("hz", (double) mode.getRefreshRate());
-        }
-        PowerManager power = context.getSystemService(PowerManager.class);
-        if (power != null) {
-            data.put("powerSave", power.isPowerSaveMode());
-            if (Build.VERSION.SDK_INT >= 29) data.put("thermal", power.getCurrentThermalStatus());
-        }
-        Intent charge = context.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        if (charge != null) {
-            int level = charge.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
-            int scale = charge.getIntExtra(BatteryManager.EXTRA_SCALE, 0);
-            if (level >= 0 && scale > 0 && level <= scale) data.put("battery", Math.round(level * 100f / scale));
-            int status = charge.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN);
-            if (status != BatteryManager.BATTERY_STATUS_UNKNOWN) {
-                data.put("charging", status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                        status == BatteryManager.BATTERY_STATUS_FULL);
-            }
-            if (charge.hasExtra(BatteryManager.EXTRA_TEMPERATURE)) {
-                data.put("temp", charge.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10d);
-            }
         }
         return data;
     }

@@ -51,6 +51,28 @@ def client_activity(source):
     source = replace_one(source, 'package com.flet.jimi', 'package ' + ID)
     return replace_one(source, 'class MainActivity : FlutterActivity()', '''
 class MainActivity : FlutterActivity() {
+    private var navigation: dev.wired.ultra.RigNavigation? = null
+
+    override fun onCreate(state: android.os.Bundle?) {
+        super.onCreate(state)
+        navigation = dev.wired.ultra.RigNavigation(this, false)
+    }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        navigation?.apply()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) navigation?.apply()
+    }
+
+    override fun onDestroy() {
+        navigation?.close()
+        super.onDestroy()
+    }
+
     override fun provideFlutterEngine(context: android.content.Context) =
         dev.wired.ultra.RigClientService.forActivity(context)
 
@@ -220,11 +242,11 @@ def flutter():
     shutil.copyfile(src/'pubspec.lock', FLUTTER/'pubspec.lock')
     write(FLUTTER/'pubspec.yaml',replace_one(read(src/'pubspec.yaml'), 'dependencies:\n  cupertino_icons:',
          'dependencies:\n  wired_ultra:\n    path: ../ultra\n  cupertino_icons:'))
-    # Limit the startup style to the temporary overlay. The full Flet view
-    # owns its status icons as soon as the selected JIMI theme is ready.
+    # The native window owns navigation visibility. Flet retains the selected
+    # theme's status icons after the startup surface.
     boot = 'JimiBootScreen(status: widget.status, errorBuilder: fallback)'
     main = replace_one(read(src/'lib/main.dart'), f'return {boot};',
-                       f'return JimiSystemBars(child: {boot});')
+                       f'return JimiSystemBars(transparentNavigation: true, child: {boot});')
     write(FLUTTER/'lib/main.dart', """import 'package:flutter/services.dart' show MethodChannel;
 import 'package:wired_ultra/wired_ultra.dart' show startRigHome;
 import 'package:wired_ultra/system_bars.dart' show JimiSystemBars;

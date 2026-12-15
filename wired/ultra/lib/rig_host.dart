@@ -4,18 +4,24 @@ import 'package:flutter/services.dart';
 
 /// One activity, not a package: Android may publish several launcher entries.
 typedef RigApp = ({String id, String name, String packageName});
+typedef RigControlResult = ({
+  bool ok,
+  String message,
+  bool? enabled,
+  int? value
+});
 
 abstract interface class RigHost {
   Stream<String> get events;
   Future<List<RigApp>> apps();
   Future<Uint8List?> icon(String id);
-  Future<Map<String, dynamic>> snapshot();
+  Future<Map<String, dynamic>> snapshot({String? scope});
   Future<List<String>?> getPins();
   Future<bool> setPins(List<String> ids);
   Future<bool> launch(String id, Rect bounds);
   Future<bool> jimi(Rect bounds);
   Future<bool> action(String name);
-  Future<({bool ok, String message})> control(String target, String operation,
+  Future<RigControlResult> control(String target, String operation,
       {int? value});
   Future<bool> route(String destination);
   Future<List<Map<String, dynamic>>> tasks();
@@ -92,8 +98,8 @@ class _AndroidHost implements RigHost {
   Future<Uint8List?> icon(String id) =>
       _channel.invokeMethod<Uint8List>('icon', id);
   @override
-  Future<Map<String, dynamic>> snapshot() async =>
-      await _channel.invokeMapMethod<String, dynamic>('snapshot') ?? {};
+  Future<Map<String, dynamic>> snapshot({String? scope}) async =>
+      await _channel.invokeMapMethod<String, dynamic>('snapshot', scope) ?? {};
   @override
   Future<List<String>?> getPins() =>
       _channel.invokeListMethod<String>('getPins');
@@ -113,7 +119,7 @@ class _AndroidHost implements RigHost {
   @override
   Future<bool> action(String name) => _call('action', name);
   @override
-  Future<({bool ok, String message})> control(String target, String operation,
+  Future<RigControlResult> control(String target, String operation,
       {int? value}) async {
     final response =
         await _channel.invokeMapMethod<String, dynamic>('control', {
@@ -123,9 +129,14 @@ class _AndroidHost implements RigHost {
     }).timeout(const Duration(seconds: 5));
     if (response case {'ok': bool ok, 'message': String message}
         when message.isNotEmpty) {
-      return (ok: ok, message: message);
+      return (
+        ok: ok,
+        message: message,
+        enabled: response['enabled'] as bool?,
+        value: response['value'] as int?
+      );
     }
-    return (ok: false, message: '系统没有返回操作结果。');
+    return (ok: false, message: '系统没有返回操作结果。', enabled: null, value: null);
   }
 
   @override

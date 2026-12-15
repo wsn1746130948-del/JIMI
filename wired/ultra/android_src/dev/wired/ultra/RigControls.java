@@ -61,7 +61,8 @@ final class RigControls {
                             data = reply(false, "正在确认手电筒状态，请稍后再试。");
                         } else if (activity.checkSelfPermission(Manifest.permission.CAMERA)
                                 != PackageManager.PERMISSION_GRANTED) {
-                            activity.requestPermissions(new String[]{Manifest.permission.CAMERA}, 5045);
+                            if (!"query".equals(operation))
+                                activity.requestPermissions(new String[]{Manifest.permission.CAMERA}, 5045);
                             data = reply(false, "手电筒需要相机权限。允许后请再试一次。");
                         } else {
                             pending = new Torch(operation, result);
@@ -128,6 +129,22 @@ final class RigControls {
         return data;
     }
 
+    // LineageOS 20 uses the Android SettingsLib HLG slider. Raw Settings
+    // levels 1..255 are linear light, not percentages of the visible track.
+    private static int screenPercent(int raw) {
+        double light = 12.0 * (Math.max(1, Math.min(raw, 255)) - 1) / 254;
+        double slider = light <= 1 ? 0.5 * Math.sqrt(light)
+                : 0.17883277 * Math.log(light - 0.28466892) + 0.55991073;
+        return (int) Math.round(100 * slider);
+    }
+
+    private static int screenLevel(int percent) {
+        double slider = percent / 100.0;
+        double light = slider <= 0.5 ? 4 * slider * slider
+                : Math.exp((slider - 0.55991073) / 0.17883277) + 0.28466892;
+        return 1 + (int) Math.round(254 * Math.min(1, light / 12));
+    }
+
     private Map<String, Object> display(String target, String op, Integer value) {
         boolean rotate = target.equals("rotation");
         if (!op.matches(rotate ? "on|off|query" : "up|down|set|query|auto|manual"))
@@ -142,21 +159,24 @@ final class RigControls {
         String mode = rotate ? Settings.System.ACCELEROMETER_ROTATION : Settings.System.SCREEN_BRIGHTNESS_MODE;
         int before = Settings.System.getInt(resolver, mode, -1);
         if (before < 0) return reply(false, "无法读取系统显示设置。");
-        int wanted = query ? before : (op.equals("on") || op.equals("auto") ? 1 : 0);
+        boolean adjust = !rotate && op.matches("up|down|set");
+        // A user correction in automatic mode should train Android's current
+        // lux point. Only an explicit mode command may disable adaptation.
+        int wanted = query || adjust ? before : (op.equals("on") || op.equals("auto") ? 1 : 0);
         int current = rotate ? 0 : Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, -1);
         if (current < 0) return reply(false, "无法读取屏幕亮度。");
-        boolean adjust = !rotate && op.matches("up|down|set");
-        int next = adjust ? Math.max(1, desired(current, 255, op, value, 26)) : current;
+        int next = current;
+        if (adjust) {
+            next = screenLevel(desired(screenPercent(current), 100, op, value, 8));
+            // At the dim end multiple slider positions map to one hardware step.
+            if ("up".equals(op)) next = Math.min(255, Math.max(current + 1, next));
+            if ("down".equals(op)) next = Math.max(1, Math.min(current - 1, next));
+        }
         if (before != wanted && !Settings.System.putInt(resolver, mode, wanted))
             return reply(false, "系统没有接受本次显示设置。");
-        if (adjust) {
-            boolean written = false;
-            try {
-                written = Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, next);
-            } finally {
-                if (!written && before != wanted) Settings.System.putInt(resolver, mode, before);
-            }
-            if (!written) return reply(false, "系统没有接受本次亮度调整。");
+        if (adjust && current != next &&
+                !Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, next)) {
+            return reply(false, "系统没有接受本次亮度调整。");
         }
         int actual = Settings.System.getInt(resolver, mode, -1);
         if (actual != wanted) return reply(false, "显示模式没有按要求改变，请检查系统设置。");
@@ -166,10 +186,10 @@ final class RigControls {
         } else {
             int saved = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, -1);
             if (saved < 0) return reply(false, "无法确认屏幕亮度。");
-            int percent = Math.round(saved * 100f / 255);
+            int percent = screenPercent(saved);
             boolean ok = !adjust || saved == next;
             data = reply(ok, (ok ? "" : "系统未按要求调整。") +
-                    (actual == 1 ? "自动亮度已开启，" : "手动模式，") + "屏幕亮度 " + percent + "%。");
+                    "亮度 " + percent + "%" + (actual == 1 ? "（自动）" : "（手动）"));
             data.put("value", percent);
         }
         data.put("enabled", actual == 1);

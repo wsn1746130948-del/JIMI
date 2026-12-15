@@ -41,6 +41,7 @@ public class RigHomeActivity extends FlutterActivity {
     private RigApps apps;
     private RigVoice voice;
     private RigControls controls;
+    private RigNavigation navigation;
     private RigAi ai;
     private RigPanels panels;
     private MethodChannel channel;
@@ -81,6 +82,22 @@ public class RigHomeActivity extends FlutterActivity {
         // Flutter engine IDs, shell flags, routes or data from those callers.
         setIntent(homeIntent(getIntent()));
         super.onCreate(state);
+        navigation = new RigNavigation(this, !(this instanceof RigAssistActivity));
+    }
+
+    @Override public void onPostResume() {
+        super.onPostResume();
+        if (navigation != null) navigation.apply();
+    }
+
+    @Override public void onWindowFocusChanged(boolean focus) {
+        super.onWindowFocusChanged(focus);
+        if (focus && navigation != null) navigation.apply();
+    }
+
+    @Override protected void onDestroy() {
+        if (navigation != null) navigation.close();
+        super.onDestroy();
     }
 
     private Intent homeIntent(Intent incoming) {
@@ -285,7 +302,8 @@ public class RigHomeActivity extends FlutterActivity {
                     boolean connected = RigGlobalService.isConnected();
                     boolean visible = RigGlobalService.isVisible();
                     execute(inventory, result, () -> {
-                        Map<String,Object> values = RigDevice.snapshot(getApplicationContext(), connected);
+                        Map<String,Object> values = RigDevice.snapshot(getApplicationContext(), connected,
+                                call.arguments);
                         values.put("overlayReady", visible);
                         return values;
                     });

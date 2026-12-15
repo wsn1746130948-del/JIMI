@@ -75,10 +75,62 @@ void main() {
   });
 
   test('speaker controls only affect media volume', () {
-    check(['大声点', '音量大一点', '麻烦把媒体音量调高一点点', '把声音调大'], 'volume', 'up');
-    check(['小声一点', '降低音量', '声音调小点', '音量小些'], 'volume', 'down');
+    check(['大声点', '调大声', '音量大一点', '麻烦把媒体音量调高一点点', '把声音调大'], 'volume', 'up');
+    check(
+        ['小声一点', '调小声一点儿', '降低音量', '声音调小点', '音量小些', '音量小点'], 'volume', 'down');
     check(['静音', '帮我把声音关了', '媒体静音', '把音量调成静音'], 'volume', 'mute');
     check(['取消静音', '恢复声音', '打开声音', '解除静音'], 'volume', 'unmute');
+  });
+
+  test(
+      'short light requests default to the screen unless the torch is in focus',
+      () {
+    check([
+      '调亮一些',
+      '再亮点',
+      '帮我调亮',
+      '稍微亮一点儿',
+      '帮我再调亮一点',
+      '麻烦你把屏幕调亮一点',
+      '把屏幕弄亮点',
+      '屏幕稍微调得亮些',
+      '把屏幕的亮度调高一些',
+      '调亮屏幕一点点',
+      '帮我把自动亮度调亮一点',
+      '把屏幕的自动亮度调亮点',
+      '屏幕亮多调高一点',
+    ], 'brightness', 'up');
+    check(['调暗一点', '再暗一些', '给我调暗', '把屏幕弄暗些', '把自动亮度调低点'], 'brightness', 'down');
+    check(['调亮10%'], 'brightness', 'up', value: 10);
+    check(['屏幕亮多', '屏幕的亮度', '屏幕现在亮着吗'], 'brightness', 'query');
+    check(['调亮屏幕', '屏幕亮一点'], 'brightness', 'up', previous: 'torch');
+    check(['调亮一些'], 'brightness', 'up', previous: 'volume');
+    check(['调大声'], 'volume', 'up', previous: 'brightness');
+    for (final text in ['再亮一点', '再亮点', '帮我调亮', '调暗一些']) {
+      expect(DeviceCommand.parse(text, previous: 'torch')?.hint, isNotEmpty,
+          reason: text);
+    }
+  });
+
+  test('uncertain light requests stay local without changing settings', () {
+    for (final text in [
+      '不要把屏幕调亮一点',
+      '别调暗一些',
+      '不要再亮点',
+      '先别调大声',
+      '调亮一点了吗',
+      '调亮一点还是暗一点',
+      '调亮再调暗',
+      '调亮一点并开灯',
+      '调亮一些然后调小声',
+      '把屏幕调暗一点再锁屏',
+      '调暗101%',
+    ]) {
+      expect(DeviceCommand.parse(text)?.hint, isNotEmpty, reason: text);
+    }
+    for (final text in ['调亮一些怎么说', '调暗图片的方法是什么', '故事的亮点', '暗物质']) {
+      expect(DeviceCommand.parse(text), isNull, reason: text);
+    }
   });
 
   test('absolute and relative percentages distinguish 到 from increments', () {

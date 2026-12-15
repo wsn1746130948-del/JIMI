@@ -189,13 +189,13 @@ extension _Personalize on _SurfaceState {
                                   duration: const Duration(milliseconds: 190),
                                   decoration: BoxDecoration(
                                       color: _character.value == kind
-                                          ? const Color(0x2500f2d0)
+                                          ? Colors.white12
                                           : const Color(0x0fffffff),
                                       borderRadius: BorderRadius.circular(22),
                                       border: Border.all(
                                           color: _character.value == kind
-                                              ? _mint
-                                              : Colors.white12)),
+                                              ? Colors.white70
+                                              : Colors.transparent)),
                                   padding: const EdgeInsets.all(9),
                                   child: Column(children: [
                                     SizedBox(
@@ -214,16 +214,13 @@ extension _Personalize on _SurfaceState {
                             )),
                           ],
                         ]),
-                        const SizedBox(height: 14),
-                        const Text('点伙伴后按麦克风，说“换成芙莉莲”或“换回小助手”。',
-                            style: TextStyle(color: _muted, height: 1.5)),
                         const Divider(height: 32, color: Colors.white12),
                         SwitchListTile(
                           key: const Key('custom-lock'),
                           contentPadding: EdgeInsets.zero,
                           activeThumbColor: _mint,
                           title: const Text('Jimi 锁屏'),
-                          subtitle: const Text('由系统验证解锁，可随时返回系统锁屏',
+                          subtitle: const Text('解锁仍由系统验证',
                               style: TextStyle(color: _muted, fontSize: 13)),
                           value: _customLock,
                           onChanged:
@@ -238,7 +235,7 @@ extension _Personalize on _SurfaceState {
                                   : () => systemChange('wallpaper'),
                               icon:
                                   const Icon(Icons.wallpaper_rounded, size: 19),
-                              label: const Text('同步主屏和锁屏壁纸')),
+                              label: const Text('同步壁纸')),
                           TextButton(
                               key: const Key('preview-lock'),
                               onPressed:
@@ -251,7 +248,7 @@ extension _Personalize on _SurfaceState {
                               child: Text(status!,
                                   style: const TextStyle(color: _mint))),
                         const SizedBox(height: 5),
-                        const Text('同步会替换两张系统壁纸。更换伙伴后可再次同步。',
+                        const Text('同步会替换主屏和锁屏壁纸。',
                             style: TextStyle(
                                 color: _muted, fontSize: 12, height: 1.5)),
                       ]),

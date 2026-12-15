@@ -31,6 +31,10 @@ class ClientTests(unittest.TestCase):
         self.assertIn('package ' + rig.ID, staged)
         self.assertIn('RigClientService.forActivity(context)', staged)
         self.assertIn('shouldDestroyEngineWithHost(): Boolean = false', staged)
+        self.assertIn('dev.wired.ultra.RigNavigation(this, false)', staged)
+        self.assertIn('super.onPostResume()\n        navigation?.apply()', staged)
+        self.assertIn('if (hasFocus) navigation?.apply()', staged)
+        self.assertIn('navigation?.close()', staged)
         self.assertNotIn('executeDartEntrypoint', staged)
         with self.assertRaises(ValueError):
             rig.client_activity(original.replace('FlutterActivity', 'OtherActivity'))

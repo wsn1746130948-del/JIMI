@@ -47,31 +47,6 @@ class _CompanionButton extends StatelessWidget {
                             aspectRatio: 1.25,
                             child: _portrait(
                                 false, reading ? 'speaking' : 'idle', info))),
-                    ExcludeSemantics(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: Color(0xb5122343),
-                          borderRadius: BorderRadius.all(Radius.circular(24)),
-                          border: Border.fromBorderSide(
-                              BorderSide(color: Color(0x446aefef))),
-                        ),
-                        child: Padding(
-                          padding:
-                              EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-                          child: FittedBox(
-                            child:
-                                Row(mainAxisSize: MainAxisSize.min, children: [
-                              Icon(Icons.graphic_eq_rounded,
-                                  size: 17, color: _mint),
-                              SizedBox(width: 6),
-                              Text(reading ? '正在朗读' : '和我说话',
-                                  style: const TextStyle(fontSize: 13)),
-                            ]),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 9),
                   ]),
                 ),
         ),
@@ -465,7 +440,7 @@ class _ConversationState extends State<_Conversation>
     if (state == AppLifecycleState.paused) _brain.forgetTarget();
     if (state == AppLifecycleState.paused && _brain.state == 'listening') {
       _brain.cancel();
-      setState(() => _notice = '已停止录音');
+      setState(() => _notice = '');
     }
   }
 
@@ -510,7 +485,7 @@ class _ConversationState extends State<_Conversation>
       case 'speaking':
       case 'thinking':
         _brain.cancel();
-        setState(() => _notice = '已停止');
+        setState(() => _notice = '');
         break;
       default:
         _brain.startListening();
@@ -519,37 +494,45 @@ class _ConversationState extends State<_Conversation>
 
   Widget _controls(bool busy) {
     const commands = [
-      (Icons.flashlight_on_rounded, '开灯', '打开手电筒'),
-      (Icons.flashlight_off_rounded, '关灯', '关闭手电筒'),
-      (Icons.volume_down_rounded, '音量−', '声音小一点'),
-      (Icons.volume_up_rounded, '音量+', '声音大一点'),
-      (Icons.brightness_low_rounded, '调暗', '屏幕暗一点'),
-      (Icons.brightness_high_rounded, '调亮', '屏幕亮一点'),
-      (Icons.brightness_auto_rounded, '自动亮度', '开启自动亮度'),
-      (Icons.help_outline_rounded, '指令示例', '设备指令'),
+      (Icons.flashlight_on_rounded, '切换手电筒'),
+      (Icons.volume_down_rounded, '声音小一点'),
+      (Icons.volume_up_rounded, '声音大一点'),
+      (Icons.brightness_low_rounded, '屏幕暗一点'),
+      (Icons.brightness_high_rounded, '屏幕亮一点'),
     ];
-    return SizedBox(
-      height: 48,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        itemCount: commands.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 7),
-        itemBuilder: (_, i) {
-          final (icon, label, phrase) = commands[i];
-          return Center(
-              child: TextButton.icon(
-            key: ValueKey('rig-control-$i'),
-            style: TextButton.styleFrom(
-                foregroundColor: _mint,
-                backgroundColor: const Color(0x263b8395),
-                padding: const EdgeInsets.symmetric(horizontal: 12)),
-            onPressed: busy ? null : () => _ask(phrase),
-            icon: Icon(icon, size: 17),
-            label: Text(label),
-          ));
-        },
-      ),
+    return Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+      for (final (index, command) in commands.indexed)
+        IconButton(
+          key: ValueKey('rig-control-$index'),
+          icon: Icon(command.$1,
+              size: 23, color: busy ? Colors.white30 : Colors.white70),
+          tooltip: command.$2,
+          onPressed: busy ? null : () => _ask(command.$2),
+        ),
+    ]);
+  }
+
+  Widget _menu(bool busy) {
+    final change = widget.character.value == 'anime' ? '换回小助手' : '换成芙莉莲';
+    final actions = {
+      change: change,
+      '设备状态': '设备状态',
+      '权限状态': '权限状态',
+      '蓝牙设置': '打开蓝牙设置',
+      '显示设置': '打开显示设置',
+      '自动亮度': '开启自动亮度',
+      '使用说明': '设备指令',
+    };
+    return PopupMenuButton<String>(
+      key: const Key('assistant-menu'),
+      tooltip: '更多操作',
+      enabled: !busy,
+      icon: const Icon(Icons.more_horiz_rounded),
+      onSelected: _ask,
+      itemBuilder: (_) => [
+        for (final action in actions.entries)
+          PopupMenuItem(value: action.value, child: Text(action.key)),
+      ],
     );
   }
 
@@ -573,11 +556,9 @@ class _ConversationState extends State<_Conversation>
             ));
     final busy = mode == 'listening' || mode == 'thinking';
     final status = switch (mode) {
-      'listening' => '我在听，点方块结束',
+      'listening' => '正在聆听',
       'thinking' => '正在处理',
       'speaking' => '正在朗读',
-      'offline' => '网络未验证 · 本机指令可用',
-      'error' => '需要再试一次',
       _ => '设备助手',
     };
     final accessHint = switch (_access) {
@@ -589,19 +570,26 @@ class _ConversationState extends State<_Conversation>
     final keyboard = MediaQuery.viewInsetsOf(context).bottom;
     return Padding(
       padding: EdgeInsets.only(bottom: keyboard),
-      child: SafeArea(
-        top: false,
-        child: Container(
-          constraints: const BoxConstraints(maxHeight: 615, maxWidth: 590),
-          decoration: const BoxDecoration(
-            borderRadius: BorderRadius.vertical(top: Radius.circular(32)),
-            border: Border.fromBorderSide(BorderSide(color: Color(0x443fcfdd))),
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [Color(0xff1a3553), Color(0xff111e3c), Color(0xff0c162c)],
-            ),
+      child: Container(
+        key: const Key('assistant-surface'),
+        constraints: BoxConstraints(
+            maxHeight:
+                (_history.isEmpty && mode == 'idle' && _brain.answer.isEmpty
+                        ? 474.0
+                        : 580.0) +
+                    MediaQuery.paddingOf(context).bottom,
+            maxWidth: 590),
+        decoration: const BoxDecoration(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(32)),
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Color(0xff24344d), Color(0xff121c30), Color(0xff0e1727)],
           ),
+        ),
+        child: SafeArea(
+          top: false,
+          minimum: const EdgeInsets.only(bottom: 12),
           child: LayoutBuilder(builder: (context, constraints) {
             final compact = constraints.maxHeight < 420;
             return Column(children: [
@@ -613,15 +601,17 @@ class _ConversationState extends State<_Conversation>
                       SizedBox(width: 57, height: 47, child: portrait)
                     else
                       const Icon(Icons.graphic_eq_rounded,
-                          size: 22, color: _mint),
+                          size: 22, color: Colors.white70),
                     const SizedBox(width: 9),
                     Expanded(
                         child: Text(status,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style:
-                                const TextStyle(color: _mint, fontSize: 16))),
-                    if (_history.isNotEmpty && !compact) ...[
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 16))),
+                    if (_history.isNotEmpty &&
+                        !compact &&
+                        constraints.maxWidth >= 350) ...[
                       IconButton(
                         tooltip: '复制回答',
                         icon: const Icon(Icons.copy_rounded, size: 18),
@@ -638,6 +628,7 @@ class _ConversationState extends State<_Conversation>
                         child: const Text('新对话'),
                       ),
                     ],
+                    _menu(busy),
                     IconButton(
                         tooltip: '关闭助手',
                         icon: const Icon(Icons.close),
@@ -652,24 +643,22 @@ class _ConversationState extends State<_Conversation>
                   children: [
                     if (!compact)
                       SizedBox(
-                          height: constraints.maxHeight < 510
-                              ? 98
-                              : (widget.character.value == 'anime' ? 194 : 150),
+                          height: _history.isEmpty && !busy
+                              ? (widget.character.value == 'anime' ? 226 : 182)
+                              : 120,
                           child: portrait),
                     if (_notice.isNotEmpty)
                       Text(_notice,
                           textAlign: TextAlign.center,
                           style: const TextStyle(color: _mint)),
-                    if (busy ||
-                        mode == 'error' ||
-                        _history.isEmpty ||
-                        (_brain.transcript.isEmpty && _brain.answer.isNotEmpty))
+                    if (_brain.answer.isNotEmpty &&
+                        (mode == 'error' ||
+                            mode == 'thinking' ||
+                            _brain.transcript.isEmpty && !busy))
                       Semantics(
                           liveRegion: true,
                           child: Text(
-                            _brain.answer.isNotEmpty
-                                ? _brain.answer
-                                : '可以说“帮我开灯”或“音量调到一半”',
+                            _brain.answer,
                             textAlign: TextAlign.center,
                             style: const TextStyle(fontSize: 17, height: 1.5),
                           )),
@@ -701,7 +690,7 @@ class _ConversationState extends State<_Conversation>
                                 Text(exchange.question,
                                     style: const TextStyle(
                                         fontSize: 14,
-                                        color: _mint,
+                                        color: _muted,
                                         height: 1.45)),
                                 const SizedBox(height: 7),
                                 Semantics(
@@ -710,31 +699,6 @@ class _ConversationState extends State<_Conversation>
                                         style: const TextStyle(
                                             fontSize: 17, height: 1.55))),
                               ])),
-                    if (_history.isEmpty) ...[
-                      const SizedBox(height: 15),
-                      Wrap(
-                          alignment: WrapAlignment.center,
-                          spacing: 8,
-                          runSpacing: 5,
-                          children: [
-                            for (final command in [
-                              '设备状态',
-                              '权限状态',
-                              widget.character.value == 'anime'
-                                  ? '换回小助手'
-                                  : '换成芙莉莲',
-                              '打开蓝牙设置',
-                              '打开显示设置'
-                            ])
-                              ActionChip(
-                                label: Text(command),
-                                backgroundColor: const Color(0x40396ca0),
-                                side:
-                                    const BorderSide(color: Color(0x4456dfed)),
-                                onPressed: busy ? null : () => _ask(command),
-                              ),
-                          ]),
-                    ],
                   ],
                 ),
               ),
@@ -753,7 +717,7 @@ class _ConversationState extends State<_Conversation>
                     style: IconButton.styleFrom(
                         backgroundColor: busy || mode == 'speaking'
                             ? const Color(0xffffc09d)
-                            : _mint,
+                            : const Color(0xffd4e5ff),
                         foregroundColor: _night),
                     onPressed: _mic,
                     icon: Icon(busy || mode == 'speaking'
@@ -771,31 +735,22 @@ class _ConversationState extends State<_Conversation>
                     decoration: InputDecoration(
                       isDense: true,
                       filled: true,
-                      fillColor: const Color(0x442c5575),
+                      fillColor: Colors.white.withAlpha(22),
                       border: OutlineInputBorder(
                           borderRadius: BorderRadius.circular(25),
                           borderSide: BorderSide.none),
-                      hintText: _history.isEmpty ? '发消息或说出指令' : '继续问…',
+                      hintText: '问 Jimi',
+                      hintStyle: const TextStyle(color: Colors.white54),
                       suffixIcon: IconButton(
                           key: const Key('rig-ask'),
                           tooltip: '问设备助手',
                           onPressed: busy ? null : _ask,
                           icon: const Icon(Icons.arrow_upward_rounded,
-                              color: _mint)),
+                              color: Colors.white)),
                     ),
                   )),
                 ]),
               ),
-              if (constraints.maxHeight > 155)
-                const Padding(
-                  padding: EdgeInsets.fromLTRB(16, 2, 16, 10),
-                  child: Text('设备指令在本机处理，其他问题使用 Jimi AI 和账号额度。',
-                      textAlign: TextAlign.center,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          color: _muted, fontSize: 11.5, height: 1.35)),
-                ),
             ]);
           }),
         ),

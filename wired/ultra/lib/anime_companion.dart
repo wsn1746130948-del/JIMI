@@ -20,6 +20,25 @@ bool conservePower(Map<String, dynamic> data) =>
     (data['temp'] as num? ?? 0) >= 40 ||
     ((data['battery'] as num? ?? 100) <= 15 && data['charging'] != true);
 
+// The standing pose always rests on the same frame as the system wallpaper.
+// Leave a longer hold after unlock. Wind-only beats keep the face and body
+// completely still, alternating with weight shifts and a relaxed breath.
+enum _IdleBeat {
+  shiftRight(2520, lean: .017, wind: .016, blink: 8),
+  breeze(1390, wind: -.043),
+  shiftLeft(1570, lean: -.019, wind: -.012, blink: 16),
+  breath(1910, wind: .006, blink: 5),
+  gust(1270, wind: .039),
+  settle(1620, lean: -.009, wind: .015, blink: 12);
+
+  const _IdleBeat(this.pauseMs,
+      {this.lean = 0, required this.wind, this.blink});
+  final int pauseMs;
+  final double lean, wind;
+  final int? blink;
+  static const frames = 32;
+}
+
 /// Animate only the moving cels. Idle holds are single delayed wakeups,
 /// so the compositor can present the last frame without a continuous ticker.
 class AnimeCompanion extends StatefulWidget {
@@ -48,7 +67,9 @@ class _AnimeCompanionState extends State<AnimeCompanion>
   Timer? _timer;
   bool _visible = true, _allowed = false;
   int _beat = 0;
+  int _unattendedBeats = 0;
   bool _blinkOnly = false;
+  _IdleBeat? _idle;
 
   @override
   void initState() {
@@ -85,12 +106,28 @@ class _AnimeCompanionState extends State<AnimeCompanion>
   bool get _active =>
       const {'listening', 'thinking', 'speaking'}.contains(widget.mode);
 
+  // After the first set of gestures, a phone left on the desk can hold
+  // the wallpaper for longer. Do not interrupt an ongoing gesture.
+  void _interact(PointerDownEvent event) {
+    final resting = _unattendedBeats >= _IdleBeat.values.length;
+    _unattendedBeats = 0;
+    if (resting && _idle != null && _frame.value == 0) _schedule();
+  }
+
   void _schedule() {
     _timer?.cancel();
     _frame.value = 0;
+    _idle = null;
+    if (!_allowed || !_visible || _active || conservePower(widget.info)) {
+      _unattendedBeats = 0;
+    }
     if (!_allowed || !_visible) return;
     if (_active) {
       _tick();
+    } else if (widget.fullBody && !conservePower(widget.info)) {
+      _idle = _IdleBeat.values[_beat % _IdleBeat.values.length];
+      final extra = _unattendedBeats >= _IdleBeat.values.length ? 7000 : 0;
+      _timer = Timer(Duration(milliseconds: _idle!.pauseMs + extra), _tick);
     } else if (!conservePower(widget.info)) {
       // A slightly irregular pause between blinks, including a quiet hold.
       _blinkOnly = _beat % 3 != 0;
@@ -100,6 +137,17 @@ class _AnimeCompanionState extends State<AnimeCompanion>
   }
 
   void _tick() {
+    if (_idle != null) {
+      if (_frame.value == _IdleBeat.frames - 1) {
+        _beat++;
+        _unattendedBeats++;
+        _schedule();
+      } else {
+        _frame.value++;
+        _timer = Timer(const Duration(milliseconds: 50), _tick);
+      }
+      return;
+    }
     final frame =
         !_active && _blinkOnly && _frame.value == 0 ? 6 : _frame.value + 1;
     if (!_active && frame > (_blinkOnly ? 11 : 19)) {
@@ -126,16 +174,19 @@ class _AnimeCompanionState extends State<AnimeCompanion>
   @override
   Widget build(BuildContext context) {
     if (widget.fullBody) {
-      return ValueListenableBuilder<int>(
-        valueListenable: _frame,
-        builder: (context, frame, child) => _Figure(
-            frame,
-            widget.mode,
-            conservePower(widget.info),
-            _allowed && _visible,
-            !_active && _blinkOnly,
-            widget.bottomExtension,
-            widget.motion),
+      return Listener(
+        onPointerDown: _interact,
+        child: ValueListenableBuilder<int>(
+          valueListenable: _frame,
+          builder: (context, frame, child) => _Figure(
+              frame,
+              widget.mode,
+              conservePower(widget.info),
+              _allowed && _visible,
+              _idle,
+              widget.bottomExtension,
+              widget.motion),
+        ),
       );
     }
     return IgnorePointer(

@@ -218,13 +218,13 @@ void main() {
       (t, panels) async {
     panels.error = 'warming';
     await _tab(t, 'chat');
-    expect(find.textContaining('正在连接本机服务'), findsOneWidget);
+    expect(find.text('连接中…'), findsOneWidget);
     await t.pump(const Duration(seconds: 12));
     final reads = panels.requests.length;
     expect(reads, greaterThan(1));
     await t.pump(const Duration(seconds: 30));
     expect(panels.requests, hasLength(reads));
-    expect(find.textContaining('连接本机服务超时'), findsOneWidget);
+    expect(find.textContaining('连接超时'), findsOneWidget);
     panels.error = '';
     await _tap(t, find.byTooltip('刷新'));
     await _tap(t, find.text('甲的会话'));
@@ -241,7 +241,7 @@ void main() {
     panels.session = null;
     final ready = panels.hold('chats');
     await _tab(t, 'chat');
-    expect(find.textContaining('正在连接本机服务'), findsOneWidget);
+    expect(find.text('连接中…'), findsOneWidget);
     expect(panels.requests.single.containsKey('session'), isFalse);
     panels.session = _a;
     ready.complete(panels.response('chats'));

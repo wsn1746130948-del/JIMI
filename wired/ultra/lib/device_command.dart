@@ -11,7 +11,7 @@ class DeviceCommand {
   static final _names = {
     'torch': RegExp(r'手电[筒桶通同铜简灯]?|收电筒|闪[光关]灯|照明灯?|电筒|灯'),
     'volume': RegExp(r'(?:媒体)?(?:音量|声音)|声儿'),
-    'brightness': RegExp(r'(?:屏幕|屏|显示屏|显示器)?亮度'),
+    'brightness': RegExp(r'(?:(?:屏幕?|显示屏|显示器)的?)?亮度'),
     'rotation': RegExp(r'(?:屏幕)?自动旋转(?:屏幕)?|自动转屏|屏幕旋转|旋转屏幕'),
   };
   static const _examples = {
@@ -24,8 +24,13 @@ class DeviceCommand {
   static final _prefix = RegExp(
     r'^(?:你好|嘿|嗨|jimi(?:rig)?|[基鸡吉几]米|小助手|小?机器人|芙莉莲|福利(?=帮我)|'
     r'麻烦你?|请你?|你?(?:能不能|可不可以|可以|能否|能|帮忙|帮我|给我|替我)|我想要?|我要|'
-    r'现在|把|将|我的|这个|手机上?的?|再|太[黑暗]了)+',
+    r'现在|把|将|我的|这个|手机上?的?|再|稍微|稍稍|太[黑暗]了)+',
   );
+  static final _screen = RegExp(r'(?:屏幕?|显示屏|显示器)的?');
+  static final _lightRequest = RegExp(
+    r'^(?:调得?|弄得?)[亮暗]|^[亮暗](?:一点点?|点|一些|些|一格)儿?(?:[吗了]|再|然后|同时|$)',
+  );
+  static final _negative = RegExp(r'不要|别|不用|不想|不许|禁止|先不|不是|无需|暂不');
 
   static DeviceCommand? parse(String text, {String? previous}) {
     // Keep decimal points, minus signs and other unrecognised tokens. A
@@ -52,8 +57,11 @@ class DeviceCommand {
         .replaceFirst(RegExp(r'着马$'), '着吗')
         .replaceFirst(RegExp(r'了煤$'), '了没')
         .replaceFirst(RegExp(r'^媒体(?=静音)'), '')
+        // Only correct the recognizer's “亮多” next to a screen noun.
+        .replaceFirstMapped(RegExp(r'^(屏幕?的?)亮多(?=调|$)'), (m) => '${m[1]}亮度')
         .replaceAll('自动调光', '自动亮度')
-        .replaceAll('自动调节', '自动');
+        .replaceAll('自动调节', '自动')
+        .replaceFirst(RegExp(r'(?:屏幕?|显示屏|显示器)的?(?=自动亮度)'), '');
     if (RegExp(r'^(?:照个亮|照一下路|照亮一下|照照路)$').hasMatch(s)) {
       return const DeviceCommand._('torch', 'on');
     }
@@ -75,23 +83,30 @@ class DeviceCommand {
       action = s.replaceFirst(matches.first[0]!, '');
     }
 
-    if (subject == null) {
-      if (s.contains('静音') || RegExp(r'^[大小]声').hasMatch(s)) {
-        subject = 'volume';
-      } else if (RegExp(r'^屏幕?(?:调|再|亮|暗)|^调[亮暗].*屏幕?$').hasMatch(s)) {
-        subject = 'brightness';
-        action = s.replaceFirst(RegExp(r'屏幕?'), '');
-      }
-    }
-    final target = subject ?? previous;
-    final example = _examples[target];
-    if (RegExp(r'不要|别|不用|不想|不许|禁止|先不|不是|无需|暂不').hasMatch(s) &&
-        !s.contains('是不是')) {
-      if (subject != null || s.contains('它')) {
+    if (_negative.hasMatch(s) && !s.contains('是不是')) {
+      if (subject != null ||
+          s.contains('它') ||
+          RegExp(r'(?:调得?|弄得?)[亮暗]|[亮暗](?:一点|点|一些|些)|[大小]声|静音').hasMatch(s)) {
         return const DeviceCommand._hint('没有更改任何设置。');
       }
       return null;
     }
+    if (subject == null) {
+      if (s.contains('静音') || RegExp(r'^调?[大小]声').hasMatch(s)) {
+        subject = 'volume';
+      } else if (_screen.hasMatch(s) && RegExp(r'调|弄|亮|暗').hasMatch(s)) {
+        subject = 'brightness';
+        action = s.replaceFirst(_screen, '');
+      } else if (_lightRequest.hasMatch(s)) {
+        // A bare “再亮点” after using the torch might refer to the LED.
+        if (previous == 'torch') {
+          return const DeviceCommand._hint('要调屏幕，请说“调亮屏幕”或“调暗屏幕”。');
+        }
+        subject = 'brightness';
+      }
+    }
+    final target = subject ?? previous;
+    final example = _examples[target];
     if (subject == null) {
       action = action.replaceFirst(RegExp(r'[它他她]'), '');
       if (!_followUp.hasMatch(action)) return null;
@@ -165,12 +180,14 @@ class DeviceCommand {
     final amount = _percentage(level);
     if (amount != null) return command('set', amount);
 
+    // A nudge to 自动亮度 is a relative adjustment, not a mode switch.
+    if (target == 'brightness') action = action.replaceFirst('自动', '');
     final direction = target == 'volume' ? _volume : _brightness;
     final match = direction.firstMatch(action);
     if (match == null) return null;
     final op = match[1] != null ? 'up' : 'down';
     final step = action.substring(match.end);
-    if ({'', '点', '一点', '一点点', '一些', '些', '一格'}.contains(step))
+    if ({'', '点', '点儿', '一点', '一点儿', '一点点', '一些', '些', '一格'}.contains(step))
       return command(op);
     final delta = _percentage(step);
     return delta != null && delta > 0 ? command(op, delta) : null;
@@ -179,7 +196,7 @@ class DeviceCommand {
   static final _volume = RegExp(
       r'^(?:调)?(?:(大声?|高|加大?|提高|升高|增大|增加|放大)|(小声?|低|减[小少]?|降低|减弱|减低|下降))');
   static final _brightness =
-      RegExp(r'^(?:调)?(?:(亮|高|加大?|提高|升高|增加)|(暗|低|减[小少]?|降低|减弱|减低|下降))');
+      RegExp(r'^(?:调得?|弄得?)?(?:(亮|高|加大?|提高|升高|增加)|(暗|低|减[小少]?|降低|减弱|减低|下降))');
 
   static int? _percentage(String text) {
     if (text == '一半' || text == '半') return 50;

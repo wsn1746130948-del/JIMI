@@ -17,6 +17,7 @@ import 'rig_host.dart';
 import 'system_bars.dart';
 part 'companion.dart';
 part 'panels.dart';
+part 'control_center.dart';
 part 'daily.dart';
 part 'chat_cache.dart';
 part 'media.dart';
@@ -55,9 +56,11 @@ Future<void> startRigHome(
     {String? assetPackage, List<String> arguments = const []}) async {
   rigAssetPackage = assetPackage;
   WidgetsFlutterBinding.ensureInitialized();
-  // The Android HOME engine owns this window. Let the wallpaper reach behind
-  // the gesture handle while SafeArea keeps the dock above the system controls.
-  await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  // RigNavigation owns the Android window, including IME restoration. A
+  // second edgeToEdge request from Dart would reveal the gesture indicator.
+  if (!Platform.isAndroid) {
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  }
   final session = await WiredHost<RigHost>.custom(
     modules: [RigHostModule()],
     build: (engine) => engine.service<RigHost>(),
@@ -285,6 +288,9 @@ class _SurfaceState extends State<_Surface>
         context: context,
         useSafeArea: true,
         isScrollControlled: true,
+        elevation: 0,
+        shape: const RoundedRectangleBorder(
+            borderRadius: BorderRadius.vertical(top: Radius.circular(32))),
         backgroundColor: Colors.transparent,
         barrierColor: const Color(0xa8050a1b),
         builder: (sheetContext) {
@@ -378,7 +384,7 @@ class _SurfaceState extends State<_Surface>
     _pulse?.cancel();
     final now = DateTime.now();
     final nextMinute = 60000 - now.second * 1000 - now.millisecond;
-    final period = _index == 0 ? 10000 : 30000;
+    const period = 30000;
     _pulse =
         Timer(Duration(milliseconds: math.min(period, nextMinute + 35)), () {
       if (!mounted) return;
@@ -472,7 +478,7 @@ class _SurfaceState extends State<_Surface>
     final request = ++_snapshotGeneration;
     Map<String, dynamic> status;
     try {
-      status = await host.snapshot();
+      status = await host.snapshot(scope: _index == 0 ? 'shade' : 'home');
     } catch (_) {
       status = {};
     }
@@ -552,7 +558,6 @@ class _SurfaceState extends State<_Surface>
       if (!await host.setPins(next)) throw StateError('pins');
       if (!mounted) return;
       setState(() => _pins = next);
-      _tip(removed ? '已从桌面移除 ' + app.name : '已固定 ' + app.name);
     } catch (_) {
       _tip('无法保存桌面布局');
     } finally {
@@ -575,11 +580,6 @@ class _SurfaceState extends State<_Surface>
   }
 
   void _action(String name) => _run(() => host.action(name));
-  void _toggleTorch() => _run(() async {
-        final result = await host.control('torch', 'toggle');
-        _tip(result.message);
-        return true;
-      }, '无法确认手电筒状态，请查看系统快捷开关。');
   void _select(int index) {
     if (index != 2) {
       FocusManager.instance.primaryFocus?.unfocus();
@@ -630,8 +630,11 @@ class _SurfaceState extends State<_Surface>
   // background. Tying it to the drag also handles an interrupted swipe.
   Widget _tintPage({bool overPortrait = false}) {
     final progress = (_page.value - 1).abs();
-    final panel =
-        overPortrait ? const Color(0xc0061529) : const Color(0x99061529);
+    final panel = _page.value < 1
+        ? const Color(0xe10c1525)
+        : overPortrait
+            ? const Color(0xc0061529)
+            : const Color(0x99061529);
     final header = overPortrait
         ? const Color(0x00061529)
         : _tab == 1
@@ -654,45 +657,47 @@ class _SurfaceState extends State<_Surface>
 
   @override
   Widget build(BuildContext context) {
-    if (_floating) return const SizedBox.expand();
     final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
     return JimiSystemBars(
       backgroundBrightness: Brightness.dark,
       transparentNavigation: true,
-      child: PopScope(
-        canPop: !_launchingAnime &&
-            _index == 1 &&
-            _tab == 1 &&
-            (widget.assistant || _info['home'] == false),
-        onPopInvokedWithResult: (popped, _) {
-          if (popped) return;
-          if (_launchingAnime) {
-            _cancelLaunch();
-          } else if (_index != 1) {
-            _select(1);
-          } else if (_videoOrigin != null) {
-            _closeVideos();
-          } else if (_tab != 1 && _panelKey.currentState?.back() != true) {
-            _openTab(1);
-          }
-        },
-        child: Scaffold(
-          backgroundColor: Colors.transparent,
-          resizeToAvoidBottomInset: _tab != 1 && _index == 1,
-          body: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onVerticalDragStart: (_) => _page.stop(),
-            onVerticalDragUpdate: _drag,
-            onVerticalDragEnd: _endDrag,
-            onVerticalDragCancel: () => _select(_index),
-            child: ValueListenableBuilder<String>(
-              valueListenable: _character,
-              builder: (context, value, _) =>
-                  _scene(context, value == 'anime', keyboard),
+      child: _floating
+          ? const SizedBox.expand()
+          : PopScope(
+              canPop: !_launchingAnime &&
+                  _index == 1 &&
+                  _tab == 1 &&
+                  (widget.assistant || _info['home'] == false),
+              onPopInvokedWithResult: (popped, _) {
+                if (popped) return;
+                if (_launchingAnime) {
+                  _cancelLaunch();
+                } else if (_index != 1) {
+                  _select(1);
+                } else if (_videoOrigin != null) {
+                  _closeVideos();
+                } else if (_tab != 1 &&
+                    _panelKey.currentState?.back() != true) {
+                  _openTab(1);
+                }
+              },
+              child: Scaffold(
+                backgroundColor: Colors.transparent,
+                resizeToAvoidBottomInset: _tab != 1 && _index == 1,
+                body: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onVerticalDragStart: (_) => _page.stop(),
+                  onVerticalDragUpdate: _drag,
+                  onVerticalDragEnd: _endDrag,
+                  onVerticalDragCancel: () => _select(_index),
+                  child: ValueListenableBuilder<String>(
+                    valueListenable: _character,
+                    builder: (context, value, _) =>
+                        _scene(context, value == 'anime', keyboard),
+                  ),
+                ),
+              ),
             ),
-          ),
-        ),
-      ),
     );
   }
 

@@ -490,7 +490,9 @@ void main() {
     await t.flingFrom(const Offset(68, 610), const Offset(0, -390), 1200);
     await _frames(t);
     expect(find.byKey(const Key('search')), findsOneWidget);
-    expect(colors(), controls);
+    expect(colors().first, colors().last);
+    expect(colors().first.a, lessThan(controls.first.a));
+    expect(colors().first.a, greaterThan(home.first.a));
   });
 
   _homeTest('Glass samples the visible dock while dragging the artwork up',
@@ -712,35 +714,104 @@ void main() {
     expect(device.args('apps'), hasLength(2));
   });
 
-  _homeTest('Real telemetry and user-enabled global actions only', (t) async {
+  _homeTest('Shade prioritizes controls and keeps diagnostics off the surface',
+      (t) async {
     await mount(t);
+    expect(device.args('snapshot').last, 'home');
     await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
     await _frames(t);
-    for (final value in ['Mi MIX 2', '71%', '28.5°C', '60 Hz', '3.0 GiB 可用']) {
-      expect(find.text(value), findsOneWidget);
+    expect(device.args('snapshot').last, 'shade');
+    for (final value in [
+      'Mi MIX 2',
+      '28.5°C',
+      '60 Hz',
+      '3.0 GiB 可用',
+      '全局侧栏',
+      '应用权限',
+      '默认桌面',
+      '最近任务'
+    ]) {
+      expect(find.text(value), findsNothing);
     }
-    expect(find.text('最近任务'), findsNothing);
+    expect(find.text('71%'), findsOneWidget);
     await t.tap(find.text('无线网络'));
-    await t.pump();
+    await _frames(t);
     expect(device.args('action'), ['wifi']);
-    await t.ensureVisible(find.text('全局侧栏'));
-    await t.tap(find.text('全局侧栏'));
-    await t.pump();
-    expect(device.args('action'), ['wifi', 'accessibility']);
+    for (final title in ['全局侧栏', '应用权限', '自动校时']) {
+      await _tab(t, 'shade-more');
+      await t.tap(find.text(title));
+      await _frames(t);
+    }
+    expect(device.args('action'),
+        ['wifi', 'accessibility', 'permissions', 'dateSettings']);
     device.global = true;
-    await t.pump(const Duration(seconds: 11));
-    await t.pump();
+    await t.pump(const Duration(seconds: 31));
+    await _frames(t);
     await t.ensureVisible(find.text('最近任务'));
     await t.tap(find.text('最近任务'));
     await t.pump();
     expect(device.args('action').last, 'recents');
-    await t.ensureVisible(find.text('自动校时'));
-    await t.pump();
-    await t.tap(find.text('应用权限'));
-    await t.pump();
-    await t.tap(find.text('自动校时'));
-    await t.pump();
-    expect(device.args('action').skip(3), ['permissions', 'dateSettings']);
+  });
+
+  _homeTest('Shade previews the drag and commits one local write per slider',
+      (t) async {
+    device.controlReply = {
+      'ok': true,
+      'value': 50,
+      'enabled': true,
+      'message': '确认'
+    };
+    await mount(t);
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    for (final target in ['volume', 'brightness']) {
+      final slider = find.byKey(Key('shade-$target'));
+      final box = t.getRect(slider);
+      final drag = await t.startGesture(box.center);
+      await drag.moveBy(Offset(box.width * .1, 0));
+      await drag.moveBy(Offset(box.width * .15, 0));
+      await t.pump();
+      Iterable<Map> writes() => device
+          .args('control')
+          .cast<Map>()
+          .where((m) => m['target'] == target && m['operation'] == 'set');
+      expect(writes(), isEmpty);
+      await drag.up();
+      await _frames(t);
+      expect(writes(), hasLength(1));
+      expect(writes().single['value'], inInclusiveRange(60, 80));
+    }
+    expect(device.args('aiAsk'), isEmpty);
+    await _tab(t, 'shade-auto');
+    expect(device.args('control').last,
+        {'target': 'brightness', 'operation': 'manual'});
+    await t.pump(const Duration(seconds: 1));
+    expect(device.args('control').last,
+        {'target': 'brightness', 'operation': 'query'});
+  });
+
+  _homeTest(
+      'The assistant paints through the gesture inset, keeps input clear and hides tips',
+      (t) async {
+    addTearDown(t.view.resetPadding);
+    addTearDown(t.view.resetViewPadding);
+    const bars = FakeViewPadding(top: 24, bottom: 24);
+    t.view.viewPadding = bars;
+    t.view.padding = bars;
+    await mount(t);
+    await _tab(t, 'companion');
+    final surface = find.byKey(const Key('assistant-surface'));
+    expect(t.getRect(surface).bottom, 864);
+    expect((t.widget<Container>(surface).decoration as BoxDecoration).border,
+        isNull);
+    expect(t.getRect(find.byKey(const Key('rig-text'))).bottom,
+        lessThanOrEqualTo(840));
+    expect(find.textContaining('可以说'), findsNothing);
+    expect(find.textContaining('设备指令在本机处理'), findsNothing);
+    expect(find.byType(ActionChip), findsNothing);
+    expect(find.text('设备状态'), findsNothing);
+    await _tab(t, 'assistant-menu');
+    expect(find.text('设备状态'), findsOneWidget);
   });
 
   _homeTest('Reduced motion keeps the companion static and tappable',
@@ -816,7 +887,8 @@ void main() {
       await _frames(t);
       await choose('fox');
       expect(portrait, findsNothing);
-      expect(find.text('和我说话'), findsOneWidget);
+      expect(find.text('和我说话'), findsNothing);
+      expect(find.byKey(const Key('companion')), findsOneWidget);
       expect(device.args('preference'), [
         {'key': 'character', 'value': 'anime'},
         {'key': 'character', 'value': 'fox'},
@@ -1050,19 +1122,19 @@ void main() {
     await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
     await _frames(t);
     expect(device.args('snapshot').length, greaterThan(before));
-    expect(find.text('Mi MIX 2'), findsOneWidget);
+    expect(find.text('71%'), findsOneWidget);
 
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
-    stale.complete({'model': '过期设备'});
+    stale.complete({'battery': 12});
     await t.idle();
     final fresh = device.pendingSnapshot = Completer<Map<String, dynamic>>();
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await t.pump();
-    expect(find.text('过期设备'), findsNothing);
-    expect(find.text('Mi MIX 2'), findsOneWidget);
-    fresh.complete({'model': '当前设备'});
+    expect(find.text('12%'), findsNothing);
+    expect(find.text('71%'), findsOneWidget);
+    fresh.complete({'battery': 83});
     await _frames(t);
-    expect(find.text('当前设备'), findsOneWidget);
+    expect(find.text('83%'), findsOneWidget);
   });
 
   _homeTest('Interrupted transition returns cleanly to HOME', (t) async {
@@ -1166,7 +1238,7 @@ void main() {
     await _frames(t);
     expect(device.args('removeTask'), ['task-0']);
     expect(device.tasks, isEmpty);
-    expect(find.text('0 / 0'), findsOneWidget);
+    expect(find.text('0 / 0'), findsNothing);
     expect(device.panels,
         everyElement(equals({'action': 'favorites', 'thread': ''})));
     expect(device.args('aiAsk'), isEmpty);
@@ -1176,13 +1248,26 @@ void main() {
   _homeTest('Browsing chats and drafts is read only until explicit send',
       (t) async {
     device.signedIn = true;
+    device.chats.first['time'] = '07:55';
     await mount(t);
     expect(device.panels, isEmpty);
     await _tab(t, 'chat');
     expect(find.text('3'), findsOneWidget);
+    expect(find.text('07:55'), findsNothing);
     await t.tap(find.text('测试会话'));
     await _frames(t);
     expect(find.text('一条未读的测试消息'), findsOneWidget);
+    expect(find.text('08:00'), findsNothing);
+    await t.tap(find.text('一条未读的测试消息'));
+    await _frames(t);
+    expect(find.text('08:00'), findsOneWidget);
+    await t.tap(find.text('一条未读的测试消息'));
+    await _frames(t);
+    expect(find.text('08:00'), findsNothing);
+    // An explicitly revealed time should collapse once a reply is sent.
+    await t.tap(find.text('一条未读的测试消息'));
+    await _frames(t);
+    expect(find.text('08:00'), findsOneWidget);
     final compose = find.byKey(const Key('chat-compose'));
     await t.enterText(compose, '  模拟发送内容  ');
     await t.testTextInput.receiveAction(TextInputAction.newline);
@@ -1201,6 +1286,8 @@ void main() {
     ack.complete();
     await _frames(t);
     expect(device.history, hasLength(2));
+    expect(find.text('08:01'), findsNothing);
+    expect(find.text('08:00'), findsNothing);
     expect(find.text('模拟发送内容'), findsOneWidget);
     expect(t.widget<TextField>(compose).controller!.text, isEmpty);
     await t.pump(const Duration(seconds: 16));
@@ -1390,7 +1477,11 @@ void main() {
     await mount(t);
     await t.tap(find.byKey(const Key('companion')));
     await _frames(t);
+    expect(find.text('换成芙莉莲'), findsNothing);
+    await _tab(t, 'assistant-menu');
     expect(find.text('换成芙莉莲'), findsOneWidget);
+    await t.tapAt(const Offset(15, 20));
+    await _frames(t);
     for (final command in {'换成芙莉莲': 'anime', '换回小助手': 'fox'}.entries) {
       device.spoken = command.key;
       await _tab(t, 'rig-mic');
@@ -1562,7 +1653,8 @@ void main() {
     await mount(t);
     await _tab(t, 'companion');
     expect(find.byKey(const Key('rig-account')), findsNothing);
-    await t.tap(find.text('打开蓝牙设置'));
+    await _tab(t, 'assistant-menu');
+    await t.tap(find.text('蓝牙设置'));
     await _frames(t);
     expect(device.args('action'), ['bluetooth']);
     expect(device.args('jimi'), isEmpty);
@@ -1636,7 +1728,7 @@ void main() {
       await brain.ask('屏幕暗一点');
       expect(brain.state, 'error');
       expect(brain.answer, '请允许修改系统设置。');
-      await brain.ask('再暗点');
+      await brain.ask('再低一点');
       expect(device.args('control'), hasLength(1));
       expect(device.args('aiAsk'), isEmpty);
     });
@@ -1660,10 +1752,10 @@ void main() {
     await _tab(t, 'rig-ask');
     await _tab(t, 'rig-control-1');
     expect(device.args('control'), [
-      {'target': 'torch', 'operation': 'on'},
+      {'target': 'torch', 'operation': 'toggle'},
       {'target': 'torch', 'operation': 'off'},
       {'target': 'volume', 'operation': 'set', 'value': 40},
-      {'target': 'torch', 'operation': 'off'},
+      {'target': 'volume', 'operation': 'down'},
     ]);
     expect(device.args('jimi'), isEmpty);
     expect(device.args('aiAsk'), isEmpty);
@@ -1706,16 +1798,19 @@ void main() {
     await mount(t);
     await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
     await _frames(t);
+    expect(
+        device
+            .args('control')
+            .cast<Map>()
+            .every((m) => m['operation'] == 'query'),
+        isTrue);
     await t.tap(find.text('手电筒'));
     await _frames(t);
-    expect(device.args('control'), [
-      {'target': 'torch', 'operation': 'toggle'}
-    ]);
-    expect(find.text('系统已确认操作。'), findsOneWidget);
-    await t.pump(const Duration(seconds: 3));
+    expect(device.args('control').last,
+        {'target': 'torch', 'operation': 'toggle'});
+    expect(find.text('系统已确认操作。'), findsNothing);
     for (final page in ['默认助手', '修改系统设置']) {
-      await t.ensureVisible(find.text(page));
-      await _frames(t);
+      await _tab(t, 'shade-more');
       await t.tap(find.text(page));
       await _frames(t);
     }
@@ -1756,7 +1851,8 @@ void main() {
     await t.tap(find.byKey(const Key('companion')));
     await _frames(t);
     expect(device.args('listenStart'), isEmpty);
-    await t.tap(find.text('打开蓝牙设置'));
+    await _tab(t, 'assistant-menu');
+    await t.tap(find.text('蓝牙设置'));
     await _frames(t);
     expect(device.args('action'), ['bluetooth']);
     final mic = find.byKey(const Key('rig-mic'));

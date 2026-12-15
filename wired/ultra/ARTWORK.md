@@ -4,6 +4,10 @@
 
 ## 验收
 
+立绘在前台先完成一组六段动作，包括重心转移、眨眼、呼吸和两次单独的发梢摆动。发梢分两侧起摆，吹风时脸、衣领和腰带静止。每段约 1.6 秒，平时相隔 1.27 至 2.52 秒。完成一组后如果一直无人操作，段间多停 7 秒。触摸角色或离开桌面后返回可恢复短间隔。进入后台、打开抽屉或下拉控制中心时停止待机更新。
+
+在工程根目录运行 `flutter test --no-pub test/anime_idle_test.dart` 可检查动作前后的像素、两侧发梢和身体的独立性、长时间静置、触摸恢复、低电量与温控停帧。加上 `--dart-define=PORTRAIT_PREVIEW=true` 可将动作采样图输出到 build 目录。
+
 1. 执行 `flutter test --no-pub --dart-define=PORTRAIT_PREVIEW=true`，查看 build 中的 figure-rest、figure-hold、figure-left、figure-right、figure-face-left、figure-face-right、figure-dock-0、figure-dock-109、figure-dock-133 和 portrait 系列 PNG。
 2. 按住脸部，确认眼珠和头部不随触点单独偏移。分别从脸部和胸前起手横拖，检查两次相同角度下的面部画面一致，发尾、耳坠、袖子和上身轻摆，松手回正。应用图标应保持原位置，能独立点击与长按。从脸部或身体上滑打开应用抽屉，下滑打开控制中心。
 3. 进入后台、系统减弱动画或低电量模式，确认不持续刷新。测静置负载时记录桌面进程的 CPU 时钟差、PSS 和 SurfaceFlinger 的新提交帧。主动停帧期间的低提交频率不能作为连续动画帧率。
