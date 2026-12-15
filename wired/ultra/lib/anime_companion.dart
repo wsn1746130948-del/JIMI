@@ -28,7 +28,9 @@ class AnimeCompanion extends StatefulWidget {
       required this.mode,
       required this.info,
       this.fullBody = false,
+      this.motion,
       this.bottomExtension = 0});
+  final ValueNotifier<bool>? motion;
   final bool fullBody;
 
   /// Extra paint space below the normal portrait, with no change to its scale.
@@ -132,7 +134,8 @@ class _AnimeCompanionState extends State<AnimeCompanion>
             conservePower(widget.info),
             _allowed && _visible,
             !_active && _blinkOnly,
-            widget.bottomExtension),
+            widget.bottomExtension,
+            widget.motion),
       );
     }
     return IgnorePointer(

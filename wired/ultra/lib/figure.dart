@@ -4,7 +4,8 @@ part of 'anime_companion.dart';
 /// continues under the dock. No per-frame decoding or image readback.
 class _Figure extends StatefulWidget {
   const _Figure(this.frame, this.mode, this.reduced, this.enabled,
-      this.blinkOnly, this.bottomExtension);
+      this.blinkOnly, this.bottomExtension, this.motion);
+  final ValueNotifier<bool>? motion;
   final double bottomExtension;
   final int frame;
   final String mode;
@@ -16,6 +17,19 @@ class _Figure extends StatefulWidget {
 
 class _FigureState extends State<_Figure> with SingleTickerProviderStateMixin {
   late final _pose = AnimationController.unbounded(vsync: this);
+
+  void _syncMotion() {
+    widget.motion?.value =
+        widget.enabled && (widget.frame != 0 || _pose.value != 0);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _pose.addListener(_syncMotion);
+    _syncMotion();
+  }
+
   ImageStream? _stream;
   ImageInfo? _cel;
   late final _listener = ImageStreamListener((image, sync) {
@@ -49,6 +63,7 @@ class _FigureState extends State<_Figure> with SingleTickerProviderStateMixin {
     if (!widget.enabled && old.enabled) {
       _pose.value = 0;
     }
+    _syncMotion();
   }
 
   @override

@@ -7,32 +7,29 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.Configuration;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.PixelFormat;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Process;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextClock;
 import android.widget.TextView;
-
-import java.io.File;
 
 /** Local, non-exported lock face. Android remains the only authentication UI. */
 public final class RigLockActivity extends Activity {
@@ -40,7 +37,6 @@ public final class RigLockActivity extends Activity {
     private float startX, startY;
     private FrameLayout face;
     private TextView charge, swipe;
-    private ImageView wallpaper;
     private final BroadcastReceiver battery = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent state) {
             int level = state.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
@@ -65,6 +61,9 @@ public final class RigLockActivity extends Activity {
         preview = getIntent().getBooleanExtra(RigLockController.PREVIEW, false);
         if (!preview && !RigLockController.canShow(this)) { finish(); return; }
         Window window = getWindow();
+        // Keep the buffer transparent during the system's task hand-off,
+        // even when the foreground consists only of the clock and prompt.
+        window.setFormat(PixelFormat.TRANSLUCENT);
         if (Build.VERSION.SDK_INT >= 27) setShowWhenLocked(!preview);
         else if (!preview) window.addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED);
         window.setStatusBarColor(Color.TRANSPARENT);
@@ -75,7 +74,16 @@ public final class RigLockActivity extends Activity {
                 | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         if (!preview) RigLockController.attach(this);
         buildFace();
-        loadWallpaper();
+        if (!preview && Build.VERSION.SDK_INT >= 30) {
+            // Keep the actual lock face edge-to-edge. The transient system
+            // bar can still be revealed; no device gesture setting changes.
+            WindowInsetsController bars = window.getInsetsController();
+            if (bars != null) {
+                bars.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                bars.hide(WindowInsets.Type.navigationBars());
+            }
+        }
     }
 
     @Override protected void onStart() {
@@ -102,15 +110,25 @@ public final class RigLockActivity extends Activity {
         if (!preview && !RigLockController.canShow(this)) finish();
     }
 
+    @Override protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        // A swipe starting on the gesture bar belongs to Android. Remove
+        // just our presentation before Quickstep parks it behind HOME.
+        // Never ask to unlock on a cancelled drag or a system navigation.
+        if (!dismissing && !isFinishing()) finish();
+    }
+
     @Override protected void onStop() {
         if (listening) unregisterReceiver(battery);
         listening = false;
-        if (preview && !isFinishing() && !isChangingConfigurations()) finish();
+        KeyguardManager guard = getSystemService(KeyguardManager.class);
+        if (!isFinishing() && !isChangingConfigurations()
+                && (preview || guard == null || !guard.isKeyguardLocked())) finish();
         super.onStop();
     }
 
     @Override protected void onDestroy() {
-        if (wallpaper != null) wallpaper.setImageDrawable(null);
+        RigLockController.detach(this);
         super.onDestroy();
     }
 
@@ -166,15 +184,17 @@ public final class RigLockActivity extends Activity {
             }
             @Override public boolean onTouchEvent(MotionEvent event) { return drag(event); }
         };
-        wallpaper = new ImageView(this);
-        wallpaper.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        root.addView(wallpaper, -1, -1);
+        // The window shows the system wallpaper directly. Only controls
+        // participate in the task transform, including bottom-edge swipes.
         face = new FrameLayout(this);
         // The artwork already carries the same contrast treatment as HOME.
         // Only the foreground controls move with the unlock gesture.
         face.setOnApplyWindowInsetsListener((view, insets) -> {
+            int bottom = Build.VERSION.SDK_INT >= 30
+                    ? insets.getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom
+                    : insets.getSystemWindowInsetBottom();
             view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+                    insets.getSystemWindowInsetRight(), bottom);
             return insets;
         });
         root.addView(face, -1, -1);
@@ -256,32 +276,6 @@ public final class RigLockActivity extends Activity {
             face.addView(system, place(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 0, 14));
         }
         setContentView(root);
-    }
-
-    private void loadWallpaper() {
-        // Only the local Jimi render, never a readback of the user's system wallpaper.
-        File source = new File(getCacheDir(), "rig-lock.png");
-        int width = getResources().getDisplayMetrics().widthPixels;
-        int height = getResources().getDisplayMetrics().heightPixels;
-        new Thread(() -> {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
-            if (!source.isFile() || width <= 0 || height <= 0) return;
-            BitmapFactory.Options options = new BitmapFactory.Options();
-            options.inJustDecodeBounds = true;
-            BitmapFactory.decodeFile(source.getPath(), options);
-            if (options.outWidth <= 0 || options.outHeight <= 0
-                    || (long) options.outWidth * options.outHeight > 4L * 1024 * 1024) return;
-            options.inJustDecodeBounds = false;
-            options.inSampleSize = 1;
-            while (options.outWidth / (options.inSampleSize * 2) >= width
-                    && options.outHeight / (options.inSampleSize * 2) >= height) options.inSampleSize *= 2;
-            Bitmap image = BitmapFactory.decodeFile(source.getPath(), options);
-            if (image == null) return;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) image.recycle();
-                else wallpaper.setImageBitmap(image);
-            });
-        }, "JimiLockArt").start();
     }
 
     private boolean drag(MotionEvent event) {

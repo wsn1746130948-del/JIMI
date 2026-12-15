@@ -55,8 +55,8 @@ void main() {
           figure: figure,
           homeScale: 1.1);
       return (
-        listEquals(plain['home'], mix['lock']),
-        await decode(mix['lock']!),
+        listEquals(mix['home'], mix['lock']),
+        await decode(plain['lock']!),
         await decode(mix['home']!)
       );
     });

@@ -13,7 +13,9 @@ class _CompanionButton extends StatelessWidget {
       required this.onTap,
       required this.reading,
       required this.anime,
+      this.motion,
       this.bottomExtension = 0});
+  final ValueNotifier<bool>? motion;
   final double bottomExtension;
   final bool reading;
   final bool anime;
@@ -33,6 +35,7 @@ class _CompanionButton extends StatelessWidget {
                   key: const ValueKey('frieren'),
                   mode: reading ? 'speaking' : 'idle',
                   info: info,
+                  motion: motion,
                   bottomExtension: bottomExtension,
                   fullBody: true)
               : ConstrainedBox(

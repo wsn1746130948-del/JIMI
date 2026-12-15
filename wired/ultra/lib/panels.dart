@@ -23,7 +23,8 @@ extension _Panels on _SurfaceState {
         ]));
   }
 
-  Widget _homeLayout(bool illustrated, {double bottomExtension = 0}) {
+  Widget _homeLayout(bool illustrated,
+      {double bottomExtension = 0, bool shared = false}) {
     final now = DateTime.now();
     final clock = now.hour.toString().padLeft(2, '0') +
         ':' +
@@ -41,6 +42,7 @@ extension _Panels on _SurfaceState {
               onTap: _talk,
               reading: reading,
               anime: illustrated,
+              motion: illustrated ? _moving : null,
               bottomExtension: bottomExtension),
         ),
       );
@@ -121,18 +123,22 @@ extension _Panels on _SurfaceState {
           ...heading,
         if (illustrated)
           Expanded(
-            child: Stack(fit: StackFit.expand, children: [
-              Padding(padding: const EdgeInsets.only(top: 7), child: companion),
-              // A soft shadow behind the icons leaves the hem and sleeves
-              // visible all the way through the glass to the gesture area.
-              const IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: rigFigureGradient,
+            child: _ArtworkPlane(
+                motion: _paintScene,
+                sampleHeight: shared ? bottomExtension + _glassOverscan : null,
+                child: Stack(fit: StackFit.expand, children: [
+                  Padding(
+                      padding: const EdgeInsets.only(top: 7), child: companion),
+                  // A soft shadow behind the icons leaves the hem and sleeves
+                  // visible all the way through the glass to the gesture area.
+                  const IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: rigFigureGradient,
+                      ),
+                    ),
                   ),
-                ),
-              ),
-            ]),
+                ])),
           )
         else ...[
           if (!short)

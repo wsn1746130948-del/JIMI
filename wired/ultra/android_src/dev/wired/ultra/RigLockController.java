@@ -13,6 +13,7 @@ import android.media.AudioManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 
 import java.lang.ref.WeakReference;
 
@@ -75,6 +76,19 @@ final class RigLockController extends BroadcastReceiver {
 
     static void attach(RigLockActivity screen) { current = new WeakReference<>(screen); }
 
+    static void detach(RigLockActivity screen) {
+        if (current.get() == screen) current.clear();
+    }
+
+    static void homeResumed(Context context) {
+        KeyguardManager guard = context.getSystemService(KeyguardManager.class);
+        // A Quickstep HOME gesture can bypass the lock activity's own
+        // dismiss callback and leave the old task stopped behind HOME.
+        if (watcher != null && guard != null && !guard.isKeyguardLocked()) {
+            watcher.finishScreen();
+        }
+    }
+
     static boolean canShow(Context context) {
         KeyguardManager keyguard = context.getSystemService(KeyguardManager.class);
         if (keyguard == null || !keyguard.isKeyguardLocked() || !enabled(context)) return false;
@@ -92,10 +106,14 @@ final class RigLockController extends BroadcastReceiver {
         String action = intent.getAction();
         if (Intent.ACTION_SCREEN_OFF.equals(action)) {
             pending = true;
-            // Keyguard can lag behind SCREEN_OFF, especially with delayed locking.
-            main.postDelayed(check, 350);
+            // Prepare while the display is actually asleep. Keyguard can lag
+            // behind SCREEN_OFF, so allow one bounded retry before wake.
+            showIfLocked();
+            if (pending) main.postDelayed(check, 350);
         } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
-            if (pending) showIfLocked();
+            // With a rapid power toggle both broadcasts can arrive together.
+            // Starting another task over the visible keyguard would run the
+            // system's white launch animation. It already has the same artwork.
             pending = false;
         } else if (Intent.ACTION_USER_PRESENT.equals(action)) cancel();
     }
@@ -103,15 +121,25 @@ final class RigLockController extends BroadcastReceiver {
     private void cancel() {
         pending = false;
         main.removeCallbacks(check);
+        finishScreen();
+    }
+
+    private void finishScreen() {
         RigLockActivity screen = current.get();
+        current.clear();
         if (screen != null && !screen.isFinishing() && !screen.isDestroyed()) screen.finish();
     }
 
     private void showIfLocked() {
-        if (!pending || !canShow(app)) return;
+        if (!pending) return;
+        PowerManager power = app.getSystemService(PowerManager.class);
+        if (power == null || power.isInteractive() || !canShow(app)) return;
         pending = false;
         RigLockActivity screen = current.get();
-        if (screen != null && !screen.isFinishing() && !screen.isDestroyed()) return;
+        // Only a focused, visible instance is already covering the keyguard.
+        // singleTask brings an existing stopped instance to the front.
+        if (screen != null && !screen.isFinishing() && !screen.isDestroyed()
+                && screen.hasWindowFocus()) return;
         try {
             app.startActivity(new Intent(app, RigLockActivity.class)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION));

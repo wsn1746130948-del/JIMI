@@ -174,10 +174,10 @@ import 'package:wired_ultra/rig_voice.dart' show installRigVoice;
 """ + main + """
 
 @pragma('vm:entry-point')
-Future<void> rigHome() async {
+Future<void> rigHome(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
   installRigVoice();
-  await startRigHome(assetPackage: 'wired_ultra');
+  await startRigHome(assetPackage: 'wired_ultra', arguments: args);
 }
 """)
     write(FLUTTER/'lib/jimi_boot_screen.dart',

@@ -53,6 +53,21 @@ public final class RigHomeActivity extends FlutterActivity {
 
     @Override public String getDartEntrypointFunctionName() { return "rigHome"; }
 
+    private Map<String, String> appearance() {
+        Map<String, String> prefs = RigRoutes.preferences(pins());
+        prefs.put("customLock", RigLockController.enabled(this) ? "on" : "off");
+        prefs.put("sharedArt", RigWallpaper.sharedArt(this));
+        return prefs;
+    }
+
+    // Supply only our own display preferences, never arguments from the
+    // incoming HOME intent. No channel round trip before the first frame.
+    @Override public List<String> getDartEntrypointArgs() {
+        Map<String, String> prefs = appearance();
+        return java.util.Arrays.asList("rig-appearance-v1", prefs.get("left"),
+                prefs.get("character"), prefs.get("customLock"), prefs.get("sharedArt"));
+    }
+
     @Override public void onFlutterSurfaceViewCreated(FlutterSurfaceView view) {
         // An opaque SurfaceView gets a black resize layer on Android 13. Let
         // the wallpaper show until the first buffer after a HOME transition.
@@ -91,6 +106,11 @@ public final class RigHomeActivity extends FlutterActivity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(changes, filter, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(changes, filter);
         listening = true;
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        RigLockController.homeResumed(this);
     }
 
     @Override protected void onPause() {
@@ -197,9 +217,7 @@ public final class RigHomeActivity extends FlutterActivity {
                     result.success(RigRoutes.open(this, call.arguments));
                     return;
                 case "getPreferences": {
-                    Map<String, String> prefs = RigRoutes.preferences(pins());
-                    prefs.put("customLock", RigLockController.enabled(this) ? "on" : "off");
-                    result.success(prefs);
+                    result.success(appearance());
                     return;
                 }
                 case "customLock":
@@ -209,6 +227,9 @@ public final class RigHomeActivity extends FlutterActivity {
                 case "previewLock":
                     RigLockController.preview(this);
                     result.success(true);
+                    return;
+                case "sharedArt":
+                    result.success(RigWallpaper.sharedArt(this));
                     return;
                 case "wallpaperScale":
                     result.success(RigWallpaper.homeScale(this));

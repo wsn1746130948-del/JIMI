@@ -5,8 +5,10 @@ import 'package:engine_core/host.dart';
 import 'package:engine_motion/glass.dart' show GlassBottomTabs, GlassScene;
 import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show ClipRectLayer;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wired_ultra/anime_companion.dart' show AnimeCompanion;
 import 'package:wired_ultra/rig_host.dart';
 import 'package:wired_ultra/system_bars.dart';
 import 'package:wired_ultra/device_brain.dart';
@@ -111,6 +113,8 @@ class _Device {
         return true;
       case 'previewLock':
         return true;
+      case 'sharedArt':
+        return preferences['sharedArt'] ?? '';
       case 'route':
         return true;
       case 'getTasks':
@@ -309,6 +313,26 @@ void main() {
     await _frames(t);
   }
 
+  _homeTest('Android starts with the saved scene even on a cold channel',
+      (t) async {
+    await configureViewport(t, const Size(432, 864));
+    const frame = 'v1/anime/432.0/864.0/1.0/0.0/0.0/16.0';
+    await startRigHome(arguments: const [
+      'rig-appearance-v1',
+      'anime',
+      'anime',
+      'on',
+      frame,
+    ]);
+    await t.pump();
+    expect(device.args('getPreferences'), isEmpty);
+    expect(find.byKey(const Key('frieren')), findsOneWidget);
+    expect(find.text('动漫'), findsOneWidget);
+    final saved = t.widget<RigHome>(find.byType(RigHome)).appearance;
+    expect(saved['sharedArt'], frame);
+    expect(saved['customLock'], 'on');
+  });
+
   _homeTest('The first HOME frame uses the saved character and left tab',
       (t) async {
     await configureViewport(t, const Size(432, 864));
@@ -316,7 +340,7 @@ void main() {
     final pending = device.pendingPreferences = Completer<void>();
     final starting = startRigHome();
     await t.pump();
-    await t.pump(const Duration(milliseconds: 32));
+    await t.pump(const Duration(milliseconds: 750));
     expect(device.args('getPreferences'), hasLength(1));
     expect(find.byType(RigHome), findsNothing);
     expect(find.text('和我说话'), findsNothing);
@@ -453,6 +477,100 @@ void main() {
     expect(region.height, lessThan(864));
     await finger.up();
     await _frames(t);
+  });
+
+  _homeTest('Shared wallpaper supports dragging and falls back after a change',
+      (t) async {
+    device.preferences.addAll({
+      'character': 'anime',
+      'sharedArt': 'v1/anime/432.0/864.0/1.0/0.0/0.0/16.0',
+    });
+    await mount(t);
+    final figure = find.byKey(const Key('rig-full-body'));
+    final bounds = t.getRect(figure);
+    final pose = find.byKey(const Key('figure-pose'));
+    double angle() =>
+        t.widget<ValueListenableBuilder<double>>(pose).valueListenable.value;
+
+    // Both the sky and the portrait should paint only under the dock when
+    // the system supplies a matching still image. Inspect the backdrop alone
+    // so the glass controls' own clips cannot satisfy this check.
+    int dockClips() {
+      final scene = t.widget<GlassScene>(find.byType(GlassScene));
+      final sample = scene.captureRegion!;
+      expect(
+          sample.contains(t.getRect(find.byType(GlassBottomTabs)).bottomCenter),
+          isTrue);
+      return t
+          .layerListOf(find.byWidget(scene.backdrop))
+          .whereType<ClipRectLayer>()
+          .where((layer) => layer.clipRect?.size == sample.size)
+          .length;
+    }
+
+    expect(dockClips(), 2);
+    final drag = await t.startGesture(bounds.center);
+    await drag.moveBy(const Offset(26, 0));
+    await t.pump();
+    await drag.moveBy(const Offset(45, 2));
+    await t.pump(const Duration(milliseconds: 34));
+    expect(angle().abs(), greaterThan(0));
+    expect(dockClips(), 0);
+    await drag.up();
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 1800));
+    await t.pump();
+    expect(angle(), closeTo(0, .01));
+    expect(dockClips(), 2);
+
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    device.preferences.remove('sharedArt');
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _frames(t);
+    expect(device.args('sharedArt'), isNotEmpty);
+    expect(dockClips(), 0);
+    expect(t.getRect(figure), bounds);
+    expect(find.byKey(const Key('rig-text')), findsNothing);
+    expect(device.args('applyWallpaper'), isEmpty);
+  });
+
+  _homeTest('The Android search keyboard keeps the portrait scale and bounds',
+      (t) async {
+    device.preferences['character'] = 'anime';
+    const bars = FakeViewPadding(top: 28, bottom: 24);
+    t.view.viewPadding = bars;
+    t.view.padding = bars;
+    addTearDown(t.view.resetPadding);
+    addTearDown(t.view.resetViewPadding);
+    addTearDown(t.view.resetViewInsets);
+    await mount(t);
+    await t.dragFrom(const Offset(160, 635), const Offset(0, -440));
+    await _frames(t);
+    final figure = find.byKey(const Key('rig-full-body'));
+    final portrait = find.byKey(const Key('frieren'));
+    final back = find.byKey(const Key('drawer-return'));
+    double extension() => t.widget<AnimeCompanion>(portrait).bottomExtension;
+    final bounds = t.getRect(figure);
+    final extra = extension();
+    expect(extra, greaterThan(bars.bottom));
+    expect(back, findsOneWidget);
+
+    // Android keeps the system bar in viewPadding but removes it from
+    // padding when the keyboard covers the bottom of the screen.
+    await t.showKeyboard(find.byKey(const Key('search')));
+    t.view.viewInsets = const FakeViewPadding(bottom: 300);
+    t.view.padding = const FakeViewPadding(top: 28);
+    await _frames(t);
+    expect(back, findsNothing);
+    expect(t.getRect(figure), bounds);
+    expect(extension(), extra);
+
+    t.view.resetViewInsets();
+    t.view.padding = bars;
+    await _frames(t);
+    expect(back, findsOneWidget);
+    expect(t.getRect(figure), bounds);
+    expect(extension(), extra);
   });
 
   for (final drawer in [true, false]) {

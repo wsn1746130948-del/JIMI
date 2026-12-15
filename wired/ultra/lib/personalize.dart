@@ -3,6 +3,7 @@ part of 'wired_ultra.dart';
 // GlassBottomTabs has a 64 dp track and room above and below for lens travel.
 const _dockPadding = EdgeInsets.fromLTRB(26, 11, 26, 10);
 const _dockTrackHeight = 64.0;
+const _glassOverscan = 48.0;
 
 const _sections = <String, (String, IconData)>{
   'life': ('生活', Icons.eco_outlined),
@@ -11,10 +12,25 @@ const _sections = <String, (String, IconData)>{
 };
 
 extension _Personalize on _SurfaceState {
+  String _frameSignature(BuildContext context) {
+    final m = MediaQuery.of(context);
+    return [
+      'v1',
+      _character.value,
+      m.size.width,
+      m.size.height,
+      m.devicePixelRatio,
+      m.viewPadding.top,
+      m.viewPadding.bottom,
+      m.textScaler.scale(16)
+    ].join('/');
+  }
+
   Future<String> _syncWallpapers() async {
+    final signature = _frameSignature(context);
     final size = MediaQuery.sizeOf(context);
     final ratio = MediaQuery.devicePixelRatioOf(context);
-    final extension = math.max(14.0, MediaQuery.paddingOf(context).bottom) +
+    final extension = math.max(14.0, MediaQuery.viewPaddingOf(context).bottom) +
         _dockTrackHeight +
         _dockPadding.vertical;
     final box = _figureKey.currentContext?.findRenderObject();
@@ -32,8 +48,10 @@ extension _Personalize on _SurfaceState {
         homeScale: scale,
         anime: anime,
         figure: figure);
-    if (!mounted) return 'failed';
-    return host.applyWallpaper(images);
+    if (!mounted || signature != _frameSignature(context)) return 'failed';
+    final answer = await host.applyWallpaper(images['home']!, signature);
+    if (mounted) await _refreshSharedArt();
+    return answer;
   }
 
   Future<bool> _setCharacter(String value) async {
@@ -70,7 +88,7 @@ extension _Personalize on _SurfaceState {
               if (saving) return;
               refresh(() {
                 saving = true;
-                status = action == 'wallpaper' ? '正在绘制两张壁纸…' : null;
+                status = action == 'wallpaper' ? '正在同步壁纸…' : null;
               });
               try {
                 if (action == 'wallpaper') {

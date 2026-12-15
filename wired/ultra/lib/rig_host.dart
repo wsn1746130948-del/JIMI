@@ -28,7 +28,8 @@ abstract interface class RigHost {
   Future<bool> customLock(bool enabled);
   Future<bool> previewLock();
   Future<double> wallpaperScale();
-  Future<String> applyWallpaper(Map<String, Uint8List> images);
+  Future<String> sharedArt();
+  Future<String> applyWallpaper(Uint8List image, String frame);
 }
 
 /// This module is only mounted in the Ultra Android host. The JIMI Python
@@ -159,8 +160,13 @@ class _AndroidHost implements RigHost {
   Future<double> wallpaperScale() async =>
       await _channel.invokeMethod<double>('wallpaperScale') ?? 1.0;
   @override
-  Future<String> applyWallpaper(Map<String, Uint8List> images) async =>
-      await _channel.invokeMethod<String>('applyWallpaper', images) ?? 'failed';
+  Future<String> sharedArt() async =>
+      await _channel.invokeMethod<String>('sharedArt') ?? '';
+  @override
+  Future<String> applyWallpaper(Uint8List image, String frame) async =>
+      await _channel.invokeMethod<String>(
+          'applyWallpaper', {'image': image, 'frame': frame}) ??
+      'failed';
 
   Future<bool> _call(String method, [Object? arg]) async =>
       await _channel.invokeMethod<bool>(method, arg) ?? false;

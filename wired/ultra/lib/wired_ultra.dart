@@ -6,6 +6,7 @@ import 'dart:math' as math;
 import 'package:engine_core/host.dart';
 import 'package:engine_motion/glass.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show PipelineOwner, RenderProxyBox;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 
@@ -18,13 +19,38 @@ part 'companion.dart';
 part 'panels.dart';
 part 'daily.dart';
 part 'personalize.dart';
+part 'shared_art.dart';
 
 const _mint = Color(0xffa1fff1);
 const _muted = Color(0xffbfcede);
 const _night = Color(0xff081424);
 
+/// RigHomeActivity passes a private, versioned snapshot before the first
+/// frame. Other hosts can still use the preferences channel.
+Future<Map<String, String>> rigHomeAppearance(
+    List<String> arguments, Future<Map<String, String>> Function() read) async {
+  if (arguments.length == 5 &&
+      arguments.first == 'rig-appearance-v1' &&
+      _sections.containsKey(arguments[1]) &&
+      const {'anime', 'fox'}.contains(arguments[2]) &&
+      const {'on', 'off'}.contains(arguments[3])) {
+    return {
+      'left': arguments[1],
+      'character': arguments[2],
+      'customLock': arguments[3],
+      'sharedArt': arguments[4],
+    };
+  }
+  try {
+    return await read().timeout(const Duration(seconds: 2));
+  } on Object {
+    return const {};
+  }
+}
+
 /// Called by the Android AOT entrypoint instead of starting Python or accounts.
-Future<void> startRigHome({String? assetPackage}) async {
+Future<void> startRigHome(
+    {String? assetPackage, List<String> arguments = const []}) async {
   rigAssetPackage = assetPackage;
   WidgetsFlutterBinding.ensureInitialized();
   // The Android HOME engine owns this window. Let the wallpaper reach behind
@@ -35,14 +61,8 @@ Future<void> startRigHome({String? assetPackage}) async {
     build: (engine) => engine.service<RigHost>(),
   ).start();
   // The window is backed by the system wallpaper until the saved scene is ready.
-  Map<String, String> appearance;
-  try {
-    appearance = await session.root
-        .preferences()
-        .timeout(const Duration(milliseconds: 450));
-  } on Object {
-    appearance = const {};
-  }
+  final appearance =
+      await rigHomeAppearance(arguments, session.root.preferences);
   runApp(RigHome(
       host: session.root,
       appearance: appearance,
@@ -101,6 +121,30 @@ class _SurfaceState extends State<_Surface>
   int _tab = 1;
   bool _customLock = false, _warming = false;
   final _figureKey = GlobalKey();
+  final _moving = ValueNotifier(false);
+  final _paintScene = ValueNotifier(false);
+  void _syncScene() {
+    _paintScene.value = _moving.value || _page.value != 1;
+  }
+
+  String _sharedArt = '';
+  int _artRequest = 0;
+
+  Future<void> _refreshSharedArt() async {
+    final request = ++_artRequest;
+    String current;
+    try {
+      current = await host.sharedArt();
+    } on PlatformException {
+      current = '';
+    } on MissingPluginException {
+      current = '';
+    }
+    if (mounted && request == _artRequest && _sharedArt != current) {
+      setState(() => _sharedArt = current);
+    }
+  }
+
   int _lastMinute = DateTime.now().millisecondsSinceEpoch ~/ 60000;
   final _panelKey = GlobalKey<_DailyState>();
 
@@ -162,7 +206,10 @@ class _SurfaceState extends State<_Surface>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _moving.addListener(_syncScene);
+    _page.addListener(_syncScene);
     final prefs = widget.appearance;
+    _sharedArt = prefs['sharedArt'] ?? '';
     if (_sections.containsKey(prefs['left'])) _left = prefs['left']!;
     if (prefs['character'] == 'anime') _character.value = 'anime';
     _customLock = prefs['customLock'] == 'on';
@@ -256,6 +303,7 @@ class _SurfaceState extends State<_Surface>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _resume();
+      if (_sharedArt.isNotEmpty) unawaited(_refreshSharedArt());
     } else {
       ++_snapshotGeneration;
       _pulse?.cancel();
@@ -272,6 +320,8 @@ class _SurfaceState extends State<_Surface>
     _events.cancel();
     _query.dispose();
     _character.dispose();
+    _moving.dispose();
+    _paintScene.dispose();
     _playing.dispose();
     _page.dispose();
     widget.onDispose?.call();
@@ -474,6 +524,7 @@ class _SurfaceState extends State<_Surface>
           }
         },
         child: Scaffold(
+          backgroundColor: Colors.transparent,
           resizeToAvoidBottomInset: _tab != 1 && _index == 1,
           body: GestureDetector(
             behavior: HitTestBehavior.opaque,
@@ -518,17 +569,30 @@ class _SurfaceState extends State<_Surface>
 
   Widget _scene(BuildContext context, bool illustrated, bool keyboard) {
     final art = illustrated && _tab == 1;
-    final safeBottom = math.max(14.0, MediaQuery.paddingOf(context).bottom);
+    final safeBottom = math.max(14.0, MediaQuery.viewPaddingOf(context).bottom);
     final extension = safeBottom + _dockTrackHeight + _dockPadding.vertical;
+    final shared = art && _sharedArt == _frameSignature(context);
     final wallpaper = _wallpaper(illustrated);
-    final portrait =
-        art ? _viewport(_homeLayout(true, bottomExtension: extension)) : null;
+    final sky = _ArtworkPlane(
+      motion: _paintScene,
+      sampleHeight: shared ? extension + _glassOverscan : null,
+      child: Stack(fit: StackFit.expand, children: [
+        wallpaper,
+        if (art)
+          const DecoratedBox(
+              decoration: BoxDecoration(gradient: rigHeaderGradient)),
+      ]),
+    );
+    final portrait = art
+        ? _viewport(
+            _homeLayout(true, bottomExtension: extension, shared: shared))
+        : null;
     return LayoutBuilder(builder: (context, constraints) {
       final size = constraints.biggest;
       // Keep page widgets stable throughout a drag. A state update (apps,
       // telemetry, insets or preferences) creates a fresh layout and cache.
       final pages = <int, Widget>{};
-      final height = math.min(size.height, extension + 48);
+      final height = math.min(size.height, extension + _glassOverscan);
       final travel =
           size.height - math.max(8.0, MediaQuery.paddingOf(context).top);
       final theme = GlassControlTheme(
@@ -549,10 +613,8 @@ class _SurfaceState extends State<_Surface>
                 ? Rect.fromLTWH(0, top, size.width, height)
                 : null,
             backdrop: Stack(fit: StackFit.expand, children: [
-              wallpaper,
+              sky,
               if (portrait != null) ...[
-                const DecoratedBox(
-                    decoration: BoxDecoration(gradient: rigHeaderGradient)),
                 // Keep the same physical anchors under the drawer, controls,
                 // and system transitions. Only the active HOME accepts input.
                 IgnorePointer(

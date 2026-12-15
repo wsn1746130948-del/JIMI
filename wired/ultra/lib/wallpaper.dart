@@ -32,7 +32,7 @@ const rigFigureGradient = LinearGradient(
 );
 
 // Reuse the launcher's decoded assets. Each listener receives its own
-// ImageInfo handle, which we keep only until both renders are encoded.
+// ImageInfo handle, which we keep only until the shared artwork is encoded.
 Future<ImageInfo> _wallpaperAsset(String path, double pixelRatio) async {
   final stream = AssetImage(path, package: rigAssetPackage)
       .resolve(ImageConfiguration(devicePixelRatio: pixelRatio));
@@ -135,9 +135,8 @@ Future<Map<String, Uint8List>> renderRigWallpapers({
     return png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes);
   }
 
-  // Quickstep on the MIX 2 displays a centre crop (110%) while returning
-  // home. Compensate only the wallpaper sent to that surface. The artist's
-  // original composition remains unchanged on HOME and both lock views.
+  // Both Quickstep and the stock keyguard apply the system centre crop.
+  // Invert it once and share the same pixels between the two surfaces.
   Future<Uint8List> forSystem(ui.Image scene) async {
     final inverse = 1 / homeScale;
     final transform = Matrix4.identity()
@@ -173,11 +172,9 @@ Future<Map<String, Uint8List>> renderRigWallpapers({
     }
     final scene = await render();
     try {
-      final lock = await encode(scene);
-      return {
-        'home': homeScale == 1 ? lock : await forSystem(scene),
-        'lock': lock
-      };
+      final artwork =
+          homeScale == 1 ? await encode(scene) : await forSystem(scene);
+      return {'home': artwork, 'lock': artwork};
     } finally {
       scene.dispose();
     }
