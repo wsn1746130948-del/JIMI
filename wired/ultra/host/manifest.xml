@@ -42,7 +42,7 @@
         android:label="Jimi" android:process=":rig_home"
         android:exported="false" android:launchMode="singleTask"
         android:taskAffinity="${applicationId}.rig.lock"
-        android:theme="@style/RigHomeTheme" android:showWhenLocked="true"
+        android:theme="@style/RigLockTheme" android:showWhenLocked="true"
         android:excludeFromRecents="true" android:hardwareAccelerated="true" />
     <service android:name="dev.wired.ultra.RigGlobalService"
         android:label="@string/rig_global_label"

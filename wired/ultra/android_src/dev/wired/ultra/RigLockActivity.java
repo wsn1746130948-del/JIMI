@@ -9,7 +9,11 @@ import android.content.IntentFilter;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
+import android.graphics.Paint;
+import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.BatteryManager;
@@ -35,7 +39,7 @@ public final class RigLockActivity extends Activity {
     private boolean preview, listening, dismissing;
     private float startX, startY;
     private FrameLayout face;
-    private TextView charge;
+    private TextView charge, swipe;
     private ImageView wallpaper;
     private final BroadcastReceiver battery = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent state) {
@@ -110,6 +114,12 @@ public final class RigLockActivity extends Activity {
         super.onDestroy();
     }
 
+    @Override public void finish() {
+        super.finish();
+        // Do not scale or fade the same wallpaper a second time during unlock.
+        overridePendingTransition(0, 0);
+    }
+
     private int dp(float value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
@@ -148,7 +158,7 @@ public final class RigLockActivity extends Activity {
                 if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
                     startY = event.getY();
                     startX = event.getX();
-                    face.animate().cancel();
+                    swipe.animate().cancel();
                 }
                 float dy = startY - event.getY();
                 return event.getActionMasked() == MotionEvent.ACTION_MOVE
@@ -160,8 +170,8 @@ public final class RigLockActivity extends Activity {
         wallpaper.setScaleType(ImageView.ScaleType.CENTER_CROP);
         root.addView(wallpaper, -1, -1);
         face = new FrameLayout(this);
-        face.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x48061530, 0x00061530, 0x06061530, 0x99061530}));
+        // The artwork already carries the same contrast treatment as HOME.
+        // Only the foreground controls move with the unlock gesture.
         face.setOnApplyWindowInsetsListener((view, insets) -> {
             view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
                     insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
@@ -169,39 +179,74 @@ public final class RigLockActivity extends Activity {
         });
         root.addView(face, -1, -1);
 
+        // Use the same orbits and 22 dp bounds as the Flutter RigMark.
+        View mark = new View(this) {
+            private final Paint line = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint dot = new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
+                line.setStrokeWidth(w * .081f);
+                line.setStyle(Paint.Style.STROKE);
+                line.setShader(new LinearGradient(0, 0, w, h,
+                        new int[]{0xffa1fff1, 0xffecf9ff, 0xffc0aeff}, null, Shader.TileMode.CLAMP));
+                dot.setColor(Color.WHITE);
+            }
+            @Override protected void onDraw(Canvas canvas) {
+                float s = getWidth();
+                canvas.translate(s / 2, s / 2);
+                for (int turn = -1; turn <= 1; turn += 2) {
+                    canvas.save();
+                    canvas.rotate(turn * 40.107f);
+                    canvas.drawOval(-.22f * s, -.455f * s, .22f * s, .455f * s, line);
+                    canvas.restore();
+                }
+                canvas.drawCircle(0, 0, .065f * s, dot);
+            }
+        };
+        FrameLayout.LayoutParams icon = place(Gravity.TOP | Gravity.START, 24, 13);
+        icon.width = icon.height = dp(22);
+        face.addView(mark, icon);
         TextView brand = style(new TextView(this), 18, "sans-serif-medium");
         brand.setText(preview ? "Jimi  ·  预览" : "Jimi");
         brand.setMinHeight(dp(34));
-        face.addView(brand, place(Gravity.TOP | Gravity.START, 25, 12));
+        face.addView(brand, place(Gravity.TOP | Gravity.START, 56, 8));
         charge = style(new TextView(this), 14, "sans-serif-medium");
         charge.setVisibility(View.INVISIBLE);
         pill(charge);
-        face.addView(charge, place(Gravity.TOP | Gravity.END, 22, 12));
+        face.addView(charge, place(Gravity.TOP | Gravity.END, 22, 7));
 
         LinearLayout clock = new LinearLayout(this);
         clock.setGravity(Gravity.CENTER_HORIZONTAL);
         clock.setOrientation(LinearLayout.VERTICAL);
         TextClock time = style(new TextClock(this),
-                Math.min(shortScreen ? 58 : 104, config.screenWidthDp * .24f), "sans-serif-light");
-        time.setLetterSpacing(-.045f);
+                Math.min(shortScreen ? 52 : 84, config.screenWidthDp * .22f), "sans-serif-thin");
+        if (Build.VERSION.SDK_INT >= 28) time.setTypeface(Typeface.create(Typeface.DEFAULT, 200, false));
+        time.setLetterSpacing(-.055f);
+        // TextClock includes a different font ascent than Flutter's 1.04
+        // line height. Align the glyphs, leaving the date row independent.
+        time.setTranslationY(-dp(shortScreen ? 4 : 6));
+        time.setGravity(Gravity.CENTER);
+        time.setHeight(dp(shortScreen ? 54 : 87));
         time.setFontFeatureSettings("tnum");
         time.setFormat24Hour("HH:mm");
-        time.setFormat12Hour("h:mm");
+        time.setFormat12Hour("HH:mm");
         clock.addView(time);
         TextClock date = style(new TextClock(this), 16, "sans-serif");
-        date.setLetterSpacing(.07f);
-        date.setTextColor(0xffe1edff);
+        date.setLetterSpacing(.10f);
+        date.setTextColor(0xffdae7f8);
+        date.setPadding(0, dp(6), 0, 0);
+        date.setHeight(dp(32));
         date.setFormat24Hour("M月d日   EEEE");
-        date.setFormat12Hour("M月d日   EEEE   a");
+        date.setFormat12Hour("M月d日   EEEE");
         clock.addView(date);
-        face.addView(clock, place(Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, shortScreen ? 40 : 56));
+        face.addView(clock, place(Gravity.TOP | Gravity.CENTER_HORIZONTAL, 0, 48));
 
-        TextView swipe = style(new TextView(this), 16, "sans-serif-medium");
+        swipe = style(new TextView(this), 16, "sans-serif-medium");
         swipe.setText(preview ? "上滑退出预览" : "上滑解锁");
-        swipe.setMinHeight(dp(52));
+        swipe.setMinHeight(dp(46));
+        pill(swipe);
         swipe.setLetterSpacing(.1f);
         swipe.setOnClickListener(v -> requestUnlock());
-        face.addView(swipe, place(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 0, preview ? 25 : 71));
+        face.addView(swipe, place(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 0, preview ? 25 : 78));
         if (!preview) {
             TextView system = style(new TextView(this), 14, "sans-serif");
             system.setText("系统锁屏   ·   通知与紧急呼叫");
@@ -244,18 +289,26 @@ public final class RigLockActivity extends Activity {
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_MOVE:
                 float lift = Math.max(0, Math.min(dp(160), startY - event.getY()));
-                face.setTranslationY(-lift * .36f);
-                face.setAlpha(1f - .48f * lift / dp(160));
+                // Only the affordance follows the finger. Moving the entire
+                // header doubles the clock while Android cross-fades HOME.
+                swipe.setTranslationY(-lift * .24f);
+                swipe.setAlpha(1f - .64f * lift / dp(160));
                 break;
             case MotionEvent.ACTION_UP:
                 float dy = startY - event.getY();
-                if (dy > dp(64) && dy > Math.abs(startX - event.getX())) requestUnlock();
-                // Also return to rest if the system asks for credentials.
+                if (dy > dp(64) && dy > Math.abs(startX - event.getX())) {
+                    requestUnlock();
+                    if (dismissing || isFinishing()) break;
+                }
             case MotionEvent.ACTION_CANCEL:
-                face.animate().translationY(0).alpha(1).setDuration(160).start();
+                restorePrompt();
                 break;
         }
         return true;
+    }
+
+    private void restorePrompt() {
+        swipe.animate().translationY(0).alpha(1).setDuration(160).start();
     }
 
     private void requestUnlock() {
@@ -264,10 +317,14 @@ public final class RigLockActivity extends Activity {
         KeyguardManager keyguard = getSystemService(KeyguardManager.class);
         if (keyguard == null || !keyguard.isKeyguardLocked()) { finish(); return; }
         dismissing = true;
+        swipe.animate().translationY(-dp(44)).alpha(0).setDuration(130).start();
         try {
             keyguard.requestDismissKeyguard(this, new KeyguardManager.KeyguardDismissCallback() {
                 @Override public void onDismissSucceeded() { if (!isFinishing()) finish(); }
-                @Override public void onDismissCancelled() { dismissing = false; }
+                @Override public void onDismissCancelled() {
+                    dismissing = false;
+                    if (!isDestroyed() && !isFinishing()) restorePrompt();
+                }
                 @Override public void onDismissError() { finish(); }
             });
         } catch (SecurityException restricted) {

@@ -12,6 +12,12 @@ const rigDuskGradient = LinearGradient(
   stops: [0, .35, .61, 1],
 );
 
+const rigHeaderGradient = LinearGradient(
+  begin: Alignment.topCenter,
+  end: FractionalOffset(.5, .16),
+  colors: [Color(0x33061529), Color(0x00061529)],
+);
+
 const rigFigureGradient = LinearGradient(
   begin: Alignment.topCenter,
   end: Alignment.bottomCenter,
@@ -48,11 +54,15 @@ Future<Map<String, Uint8List>> renderRigWallpapers({
   required double pixelRatio,
   required bool anime,
   Rect? figure,
+  double homeScale = 1,
 }) async {
   if (!size.isFinite ||
       size.isEmpty ||
       !pixelRatio.isFinite ||
-      pixelRatio <= 0) {
+      pixelRatio <= 0 ||
+      !homeScale.isFinite ||
+      homeScale < 1 ||
+      homeScale > 1.25) {
     throw ArgumentError('Invalid wallpaper viewport');
   }
   // Match RigWallpaper's bitmap budget while preserving the aspect ratio.
@@ -74,7 +84,7 @@ Future<Map<String, Uint8List>> renderRigWallpapers({
         );
   ImageInfo? dusk, actor;
 
-  Future<Uint8List> render({required bool lock}) async {
+  Future<ui.Image> render() async {
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder)
       ..scale(width / size.width, height / size.height)
@@ -96,23 +106,9 @@ Future<Map<String, Uint8List>> renderRigWallpapers({
       } else {
         const Aurora().paint(canvas, size);
       }
-      shade(
-          bounds,
-          lock
-              ? const LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: FractionalOffset(.5, .44),
-                  colors: [Color(0x66061529), Color(0x00061529)],
-                )
-              : const LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: FractionalOffset(.5, .16),
-                  colors: [Color(0x33061529), Color(0x00061529)],
-                ));
+      shade(bounds, rigHeaderGradient);
       if (anime) {
-        // Shift the lock portrait below the system clock without resizing
-        // the face. Extend the cel beneath the dock just like _homeLayout.
-        final top = frame.top + (lock ? size.height * .09 : 0);
+        final top = frame.top;
         canvas.save();
         canvas.translate(frame.left, top);
         _FigurePainter(
@@ -124,14 +120,7 @@ Future<Map<String, Uint8List>> renderRigWallpapers({
       }
       final picture = recorder.endRecording();
       try {
-        final image = await picture.toImage(width, height);
-        try {
-          final png = await image.toByteData(format: ui.ImageByteFormat.png);
-          if (png == null) throw StateError('Wallpaper encoding failed');
-          return png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes);
-        } finally {
-          image.dispose();
-        }
+        return await picture.toImage(width, height);
       } finally {
         picture.dispose();
       }
@@ -140,16 +129,58 @@ Future<Map<String, Uint8List>> renderRigWallpapers({
     }
   }
 
+  Future<Uint8List> encode(ui.Image image) async {
+    final png = await image.toByteData(format: ui.ImageByteFormat.png);
+    if (png == null) throw StateError('Wallpaper encoding failed');
+    return png.buffer.asUint8List(png.offsetInBytes, png.lengthInBytes);
+  }
+
+  // Quickstep on the MIX 2 displays a centre crop (110%) while returning
+  // home. Compensate only the wallpaper sent to that surface. The artist's
+  // original composition remains unchanged on HOME and both lock views.
+  Future<Uint8List> forSystem(ui.Image scene) async {
+    final inverse = 1 / homeScale;
+    final transform = Matrix4.identity()
+      ..translateByDouble(
+          width * (1 - inverse) / 2, height * (1 - inverse) / 2, 0, 1)
+      ..scaleByDouble(inverse, inverse, 1, 1);
+    // Cover the off-screen bleed too, so a changing OS zoom can never
+    // expose empty pixels. Only the centre of this image is shown at rest.
+    final shader = ui.ImageShader(
+        scene, TileMode.mirror, TileMode.mirror, transform.storage,
+        filterQuality: FilterQuality.low);
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    canvas.drawPaint(Paint()..shader = shader);
+    final picture = recorder.endRecording();
+    try {
+      final adjusted = await picture.toImage(width, height);
+      try {
+        return await encode(adjusted);
+      } finally {
+        adjusted.dispose();
+      }
+    } finally {
+      picture.dispose();
+      shader.dispose();
+    }
+  }
+
   try {
     if (anime) {
       dusk = await _wallpaperAsset('assets/dusk.png', pixelRatio);
       actor = await _wallpaperAsset('assets/frieren-full.png', pixelRatio);
     }
-    // Encode in series to hold only one full-size output image at a time.
-    return {
-      'home': await render(lock: false),
-      'lock': await render(lock: true),
-    };
+    final scene = await render();
+    try {
+      final lock = await encode(scene);
+      return {
+        'home': homeScale == 1 ? lock : await forSystem(scene),
+        'lock': lock
+      };
+    } finally {
+      scene.dispose();
+    }
   } finally {
     actor?.dispose();
     dusk?.dispose();

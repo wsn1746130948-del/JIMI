@@ -2,18 +2,39 @@ package dev.wired.ultra;
 
 import android.app.WallpaperManager;
 import android.content.Context;
+import android.content.res.Resources;
 import android.graphics.BitmapFactory;
+import android.os.Build;
+import android.util.AtomicFile;
+import android.util.TypedValue;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import android.util.AtomicFile;
 import java.util.Map;
 
 /** One user-requested update on a worker thread. The OS owns both wallpaper files. */
 final class RigWallpaper {
     private RigWallpaper() {}
+
+    /** Android can crop the static wallpaper around its centre during HOME
+     * transitions. It does not apply that crop to the app's lock bitmap. */
+    static double homeScale(Context context) {
+        if (Build.VERSION.SDK_INT < 30) return 1.0;
+        Resources resources = context.getResources();
+        int id = resources.getIdentifier("config_wallpaperMaxScale", "dimen", "android");
+        if (id == 0) return 1.0;
+        try {
+            TypedValue value = new TypedValue();
+            resources.getValue(id, value, true);
+            if (value.type != TypedValue.TYPE_FLOAT) return 1.0;
+            float factor = value.getFloat();
+            return factor >= 1f && factor <= 1.25f ? factor : 1.0;
+        } catch (Resources.NotFoundException missing) {
+            return 1.0;
+        }
+    }
 
     static synchronized String apply(Context context, Object args) {
         if (!(args instanceof Map)) return "failed";

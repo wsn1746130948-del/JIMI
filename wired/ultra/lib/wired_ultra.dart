@@ -433,11 +433,15 @@ class _SurfaceState extends State<_Surface>
 
   // Keep the tint outside SafeArea so the clock and the page share one
   // background. Tying it to the drag also handles an interrupted swipe.
-  Widget _tintPage() {
+  Widget _tintPage({bool overPortrait = false}) {
     final progress = (_page.value - 1).abs();
-    const panel = Color(0x99061529);
-    final header =
-        _tab == 1 ? const Color(0x33061529) : const Color(0x99102039);
+    final panel =
+        overPortrait ? const Color(0xc0061529) : const Color(0x99061529);
+    final header = overPortrait
+        ? const Color(0x00061529)
+        : _tab == 1
+            ? const Color(0x33061529)
+            : const Color(0x99102039);
     return DecoratedBox(
       key: const Key('page-tint'),
       decoration: BoxDecoration(
@@ -517,7 +521,8 @@ class _SurfaceState extends State<_Surface>
     final safeBottom = math.max(14.0, MediaQuery.paddingOf(context).bottom);
     final extension = safeBottom + _dockTrackHeight + _dockPadding.vertical;
     final wallpaper = _wallpaper(illustrated);
-    final portrait = art ? _homeLayout(true, bottomExtension: extension) : null;
+    final portrait =
+        art ? _viewport(_homeLayout(true, bottomExtension: extension)) : null;
     return LayoutBuilder(builder: (context, constraints) {
       final size = constraints.biggest;
       // Keep page widgets stable throughout a drag. A state update (apps,
@@ -545,9 +550,20 @@ class _SurfaceState extends State<_Surface>
                 : null,
             backdrop: Stack(fit: StackFit.expand, children: [
               wallpaper,
-              _tintPage(),
-              if (portrait != null && (position - 1).abs() < 1)
-                _viewport(_slide(1, position, portrait)),
+              if (portrait != null) ...[
+                const DecoratedBox(
+                    decoration: BoxDecoration(gradient: rigHeaderGradient)),
+                // Keep the same physical anchors under the drawer, controls,
+                // and system transitions. Only the active HOME accepts input.
+                IgnorePointer(
+                  ignoring: position != 1 || _index != 1,
+                  child: ExcludeSemantics(
+                    excluding: position != 1 || _index != 1,
+                    child: TickerMode(enabled: position == 1, child: portrait),
+                  ),
+                ),
+              ],
+              IgnorePointer(child: _tintPage(overPortrait: art)),
             ]),
             child: _viewport(Stack(fit: StackFit.expand, children: [
               for (int i = 0; i < 3; i++)

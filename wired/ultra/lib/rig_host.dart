@@ -27,6 +27,7 @@ abstract interface class RigHost {
   Future<bool> preference(String key, String value);
   Future<bool> customLock(bool enabled);
   Future<bool> previewLock();
+  Future<double> wallpaperScale();
   Future<String> applyWallpaper(Map<String, Uint8List> images);
 }
 
@@ -154,6 +155,9 @@ class _AndroidHost implements RigHost {
   Future<bool> customLock(bool enabled) => _call('customLock', enabled);
   @override
   Future<bool> previewLock() => _call('previewLock');
+  @override
+  Future<double> wallpaperScale() async =>
+      await _channel.invokeMethod<double>('wallpaperScale') ?? 1.0;
   @override
   Future<String> applyWallpaper(Map<String, Uint8List> images) async =>
       await _channel.invokeMethod<String>('applyWallpaper', images) ?? 'failed';

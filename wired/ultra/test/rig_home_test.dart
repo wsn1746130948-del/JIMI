@@ -455,6 +455,55 @@ void main() {
     await _frames(t);
   });
 
+  for (final drawer in [true, false]) {
+    _homeTest(
+        'The portrait stays fixed and ignores touches behind the '
+        '${drawer ? "app drawer" : "control center"}', (t) async {
+      device.preferences['character'] = 'anime';
+      await mount(t);
+      final figure = find.byKey(const Key('rig-full-body'));
+      final bounds = t.getRect(figure);
+      final assistant = find.byKey(const Key('rig-text'));
+      final panel = find.byKey(Key(drawer ? 'search' : 'shade-grip'));
+      // The drawer has an empty side margin. Check that it cannot pass
+      // taps through to the portrait even where no control covers it.
+      const edge = Alignment(-.98, 0);
+      final target = find.byKey(const Key('companion')).hitTestable(at: edge);
+      expect(target, findsOneWidget);
+
+      void checkPanel() {
+        expect(panel, findsOneWidget);
+        expect(t.getRect(figure), bounds);
+        expect(target, findsNothing);
+        expect(assistant, findsNothing);
+      }
+
+      final direction = drawer ? -1.0 : 1.0;
+      final finger = await t.startGesture(bounds.center);
+      await finger.moveBy(Offset(0, 36 * direction));
+      await finger.moveBy(Offset(0, 120 * direction));
+      await t.pump();
+      checkPanel();
+      await finger.moveBy(Offset(0, 190 * direction));
+      await finger.up();
+      await _frames(t);
+      checkPanel();
+      await t.tapAt(edge.withinRect(bounds));
+      await _frames(t);
+      checkPanel();
+
+      await _tab(t, drawer ? 'drawer-return' : 'shade-grip');
+      expect(panel, findsNothing);
+      expect(t.getRect(figure), bounds);
+      expect(target, findsOneWidget);
+      await t.tapAt(bounds.center);
+      await _frames(t);
+      expect(assistant, findsOneWidget);
+      expect(device.args('launch'), isEmpty);
+      expect(device.args('action'), isEmpty);
+    });
+  }
+
   _homeTest('Home opens JimiRig and sends the pressed activity bounds',
       (t) async {
     await mount(t);
@@ -825,7 +874,9 @@ void main() {
     await t.pump(const Duration(seconds: 31));
     expect(device.args('snapshot'), hasLength(initial));
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-    await _frames(t);
+    // Test the immediate resume callback. Advancing simulated time can
+    // legitimately include the next wall-clock minute refresh as well.
+    await t.pump();
     expect(device.args('snapshot'), hasLength(initial + 1));
     await t.pumpWidget(const SizedBox.shrink());
     await t.pump(const Duration(seconds: 11));

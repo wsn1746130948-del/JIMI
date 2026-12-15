@@ -44,7 +44,7 @@ extension _Panels on _SurfaceState {
               bottomExtension: bottomExtension),
         ),
       );
-      final inner = Column(children: [
+      final heading = <Widget>[
         Padding(
             padding: EdgeInsets.symmetric(horizontal: illustrated ? 24 : 0),
             child: Row(children: [
@@ -105,6 +105,20 @@ extension _Panels on _SurfaceState {
             SizedBox(width: 112, height: 112, child: companion),
           ],
         ]),
+      ];
+      final inner = Column(children: [
+        if (illustrated)
+          AnimatedBuilder(
+            animation: _page,
+            child: RepaintBoundary(
+                child:
+                    Column(mainAxisSize: MainAxisSize.min, children: heading)),
+            builder: (_, child) => Opacity(
+                opacity: (1.0 - 4 * (_page.value - 1).abs()).clamp(0.0, 1.0),
+                child: child),
+          )
+        else
+          ...heading,
         if (illustrated)
           Expanded(
             child: Stack(fit: StackFit.expand, children: [

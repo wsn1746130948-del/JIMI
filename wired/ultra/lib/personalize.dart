@@ -23,10 +23,14 @@ extension _Personalize on _SurfaceState {
       figure = box.localToGlobal(Offset.zero) &
           Size(box.size.width, box.size.height - extension);
     }
+    final anime = _character.value == 'anime';
+    if (anime && figure == null) return 'failed';
+    final scale = await host.wallpaperScale();
     final images = await renderRigWallpapers(
         size: size,
         pixelRatio: ratio,
-        anime: _character.value == 'anime',
+        homeScale: scale,
+        anime: anime,
         figure: figure);
     if (!mounted) return 'failed';
     return host.applyWallpaper(images);

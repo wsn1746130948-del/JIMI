@@ -210,6 +210,9 @@ public final class RigHomeActivity extends FlutterActivity {
                     RigLockController.preview(this);
                     result.success(true);
                     return;
+                case "wallpaperScale":
+                    result.success(RigWallpaper.homeScale(this));
+                    return;
                 case "applyWallpaper":
                     execute(inventory, result, () -> RigWallpaper.apply(getApplicationContext(), call.arguments));
                     return;
