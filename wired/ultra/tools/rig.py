@@ -325,7 +325,8 @@ def verify():
         lock = components['dev.wired.ultra.RigLockActivity']
         entry = components['dev.wired.ultra.RigHomeEntry']
         required = {'android.permission.' + name for name in
-                    ('SET_WALLPAPER', 'CAMERA', 'MODIFY_AUDIO_SETTINGS', 'WRITE_SETTINGS')}
+                    ('SET_WALLPAPER', 'CAMERA', 'MODIFY_AUDIO_SETTINGS', 'WRITE_SETTINGS',
+                     'ACCESS_WIFI_STATE', 'BLUETOOTH')}
         if (not required.issubset(permissions)
                 or lock.get('exported') != 0 or not lock.get('showWhenLocked')
                 or lock.get('process') != ':rig_home' or not entry.get('noHistory')

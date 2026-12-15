@@ -19,6 +19,14 @@ JimiRig 是搭载 wired 的 Android 设备客户端。工程把原有手机版 J
 
 桌面、设备助手和完整客户端的主窗口隐藏底部系统导航条，背景延伸至屏幕边缘，顶部状态栏保留。输入法和边缘手势可以临时唤出系统导航条，关闭输入法约一秒后重新隐藏。桌面仍按原有底部安全区对齐壁纸和玻璃导航栏。独立的系统设置页和其他应用保留各自的导航方式。
 
+### 控制中心开关颜色
+
+无线网络和蓝牙开启时显示浅蓝底、深色文字与图标，关闭或状态未知时为暗色。点击卡片仍打开对应系统设置，从设置返回时重新读取。颜色取决于开关，与是否连上设备、是否通过互联网验证无关。切换过程中箭头短暂变为进度标记。勿扰开启、启用省电模式或检测到热点开启时，对应圆形按钮也会高亮。相机、显示和声音是页面入口，没有开关状态。
+
+桌面在打开控制中心、回到前台或收到 `shadeChanged` 事件时，通过 `snapshot('shade')` 读取可选的 `wifi`、`bluetooth`、`dnd`、`powerSave`、`hotspot` 布尔值。遇到 `wifiChanging` 或 `bluetoothChanging` 时，每半秒再查一次，最多 8 次。离开面板、切到后台或读到稳定状态时停止重试。日常桌面快照不查询无线开关。
+
+Android 端通过 [WifiManager](https://developer.android.com/reference/android/net/wifi/WifiManager#getWifiState()) 和 [BluetoothAdapter](https://developer.android.com/reference/android/bluetooth/BluetoothAdapter#getState()) 读取开关。清单增加普通权限 `ACCESS_WIFI_STATE` 和仅限 Android 11 及以下的 `BLUETOOTH`。不扫描周边设备或读取网络名称。MIX 2 的 [LineageOS 20 热点实现](https://github.com/LineageOS/android_packages_modules_Wifi/blob/lineage-20.0/service/java/com/android/server/wifi/SoftApManager.java) 发送非粘性广播。桌面窗口存续期间只记录共享热点的变化，忽略仅本地使用的热点。若热点在桌面进程启动前就已打开且没有新的广播，按钮会保持中性。
+
 ## 桌面直接访问客户端能力
 
 桌面进程 `:rig_home` 负责显示和手势。第一次读取收藏、聊天、打开媒体或主动向 AI 提问时，桌面绑定同一安装包内未导出的 RigClientService。主进程按需初始化一份 Flutter、Flet 和 Python 运行时。无窗口入口 `rigClient` 为首次挂载提供有时限的预热帧，真正的 MainActivity 接入时接管视图和生命周期。先开完整客户端再进桌面时也复用这份运行时。
@@ -98,6 +106,7 @@ JimiRig 是搭载 wired 的 Android 设备客户端。工程把原有手机版 J
 | lib/companion.dart、device_brain.dart、rig_voice.dart | 指令、语音识别、问答和朗读状态 |
 | lib/device_command.dart、device_navigation.dart | 口语和短追问、百分比解析、系统设置和应用入口 |
 | android_src 下的 RigNavigation | 桌面、系统助理和完整客户端窗口共用导航栏控制，允许边缘手势临时唤出，输入法关闭后恢复隐藏 |
+| android_src 下的 RigShade | 读取控制中心开关、接收 Android 状态变化并通知桌面刷新 |
 | android_src 下的 RigAssistActivity、RigControls | 系统助理窗口、手电筒回调、媒体音量和显示设置读写 |
 | lib/anime_companion.dart、figure.dart | 立绘、关节绘制、表情、拖拽和静置调度 |
 | android_src 下的 RigHomeEntry、RigHomeActivity、RigApps、RigDevice、RigVoice | HOME 入口、应用列表、启动、设备信息、录音和识别 |
@@ -110,6 +119,13 @@ JimiRig 是搭载 wired 的 Android 设备客户端。工程把原有手机版 J
 | tools/rig.py | 核对原始输入，生成独立双入口应用、签名并检查 APK |
 
 [角色与场景素材、生成提示和动画验收](ARTWORK.md) 随源码保留。桌面空闲时在动作间停帧。省电模式、系统热状态达到中等、电池温度达到 40 °C 或未充电且电量不高于 15% 时停止自动待机动作，降低活跃动画频率。后台停止角色和读数刷新。桌面和控制中心每 30 秒以内更新一次基础状态并对齐分钟。控制中心打开时读取开关和滑杆，拖动预览数值，松手后只写入一次。内存、存储等详细读数在询问设备状态时读取。语音播放只检查缓存中的空标志文件。
+
+## 2026 年 12 月 15 日 · 无线开关状态验收
+
+本轮安装包为 `build/JimiRig-0.4.0-tiles-arm64.apk`，SHA-256 为 `c83ded546d6d93c97daff6e6c93a9a59f74dc57080b0b76e725fb25027b32a72`。签名与前版相同，覆盖安装后 MIX 2 的 base.apk 哈希与本机文件一致。90 项 Flutter 测试、50 项离线工具测试、Dart 静态分析和 74 个客户端条目核验通过。
+
+- Wi-Fi、蓝牙均开启时，两张卡片底色均为 RGB (187, 217, 255)。确认未连接蓝牙设备后，在控制中心停留并通过系统命令关闭蓝牙，蓝牙卡片变为 RGB (39, 49, 67)，无线网络保持浅蓝。重新开启蓝牙后双卡均恢复浅蓝。截图见 `build/jimi-shade-tiles-on.png`、`build/jimi-shade-tiles-bt-off.png` 和 `build/jimi-shade-tiles-restored.png`。
+- 分别点两张卡片进入系统无线网络、已连接设备设置，按返回键后两张卡片状态均正确。Wi-Fi 全程保持开启。Wi-Fi 关闭、热点、勿扰、省电、权限不可用与切换超时等场景通过离线测试检查，没有在手机上切换这些开关。
 
 ## 2026 年 12 月 15 日 · 聊天、控制中心和自动亮度
 

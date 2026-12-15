@@ -121,6 +121,7 @@ class _SurfaceState extends State<_Surface>
   late final StreamSubscription<String> _events;
   final Map<String, Future<Uint8List?>> _icons = {};
   Timer? _pulse;
+  Timer? _shadeRetry;
   int _index = 1, _generation = 0, _snapshotGeneration = 0;
   List<RigApp> _apps = [];
   List<String> _pins = [];
@@ -338,9 +339,13 @@ class _SurfaceState extends State<_Surface>
           setState(() {
             _videoOrigin = null;
             _index = _tab = 1;
+            _shadeRetry?.cancel();
           });
           if (_pulse?.isActive == true) _scheduleSnapshot();
         }
+      }
+      if (name == 'shadeChanged' && _index == 0 && _pulse?.isActive == true) {
+        unawaited(_sync());
       }
       if (name == 'appsChanged' && !_floating) {
         _icons.clear();
@@ -436,6 +441,7 @@ class _SurfaceState extends State<_Surface>
       }
       ++_snapshotGeneration;
       _pulse?.cancel();
+      _shadeRetry?.cancel();
       _audioPulse?.cancel();
       _playing.value = false;
     }
@@ -460,6 +466,7 @@ class _SurfaceState extends State<_Surface>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _pulse?.cancel();
+    _shadeRetry?.cancel();
     _audioPulse?.cancel();
     _events.cancel();
     _chatCache.clear();
@@ -474,7 +481,8 @@ class _SurfaceState extends State<_Surface>
     super.dispose();
   }
 
-  Future<void> _sync() async {
+  Future<void> _sync({int retries = 8}) async {
+    _shadeRetry?.cancel();
     final request = ++_snapshotGeneration;
     Map<String, dynamic> status;
     try {
@@ -483,6 +491,21 @@ class _SurfaceState extends State<_Surface>
       status = {};
     }
     if (mounted && request == _snapshotGeneration) {
+      // Returning from Settings can precede the radio's final state. Some
+      // ROMs also withhold the completion broadcast. Never poll at rest.
+      if (retries == 0) {
+        status = {...status}
+          ..remove('wifiChanging')
+          ..remove('bluetoothChanging');
+      } else if (_index == 0 &&
+          (status['wifiChanging'] == true ||
+              status['bluetoothChanging'] == true)) {
+        _shadeRetry = Timer(const Duration(milliseconds: 500), () {
+          if (mounted && _index == 0 && _pulse?.isActive == true) {
+            unawaited(_sync(retries: retries - 1));
+          }
+        });
+      }
       final minute = DateTime.now().millisecondsSinceEpoch ~/ 60000;
       final redraw = _index == 0 ||
           _lastMinute != minute ||
@@ -587,6 +610,7 @@ class _SurfaceState extends State<_Surface>
     }
     if (index != _index) HapticFeedback.selectionClick();
     setState(() => _index = index);
+    _shadeRetry?.cancel();
     if (index == 0) _sync();
     if (_pulse?.isActive == true) _scheduleSnapshot();
     if (MediaQuery.disableAnimationsOf(context)) {

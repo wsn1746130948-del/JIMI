@@ -41,6 +41,7 @@ public class RigHomeActivity extends FlutterActivity {
     private RigApps apps;
     private RigVoice voice;
     private RigControls controls;
+    private RigShade shade;
     private RigNavigation navigation;
     private RigAi ai;
     private RigPanels panels;
@@ -128,6 +129,12 @@ public class RigHomeActivity extends FlutterActivity {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(changes, filter, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(changes, filter);
         listening = true;
+        if (!(this instanceof RigAssistActivity)) {
+            shade = new RigShade(() -> {
+                if (channel != null && hasWindowFocus()) channel.invokeMethod("shadeChanged", null);
+            });
+            shade.attach(this);
+        }
     }
 
     @Override protected void onResume() {
@@ -160,6 +167,8 @@ public class RigHomeActivity extends FlutterActivity {
         controls = null;
         if (listening) unregisterReceiver(changes);
         listening = false;
+        if (shade != null) unregisterReceiver(shade);
+        shade = null;
         if (channel != null) channel.setMethodCallHandler(null);
         channel = null;
         icons.shutdownNow();
@@ -301,9 +310,11 @@ public class RigHomeActivity extends FlutterActivity {
                 case "snapshot": {
                     boolean connected = RigGlobalService.isConnected();
                     boolean visible = RigGlobalService.isVisible();
+                    RigShade switches = "shade".equals(call.arguments) ? shade : null;
                     execute(inventory, result, () -> {
                         Map<String,Object> values = RigDevice.snapshot(getApplicationContext(), connected,
                                 call.arguments);
+                        if (switches != null) switches.read(getApplicationContext(), values);
                         values.put("overlayReady", visible);
                         return values;
                     });

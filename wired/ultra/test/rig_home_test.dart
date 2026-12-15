@@ -86,6 +86,7 @@ class _Device {
   String status = 'ready';
   Completer<Map<String, String>>? reply;
   bool? validated;
+  final shade = <String, bool>{};
   bool global = false;
   bool canLaunch = true;
   bool signedIn = false;
@@ -211,6 +212,7 @@ class _Device {
         return {
           'model': 'Mi MIX 2',
           if (validated != null) 'online': validated,
+          if (call.arguments == 'shade') ...shade,
           'autoTime': true,
           'assistant': true,
           'writeSettings': false,
@@ -751,6 +753,107 @@ void main() {
     await t.tap(find.text('最近任务'));
     await t.pump();
     expect(device.args('action').last, 'recents');
+  });
+
+  _homeTest('Shade colors follow system switches, events and settings return',
+      (t) async {
+    const on = Color(0xffbbd9ff);
+    final off = Colors.white.withAlpha(25);
+    int reads() => device.args('snapshot').where((s) => s == 'shade').length;
+    Color? tile(String name) {
+      final root = find.byKey(Key('shade-$name'));
+      if (name == 'wifi' || name == 'bluetooth') {
+        return t
+            .widget<Material>(
+                find.descendant(of: root, matching: find.byType(Material)))
+            .color;
+      }
+      final circle = t.widget<AnimatedContainer>(
+          find.descendant(of: root, matching: find.byType(AnimatedContainer)));
+      return (circle.decoration as BoxDecoration).color;
+    }
+
+    device.validated = false;
+    device.shade.addAll({'wifi': true, 'bluetooth': false, 'hotspot': true});
+    await mount(t);
+    await device.emit('shadeChanged');
+    await _frames(t);
+    expect(reads(), 0);
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    expect(tile('wifi'), on);
+    expect(tile('bluetooth'), off);
+    expect(tile('hotspot'), on);
+    expect(tile('camera'), off); // Permission does not mean the camera is on.
+    expect(tile('dnd'), off);
+    await _tab(t, 'shade-bluetooth');
+    expect(device.args('action'), ['bluetooth']);
+    expect(tile('bluetooth'), off);
+
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    final before = reads();
+    device.validated = true;
+    device.shade
+      ..clear()
+      ..addAll({'wifi': false, 'bluetooth': true, 'dnd': true});
+    await device.emit('shadeChanged');
+    await _frames(t);
+    expect(reads(), before);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _frames(t);
+    expect(tile('wifi'), off);
+    expect(tile('bluetooth'), on);
+    expect(tile('hotspot'), off); // Missing reading clears a stale highlight.
+    expect(tile('dnd'), on);
+    await _tab(t, 'shade-wifi');
+    expect(device.args('action'), ['bluetooth', 'wifi']);
+    expect(tile('wifi'), off);
+
+    device.shade
+      ..clear()
+      ..addAll({'wifi': true, 'powerSave': true, 'dnd': false});
+    await device.emit('shadeChanged');
+    await _frames(t);
+    expect(tile('wifi'), on);
+    expect(tile('bluetooth'), off);
+    expect(tile('dnd'), off);
+    expect(tile('battery'), on);
+    expect(tile('display'), off);
+  });
+
+  _homeTest('Radio transitions settle without a broadcast and stop retrying',
+      (t) async {
+    final wifi = find.byKey(const Key('shade-wifi'));
+    final progress = find.descendant(
+        of: wifi, matching: find.byType(CircularProgressIndicator));
+    device.shade['wifiChanging'] = true;
+    await mount(t);
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    expect(progress, findsOneWidget);
+    expect(t.widget<Semantics>(wifi).properties.toggled, isNull);
+    device.shade
+      ..clear()
+      ..addAll({'wifi': true});
+    await _frames(t);
+    expect(progress, findsNothing);
+    expect(t.widget<Semantics>(wifi).properties.toggled, isTrue);
+
+    device.shade
+      ..clear()
+      ..addAll({'wifiChanging': true});
+    await device.emit('shadeChanged');
+    for (int i = 0; i < 9; i++) {
+      await _frames(t);
+    }
+    expect(progress, findsNothing);
+    expect(t.widget<Semantics>(wifi).properties.toggled, isNull);
+    await device.emit('home');
+    await _frames(t);
+    final reads = device.args('snapshot').where((s) => s == 'shade').length;
+    await _frames(t);
+    expect(
+        device.args('snapshot').where((s) => s == 'shade'), hasLength(reads));
   });
 
   _homeTest('Shade previews the drag and commits one local write per slider',

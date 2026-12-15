@@ -129,37 +129,68 @@ class _ControlCenterState extends State<_ControlCenter>
     );
   }
 
-  Widget _link(IconData icon, String title, String name) => Expanded(
-      child: Material(
-          color: Colors.white.withAlpha(25),
-          borderRadius: BorderRadius.circular(24),
-          child: InkWell(
-              onTap: () => widget.action(name),
-              borderRadius: BorderRadius.circular(24),
-              child: Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 16, vertical: 22),
-                  child: Row(children: [
-                    Icon(icon, size: 26),
-                    const SizedBox(width: 10),
-                    Expanded(
-                        child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            alignment: Alignment.centerLeft,
-                            child: Text(title,
-                                style: const TextStyle(
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w500)))),
-                    const Icon(Icons.chevron_right_rounded,
-                        color: Colors.white54, size: 18)
-                  ])))));
+  static const _highlight = Color(0xffbbd9ff);
+  static const _fade = Duration(milliseconds: 160);
+  Color _fill(bool active) => active ? _highlight : Colors.white.withAlpha(25);
+
+  Widget _link(IconData icon, String title, String name) {
+    final enabled = widget.info[name] as bool?;
+    final on = enabled == true;
+    final changing = widget.info['${name}Changing'] == true;
+    final ink = on ? _night : Colors.white;
+    final corners = BorderRadius.circular(24);
+    return Expanded(
+        child: Semantics(
+            key: ValueKey('shade-$name'),
+            button: true,
+            toggled: enabled,
+            value: changing ? '切换中' : null,
+            child: Material(
+                color: _fill(on),
+                animateColor: true,
+                animationDuration: _fade,
+                borderRadius: corners,
+                child: InkWell(
+                    onTap: () => widget.action(name),
+                    borderRadius: corners,
+                    child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 22),
+                        child: Row(children: [
+                          Icon(icon, color: ink, size: 26),
+                          const SizedBox(width: 10),
+                          Expanded(
+                              child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerLeft,
+                                  child: Text(title,
+                                      style: TextStyle(
+                                          color: ink,
+                                          fontSize: 16,
+                                          fontWeight: FontWeight.w500)))),
+                          if (changing)
+                            const SizedBox.square(
+                                dimension: 18,
+                                child: CircularProgressIndicator(
+                                    strokeWidth: 2, color: Colors.white70))
+                          else
+                            Icon(Icons.chevron_right_rounded,
+                                color: on ? _night : Colors.white54, size: 18)
+                        ]))))));
+  }
 
   Widget _button(IconData icon, String title, String name) {
-    final on = _readings[name]?.enabled == true;
+    // Camera, display and sound open destinations, not binary switches.
+    final enabled = switch (name) {
+      'battery' => widget.info['powerSave'] as bool?,
+      'hotspot' || 'dnd' => widget.info[name] as bool?,
+      _ => _readings[name]?.enabled,
+    };
+    final on = enabled == true;
     return Expanded(
         child: Semantics(
             button: true,
-            toggled: _readings[name]?.enabled,
+            toggled: enabled,
             child: InkWell(
                 key: ValueKey('shade-$name'),
                 borderRadius: BorderRadius.circular(20),
@@ -178,14 +209,11 @@ class _ControlCenterState extends State<_ControlCenter>
                 },
                 child: Column(children: [
                   AnimatedContainer(
-                      duration: const Duration(milliseconds: 160),
+                      duration: _fade,
                       width: 57,
                       height: 57,
                       decoration: BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: on
-                              ? const Color(0xffbbd9ff)
-                              : Colors.white.withAlpha(25)),
+                          shape: BoxShape.circle, color: _fill(on)),
                       child: Icon(icon,
                           size: 25, color: on ? _night : Colors.white)),
                   const SizedBox(height: 7),
@@ -260,7 +288,7 @@ class _ControlCenterState extends State<_ControlCenter>
             style: IconButton.styleFrom(
                 fixedSize: const Size.square(56),
                 backgroundColor: _readings['brightness']?.enabled == true
-                    ? const Color(0xffbbd9ff)
+                    ? _highlight
                     : Colors.white.withAlpha(28),
                 foregroundColor: _readings['brightness']?.enabled == true
                     ? _night
