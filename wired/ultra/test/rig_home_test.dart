@@ -644,7 +644,25 @@ void main() {
     await edge.cancel();
     await t.pump(const Duration(milliseconds: 240));
     expect(dockClips(), greaterThan(0));
-    await t.pump(const Duration(milliseconds: 650));
+    await t.pump(const Duration(milliseconds: 980));
+    expect(dockClips(), greaterThan(0));
+    await device.emit('homeEdge');
+    await t.pump(const Duration(milliseconds: 835));
+    expect(dockClips(), greaterThan(0));
+    await t.pump(const Duration(milliseconds: 960));
+    expect(dockClips(), 0);
+
+    // Quickstep may consume the pointer before Flutter sees the first down.
+    await device.emit('homeEdge');
+    await t.pump();
+    expect(dockClips(), greaterThan(0));
+    final ordinary = await t.startGesture(bounds.center);
+    await t.pump();
+    expect(dockClips(), 0);
+    await ordinary.cancel();
+    await _tab(t, 'home-settings');
+    await device.emit('homeEdge');
+    await _tab(t, 'os-back');
     expect(dockClips(), 0);
 
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
@@ -652,6 +670,9 @@ void main() {
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await _frames(t);
     expect(device.args('sharedArt'), isNotEmpty);
+    await device.emit('homeEdge');
+    await t.pump();
+    expect(dockClips(), 0);
     final unmatched = await t.startGesture(const Offset(210, 855));
     await unmatched.moveBy(const Offset(0, -60));
     await t.pump();
@@ -1916,6 +1937,46 @@ void main() {
     expect(find.text('JIMI OS'), findsOneWidget);
     expect(find.text('全局侧栏'), findsNothing);
     expect(device.args('action'), isEmpty);
+  });
+
+  _homeTest('MIX 2 system swipes from a visible shade never adjust sliders',
+      (t) async {
+    device.controlReply = {
+      'ok': true,
+      'value': 83,
+      'enabled': true,
+      'message': '已读取'
+    };
+    t.view.systemGestureInsets = const FakeViewPadding(bottom: 24);
+    addTearDown(t.view.resetSystemGestureInsets);
+    await mount(t);
+    for (final interrupt in [false, true]) {
+      await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+      await _frames(t);
+      expect(find.byKey(const Key('shade-volume')), findsOneWidget);
+      for (final ms in [295, 180, 330]) {
+        await device.emit('homeEdge');
+        final finger = await t.startGesture(const Offset(215.6, 861.6));
+        for (var i = 1; i <= 12; i++) {
+          await finger.moveTo(Offset(215.6 - .2 * i, 861.6 - 415.6 * i / 12));
+          await t.pump(Duration(milliseconds: ms ~/ 12));
+          if (interrupt && i == 4) await device.emit('home');
+        }
+        await finger.up();
+        await device.emit('home');
+        await _frames(t);
+      }
+      expect(find.byKey(const Key('shade-volume')), findsNothing);
+      expect(find.byKey(const Key('search')), findsNothing);
+    }
+    expect(
+        device
+            .args('control')
+            .cast<Map>()
+            .where((m) => m['operation'] != 'query'),
+        isEmpty);
+    expect(device.args('action'), isEmpty);
+    expect(device.args('aiAsk'), isEmpty);
   });
 
   _homeTest('System edge and repeated HOME cannot flash the drawer', (t) async {

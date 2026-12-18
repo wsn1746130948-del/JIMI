@@ -42,6 +42,7 @@ extension _Panels on _SurfaceState {
               onTap: _talk,
               reading: reading,
               anime: illustrated,
+              sceneActive: shared ? _paintScene : null,
               bottomExtension: bottomExtension),
         ),
       );

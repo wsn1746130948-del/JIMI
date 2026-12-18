@@ -195,14 +195,21 @@ class _SurfaceState extends State<_Surface>
   // stationary wallpaper. Hand off only on the system edge, with the exact
   // same image/geometry. Keep the glass sampler and live controls in Flutter.
   void _handoffHome() {
-    if (_character.value != 'anime' ||
+    if (_index != 1 ||
+        _tab != 1 ||
+        _page.value != 1 ||
+        _paused ||
+        _sheetContext != null ||
+        _floating ||
+        _ultra ||
+        _character.value != 'anime' ||
         _sharedArt.isEmpty ||
         _sharedArt != _frameSignature(context)) return;
     _homeHandoff?.cancel();
     _paintScene.value = false;
-    // System gestures commonly cancel the app's pointer stream. Do not rely
-    // on receiving a pointer-up or even another lifecycle notification.
-    _homeHandoff = Timer(const Duration(milliseconds: 820), _restoreHome);
+    // Bridge consecutive system swipes. Android can cancel the pointer
+    // stream, so also restore on an ordinary touch and on a bounded timeout.
+    _homeHandoff = Timer(const Duration(milliseconds: 1750), _restoreHome);
   }
 
   void _restoreHome() {
@@ -428,6 +435,10 @@ class _SurfaceState extends State<_Surface>
       _page.value = 0;
     }
     _events = host.events.listen((name) {
+      if (name == 'homeEdge') {
+        _handoffHome();
+        return;
+      }
       if (name == 'profileChanged') {
         _profilePending = _pulse?.isActive != true;
         if (!_profilePending) unawaited(_sync());
@@ -438,6 +449,7 @@ class _SurfaceState extends State<_Surface>
         _talk();
       }
       if (name == 'home' || name == 'openShade') {
+        if (name == 'home' && _homeHandoff != null) _handoffHome();
         // Don't let the tail of an interrupted pointer gesture reopen the
         // drawer after Android already resolved that gesture as HOME.
         _systemSwipe = true;
@@ -848,6 +860,7 @@ class _SurfaceState extends State<_Surface>
 
   void _select(int index, {double velocity = 0}) {
     if (index == _index && _page.value == index && !_page.isAnimating) return;
+    if (index != 1 && _homeHandoff != null) _restoreHome();
     if (index != 2) FocusManager.instance.primaryFocus?.unfocus();
     if (index != _index) HapticFeedback.selectionClick();
     if (index != 0 && _index == 0) _clearNetworkName();

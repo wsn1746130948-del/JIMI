@@ -14,6 +14,7 @@ public final class RigNavigation {
     private final View content;
     private final boolean anchorHome;
     private boolean keyboard;
+    private int homeEdge;
     private final Runnable restore = this::apply;
 
     public RigNavigation(Activity activity, boolean anchorHome) {
@@ -39,11 +40,19 @@ public final class RigNavigation {
                 // The registered HOME wallpaper, actor and dock share a stable
                 // physical anchor. Keep that inset for layout, never for painting.
                 int nav = WindowInsets.Type.navigationBars();
+                homeEdge = insets.getInsetsIgnoringVisibility(
+                        WindowInsets.Type.systemGestures() | nav).bottom;
                 return new WindowInsets.Builder(insets)
                         .setInsets(nav, insets.getInsetsIgnoringVisibility(nav)).build();
             });
         }
         configure();
+    }
+
+    boolean startsAtHomeEdge(float y) {
+        if (!anchorHome || keyboard || homeEdge <= 0 || !content.hasWindowFocus()) return false;
+        int height = window.getDecorView().getHeight();
+        return height > homeEdge && y >= height - homeEdge && y < height;
     }
 
     @SuppressWarnings("deprecation")

@@ -24,6 +24,7 @@ import android.os.PersistableBundle;
 import android.provider.AlarmClock;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.view.MotionEvent;
 import android.view.View;
 
 import java.util.ArrayList;
@@ -98,6 +99,17 @@ public class RigHomeActivity extends FlutterActivity {
     @Override public void onPostResume() {
         super.onPostResume();
         if (navigation != null) navigation.apply();
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        // Quickstep can capture and scale the HOME surface before Flutter
+        // resolves a drag. Give the scene an early hint without forwarding
+        // coordinates or intercepting any part of the Android gesture.
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN && navigation != null
+                && channel != null && navigation.startsAtHomeEdge(event.getY())) {
+            channel.invokeMethod("homeEdge", null);
+        }
+        return super.dispatchTouchEvent(event);
     }
 
     @Override public void onWindowFocusChanged(boolean focus) {

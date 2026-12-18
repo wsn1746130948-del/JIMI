@@ -8,6 +8,44 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:wired_ultra/anime_companion.dart';
 
 void main() {
+  testWidgets('A system handoff pauses idle ticks and restores a resting pose',
+      (t) async {
+    final active = ValueNotifier(true);
+    final moving = ValueNotifier(false);
+    addTearDown(active.dispose);
+    addTearDown(moving.dispose);
+    await t.pumpWidget(MediaQuery(
+      data: const MediaQueryData(),
+      child: AnimeCompanion(
+          mode: 'idle',
+          info: const {},
+          fullBody: true,
+          sceneActive: active,
+          motion: moving),
+    ));
+    int frame() => t
+        .widget<ValueListenableBuilder<int>>(
+            find.byType(ValueListenableBuilder<int>))
+        .valueListenable
+        .value;
+    await t.pump(const Duration(milliseconds: 2900));
+    expect(moving.value, isTrue);
+    final frozen = frame();
+    active.value = false;
+    await t.pump(const Duration(seconds: 2));
+    expect(frame(), frozen);
+    active.value = true;
+    await t.pump();
+    expect(frame(), 0);
+    expect(moving.value, isFalse);
+    await t.pump(const Duration(milliseconds: 2800));
+    expect(moving.value, isTrue);
+    await t.pumpWidget(const SizedBox.shrink());
+    active.value = false;
+    active.value = true;
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets('Idle holds lengthen after one cycle until the next touch',
       (t) async {
     final moving = ValueNotifier(false);

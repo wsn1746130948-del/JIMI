@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data' show Uint8List;
 import 'dart:ui' as ui;
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 
@@ -50,8 +51,10 @@ class AnimeCompanion extends StatefulWidget {
       required this.info,
       this.fullBody = false,
       this.motion,
+      this.sceneActive,
       this.bottomExtension = 0});
   final ValueNotifier<bool>? motion;
+  final ValueListenable<bool>? sceneActive;
   final bool fullBody;
 
   /// Extra paint space below the normal portrait, with no change to its scale.
@@ -80,6 +83,7 @@ class _AnimeCompanionState extends State<AnimeCompanion>
     _visible = binding.lifecycleState == null ||
         binding.lifecycleState == AppLifecycleState.resumed;
     binding.addObserver(this);
+    widget.sceneActive?.addListener(_schedule);
   }
 
   @override
@@ -101,7 +105,12 @@ class _AnimeCompanionState extends State<AnimeCompanion>
   @override
   void didUpdateWidget(AnimeCompanion oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.mode != widget.mode ||
+    if (oldWidget.sceneActive != widget.sceneActive) {
+      oldWidget.sceneActive?.removeListener(_schedule);
+      widget.sceneActive?.addListener(_schedule);
+    }
+    if (oldWidget.sceneActive != widget.sceneActive ||
+        oldWidget.mode != widget.mode ||
         conservePower(oldWidget.info) != conservePower(widget.info)) {
       _schedule();
     }
@@ -120,6 +129,9 @@ class _AnimeCompanionState extends State<AnimeCompanion>
 
   void _schedule({bool hold = false}) {
     _timer?.cancel();
+    // While Quickstep owns the scene only the glass strip is sampled. Do
+    // not animate a hidden cel or resume in the middle of an idle movement.
+    if (widget.sceneActive?.value == false) return;
     // A system swipe or a partially opened drawer may only interrupt us for a
     // frame. Freeze that exact pose, then continue rather than jumping to zero.
     if (hold &&
@@ -186,6 +198,7 @@ class _AnimeCompanionState extends State<AnimeCompanion>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    widget.sceneActive?.removeListener(_schedule);
     _timer?.cancel();
     _frame.dispose();
     super.dispose();
