@@ -26,6 +26,7 @@ public final class RigScreenService extends AccessibilityService {
     private final Runnable timeout = this::reset;
     private Activity owner;
     private WindowManager.LayoutParams original;
+    private int previewTop;
     private boolean subscribed;
     private int generation;
     static boolean isConnected() { return active != null; }
@@ -99,7 +100,7 @@ public final class RigScreenService extends AccessibilityService {
         }
         Map<?,?> map = (Map<?,?>) args;
         String ticket = map.get("token") instanceof String ? (String)map.get("token") : "";
-        if ("screenCheck".equals(command) && keyboardVisible(host)) {
+        if ("screenCheck".equals(command) && service.panelMoving(host)) {
             // The compact panel moves when the IME closes. Wait for the
             // original bounds before rechecking the exact same candidates.
             if (Build.VERSION.SDK_INT >= 30) {
@@ -144,6 +145,18 @@ public final class RigScreenService extends AccessibilityService {
         return insets != null && insets.isVisible(WindowInsets.Type.ime());
     }
 
+    private static int windowTop(Activity activity) {
+        int[] location = new int[2];
+        activity.getWindow().getDecorView().getLocationOnScreen(location);
+        return location[1];
+    }
+
+    private boolean panelMoving(Activity activity) {
+        // A window that already fits the IME may report zero local IME
+        // insets. Its screen position still changes while the keyboard moves.
+        return keyboardVisible(activity) || windowTop(activity) != previewTop;
+    }
+
     private void afterKeyboard(Activity host, String ticket, MethodChannel.Result result,
                                int turn, int attempts) {
         main.postDelayed(() -> {
@@ -151,14 +164,14 @@ public final class RigScreenService extends AccessibilityService {
                 result.success(false);
                 return;
             }
-            if (keyboardVisible(host) && attempts > 1) {
+            if (panelMoving(host) && attempts > 1) {
                 afterKeyboard(host, ticket, result, turn, attempts - 1);
                 return;
             }
-            boolean ok = !keyboardVisible(host) && targets.stillValid(this, ticket);
+            boolean ok = !panelMoving(host) && targets.stillValid(this, ticket);
             if (!ok) reset();
             result.success(ok);
-        }, attempts == 12 ? 240 : 55);
+        }, attempts == 12 ? 420 : 55);
     }
 
     private void scan(Activity host, MethodChannel.Result result) {
@@ -207,6 +220,7 @@ public final class RigScreenService extends AccessibilityService {
                 result.success(Collections.singletonMap("error", "inactive"));
                 return;
             }
+            previewTop = windowTop(host);
             Map<String, Object> data = targets.scan(this);
             if (Boolean.TRUE.equals(data.get("ok"))) main.postDelayed(timeout, 90000);
             else reset();

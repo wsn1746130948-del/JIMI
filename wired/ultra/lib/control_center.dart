@@ -577,12 +577,21 @@ class _LevelControl extends StatefulWidget {
   State<_LevelControl> createState() => _LevelControlState();
 }
 
+enum _TrackIntent { tap, slide, ignore }
+
 class _LevelControlState extends State<_LevelControl> {
   double? _drag;
   bool _saving = false;
+  int? _finger;
+  Offset _origin = Offset.zero;
+  _TrackIntent _intent = _TrackIntent.ignore;
 
   Future<void> _commit(double value) async {
     if (_saving) return;
+    if (value.round() == widget.value) {
+      _discardPreview();
+      return;
+    }
     _saving = true;
     try {
       await widget.onChanged(value.round());
@@ -593,6 +602,79 @@ class _LevelControlState extends State<_LevelControl> {
           _saving = false;
         });
     }
+  }
+
+  void _discardPreview() {
+    if (mounted && !_saving && _drag != null) setState(() => _drag = null);
+  }
+
+  // A Material slider also calls onChangeEnd for pointer cancellation. Keep
+  // its semantics and keyboard actions, but only accept pointer-up on a real
+  // tap or a winning horizontal drag. A vertical scroll must never persist
+  // the initial touch position as brightness, media, alarm or ring volume.
+  Widget _pointerTrack(BuildContext context, BoxConstraints bounds) {
+    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final gestures = MediaQuery.gestureSettingsOf(context);
+    double level(Offset point) {
+      final fraction =
+          (point.dx / math.max(1.0, bounds.maxWidth)).clamp(0.0, 1.0);
+      return (rtl ? 1.0 - fraction : fraction) * 100;
+    }
+
+    void preview(Offset point) {
+      if (!_saving && _intent == _TrackIntent.slide) {
+        setState(() => _drag = level(point));
+      }
+    }
+
+    return Listener(
+        onPointerDown: (event) {
+          if (_finger != null || _saving) {
+            _intent = _TrackIntent.ignore;
+            _discardPreview();
+            return;
+          }
+          _finger = event.pointer;
+          _origin = event.position;
+          _intent = _TrackIntent.tap;
+        },
+        onPointerMove: (event) {
+          // On a short page there may be no vertical scroll recognizer.
+          // The horizontal recognizer can win by default when a vertical
+          // movement rejects the tap. Check the first real motion ourselves.
+          if (_intent != _TrackIntent.tap || event.pointer != _finger) return;
+          final delta = event.position - _origin;
+          if (delta.distance <= computeHitSlop(event.kind, gestures)) return;
+          _intent = delta.dx.abs() > delta.dy.abs()
+              ? _TrackIntent.slide
+              : _TrackIntent.ignore;
+        },
+        onPointerUp: (event) {
+          if (_finger == event.pointer) _finger = null;
+        },
+        onPointerCancel: (event) {
+          if (_finger == event.pointer) _finger = null;
+          _intent = _TrackIntent.ignore;
+          _discardPreview();
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          excludeFromSemantics: true,
+          onTapUp: (details) {
+            if (_intent == _TrackIntent.tap) {
+              unawaited(_commit(level(details.localPosition)));
+            }
+          },
+          onHorizontalDragStart: (details) => preview(details.localPosition),
+          onHorizontalDragUpdate: (details) => preview(details.localPosition),
+          onHorizontalDragEnd: (_) {
+            final level = _drag;
+            if (_intent == _TrackIntent.slide && level != null) {
+              unawaited(_commit(level));
+            }
+          },
+          onHorizontalDragCancel: _discardPreview,
+        ));
   }
 
   @override
@@ -652,23 +734,25 @@ class _LevelControlState extends State<_LevelControl> {
                     builder: (_, amount, child) => ClipRRect(
                         clipper: _LevelClip(amount, Directionality.of(context)),
                         child: child)),
-                Semantics(
-                    label: widget.title,
-                    child: SliderTheme(
-                        data: SliderTheme.of(context).copyWith(
-                            trackHeight: 0,
-                            overlayShape: SliderComponentShape.noOverlay,
-                            thumbShape: SliderComponentShape.noThumb,
-                            tickMarkShape: SliderTickMarkShape.noTickMark),
-                        child: Slider(
-                            padding: EdgeInsets.zero,
-                            min: 0,
-                            max: 100,
-                            value: value,
-                            onChanged: _saving
-                                ? null
-                                : (v) => setState(() => _drag = v),
-                            onChangeEnd: _commit)))
+                MergeSemantics(
+                    child: Semantics(
+                        label: widget.title,
+                        child: SliderTheme(
+                            data: SliderTheme.of(context).copyWith(
+                                trackHeight: 0,
+                                overlayShape: SliderComponentShape.noOverlay,
+                                thumbShape: SliderComponentShape.noThumb,
+                                tickMarkShape: SliderTickMarkShape.noTickMark),
+                            child: Slider(
+                                padding: EdgeInsets.zero,
+                                min: 0,
+                                max: 100,
+                                value: value,
+                                onChanged: _saving
+                                    ? null
+                                    : (v) => setState(() => _drag = v),
+                                onChangeEnd: _commit)))),
+                LayoutBuilder(builder: _pointerTrack),
               ] else
                 Semantics(
                     button: true,

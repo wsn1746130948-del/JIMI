@@ -10,6 +10,14 @@
 - 经典桌面可以从 JIMI OS 桌面图标临时打开角色界面，已开启全局侧栏的用户也可点「控制中心」。侧栏仅在本进程内留下最多四秒的一次性打开请求，不允许外部 Intent 注入操作。控制中心内的「快捷设置」仍打开 Android 原面板。
 - 主屏幕进程使用 `rig-appearance-v3`，在 v2 的左侧入口、角色、锁屏偏好、共享构图、性能模式和初始页之后新增 `controlCenter`，仅接受 `jimi` 和 `android`。未设置时默认使用 JIMI OS。兼容 v1 与 v2。普通 HOME 请求关闭临时窗口。完整客户端保持同一签名、账号、主题与登录状态。
 
+## 0.4.6 的手势和输入法验收
+
+控制中心、「显示与亮度」和「声音与触感」共用 `_LevelControl`。手指按下时不提交。以起点为准，移动超过系统触摸阈值时记录方向。只有横向位移较大并且滑杆得到手势时才预览，松手提交一次。竖向滚动、取消和重复点选当前值均不写入。键盘和读屏仍使用 Flutter 的 Slider，名称、百分比和增减动作归入同一个语义节点。
+
+用 `flutter test --no-pub test/rig_home_test.dart --plain-name slider` 复测。模拟手指落在滑杆中央，停留 150 毫秒后竖向滚动，再模拟横拖中途被系统取消。对短页面另外模拟竖向移动 120、横向偏移 3 个逻辑像素的手势，覆盖亮度、媒体、铃声和闹钟。这些情景都应没有设置写入。用测试通道核对点按、横拖和读屏调节各提交一次，无需改动实机音量或亮度。
+
+系统助手的浮窗随输入法移动时，Android 可能已经报告没有遮挡。识别时记录浮窗在屏幕中的位置。准备确认前同时检查输入法和浮窗位置，随后复核原始窗口与按钮。用 `python -B -m unittest discover -s tools -p 'test_screen_window.py'` 复测。实机在设置首页识别后点输入框，再直接点「电池」。确认之前应留在设置首页。若切换了窗口、候选已经变化或票据失效，则需要重新识别。
+
 ## 0.4.5 的本机操作与输入隐私
 
 在系统设置首页使用系统助手。说出「点一下电池」或在「AI 操作」内输入，检查文本并点「识别屏幕」。匹配当前唯一按钮时会直接显示待确认的动作。点取消会撤销票据。也可以先识别，再点选或说出按钮全名。点击、语音和键盘共用屏幕复核及单次执行路径。字面匹配不用网络，不会把语音或票据发给模型。
@@ -136,7 +144,7 @@ flutter --no-version-check test --no-pub
 python -B -m unittest discover -s tools -p "test_*.py"
 ```
 
-安装顺序为同签名的 `build/JimiGuard-0.4.3.apk`、`build/JIMI-OS-0.4.5-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
+安装顺序为同签名的 `build/JimiGuard-0.4.3.apk`、`build/JIMI-OS-0.4.6-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
 
 验收时分别核对两套 HOME 的系统解析结果、按 Home 和返回手势、默认助手、五档频率读数与正常退出、两档节能拒绝授权的行为、无卡或锁屏时的安全边界。隐私测试使用专用测试应用。未经用户选择不可修改现有应用。用假模型验证操作建议拒绝任意命令、过期、失焦和重复点击。真实账号、云端返回和长期温升需单独验证。
 

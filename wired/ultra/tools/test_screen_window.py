@@ -83,6 +83,17 @@ class WindowProbe {
         host.focus = true;
         host.window.insets.visible = false;
         begin();
+        // On a fitted Android window the keyboard no longer intersects
+        // the app window. Don't check the obscured settings behind it yet.
+        host.window.top = 417;
+        Reply shifted = request("screenCheck");
+        Handler.run();
+        assert shifted.calls == 0 && RigScreenTargets.checks == 1;
+        host.window.top = 1320;
+        Handler.run();
+        assert Boolean.TRUE.equals(shifted.value) && RigScreenTargets.checks == 2;
+        request("screenClear");
+        begin();
         assert Boolean.TRUE.equals(request("screenClick").value) && host.finished;
         assert RigScreenTargets.clicks == 0;
         Handler.run();
@@ -137,6 +148,8 @@ class WindowManager {
     }
 }
 class Window {
+    int top=1320;
+    void getLocationOnScreen(int[] result) { result[1]=top; }
     final WindowInsets insets = new WindowInsets();
     WindowManager.LayoutParams attrs = new WindowManager.LayoutParams();
     Window getDecorView(){ return this; }

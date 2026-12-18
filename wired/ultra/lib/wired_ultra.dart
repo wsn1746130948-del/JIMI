@@ -6,6 +6,7 @@ import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 import 'package:engine_core/host.dart';
 import 'package:engine_motion/glass.dart';
+import 'package:flutter/gestures.dart' show computeHitSlop;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart'
     show PipelineOwner, RenderProxyBox, ScrollCacheExtent;

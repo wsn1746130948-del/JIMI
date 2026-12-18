@@ -1277,6 +1277,115 @@ void main() {
         device.args('snapshot').where((s) => s == 'shade'), hasLength(reads));
   });
 
+  for (final target in ['volume', 'brightness']) {
+    for (final vertical in [true, false]) {
+      _homeTest('A cancelled slider never writes $target (vertical $vertical)',
+          (t) async {
+        device.controlReply = {
+          'ok': true,
+          'value': 88,
+          'enabled': true,
+          'message': '已读取'
+        };
+        await mount(t);
+        await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+        await _frames(t);
+        final box = t.getRect(find.byKey(Key('shade-$target')));
+        final finger = await t.startGesture(box.center);
+        await t.pump(const Duration(milliseconds: 150));
+        if (vertical) {
+          await finger.moveBy(const Offset(0, -42));
+          await finger.moveBy(const Offset(0, -160));
+          await finger.up();
+        } else {
+          await finger.moveBy(const Offset(-31, 0));
+          await finger.moveBy(const Offset(-43, 0));
+          await t.pump();
+          await finger.cancel();
+        }
+        await _frames(t);
+        expect(
+            device
+                .args('control')
+                .cast<Map>()
+                .where((m) => m['operation'] != 'query'),
+            isEmpty);
+      });
+    }
+  }
+
+  _homeTest('Settings slider scrolls and interruptions preserve all levels',
+      (t) async {
+    device.controlReply = {
+      'ok': true,
+      'value': 83,
+      'enabled': true,
+      'message': '已读取'
+    };
+    await mount(t);
+    await _tab(t, 'home-settings');
+    for (final target in [
+      'brightness',
+      'volume',
+      'ringVolume',
+      'alarmVolume'
+    ]) {
+      await _tab(t, target == 'brightness' ? 'os-display' : 'os-sound');
+      final slider = find.byKey(Key('os-$target'));
+      final pressed = await t.startGesture(t.getCenter(slider));
+      await t.pump(const Duration(milliseconds: 175));
+      await pressed.cancel();
+      await _frames(t);
+      await t.drag(slider, const Offset(3, -120));
+      await _frames(t);
+      expect(
+          device
+              .args('control')
+              .cast<Map>()
+              .where((m) => m['operation'] != 'query'),
+          isEmpty,
+          reason: target);
+      await _tab(t, 'os-back');
+    }
+    expect(device.args('action'), isEmpty);
+  });
+
+  _homeTest('A slider tap and an accessibility increase still commit once',
+      (t) async {
+    device.controlReply = {
+      'ok': true,
+      'value': 50,
+      'enabled': true,
+      'message': '已读取'
+    };
+    await mount(t);
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    final box = t.getRect(find.byKey(const Key('shade-volume')));
+    Iterable<Map> writes() => device
+        .args('control')
+        .cast<Map>()
+        .where((m) => m['operation'] == 'set');
+    await t.tapAt(box.center);
+    await _frames(t);
+    expect(writes(), isEmpty);
+    await t.tapAt(box.centerLeft + Offset(box.width * .75, 0));
+    await _frames(t);
+    expect(writes().single['value'], 75);
+    for (final name in ['亮度', '媒体音量']) {
+      final data =
+          find.semantics.byLabel(name).evaluate().single.getSemanticsData();
+      expect(data.hasAction(ui.SemanticsAction.increase), isTrue);
+      expect(data.hasAction(ui.SemanticsAction.decrease), isTrue);
+    }
+    t.semantics.performAction(
+        find.semantics.byLabel('媒体音量'), ui.SemanticsAction.increase);
+    await _frames(t);
+    expect(writes(), hasLength(2));
+    expect(writes().last['target'], 'volume');
+    expect(writes().last['value'], greaterThan(50));
+  });
+
   _homeTest('Shade previews the drag and commits one local write per slider',
       (t) async {
     device.controlReply = {
