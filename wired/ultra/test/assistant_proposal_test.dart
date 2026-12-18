@@ -220,19 +220,67 @@ void main() {
     expect(_key('screen-target-1'), findsNothing);
   });
 
-  check('A voice click starts with release of the mic and a local opt-in',
+  check('A voice click waits for a scan, then offers the same request locally',
       (t) async {
     speech = '点击电池';
     await _tap(t, 'rig-mic');
     expect(prompts, isEmpty);
     expect(scans, 0);
     await _tap(t, 'screen-scan');
-    response = {'answer': 'tap 1'};
-    await _tap(t, 'rig-mic');
-    expect(prompts.single, contains('点击电池'));
+    expect(scans, 1);
+    expect(prompts, isEmpty);
+    expect(find.text('在设置中点击「电池」'), findsOneWidget);
     expect(_key('rig-confirmation'), findsOneWidget);
     expect(controls, isEmpty);
+    await _tap(t, 'rig-plan-confirm');
+    expect(controls, [
+      {'token': token, 'id': '1'}
+    ]);
   });
+
+  check('The edited request wins over an earlier click transcript', (t) async {
+    await t.enterText(_key('rig-text'), '请点一下电池');
+    await _tap(t, 'rig-ask');
+    expect(scans, 0);
+    await t.enterText(_key('rig-text'), '点开显示');
+    await _tap(t, 'screen-scan');
+    expect(find.text('在设置中点击「显示」'), findsOneWidget);
+    expect(prompts, isEmpty);
+    await _tap(t, 'rig-plan-cancel');
+    expect(controls, isEmpty);
+  });
+
+  check('A non-matching first request stays in preview without upload',
+      (t) async {
+    await t.enterText(_key('rig-text'), '点一下电池再打开显示');
+    await _tap(t, 'rig-ask');
+    await _tap(t, 'screen-scan');
+    expect(_key('screen-target-1'), findsOneWidget);
+    expect(_key('rig-confirmation'), findsNothing);
+    expect(controls, isEmpty);
+    expect(prompts, isEmpty);
+  });
+
+  check('A button name spoken in preview takes the local path', (t) async {
+    await _tap(t, 'screen-scan');
+    speech = '麻烦帮我点一下屏幕上的电池选项';
+    await _tap(t, 'rig-mic');
+    expect(prompts, isEmpty);
+    expect(find.text('在设置中点击「电池」'), findsOneWidget);
+    expect(controls, isEmpty);
+  });
+
+  for (final phrase in ['别点击电池', '取消操作', '打开电池然后点显示']) {
+    check('No outbound request or click for $phrase', (t) async {
+      await _tap(t, 'screen-scan');
+      await t.enterText(_key('rig-text'), phrase);
+      await _tap(t, 'rig-ask');
+      expect(_key('rig-confirmation'), findsNothing);
+      expect(controls, isEmpty);
+      expect(prompts, isEmpty);
+      expect(cleared, 1);
+    });
+  }
 
   for (final invalid in ['tap 3', 'tap 1\ntap 2', 'open wifi', 'tap 300 400']) {
     check('Screen mode rejects unlisted or mixed output $invalid', (t) async {

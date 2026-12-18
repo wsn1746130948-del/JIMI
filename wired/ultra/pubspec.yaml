@@ -1,7 +1,7 @@
 name: wired_ultra
 description: JimiRig device host for wired and Android.
 publish_to: none
-version: 0.4.4+404
+version: 0.4.5+405
 environment:
   sdk: '>=3.6.0 <4.0.0'
   flutter: '>=3.44.0'

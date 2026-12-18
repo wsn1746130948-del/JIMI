@@ -100,6 +100,8 @@ class _Device {
   Completer<void>? pendingFavorites;
   String mediaError = '';
   final tasks = <String, Map<String, dynamic>>{};
+  Completer<List<Map<String, dynamic>>>? delayedTasks;
+  Completer<bool>? delayedSave;
   final avatars = <String, Uint8List>{};
   final chats = <Map<String, dynamic>>[
     {'id': 'local-1', 'title': '测试会话', 'unread': 3}
@@ -131,9 +133,13 @@ class _Device {
         return preferences['sharedArt'] ?? '';
       case 'route':
         return true;
+      case 'copyAnswer':
+        return true;
       case 'getTasks':
+        if (delayedTasks != null) return delayedTasks!.future;
         return tasks.values.toList();
       case 'saveTask':
+        if (delayedSave != null) return delayedSave!.future;
         final item = Map<String, dynamic>.from(call.arguments as Map);
         if (item['id'] == '') item['id'] = 'task-${tasks.length}';
         tasks[item['id']] = item;
@@ -521,6 +527,42 @@ void main() {
     expect(colors().first.a, 1,
         reason: 'The app list has its own opaque system surface.');
     expect(colors().first.a, greaterThan(home.first.a));
+  });
+
+  _homeTest('Shade defers offscreen groups and keeps a single frost layer',
+      (t) async {
+    await mount(t);
+    expect(MediaQuery.highContrastOf(t.element(find.byType(GlassBottomTabs))),
+        isFalse);
+    expect(find.byKey(const Key('dock-ink')), findsOneWidget);
+    expect(
+        MediaQuery.highContrastOf(
+            t.element(find.byKey(const Key('home-settings')))),
+        isFalse);
+    final filter = find.byKey(const Key('shade-frost'));
+    final lower = find.byKey(const Key('shade-profile'));
+    expect(filter, findsNothing);
+    final finger = await t.startGesture(const Offset(54, 100));
+    await finger.moveBy(const Offset(0, 26));
+    await finger.moveBy(const Offset(0, 42));
+    await t.pump();
+    expect(filter, findsOneWidget);
+    expect(lower, findsNothing);
+    await finger.moveBy(const Offset(0, 312));
+    await t.pump();
+    expect(lower, findsOneWidget);
+    await finger.up();
+    await _frames(t);
+    expect(filter, findsOneWidget);
+    await _tab(t, 'shade-grip');
+    expect(filter, findsNothing);
+    device.profile = 'save';
+    await device.emit('profileChanged');
+    await _frames(t);
+    await t.dragFrom(const Offset(120, 145), const Offset(0, 438));
+    await _frames(t);
+    expect(lower, findsOneWidget);
+    expect(filter, findsNothing);
   });
 
   _homeTest('Glass samples the visible dock while dragging the artwork up',
@@ -1823,6 +1865,41 @@ void main() {
     expect(find.text('动漫'), findsOneWidget);
   });
 
+  _homeTest('A delayed task read cannot repopulate the paused desktop',
+      (t) async {
+    final read = device.delayedTasks = Completer<List<Map<String, dynamic>>>();
+    await mount(t);
+    await _tab(t, 'left');
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    read.complete([
+      {'id': 'old', 'text': '过期待办', 'done': false}
+    ]);
+    await _frames(t);
+    expect(find.text('过期待办'), findsNothing);
+    device.delayedTasks = null;
+    device.tasks['new'] = {'id': 'new', 'text': '当前待办', 'done': false};
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _frames(t);
+    expect(find.text('当前待办'), findsOneWidget);
+  });
+
+  _homeTest('A late save cannot erase a new foreground draft', (t) async {
+    final save = device.delayedSave = Completer<bool>();
+    await mount(t);
+    await _tab(t, 'left');
+    final input = find.byKey(const Key('task-input'));
+    expect(t.widget<TextField>(input).enableIMEPersonalizedLearning, isFalse);
+    await t.enterText(input, '第一次');
+    await _tab(t, 'add-task');
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _frames(t);
+    await t.enterText(input, '第二次');
+    save.complete(true);
+    await _frames(t);
+    expect(t.widget<TextField>(input).controller!.text, '第二次');
+  });
+
   _homeTest('Life persists local tasks without uploading them to favorites',
       (t) async {
     device.signedIn = true;
@@ -2671,6 +2748,21 @@ void main() {
       expect(brain.answer, contains('超时'));
       expect(device.args('aiAsk'), hasLength(1));
     });
+  });
+
+  _homeTest('Copying requires a tap and Android owns its confirmation',
+      (t) async {
+    await mount(t);
+    await _tab(t, 'companion');
+    final input = find.byKey(const Key('rig-text'));
+    expect(t.widget<TextField>(input).enableIMEPersonalizedLearning, isFalse);
+    await t.enterText(input, '海边的潮汐是什么？');
+    await _tab(t, 'rig-ask');
+    expect(device.args('copyAnswer'), isEmpty);
+    await t.tap(find.byTooltip('复制回答'));
+    await _frames(t);
+    expect(device.args('copyAnswer'), [device.answer]);
+    expect(find.text('已复制回答'), findsNothing);
   });
 
   _homeTest('Returning HOME cancels an unfinished desktop question', (t) async {

@@ -10,6 +10,34 @@ const _channel = MethodChannel('dev.wired.ultra/host');
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test('Local recognition requires one complete unique button label', () {
+    final menu = ScreenMenu.read({
+      'ok': true,
+      'app': '设置',
+      'token': 'f' * 36,
+      'items': [
+        {'id': '1', 'label': '电池'},
+        {'id': '2', 'label': '电池管理器'},
+        {'id': '3', 'label': 'Storage'},
+        {'id': '4', 'label': 'STORAGE'}
+      ]
+    })!;
+    expect(menu.local('电池')?.operation, '1');
+    expect(menu.local('点击一下电池管理器选项')?.operation, '2');
+    for (final phrase in [
+      '不要点击电池',
+      '电池和电池管理器',
+      '电',
+      'tap 1',
+      '第一个',
+      '1',
+      'Storage',
+      '点一下电池然后返回'
+    ]) {
+      expect(menu.local(phrase), isNull, reason: phrase);
+    }
+  });
+
   test('One allowlisted operation only, with strict bounded integers', () {
     for (final line in [
       'brightness up',

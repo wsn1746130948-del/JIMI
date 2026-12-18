@@ -573,7 +573,7 @@ class _ConversationState extends State<_Conversation>
         key: const Key('screen-scan'),
         onPressed: () {
           FocusScope.of(context).unfocus();
-          unawaited(_brain.scanScreen());
+          unawaited(_brain.scanScreen(request: _text.text));
         },
         icon: const Icon(Icons.center_focus_strong_rounded),
         label: const Text('识别屏幕'),
@@ -607,9 +607,9 @@ class _ConversationState extends State<_Conversation>
     final text = _history.isEmpty ? '' : _history.last.response;
     if (text.isEmpty) return;
     try {
-      await Clipboard.setData(ClipboardData(text: text));
-      if (mounted) setState(() => _notice = '已复制回答');
-    } on PlatformException {
+      final system = await widget.host.copyAnswer(text);
+      if (mounted) setState(() => _notice = system ? '' : '已复制回答');
+    } on Exception {
       if (mounted) setState(() => _notice = '复制失败，请长按回答选择文字');
     }
   }
@@ -740,7 +740,11 @@ class _ConversationState extends State<_Conversation>
     return Padding(
       padding: EdgeInsets.only(bottom: menu == null ? keyboard : 0),
       child: TweenAnimationBuilder<double>(
-        tween: Tween(end: sheetHeight),
+        tween: Tween(
+            end: menu != null && proposal != null
+                ? (textHeight > 19 ? 302.0 : 228.0) +
+                    (_brain.transcript.isEmpty ? 0.0 : 46.0)
+                : sheetHeight),
         duration: MediaQuery.disableAnimationsOf(context)
             ? Duration.zero
             : const Duration(milliseconds: 240),
@@ -763,6 +767,9 @@ class _ConversationState extends State<_Conversation>
           child: LayoutBuilder(builder: (context, constraints) {
             final compact = constraints.maxHeight < 420;
             final showHeader = constraints.maxHeight > 220 ||
+                (menu != null &&
+                    proposal != null &&
+                    constraints.maxHeight >= 190) ||
                 (overPortrait && constraints.maxHeight >= 170);
             return Column(children: [
               if (showHeader)
@@ -911,9 +918,11 @@ class _ConversationState extends State<_Conversation>
                   child: Row(children: [
                     Expanded(
                       child: Text(
-                          menu == null
-                              ? '仅将本条发给 AI，确认后才执行'
-                              : '直接点选留在本机，提问会发送按钮名和指令',
+                          menu != null
+                              ? '本机匹配按钮，问 AI 会发送应用名、按钮名和指令'
+                              : mode == 'screenRequest'
+                                  ? '本机识别，确认后才点按'
+                                  : '仅将本条发给 AI，确认后才执行',
                           textAlign: TextAlign.center,
                           style: const TextStyle(color: _muted, fontSize: 13)),
                     ),
@@ -947,6 +956,7 @@ class _ConversationState extends State<_Conversation>
                         child: TextField(
                       key: const Key('rig-text'),
                       controller: _text,
+                      enableIMEPersonalizedLearning: false,
                       readOnly: busy,
                       textInputAction: TextInputAction.send,
                       onSubmitted: busy ? null : _ask,

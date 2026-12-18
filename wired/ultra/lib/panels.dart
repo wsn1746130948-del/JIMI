@@ -264,6 +264,7 @@ extension _Panels on _SurfaceState {
                               child: TextField(
                                   key: const Key('search'),
                                   controller: _query,
+                                  enableIMEPersonalizedLearning: false,
                                   cursorColor: accent,
                                   style: TextStyle(color: ink, fontSize: 16),
                                   textInputAction: TextInputAction.search,

@@ -10,6 +10,18 @@
 - 经典桌面可以从 JIMI OS 桌面图标临时打开角色界面，已开启全局侧栏的用户也可点「控制中心」。侧栏仅在本进程内留下最多四秒的一次性打开请求，不允许外部 Intent 注入操作。控制中心内的「快捷设置」仍打开 Android 原面板。
 - 主屏幕进程使用 `rig-appearance-v3`，在 v2 的左侧入口、角色、锁屏偏好、共享构图、性能模式和初始页之后新增 `controlCenter`，仅接受 `jimi` 和 `android`。未设置时默认使用 JIMI OS。兼容 v1 与 v2。普通 HOME 请求关闭临时窗口。完整客户端保持同一签名、账号、主题与登录状态。
 
+## 0.4.5 的本机操作与输入隐私
+
+在系统设置首页使用系统助手。说出「点一下电池」或在「AI 操作」内输入，检查文本并点「识别屏幕」。匹配当前唯一按钮时会直接显示待确认的动作。点取消会撤销票据。也可以先识别，再点选或说出按钮全名。点击、语音和键盘共用屏幕复核及单次执行路径。字面匹配不用网络，不会把语音或票据发给模型。
+
+明确要求取消、否定点按或执行连续动作时，不发起对应的模型请求。识别前说出的未匹配请求停在预览。需要模型选择时，在预览中主动提交其他描述，只发应用类别、按钮名和指令。返回的编号仍需本机校验和用户确认。模型服务由原有账号配置提供，客户端不添加外部密钥。
+
+「生活」在离开前台时清空已显示的待办、草稿和会话，并使旧的读取与保存回调失效，后续页面不会显示过期列表或被旧回调清除输入。桌面助手、聊天、待办、应用搜索使用 [Flutter 输入法个性化学习开关](https://api.flutter.dev/flutter/material/TextField/enableIMEPersonalizedLearning.html)。输入法是否遵循该请求取决于其实现。
+
+`copyAnswer` 仅供用户点击复制回答时调用。窗口必须位于前台并已解锁。原生端标记 [ClipDescription.EXTRA_IS_SENSITIVE](https://developer.android.com/develop/ui/views/touch-and-input/copy-paste)，Android 13 及以上由系统提示复制结果。此标记用于隐藏系统预览，复制内容仍然可粘贴。助手不读取已有剪贴板。其他应用及系统选中文字后的默认复制路径保持原样。
+
+Android 11 起，屏幕操作浮窗使用 [WindowManager.LayoutParams.setFitInsetsTypes](https://developer.android.com/reference/android/view/WindowManager.LayoutParams#setFitInsetsTypes(int)) 避让底部输入法。输入法正在收起时等待窗口恢复后再复核票据、页面和按钮。收起超时、窗口失焦、切换应用或服务中断均会阻止操作。用 test_screen_window 在内存中验证这些情况，真机核对窗口边界时无需读取输入法候选栏。
+
 ## 0.4.4 的本机数据保护
 
 - 「设置 → 数据安全」仅在进入页面及返回前台时读取 `snapshot("dataProtection")`。屏幕锁定来自 KeyguardManager，设备加密来自 DevicePolicyManager，安全补丁取 Build.VERSION.SECURITY_PATCH。屏幕操作检查单独的无障碍服务连接状态。只读状态没有自定义评分，服务暂不可用时显示无法确认。
@@ -124,7 +136,7 @@ flutter --no-version-check test --no-pub
 python -B -m unittest discover -s tools -p "test_*.py"
 ```
 
-安装顺序为同签名的 `build/JimiGuard-0.4.3.apk`、`build/JIMI-OS-0.4.4-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
+安装顺序为同签名的 `build/JimiGuard-0.4.3.apk`、`build/JIMI-OS-0.4.5-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
 
 验收时分别核对两套 HOME 的系统解析结果、按 Home 和返回手势、默认助手、五档频率读数与正常退出、两档节能拒绝授权的行为、无卡或锁屏时的安全边界。隐私测试使用专用测试应用。未经用户选择不可修改现有应用。用假模型验证操作建议拒绝任意命令、过期、失焦和重复点击。真实账号、云端返回和长期温升需单独验证。
 

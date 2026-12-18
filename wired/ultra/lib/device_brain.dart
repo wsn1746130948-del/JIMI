@@ -455,8 +455,11 @@ class DeviceBrain extends ChangeNotifier {
     unawaited(_channel.invokeMethod<void>('screenClear').catchError((_) {}));
   }
 
-  Future<void> scanScreen() async {
+  Future<void> scanScreen({String request = ''}) async {
     if (_closed || _planning || _scanning) return;
+    // Carry the user's current (possibly edited) request across the explicit
+    // scan. This never sends a pending request to a remote model.
+    final pending = state == 'screenRequest' ? request.trim() : '';
     cancel();
     final turn = ++_turn;
     transcript = problem = '';
@@ -485,7 +488,14 @@ class DeviceBrain extends ChangeNotifier {
         cancel();
         _set(_turn, 'error', '页面已过期，请重新识别。');
       });
-      _set(turn, 'preview', '');
+      final menu = _menu!;
+      final match = menu.local(devicePhrase(pending));
+      if (pending.isNotEmpty && match != null) {
+        transcript = pending;
+        await _offerLocal(menu, match);
+      } else {
+        _set(turn, 'preview', '');
+      }
     } catch (_) {
       if (_current(turn)) _set(turn, 'error', '无法识别当前页面。');
     }
@@ -506,6 +516,10 @@ class DeviceBrain extends ChangeNotifier {
       return;
     final choice = shown.select(id);
     if (choice == null) return;
+    await _offerLocal(shown, choice);
+  }
+
+  Future<void> _offerLocal(ScreenMenu shown, DeviceProposal choice) async {
     _planning = true;
     final turn = ++_turn;
     _set(turn, 'thinking', '正在核对页面…');
@@ -541,7 +555,8 @@ class DeviceBrain extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Explicit opt-in for one turn. Never fall back to local command parsing.
+  /// Explicit opt-in for one turn. A preview may resolve one exact visible
+  /// label locally. No general device command is executed from plan text.
   Future<void> plan(String text) async {
     if (_closed) return;
     if (systemAssistant &&
@@ -552,10 +567,30 @@ class DeviceBrain extends ChangeNotifier {
       _set(_turn, 'screenRequest', '');
       return;
     }
-    if (_menu != null &&
+    final menu = _menu;
+    if (menu != null &&
         (state == 'preview' ||
             (_planning && state == 'thinking' && !_asking))) {
       _clearPlan(keepScreen: true);
+      final phrase = devicePhrase(text);
+      if (RegExp(
+              r'^(?:取消|取消操作|算了|停下|停止)$|(?:不要|不用|别|不许|先不)(?:再|去)?(?:点|按|打开|选择)')
+          .hasMatch(phrase)) {
+        cancelPlan();
+        return;
+      }
+      if (RegExp(r'然后|并且|再(?:点|按|打开|选择|去)|同时(?:点|按|打开|选择)').hasMatch(phrase)) {
+        _set(++_turn, 'error', '一次只能选择一个按钮。');
+        return;
+      }
+      final choice = menu.local(phrase);
+      if (choice != null) {
+        forgetTarget();
+        transcript = text.trim();
+        problem = '';
+        await _offerLocal(menu, choice);
+        return;
+      }
     } else {
       cancel();
     }

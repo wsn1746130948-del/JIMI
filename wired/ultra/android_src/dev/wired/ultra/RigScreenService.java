@@ -4,10 +4,13 @@ import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.content.Intent;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.widget.Toast;
@@ -96,6 +99,16 @@ public final class RigScreenService extends AccessibilityService {
         }
         Map<?,?> map = (Map<?,?>) args;
         String ticket = map.get("token") instanceof String ? (String)map.get("token") : "";
+        if ("screenCheck".equals(command) && keyboardVisible(host)) {
+            // The compact panel moves when the IME closes. Wait for the
+            // original bounds before rechecking the exact same candidates.
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowInsetsController controller = host.getWindow().getInsetsController();
+                if (controller != null) controller.hide(WindowInsets.Type.ime());
+            }
+            service.afterKeyboard(host, ticket, result, service.generation, 12);
+            return;
+        }
         if (!service.targets.stillValid(service, ticket)) {
             service.reset();
             result.success(false);
@@ -125,6 +138,29 @@ public final class RigScreenService extends AccessibilityService {
         }, 380);
     }
 
+    private static boolean keyboardVisible(Activity host) {
+        if (Build.VERSION.SDK_INT < 30) return false;
+        WindowInsets insets = host.getWindow().getDecorView().getRootWindowInsets();
+        return insets != null && insets.isVisible(WindowInsets.Type.ime());
+    }
+
+    private void afterKeyboard(Activity host, String ticket, MethodChannel.Result result,
+                               int turn, int attempts) {
+        main.postDelayed(() -> {
+            if (active != this || turn != generation || owner != host || !focused(host)) {
+                result.success(false);
+                return;
+            }
+            if (keyboardVisible(host) && attempts > 1) {
+                afterKeyboard(host, ticket, result, turn, attempts - 1);
+                return;
+            }
+            boolean ok = !keyboardVisible(host) && targets.stillValid(this, ticket);
+            if (!ok) reset();
+            result.success(ok);
+        }, attempts == 12 ? 240 : 55);
+    }
+
     private void scan(Activity host, MethodChannel.Result result) {
         reset();
         owner = host;
@@ -149,7 +185,15 @@ public final class RigScreenService extends AccessibilityService {
             panel.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL |
                     WindowManager.LayoutParams.FLAG_DIM_BEHIND;
             panel.dimAmount = .21f;
-            panel.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN;
+            if (Build.VERSION.SDK_INT >= 30) {
+                // A fixed-height Flutter surface is not a native EditText.
+                // ADJUST_PAN alone leaves it entirely behind a tall keyboard.
+                panel.setFitInsetsTypes(WindowInsets.Type.ime());
+                panel.setFitInsetsSides(WindowInsets.Side.BOTTOM);
+                panel.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
+            } else {
+                panel.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN;
+            }
             window.setAttributes(panel);
             windows(true);
         } catch (RuntimeException unavailable) {

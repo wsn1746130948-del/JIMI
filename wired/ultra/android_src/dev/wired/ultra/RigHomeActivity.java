@@ -5,6 +5,9 @@ import android.app.Activity;
 import android.app.ActivityOptions;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -17,6 +20,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PersistableBundle;
 import android.provider.AlarmClock;
 import android.provider.MediaStore;
 import android.provider.Settings;
@@ -219,6 +223,26 @@ public class RigHomeActivity extends FlutterActivity {
     private void handle(MethodCall call, MethodChannel.Result result) {
         try {
             switch (call.method) {
+                case "copyAnswer": {
+                    // Direct tap only. Never read, save or clear the user's clipboard.
+                    if (!hasWindowFocus() || isFinishing() || panels == null || !panels.unlocked()
+                            || !(call.arguments instanceof String)) {
+                        result.error("inactive", "请在解锁后复制", null);
+                        return;
+                    }
+                    String text = (String)call.arguments;
+                    if (text.isEmpty() || text.length() > 128 * 1024) {
+                        result.error("invalid", "无法复制此回答", null);
+                        return;
+                    }
+                    ClipData clip = ClipData.newPlainText("Jimi", text);
+                    PersistableBundle flags = new PersistableBundle();
+                    flags.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+                    clip.getDescription().setExtras(flags);
+                    getSystemService(ClipboardManager.class).setPrimaryClip(clip);
+                    result.success(Build.VERSION.SDK_INT >= 33);
+                    return;
+                }
                 case "getTasks":
                     execute(inventory, result, panels::getTasks);
                     return;

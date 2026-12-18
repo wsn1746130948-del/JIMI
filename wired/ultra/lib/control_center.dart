@@ -332,16 +332,26 @@ class _ControlCenterState extends State<_ControlCenter>
 
   // Reuse the same position for pull, settle and interruption. These small
   // offsets relax as the tray lands. The controls never run an entrance timer.
-  Widget _layer(double offset, Widget child) {
+  Widget _layer(double offset, double revealAfter, Widget child) {
     final page = widget.page;
-    if (page == null ||
-        MediaQuery.disableAnimationsOf(context) ||
-        conservePower(widget.info)) return child;
+    if (page == null) return child;
+    final still =
+        MediaQuery.disableAnimationsOf(context) || conservePower(widget.info);
+    final height = MediaQuery.sizeOf(context).height;
+    // Avoid inflating all switches, sliders and gesture detectors on the
+    // first frame. Each group is mounted ahead of the moving lower edge.
+    // Keep it alive during reversal, including a second drag before settling.
+    var ready = widget.active || revealAfter == 0;
     return AnimatedBuilder(
         animation: page,
         child: RepaintBoundary(child: child),
         builder: (_, content) {
           final remaining = page.value.clamp(0.0, 1.0);
+          if (!ready && (1 - remaining) * height < revealAfter) {
+            return const SizedBox.shrink();
+          }
+          ready = true;
+          if (still) return content!;
           return Transform.translate(
               offset: Offset(0, -offset * remaining * remaining),
               child: content);
@@ -361,6 +371,7 @@ class _ControlCenterState extends State<_ControlCenter>
         children: [
           _layer(
               24,
+              0,
               Column(children: [
                 Row(children: [
                   const SizedBox(width: 4),
@@ -406,6 +417,7 @@ class _ControlCenterState extends State<_ControlCenter>
           const SizedBox(height: 18),
           _layer(
               16,
+              70,
               Column(children: [
                 Row(children: [
                   Expanded(
@@ -424,6 +436,7 @@ class _ControlCenterState extends State<_ControlCenter>
           const SizedBox(height: 24),
           _layer(
               10,
+              188,
               Column(children: [
                 Row(children: [
                   _tile(
@@ -453,6 +466,7 @@ class _ControlCenterState extends State<_ControlCenter>
           const SizedBox(height: 24),
           _layer(
               6,
+              340,
               Column(children: [
                 _EnergyStrip(
                     info: widget.info,

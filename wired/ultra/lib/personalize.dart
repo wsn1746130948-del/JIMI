@@ -295,24 +295,56 @@ extension _Personalize on _SurfaceState {
 
   Widget _navigation() {
     final left = _sections[_left]!;
+    final dock = GlassBottomTabs(
+      selectedIndex: _tab,
+      onSelected: _openTab,
+      items: [
+        GlassTabItem(label: left.$1, key: const Key('left'), icon: left.$2),
+        const GlassTabItem(
+            label: '桌面',
+            key: Key('desktop'),
+            icon: Icons.home_outlined,
+            selectedIcon: Icons.home_rounded),
+        const GlassTabItem(
+            label: '聊天',
+            key: Key('chat'),
+            icon: Icons.chat_bubble_outline_rounded),
+      ],
+    );
+    // Leave alpha and every neutral tone intact. Lighten the blue selection
+    // within the dock only, without turning off refraction or overriding the
+    // user's high-contrast preference. No extra wallpaper capture or blur.
     return Padding(
-        padding: _dockPadding,
-        child: GlassBottomTabs(
-          selectedIndex: _tab,
-          onSelected: _openTab,
-          items: [
-            GlassTabItem(label: left.$1, key: const Key('left'), icon: left.$2),
-            const GlassTabItem(
-                label: '桌面',
-                key: Key('desktop'),
-                icon: Icons.home_outlined,
-                selectedIcon: Icons.home_rounded),
-            const GlassTabItem(
-                label: '聊天',
-                key: Key('chat'),
-                icon: Icons.chat_bubble_outline_rounded),
-          ],
-        ));
+      padding: _dockPadding,
+      child: MediaQuery.highContrastOf(context)
+          ? dock
+          : ColorFiltered(
+              key: const Key('dock-ink'),
+              colorFilter: const ColorFilter.matrix([
+                .35,
+                0,
+                .65,
+                0,
+                0,
+                0,
+                .46,
+                .54,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0,
+              ]),
+              child: dock,
+            ),
+    );
   }
 
   Widget _dismissHandle({required bool controls}) => Semantics(

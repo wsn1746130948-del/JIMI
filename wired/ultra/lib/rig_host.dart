@@ -24,6 +24,9 @@ abstract interface class RigHost {
   Future<RigControlResult> control(String target, String operation,
       {int? value});
   Future<bool> route(String destination);
+
+  /// Returns whether Android owns the copy confirmation. Errors throw.
+  Future<bool> copyAnswer(String text);
   Future<List<Map<String, dynamic>>> tasks();
   Future<bool> saveTask(String id, String text, bool done);
   Future<bool> removeTask(String id);
@@ -141,6 +144,13 @@ class _AndroidHost implements RigHost {
 
   @override
   Future<bool> route(String destination) => _call('route', destination);
+  @override
+  Future<bool> copyAnswer(String text) async {
+    final feedback = await _channel.invokeMethod<bool>('copyAnswer', text);
+    if (feedback == null) throw PlatformException(code: 'copy');
+    return feedback;
+  }
+
   @override
   Future<List<Map<String, dynamic>>> tasks() async => [
         for (final item

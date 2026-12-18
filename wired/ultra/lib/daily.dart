@@ -27,6 +27,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
   String _thread = '', _name = '', _error = '', _taskError = '';
   String? _timeFor;
   int _request = 0, _before = 0;
+  int _taskSession = 0, _taskRead = 0;
   bool _offline = false, _opened = false;
   String _threadAvatar = '';
   String? _session;
@@ -70,6 +71,9 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
     _session = null;
     _error = _taskError = '';
     _loading = _sending = false;
+    _taskSession++;
+    _taskRead++;
+    _saving = false;
     _tasks = [];
   }
 
@@ -117,17 +121,25 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
   }
 
   Future<void> _loadTasks() async {
+    final id = ++_taskRead;
+    bool current() => mounted && !widget.chat && id == _taskRead;
     try {
       final rows = await widget.host.tasks();
-      if (mounted && !widget.chat) setState(() => _tasks = rows);
+      if (current())
+        setState(() {
+          _tasks = rows;
+          _taskError = '';
+        });
     } catch (_) {
-      if (mounted) setState(() => _taskError = '无法读取本机待办');
+      if (current()) setState(() => _taskError = '无法读取本机待办');
     }
   }
 
   Future<void> _editTask(
       {Map<String, dynamic>? item, bool remove = false}) async {
-    if (_saving) return;
+    if (_saving || widget.chat) return;
+    final session = _taskSession;
+    bool current() => mounted && !widget.chat && session == _taskSession;
     final id = item?['id'] as String? ?? '';
     final content = (item?['text'] as String? ?? _text.text).trim();
     if (content.isEmpty) return;
@@ -141,11 +153,11 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
           : await widget.host
               .saveTask(id, content, item != null && item['done'] != true);
       if (!ok) throw StateError('task');
-      if (!mounted || widget.chat) return;
+      if (!current()) return;
       if (item == null) _text.clear();
       await _loadTasks();
     } catch (_) {
-      if (mounted) {
+      if (current()) {
         setState(() => _taskError = content.runes.length > 180
             ? '每条最多 180 字'
             : item == null && _tasks.length >= 100
@@ -153,7 +165,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
                 : '无法保存待办，请稍后重试');
       }
     } finally {
-      if (mounted) setState(() => _saving = false);
+      if (current()) setState(() => _saving = false);
     }
   }
 
@@ -403,6 +415,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
   Widget _input({required bool chat}) => TextField(
         key: Key(chat ? 'chat-compose' : 'task-input'),
         controller: _text,
+        enableIMEPersonalizedLearning: false,
         readOnly: chat ? _sending : _saving,
         maxLength: chat ? 2000 : 180,
         minLines: 1,
