@@ -75,6 +75,7 @@ class _Device {
   final mess =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   bool inventoryReady = true;
+  int extraApps = 0;
   final Map<String, String> preferences = {'left': 'life', 'character': 'fox'};
   Completer<void>? pendingPreferences;
   Completer<Map<String, dynamic>>? pendingSnapshot;
@@ -208,6 +209,12 @@ class _Device {
           {'id': _dialer, 'name': '拨号测试', 'packageName': 'org.test.dialer'},
           {'id': _notes, 'name': '笔记测试', 'packageName': 'org.test.notes'},
           {'id': 'invalid'},
+          for (var i = 0; i < extraApps; i++)
+            {
+              'id': 'org.demo.app$i/.Main',
+              'name': '示例$i',
+              'packageName': 'org.demo.app$i'
+            },
         ];
       case 'snapshot':
         final pending = pendingSnapshot;
@@ -510,7 +517,8 @@ void main() {
     await _frames(t);
     expect(find.byKey(const Key('search')), findsOneWidget);
     expect(colors().first, colors().last);
-    expect(colors().first.a, lessThan(controls.first.a));
+    expect(colors().first.a, 1,
+        reason: 'The app list has its own opaque system surface.');
     expect(colors().first.a, greaterThan(home.first.a));
   });
 
@@ -635,6 +643,53 @@ void main() {
     expect(extension(), extra);
   });
 
+  _homeTest('A downward drag from the first app row takes the drawer home',
+      (t) async {
+    device.extraApps = 45;
+    await mount(t);
+    await t.dragFrom(const Offset(160, 635), const Offset(0, -420));
+    await _frames(t);
+    final grid = t.widget<GridView>(find.byType(GridView));
+    expect(
+        (grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount)
+            .crossAxisCount,
+        5);
+    final field = find.byKey(const Key('search'));
+    final start = t.getTopLeft(field).dy;
+    final drag = await t.startGesture(const Offset(135, 202));
+    await drag.moveBy(const Offset(0, 34));
+    await drag.moveBy(const Offset(0, 135));
+    await t.pump();
+    expect(t.getTopLeft(field).dy - start, inInclusiveRange(110, 190));
+    await drag.moveBy(const Offset(0, 200));
+    await t.pump();
+    expect(field, findsOneWidget);
+    await drag.up();
+    await _frames(t);
+    expect(field, findsNothing);
+    expect(find.text('氢模式  ·  氧模式'), findsNothing);
+  });
+
+  _homeTest(
+      'Wallpaper confirmation appears only on demand and cancel leaves it unchanged',
+      (t) async {
+    device.preferences['character'] = 'anime';
+    await mount(t);
+    await t.tap(find.byTooltip('桌面偏好'));
+    await _frames(t);
+    final sync = find.byKey(const Key('sync-wallpaper'));
+    final warning = find.text('替换主屏和锁屏壁纸？');
+    await t.ensureVisible(sync);
+    expect(warning, findsNothing);
+    await t.tap(sync);
+    await _frames(t);
+    expect(warning, findsOneWidget);
+    await t.tap(find.text('取消'));
+    await _frames(t);
+    expect(warning, findsNothing);
+    expect(device.args('applyWallpaper'), isEmpty);
+  });
+
   for (final drawer in [true, false]) {
     _homeTest(
         'The portrait stays fixed and ignores touches behind the '
@@ -698,7 +753,16 @@ void main() {
       await t.tap(target);
       await _frames(t);
       final sent = device.args(item.key).single as Map;
-      if (item.key == 'launch') expect(sent['id'], _dialer);
+      if (item.key == 'launch') {
+        expect(sent['id'], _dialer);
+        expect(sent['w'], 52);
+        expect(sent['h'], 52);
+        final icon = Rect.fromLTWH(sent['x'], sent['y'], sent['w'], sent['h']);
+        expect(box.intersect(icon), icon);
+        expect(icon.center.dx, closeTo(box.center.dx, 1));
+        expect(icon.center.dy, lessThan(box.center.dy));
+        continue;
+      }
       expect(sent['x'], closeTo(box.left, 1));
       expect(sent['y'], closeTo(box.top, 1));
       expect(sent['w'], closeTo(box.width, 1));
@@ -724,6 +788,8 @@ void main() {
     expect(device.args('launch'), isEmpty);
     await device.emit('home');
     await t.pump();
+    expect(t.widget<TextField>(field).controller!.text, '  ORG.TEST.NOTES ');
+    await _frames(t);
     expect(field, findsNothing);
     expect(find.text('笔记测试'), findsOneWidget);
     device.pins = [];
@@ -743,6 +809,7 @@ void main() {
     await _frames(t);
     await _tab(t, 'os-wifi');
     expect(device.args('action'), ['wifi']);
+    await _tab(t, 'os-back');
     await _tab(t, 'shade-privacy');
     expect(device.args('action'), ['wifi', 'privacy']);
     for (final name in ['save', 'performance', 'boost', 'normal', 'ultra']) {
@@ -1279,6 +1346,12 @@ void main() {
       await _checkLocalPanels(t, device);
       await t.tap(companion);
       await _frames(t);
+      expect(portrait, findsOneWidget);
+      expect(t.getSize(find.byKey(const Key('assistant-surface'))).height,
+          lessThan(220));
+      expect(
+          find.byKey(const Key('rig-control-0')).hitTestable(), findsOneWidget);
+      expect(find.byKey(const Key('rig-plan')).hitTestable(), findsOneWidget);
       expect(find.byKey(const Key('rig-text')), findsOneWidget);
       expect(device.args('aiAsk'), isEmpty);
       await t.tap(find.byTooltip('关闭助手'));
@@ -1543,6 +1616,8 @@ void main() {
     expect(find.byKey(const Key('shade-grip')), findsOneWidget);
     await device.emit('home');
     await t.pump();
+    expect(find.byKey(const Key('shade-grip')), findsOneWidget);
+    await _frames(t);
     expect(find.byKey(const Key('shade-grip')), findsNothing);
     expect(find.text('JIMI OS'), findsOneWidget);
     expect(find.text('全局侧栏'), findsNothing);

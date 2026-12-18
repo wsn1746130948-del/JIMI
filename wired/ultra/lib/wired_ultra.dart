@@ -18,6 +18,7 @@ import 'rig_host.dart';
 import 'system_bars.dart';
 part 'companion.dart';
 part 'panels.dart';
+part 'launcher_motion.dart';
 part 'control_center.dart';
 part 'power.dart';
 part 'os_settings.dart';
@@ -27,7 +28,7 @@ part 'media.dart';
 part 'personalize.dart';
 part 'shared_art.dart';
 
-const _mint = Color(0xffa1fff1);
+const _mint = Color(0xffb4d7ff);
 const _muted = Color(0xffbfcede);
 const _night = Color(0xff081424);
 
@@ -123,7 +124,15 @@ class RigHome extends StatelessWidget {
         debugShowCheckedModeBanner: false,
         theme: ThemeData(
           colorScheme: ColorScheme.fromSeed(
-              seedColor: _mint, brightness: Brightness.dark),
+                  seedColor: const Color(0xff38618e),
+                  brightness: Brightness.dark)
+              .copyWith(
+                  primary: const Color(0xffa6cdff),
+                  onPrimary: const Color(0xff062f50),
+                  surface: const Color(0xff101723),
+                  onSurface: const Color(0xffeff5fd),
+                  secondaryContainer: const Color(0xff263b54),
+                  onSecondaryContainer: const Color(0xffd6e8ff)),
           scaffoldBackgroundColor: _night,
           useMaterial3: true,
           snackBarTheme:
@@ -146,6 +155,15 @@ class _Surface extends StatefulWidget {
 class _SurfaceState extends State<_Surface>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final _query = TextEditingController();
+  late final _drawerScroll = _DrawerScroll(
+    canPull: () =>
+        mounted &&
+        _index == 2 &&
+        !_page.isAnimating &&
+        MediaQuery.viewInsetsOf(context).bottom == 0,
+    move: _dragBy,
+    release: _releasePage,
+  );
   late final AnimationController _page;
   late final StreamSubscription<String> _events;
   final Map<String, FutureOr<Uint8List?>> _icons = {};
@@ -346,7 +364,9 @@ class _SurfaceState extends State<_Surface>
         shape: const RoundedRectangleBorder(
             borderRadius: BorderRadius.vertical(top: Radius.circular(32))),
         backgroundColor: Colors.transparent,
-        barrierColor: const Color(0xa8050a1b),
+        barrierColor: !widget.assistant && _character.value == 'anime'
+            ? const Color(0x60050a1b)
+            : const Color(0xa8050a1b),
         builder: (sheetContext) {
           _sheetContext = sheetContext;
           return _Conversation(host, _info, _character, _setCharacter, _playing,
@@ -393,10 +413,27 @@ class _SurfaceState extends State<_Surface>
         final sheet = _sheetContext;
         if (sheet != null && sheet.mounted) {
           final route = ModalRoute.of(sheet);
-          if (route != null && route.isCurrent)
-            Navigator.of(sheet).removeRoute(route);
+          if (route != null && route.isCurrent) {
+            if (!_inConversation &&
+                _pulse?.isActive == true &&
+                !MediaQuery.disableAnimationsOf(context)) {
+              Navigator.of(sheet).pop();
+            } else {
+              Navigator.of(sheet).removeRoute(route);
+            }
+          }
         }
         if (_index != 1 || _tab != 1 || _page.value != 1 || _page.isAnimating) {
+          if (name == 'home' &&
+              _tab == 1 &&
+              _pulse?.isActive == true &&
+              !_floating &&
+              !_ultra &&
+              _videoOrigin == null) {
+            _pull = 0;
+            _select(1);
+            return;
+          }
           FocusManager.instance.primaryFocus?.unfocus();
           _query.clear();
           _page.value = 1;
@@ -578,6 +615,7 @@ class _SurfaceState extends State<_Surface>
     _events.cancel();
     _chatCache.clear();
     _videos.clear();
+    _drawerScroll.dispose();
     _query.dispose();
     _character.dispose();
     _paintScene.dispose();
@@ -754,11 +792,8 @@ class _SurfaceState extends State<_Surface>
     }
   }
 
-  void _select(int index) {
-    if (index != 2) {
-      FocusManager.instance.primaryFocus?.unfocus();
-      _query.clear();
-    }
+  void _select(int index, {double velocity = 0}) {
+    if (index != 2) FocusManager.instance.primaryFocus?.unfocus();
     if (index != _index) HapticFeedback.selectionClick();
     if (index != 0 && _index == 0) _clearNetworkName();
     setState(() => _index = index);
@@ -766,44 +801,55 @@ class _SurfaceState extends State<_Surface>
     _shadeRetry?.cancel();
     if (index == 0) _sync();
     if (_pulse?.isActive == true) _scheduleSnapshot();
-    if (MediaQuery.disableAnimationsOf(context)) {
+    void completed() {
+      if (!mounted || _index != index || _page.value != index) return;
+      if (index != 2 && _query.text.isNotEmpty) _query.clear();
+      if (index == 1) _warmDrawerIcons();
+    }
+
+    final diff = index - _page.value;
+    if (MediaQuery.disableAnimationsOf(context) || diff.abs() < .001) {
       _page.value = index.toDouble();
+      completed();
     } else {
-      final progress = (index - _page.value).abs().clamp(.08, 1.0);
-      _page.animateTo(index.toDouble(),
-          duration: Duration(
-              milliseconds:
-                  ((_save ? 225 : 325) * math.sqrt(progress)).round()),
-          curve: const Cubic(.18, .78, .18, 1));
+      final range = _page.value > 1 || index == 2
+          ? _LauncherMotion.range(MediaQuery.sizeOf(context).height)
+          : MediaQuery.sizeOf(context).height * .55;
+      final (duration, curve) = _LauncherMotion.settle(
+          diff.abs(), -velocity * diff.sign / range, _save);
+      _page
+          .animateTo(index.toDouble(), duration: duration, curve: curve)
+          .then((_) => completed());
     }
   }
 
-  void _drag(DragUpdateDetails d) {
-    final distance = MediaQuery.sizeOf(context).height * .55;
+  void _dragBy(double dy) {
     if (_androidCenter &&
         _index == 1 &&
         _page.value == 1 &&
-        (_pull > 0 || d.delta.dy > 0)) {
-      _pull = math.max(0, _pull + d.delta.dy);
+        (_pull > 0 || dy > 0)) {
+      _pull = math.max(0, _pull + dy);
       return;
     }
-    _page.value = (_page.value - d.delta.dy / distance)
+    final height = MediaQuery.sizeOf(context).height;
+    final up = _page.value > 1 || (_page.value == 1 && dy < 0);
+    final distance = up ? _LauncherMotion.range(height) : height * .55;
+    _page.value = (_page.value - dy / distance)
         .clamp(_index == 2 ? 1.0 : 0.0, _index == 0 ? 1.0 : 2.0);
   }
 
-  void _endDrag(DragEndDetails d) {
-    final velocity = d.primaryVelocity ?? 0;
+  void _releasePage(double velocity) {
     if (_pull > 0 && _index == 1 && _androidCenter) {
-      final reveal = velocity > 420 || (_pull >= 56 && velocity > -240);
+      final reveal = velocity > 420 || _pull >= 56 && velocity > -240;
       _pull = 0;
       if (reveal) unawaited(_showAndroidCenter());
       return;
     }
     final value = _page.value;
-    final goal = velocity.abs() > 320
+    final goal = velocity.abs() > (value > 1 ? 900 : 420)
         ? (velocity < 0 ? value.ceil() : value.floor())
         : value.round();
-    _select(goal.clamp(0, 2));
+    _select(goal.clamp(0, 2), velocity: velocity);
   }
 
   Future<void> _showAndroidCenter() async {
@@ -890,17 +936,17 @@ class _SurfaceState extends State<_Surface>
   // Keep the tint outside SafeArea so the clock and the page share one
   // background. Tying it to the drag also handles an interrupted swipe.
   Widget _tintPage({bool overPortrait = false}) {
-    final progress = (_page.value - 1).abs();
-    final panel = _page.value < 1
-        ? const Color(0xe10c1525)
-        : overPortrait
-            ? const Color(0xc0061529)
-            : const Color(0x99061529);
+    final drawer = _page.value > 1;
+    final distance = (_page.value - 1).abs();
+    final progress = drawer ? _LauncherMotion.scrim(distance) : distance;
+    final panel = drawer
+        ? _LauncherMotion.surface(MediaQuery.platformBrightnessOf(context))
+        : const Color(0xf1101723);
     final header = overPortrait
         ? const Color(0x00061529)
         : _tab == 1
             ? const Color(0x33061529)
-            : const Color(0x99102039);
+            : const Color(0xf4101723);
     return DecoratedBox(
       key: const Key('page-tint'),
       decoration: BoxDecoration(
@@ -909,7 +955,8 @@ class _SurfaceState extends State<_Surface>
           end: const FractionalOffset(.5, .16),
           colors: [
             Color.lerp(header, panel, progress)!,
-            panel.withValues(alpha: panel.a * progress),
+            Color.lerp(
+                _tab == 1 ? const Color(0x00061529) : header, panel, progress)!,
           ],
         ),
       ),
@@ -953,8 +1000,9 @@ class _SurfaceState extends State<_Surface>
                         _pull = 0;
                         _page.stop();
                       },
-                      onVerticalDragUpdate: _drag,
-                      onVerticalDragEnd: _endDrag,
+                      onVerticalDragUpdate: (d) => _dragBy(d.delta.dy),
+                      onVerticalDragEnd: (d) =>
+                          _releasePage(d.primaryVelocity ?? 0),
                       onVerticalDragCancel: () {
                         _pull = 0;
                         _select(_index);
@@ -1035,11 +1083,11 @@ class _SurfaceState extends State<_Surface>
         animation: _page,
         builder: (context, _) {
           final position = _page.value;
-          // The dock moves up with the drawer and down offscreen with
-          // controls. Sampling the full display on every tick stalls Adreno.
-          final top =
-              (size.height - height - math.max(0.0, position - 1) * travel)
-                  .clamp(0.0, size.height - height);
+          // Only the foreground icons recede. The wallpaper and illustration
+          // remain in the same physical coordinates throughout a gesture.
+          final top = size.height - height;
+          final bright = position > 1.30 &&
+              MediaQuery.platformBrightnessOf(context) == Brightness.light;
           return GlassScene(
             theme: position == 1
                 ? theme
@@ -1049,12 +1097,7 @@ class _SurfaceState extends State<_Surface>
                         : _save
                             ? .20
                             : .26,
-                    // The moving dock is a translated, already-painted layer.
-                    // Keep the glass rim and lens, but suspend the extra GPU
-                    // readback once the drawer has lifted the dock by 32 dp.
-                    enableRefraction: position > 1 &&
-                            (position - 1) * travel < 32 ||
-                        position < 1 && (1 - position) * travel < extension),
+                    enableRefraction: (position - 1).abs() * travel < 32),
             captureRegion: art || _tab != 1
                 ? Rect.fromLTWH(0, top, size.width, height)
                 : null,
@@ -1073,21 +1116,25 @@ class _SurfaceState extends State<_Surface>
               ],
               IgnorePointer(child: _tintPage(overPortrait: art)),
             ]),
-            child: _viewport(Stack(fit: StackFit.expand, children: [
-              for (int i = 0; i < 3; i++)
-                if ((i - position).abs() < 1)
-                  _slide(
-                      i,
-                      position,
-                      SafeArea(
-                        top: false,
-                        left: false,
-                        right: false,
-                        minimum: const EdgeInsets.only(bottom: 14),
-                        child: pages.putIfAbsent(
-                            i, () => _route(i, art, keyboard)),
-                      )),
-            ])),
+            child: JimiSystemBars(
+                backgroundBrightness:
+                    bright ? Brightness.light : Brightness.dark,
+                transparentNavigation: true,
+                child: _viewport(Stack(fit: StackFit.expand, children: [
+                  for (final i in const [1, 0, 2])
+                    if ((i - position).abs() < 1 || i == _index)
+                      _slide(
+                          i,
+                          position,
+                          SafeArea(
+                            top: false,
+                            left: false,
+                            right: false,
+                            minimum: const EdgeInsets.only(bottom: 14),
+                            child: pages.putIfAbsent(
+                                i, () => _route(i, art, keyboard)),
+                          )),
+                ]))),
           );
         },
       );
@@ -1095,17 +1142,69 @@ class _SurfaceState extends State<_Surface>
   }
 
   Widget _slide(int i, double position, Widget child) {
-    final dy = i - position;
+    final p = (position - 1).abs();
+    final drawer = i == 2;
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    final active = i == _index && (i != 1 || position == 1);
+    final height = MediaQuery.sizeOf(context).height;
+    final range = _LauncherMotion.range(height);
+    final front = RepaintBoundary(child: child);
+    final Widget surface;
+    if (i == 1) {
+      final left = 1 - _LauncherMotion.workspace(p);
+      surface = Opacity(
+          opacity: 1 - left,
+          child: Transform.translate(
+              offset:
+                  Offset(0, reduced ? 0 : (position > 1 ? -1 : 1) * 9 * left),
+              child: Transform.scale(
+                  scale: reduced ? 1 : 1 - .028 * left, child: front)));
+    } else if (drawer) {
+      // The icons follow the finger over a short path instead of the full
+      // display height. Keep the grid mounted until its drag actually ends.
+      surface = Transform.translate(
+          offset: Offset(0, reduced ? 0 : range * (1 - p)),
+          child: Opacity(opacity: _LauncherMotion.grid(p), child: front));
+    } else {
+      surface = FractionalTranslation(
+          translation: Offset(0, reduced ? 0 : -position),
+          child: ClipRRect(
+              clipBehavior: position == 0 ? Clip.none : Clip.hardEdge,
+              borderRadius:
+                  const BorderRadius.vertical(bottom: Radius.circular(30)),
+              child: ColoredBox(
+                  color: Color.lerp(
+                      const Color(0x00101723),
+                      const Color(0xef101723),
+                      _LauncherMotion.phase(position, 0, .4))!,
+                  child: front)));
+    }
     return IgnorePointer(
-      key: ValueKey(i),
-      ignoring: i != _index,
-      child: FractionalTranslation(
-        translation: Offset(0, dy),
-        child: TickerMode(
-          enabled: dy == 0,
-          child: RepaintBoundary(child: child),
-        ),
-      ),
+        key: ValueKey(i),
+        ignoring: !active,
+        child: ExcludeSemantics(
+            excluding: !active,
+            child: TickerMode(enabled: i == position, child: surface)));
+  }
+
+  // Only animate the entering page. Don't keep a second conversation alive
+  // under HOME or move the portrait and the navigation bar with the list.
+  Widget _enterTab(Widget child) {
+    if (_tab == 1 && _videoOrigin == null) return child;
+    final side = _videoOrigin != null ? -1 : _tab;
+    return TweenAnimationBuilder<double>(
+      key: ValueKey(side),
+      tween: Tween(begin: 0, end: 1),
+      duration: MediaQuery.disableAnimationsOf(context)
+          ? Duration.zero
+          : Duration(milliseconds: _save ? 160 : 235),
+      curve: Curves.easeOutCubic,
+      child: child,
+      builder: (_, t, page) => Opacity(
+          opacity: t,
+          child: Transform.translate(
+              offset: Offset((side == 2 ? 24 : -24) * (1 - t), 0),
+              child: page)),
     );
   }
 
@@ -1117,7 +1216,7 @@ class _SurfaceState extends State<_Surface>
         2 => _drawer(keyboard),
         _ => Column(children: [
             Expanded(
-                child: _videoOrigin != null
+                child: _enterTab(_videoOrigin != null
                     ? _VideoShelf(
                         host: host,
                         cache: _videos,
@@ -1139,7 +1238,7 @@ class _SurfaceState extends State<_Surface>
                                       horizontal: 24),
                                   child: _pinnedApps(),
                                 ))
-                            : _homeLayout(false)),
+                            : _homeLayout(false))),
             if (_launchingAnime)
               const LinearProgressIndicator(minHeight: 2, color: _mint),
             if (!keyboard || _tab == 1)

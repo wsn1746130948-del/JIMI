@@ -56,28 +56,24 @@ extension _Panels on _SurfaceState {
                       onTap: () =>
                           _run(() => host.jimi(_bounds(ctx)), '无法打开 JIMI OS'),
                       child: const SizedBox(
-                          height: 46,
-                          child: Row(mainAxisSize: MainAxisSize.min, children: [
-                            CustomPaint(
-                                size: Size.square(22), painter: RigMark()),
-                            SizedBox(width: 10),
-                            Text('Jimi',
-                                style: TextStyle(
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.w600,
-                                    letterSpacing: .1)),
-                          ])))),
+                          width: 58,
+                          height: 48,
+                          child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text('Jimi',
+                                  style: TextStyle(
+                                      color: Color(0xffeef5ff),
+                                      fontSize: 21,
+                                      fontWeight: FontWeight.w600,
+                                      letterSpacing: -.65)))))),
               const Spacer(),
               Builder(
                   builder: (source) => IconButton(
                       key: const Key('home-settings'),
                       onPressed: () => _osSettings(origin: _bounds(source)),
                       tooltip: 'JIMI OS 设置',
-                      icon: const Icon(Icons.settings_outlined))),
-              IconButton(
-                  onPressed: _personalize,
-                  tooltip: '桌面偏好',
-                  icon: const Icon(Icons.palette_outlined)),
+                      icon: const Icon(Icons.settings_outlined,
+                          size: 22, color: Color(0xddeff5ff)))),
             ])),
         if (!short && !illustrated) const Spacer(),
         Row(mainAxisAlignment: MainAxisAlignment.center, children: [
@@ -95,16 +91,24 @@ extension _Panels on _SurfaceState {
                                 ? 80
                                 : 107,
                         height: 1.04,
-                        letterSpacing: -5,
-                        fontWeight: FontWeight.w200,
+                        letterSpacing: -3.5,
+                        fontWeight: FontWeight.w300,
                         fontFeatures: const [FontFeature.tabularFigures()],
                       ))),
-              const SizedBox(height: 8),
-              Text('${now.month}月${now.day}日   星期${'一二三四五六日'[now.weekday - 1]}',
-                  style: const TextStyle(
-                      color: Color(0xffdae7f8),
-                      fontSize: 16,
-                      letterSpacing: 1.6)),
+              Tooltip(
+                  message: '桌面偏好',
+                  child: InkWell(
+                      borderRadius: BorderRadius.circular(18),
+                      onTap: _personalize,
+                      child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 14, vertical: 4),
+                          child: Text(
+                              '${now.month}月${now.day}日   星期${'一二三四五六日'[now.weekday - 1]}',
+                              style: const TextStyle(
+                                  color: Color(0xffe3edfa),
+                                  fontSize: 16,
+                                  letterSpacing: .35))))),
             ]),
           )),
           if (short && !illustrated) ...[
@@ -120,9 +124,18 @@ extension _Panels on _SurfaceState {
             child: RepaintBoundary(
                 child:
                     Column(mainAxisSize: MainAxisSize.min, children: heading)),
-            builder: (_, child) => Opacity(
-                opacity: (1.0 - 4 * (_page.value - 1).abs()).clamp(0.0, 1.0),
-                child: child),
+            builder: (_, child) {
+              final a = _LauncherMotion.workspace((_page.value - 1).abs());
+              return Opacity(
+                  opacity: a,
+                  child: Transform.translate(
+                      offset: Offset(
+                          0,
+                          MediaQuery.disableAnimationsOf(context)
+                              ? 0
+                              : 6 * (1 - a)),
+                      child: child));
+            },
           )
         else
           ...heading,
@@ -150,43 +163,28 @@ extension _Panels on _SurfaceState {
             Expanded(flex: 12, child: Center(child: companion))
           else
             const SizedBox(height: 18),
-          Builder(
-              builder: (ctx) => GlassControl(
-                    key: const Key('jimi'),
-                    semanticLabel: '打开 JIMI OS',
-                    radius: 28,
-                    tint: const Color(0xbb152641),
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 18, vertical: 18),
-                    onPressed: () =>
-                        _run(() => host.jimi(_bounds(ctx)), '无法打开 JIMI OS'),
-                    child: Row(children: [
-                      const CustomPaint(
-                          size: Size.square(42), painter: RigMark()),
-                      const SizedBox(width: 16),
-                      const Expanded(
-                          child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                            Text('JIMI OS',
-                                style: TextStyle(
-                                    fontSize: 23,
-                                    fontWeight: FontWeight.w600,
-                                    height: 1.2)),
-                            SizedBox(height: 4),
-                            Text('氢模式  ·  氧模式',
-                                style: TextStyle(fontSize: 13, color: _muted)),
-                          ])),
-                      DecoratedBox(
-                          decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: _mint.withAlpha(36)),
+          Center(
+              child: Builder(
+                  builder: (ctx) => Material(
+                      color: Colors.white.withAlpha(23),
+                      borderRadius: BorderRadius.circular(26),
+                      child: InkWell(
+                          key: const Key('jimi'),
+                          borderRadius: BorderRadius.circular(26),
+                          onTap: () => _run(
+                              () => host.jimi(_bounds(ctx)), '无法打开 JIMI OS'),
                           child: const Padding(
-                              padding: EdgeInsets.all(9),
-                              child: Icon(Icons.north_east_rounded,
-                                  size: 21, color: _mint))),
-                    ]),
-                  )),
+                              padding: EdgeInsets.symmetric(
+                                  horizontal: 22, vertical: 15),
+                              child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text('JIMI OS',
+                                        semanticsLabel: '打开 JIMI OS',
+                                        style: TextStyle(fontSize: 17)),
+                                    SizedBox(width: 12),
+                                    Icon(Icons.north_east_rounded, size: 18),
+                                  ])))))),
           const SizedBox(height: 24),
           _pinnedApps(),
           const SizedBox(height: 14),
@@ -220,153 +218,137 @@ extension _Panels on _SurfaceState {
     );
   }
 
-  Widget _tile(RigApp app, bool drawer) => Builder(builder: (ctx) {
-        final pinned = _pins.contains(app.id);
-        return Semantics(
-          button: true,
-          label: app.name,
-          onLongPressHint: pinned ? '从桌面移除' : '固定到桌面',
-          child: InkWell(
-            key: ValueKey('app-' + app.id),
-            borderRadius: BorderRadius.circular(18),
-            onTap: app.packageName == 'com.android.settings'
-                ? () => _osSettings(origin: _bounds(ctx))
-                : () => _run(() => host.launch(app.id, _bounds(ctx)),
-                    '无法打开 ' + app.name),
-            onLongPress: () => _pin(app),
-            child:
-                Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-              SizedBox.square(
-                  dimension: 52,
-                  child: Stack(fit: StackFit.expand, children: [
-                    _appIcon(app.id),
-                    if (drawer && pinned)
-                      const Positioned(
-                          right: 0,
-                          top: 0,
-                          child: CircleAvatar(
-                              radius: 9,
-                              backgroundColor: _mint,
-                              child: Icon(Icons.push_pin_rounded,
-                                  color: _night, size: 13))),
-                  ])),
-              const SizedBox(height: 6),
-              Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 3),
-                  child: Text(app.name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          fontSize: 12.5,
-                          color: Colors.white,
-                          shadows: [Shadow(color: _night, blurRadius: 8)]))),
-            ]),
-          ),
-        );
-      });
+  Widget _tile(RigApp app, bool drawer) => _LaunchTile(
+      key: ValueKey((drawer ? 'grid-' : 'pin-') + app.id),
+      app: app,
+      icon: _appIcon(app.id),
+      pinned: _pins.contains(app.id),
+      drawer: drawer,
+      open: (bounds) => app.packageName == 'com.android.settings'
+          ? _osSettings(origin: bounds)
+          : _run(() => host.launch(app.id, bounds), '无法打开 ' + app.name),
+      pin: () => _pin(app));
 
-  Widget _header(String title, Widget trailing) => Padding(
-        padding: const EdgeInsets.fromLTRB(4, 8, 4, 14),
-        child: Row(children: [
-          Expanded(
-              child: Text(title,
-                  style: const TextStyle(
-                      fontSize: 29, fontWeight: FontWeight.w500))),
-          trailing,
-        ]),
-      );
-  Widget _drawer(bool keyboard) => Padding(
-        padding: EdgeInsets.fromLTRB(
-            18, 0, 18, keyboard ? MediaQuery.viewInsetsOf(context).bottom : 0),
+  Widget _drawer(bool keyboard) {
+    final brightness = MediaQuery.platformBrightnessOf(context);
+    final light = brightness == Brightness.light;
+    final ink = light ? const Color(0xff263343) : const Color(0xffe6eefc);
+    final card = light ? const Color(0xffdfe6f0) : const Color(0xff243042);
+    final accent = light ? const Color(0xff215f97) : const Color(0xffa6cdff);
+    final width = math.min(590.0, MediaQuery.sizeOf(context).width);
+    final scale = MediaQuery.textScalerOf(context);
+    final columns =
+        ((width - 18) / math.max(80, scale.scale(12) * 5)).floor().clamp(3, 6);
+    return Padding(
+        padding: EdgeInsets.only(
+            bottom: keyboard ? MediaQuery.viewInsetsOf(context).bottom : 0),
         child: ValueListenableBuilder(
-          valueListenable: _query,
-          builder: (context, value, _) {
-            final text = value.text.toLowerCase().trim();
-            final matches = text.isEmpty
-                ? _apps
-                : _apps
-                    .where((app) =>
-                        app.name.toLowerCase().contains(text) ||
-                        app.packageName.toLowerCase().contains(text))
-                    .toList();
-            return Column(children: [
-              if (!keyboard)
-                _header(
-                    '应用',
-                    Row(mainAxisSize: MainAxisSize.min, children: [
-                      IconButton(
-                          key: const Key('drawer-tasks'),
-                          tooltip: '最近任务',
-                          onPressed: () => _action('recents'),
-                          icon: const Icon(Icons.view_carousel_outlined)),
-                      IconButton(
-                          key: const Key('drawer-return'),
-                          tooltip: '返回桌面',
-                          icon: const Icon(Icons.keyboard_arrow_down_rounded),
-                          onPressed: () => _select(1)),
-                    ])),
-              TextField(
-                controller: _query,
-                key: const Key('search'),
-                cursorColor: _mint,
-                textInputAction: TextInputAction.search,
-                autocorrect: false,
-                enableSuggestions: false,
-                decoration: InputDecoration(
-                  hintText: '搜索应用',
-                  filled: true,
-                  fillColor: const Color(0xaa213449),
-                  border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(28),
-                      borderSide: BorderSide.none),
-                  prefixIcon: const Icon(Icons.search_rounded),
-                  suffixIcon: value.text.isEmpty
-                      ? null
-                      : IconButton(
-                          tooltip: '清除搜索',
-                          icon: const Icon(Icons.close_rounded),
-                          onPressed: _query.clear),
-                ),
-              ),
-              Expanded(
-                child: _loading
-                    ? const Center(child: CircularProgressIndicator())
-                    : _failed
+            valueListenable: _query,
+            builder: (context, value, _) {
+              final text = value.text.toLowerCase().trim();
+              final matches = text.isEmpty
+                  ? _apps
+                  : _apps
+                      .where((app) =>
+                          app.name.toLowerCase().contains(text) ||
+                          app.packageName.toLowerCase().contains(text))
+                      .toList();
+              return Column(children: [
+                Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 16, 14, 4),
+                    child: Material(
+                        color: card,
+                        borderRadius: BorderRadius.circular(32),
+                        child: Row(children: [
+                          Expanded(
+                              child: TextField(
+                                  key: const Key('search'),
+                                  controller: _query,
+                                  cursorColor: accent,
+                                  style: TextStyle(color: ink, fontSize: 16),
+                                  textInputAction: TextInputAction.search,
+                                  autocorrect: false,
+                                  enableSuggestions: false,
+                                  decoration: InputDecoration(
+                                      hintText: '搜索应用',
+                                      hintStyle:
+                                          TextStyle(color: ink.withAlpha(215)),
+                                      border: InputBorder.none,
+                                      prefixIcon: Icon(Icons.search_rounded,
+                                          color: ink),
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                              vertical: 16),
+                                      suffixIcon: value.text.isEmpty
+                                          ? null
+                                          : IconButton(
+                                              tooltip: '清除搜索',
+                                              icon: Icon(Icons.close_rounded,
+                                                  color: ink),
+                                              onPressed: _query.clear)))),
+                          if (!keyboard) ...[
+                            IconButton(
+                                key: const Key('drawer-tasks'),
+                                tooltip: '最近任务',
+                                onPressed: () => _action('recents'),
+                                icon: Icon(Icons.view_carousel_outlined,
+                                    color: ink)),
+                            Container(
+                                height: 18, width: 1, color: ink.withAlpha(38)),
+                            IconButton(
+                                key: const Key('drawer-return'),
+                                tooltip: '返回桌面',
+                                onPressed: () => _select(1),
+                                icon: Icon(Icons.keyboard_arrow_down_rounded,
+                                    color: ink)),
+                            const SizedBox(width: 5)
+                          ]
+                        ]))),
+                Expanded(
+                    child: _loading
                         ? Center(
-                            child: TextButton(
-                                onPressed: _loadApps,
-                                child: const Text('重新读取应用')))
-                        : matches.isEmpty
-                            ? const Center(child: Text('未找到应用'))
-                            : GridView.builder(
-                                scrollCacheExtent:
-                                    const ScrollCacheExtent.pixels(72),
-                                padding: const EdgeInsets.only(top: 12),
-                                keyboardDismissBehavior:
-                                    ScrollViewKeyboardDismissBehavior.onDrag,
-                                gridDelegate:
-                                    SliverGridDelegateWithFixedCrossAxisCount(
-                                  crossAxisCount:
-                                      MediaQuery.sizeOf(context).width < 340
-                                          ? 3
-                                          : 4,
-                                  mainAxisExtent: 88 +
-                                      MediaQuery.textScalerOf(context)
-                                          .scale(12),
-                                ),
-                                key: ValueKey('query-' + text),
-                                itemCount: matches.length,
-                                itemBuilder: (_, i) => _tile(matches[i], true),
-                              ),
-              ),
-            ]);
-          },
-        ),
-      );
+                            child: CircularProgressIndicator(color: accent))
+                        : _failed
+                            ? Center(
+                                child: TextButton(
+                                    onPressed: _loadApps,
+                                    child: Text('重新读取应用',
+                                        style: TextStyle(color: accent))))
+                            : matches.isEmpty
+                                ? Center(
+                                    child: Text('未找到应用',
+                                        style: TextStyle(color: ink)))
+                                : GridView.builder(
+                                    key: ValueKey('query-' + text),
+                                    controller: _drawerScroll,
+                                    physics:
+                                        const AlwaysScrollableScrollPhysics(
+                                            parent: ClampingScrollPhysics()),
+                                    scrollCacheExtent:
+                                        const ScrollCacheExtent.pixels(48),
+                                    padding:
+                                        const EdgeInsets.fromLTRB(9, 10, 9, 12),
+                                    keyboardDismissBehavior:
+                                        ScrollViewKeyboardDismissBehavior
+                                            .onDrag,
+                                    gridDelegate:
+                                        SliverGridDelegateWithFixedCrossAxisCount(
+                                            crossAxisCount: columns,
+                                            mainAxisExtent:
+                                                83 + scale.scale(12) * 1.15),
+                                    itemCount: matches.length,
+                                    itemBuilder: (_, i) =>
+                                        _tile(matches[i], true)))
+              ]);
+            }));
+  }
 
   Widget _controls() => _ControlCenter(
       key: _controlKey,
       host: host,
+      page: _page,
+      openSettings: (ctx, name) =>
+          _osSettings(origin: _bounds(ctx), initial: name),
       settingsKey: _settingsKey,
       info: _info,
       active: _index == 0,

@@ -667,38 +667,54 @@ class _ConversationState extends State<_Conversation>
       _ => '',
     };
     final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    final overPortrait = !widget.system && widget.character.value == 'anime';
+    final shortSheet = overPortrait &&
+        !_planMode &&
+        _history.isEmpty &&
+        proposal == null &&
+        _brain.answer.isEmpty &&
+        mode != 'error';
+    final hasNotice = _notice.isNotEmpty || (!busy && accessHint.isNotEmpty);
+    final textHeight = MediaQuery.textScalerOf(context).scale(16);
+    final sheetHeight = shortSheet
+        ? (hasNotice ? 241.0 : 186.0) + math.max(0.0, textHeight - 16) * 3
+        : _history.isEmpty &&
+                (mode == 'listening' ||
+                    _brain.voiceActive ||
+                    mode == 'idle' && _brain.answer.isEmpty)
+            ? 474.0
+            : 580.0;
     return Padding(
       padding: EdgeInsets.only(bottom: keyboard),
-      child: Container(
-        key: const Key('assistant-surface'),
-        constraints: BoxConstraints(
-            maxHeight: (_history.isEmpty &&
-                        (mode == 'listening' ||
-                            _brain.voiceActive ||
-                            mode == 'idle' && _brain.answer.isEmpty)
-                    ? 474.0
-                    : 580.0) +
-                MediaQuery.paddingOf(context).bottom,
-            maxWidth: 590),
-        decoration: const BoxDecoration(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(32)),
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [Color(0xff24344d), Color(0xff121c30), Color(0xff0e1727)],
-          ),
-        ),
+      child: TweenAnimationBuilder<double>(
+        tween: Tween(end: sheetHeight),
+        duration: MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic,
+        builder: (context, height, child) => Container(
+            key: const Key('assistant-surface'),
+            constraints: BoxConstraints(
+                maxHeight: height + MediaQuery.paddingOf(context).bottom,
+                maxWidth: 590),
+            decoration: const BoxDecoration(
+              borderRadius: BorderRadius.vertical(top: Radius.circular(32)),
+              color: Color(0xff151e2b),
+            ),
+            child: child),
         child: SafeArea(
           top: false,
           minimum: const EdgeInsets.only(bottom: 12),
           child: LayoutBuilder(builder: (context, constraints) {
             final compact = constraints.maxHeight < 420;
+            final showHeader = constraints.maxHeight > 220 ||
+                (overPortrait && constraints.maxHeight >= 170);
             return Column(children: [
-              if (constraints.maxHeight > 220)
+              if (showHeader)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(20, 7, 8, 0),
                   child: Row(children: [
-                    if (compact)
+                    if (compact && !overPortrait)
                       SizedBox(width: 57, height: 47, child: portrait)
                     else
                       const Icon(Icons.graphic_eq_rounded,
@@ -761,7 +777,7 @@ class _ConversationState extends State<_Conversation>
                       const EdgeInsets.symmetric(horizontal: 19, vertical: 6),
                   children: [
                     if (proposal != null) _confirmation(proposal),
-                    if (!compact && proposal == null)
+                    if (!compact && !overPortrait && proposal == null)
                       SizedBox(
                           height: _history.isEmpty && !busy && !_planMode
                               ? (widget.character.value == 'anime' ? 226 : 182)
@@ -824,7 +840,10 @@ class _ConversationState extends State<_Conversation>
                   ],
                 ),
               ),
-              if (!_planMode && constraints.maxHeight >= 375 && keyboard == 0)
+              if (!_planMode &&
+                  (constraints.maxHeight >= 375 ||
+                      (overPortrait && constraints.maxHeight >= 170)) &&
+                  keyboard == 0)
                 _controls(busy),
               if (_planMode && !busy && proposal == null)
                 Padding(
@@ -835,7 +854,7 @@ class _ConversationState extends State<_Conversation>
                           textAlign: TextAlign.center,
                           style: TextStyle(color: _muted, fontSize: 13)),
                     ),
-                    if (constraints.maxHeight <= 220)
+                    if (!showHeader)
                       TextButton(onPressed: _exitPlan, child: const Text('取消')),
                   ]),
                 ),

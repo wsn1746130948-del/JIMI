@@ -75,7 +75,7 @@ extension _Personalize on _SurfaceState {
     try {
       await showModalBottomSheet<void>(
         context: context,
-        backgroundColor: const Color(0xff101f36),
+        backgroundColor: const Color(0xff151e2b),
         barrierColor: const Color(0x96061325),
         showDragHandle: true,
         useSafeArea: true,
@@ -231,8 +231,6 @@ extension _Personalize on _SurfaceState {
                           contentPadding: EdgeInsets.zero,
                           activeThumbColor: _mint,
                           title: const Text('Jimi 锁屏'),
-                          subtitle: const Text('解锁仍由系统验证',
-                              style: TextStyle(color: _muted, fontSize: 13)),
                           value: _customLock,
                           onChanged:
                               saving ? null : (v) => systemChange('lock', v),
@@ -243,7 +241,33 @@ extension _Personalize on _SurfaceState {
                               key: const Key('sync-wallpaper'),
                               onPressed: saving
                                   ? null
-                                  : () => systemChange('wallpaper'),
+                                  : () async {
+                                      final confirmed = await showDialog<bool>(
+                                          context: ctx,
+                                          builder: (popup) => AlertDialog(
+                                                  title:
+                                                      const Text('替换主屏和锁屏壁纸？'),
+                                                  actions: [
+                                                    TextButton(
+                                                        onPressed: () =>
+                                                            Navigator.pop(
+                                                                popup, false),
+                                                        child:
+                                                            const Text('取消')),
+                                                    FilledButton(
+                                                        onPressed: () =>
+                                                            Navigator.pop(
+                                                                popup, true),
+                                                        child:
+                                                            const Text('替换')),
+                                                  ]));
+                                      if (confirmed == true &&
+                                          ctx.mounted &&
+                                          ModalRoute.of(ctx)?.isCurrent ==
+                                              true) {
+                                        await systemChange('wallpaper');
+                                      }
+                                    },
                               icon:
                                   const Icon(Icons.wallpaper_rounded, size: 19),
                               label: const Text('同步壁纸')),
@@ -258,10 +282,6 @@ extension _Personalize on _SurfaceState {
                               padding: const EdgeInsets.only(top: 8),
                               child: Text(status!,
                                   style: const TextStyle(color: _mint))),
-                        const SizedBox(height: 5),
-                        const Text('同步会替换主屏和锁屏壁纸。',
-                            style: TextStyle(
-                                color: _muted, fontSize: 12, height: 1.5)),
                       ]),
                 ));
           });

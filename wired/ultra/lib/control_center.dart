@@ -4,6 +4,8 @@ class _ControlCenter extends StatefulWidget {
   const _ControlCenter(
       {super.key,
       required this.host,
+      this.page,
+      required this.openSettings,
       required this.settingsKey,
       required this.info,
       required this.active,
@@ -11,6 +13,8 @@ class _ControlCenter extends StatefulWidget {
       required this.action,
       required this.error});
   final RigHost host;
+  final Animation<double>? page;
+  final void Function(BuildContext, String) openSettings;
   final GlobalKey settingsKey;
   final Map<String, dynamic> info;
   final bool active;
@@ -135,241 +139,398 @@ class _ControlCenterState extends State<_ControlCenter>
   }
 
   static const _highlight = Color(0xffbbd9ff);
-  static const _fade = Duration(milliseconds: 160);
   Color _fill(bool active) => active ? _highlight : Colors.white.withAlpha(25);
 
-  Widget _link(IconData icon, String title, String name) {
-    final enabled = widget.info[name] as bool?;
+  Widget _tile(String name, String title, IconData icon,
+      {bool radio = false, bool shortcut = false}) {
+    final enabled = switch (name) {
+      'wifi' || 'bluetooth' || 'hotspot' || 'dnd' => widget.info[name] as bool?,
+      'battery' => widget.info['powerSave'] as bool?,
+      'torch' || 'rotation' => _readings[name]?.enabled,
+      _ => null,
+    };
     final on = enabled == true;
-    final changing = widget.info['${name}Changing'] == true;
+    final changing = radio && widget.info['${name}Changing'] == true;
     final network = name == 'wifi' && widget.active && on && !changing
         ? widget.info['wifiSsid']
         : null;
     final ssid =
         network is String && network.trim().isNotEmpty ? network : null;
-    final ink = on ? _night : Colors.white;
-    final corners = BorderRadius.circular(24);
-    final label = FittedBox(
-        fit: BoxFit.scaleDown,
-        alignment: Alignment.centerLeft,
-        child: Text(title,
-            style: TextStyle(
-                color: ink, fontSize: 16, fontWeight: FontWeight.w500)));
-    return Expanded(
-        child: Semantics(
-            key: ValueKey('shade-$name'),
-            button: true,
-            toggled: enabled,
-            value: changing ? '切换中' : null,
-            child: Material(
-                color: _fill(on),
-                animateColor: true,
-                animationDuration: _fade,
-                borderRadius: corners,
-                child: InkWell(
-                    onTap: () => widget.action(name),
-                    borderRadius: corners,
-                    child: Padding(
-                        padding: ssid == null
-                            ? const EdgeInsets.symmetric(
-                                horizontal: 16, vertical: 22)
-                            : const EdgeInsets.symmetric(
-                                horizontal: 12, vertical: 15),
-                        child: Row(children: [
-                          Icon(icon, color: ink, size: 26),
-                          SizedBox(width: ssid == null ? 10 : 8),
-                          Expanded(
-                              child: ssid == null
-                                  ? label
-                                  : Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                          label,
-                                          Text(ssid,
-                                              key: const Key('shade-wifi-ssid'),
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                  color: ink.withAlpha(190),
-                                                  fontSize: 13)),
-                                        ])),
-                          if (changing)
-                            const SizedBox.square(
-                                dimension: 18,
-                                child: CircularProgressIndicator(
-                                    strokeWidth: 2, color: Colors.white70))
-                          else
-                            Icon(Icons.chevron_right_rounded,
-                                color: on ? _night : Colors.white54, size: 18)
-                        ]))))));
+    final compact = MediaQuery.sizeOf(context).width < 365;
+    return Expanded(child: Builder(builder: (source) {
+      void open() {
+        switch (name) {
+          case 'torch':
+            _set(name, 'toggle');
+          case 'rotation':
+            if (enabled == null) {
+              widget.openSettings(source, 'display');
+            } else {
+              _set(name, on ? 'off' : 'on');
+            }
+          case 'display' || 'sound':
+            widget.openSettings(source, name);
+          default:
+            widget.action(name);
+        }
+      }
+
+      Widget content(Color ink) {
+        final indicator = changing
+            ? SizedBox.square(
+                dimension: 16,
+                child: MediaQuery.disableAnimationsOf(context)
+                    ? Icon(Icons.sync_rounded, color: ink, size: 16)
+                    : CircularProgressIndicator(strokeWidth: 2, color: ink))
+            : Icon(Icons.chevron_right_rounded,
+                color: ink.withAlpha(180), size: 18);
+        final label = FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(title,
+                maxLines: 1,
+                style: TextStyle(
+                    color: ink,
+                    fontSize: compact ? 14 : 15,
+                    fontWeight: FontWeight.w500,
+                    height: 1.26)));
+        final symbol = Icon(icon,
+            size: shortcut
+                ? 23
+                : compact
+                    ? 21
+                    : 24,
+            color: ink);
+        return shortcut
+            ? SizedBox(
+                height: 66,
+                child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      symbol,
+                      const SizedBox(height: 5),
+                      FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(title,
+                              style: const TextStyle(
+                                  color: Color(0xffe7eef9),
+                                  fontSize: 12.5,
+                                  height: 1.3)))
+                    ]))
+            : ConstrainedBox(
+                constraints: BoxConstraints(minHeight: radio ? 68 : 58),
+                child: Padding(
+                    padding: EdgeInsets.fromLTRB(
+                        compact ? 12 : 16, 8, compact ? 9 : 14, 8),
+                    child: Row(children: [
+                      symbol,
+                      SizedBox(width: compact ? 8 : 12),
+                      Expanded(
+                          child: ssid == null
+                              ? label
+                              : Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                      label,
+                                      const SizedBox(height: 2),
+                                      Text(ssid,
+                                          key: const Key('shade-wifi-ssid'),
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                              color: ink.withAlpha(192),
+                                              fontSize: 12.5,
+                                              height: 1.25))
+                                    ])),
+                      if (changing ||
+                          radio ||
+                          name == 'display' ||
+                          name == 'sound')
+                        indicator,
+                    ])));
+      }
+
+      return Semantics(
+          key: ValueKey('shade-$name'),
+          button: true,
+          toggled: enabled,
+          value: changing ? '切换中' : null,
+          child: _ShadeButton(
+              onTap: open,
+              fill: _fill(on),
+              radio: radio,
+              radius: shortcut
+                  ? 22
+                  : radio
+                      ? 36
+                      : 30,
+              child: _animateInk(context, on, content, radio: radio)));
+    }));
   }
 
-  Widget _button(IconData icon, String title, String name) {
-    // Camera, display and sound open destinations, not binary switches.
-    final enabled = switch (name) {
-      'battery' => widget.info['powerSave'] as bool?,
-      'hotspot' || 'dnd' => widget.info[name] as bool?,
-      _ => _readings[name]?.enabled,
-    };
-    final on = enabled == true;
-    return Expanded(
-        child: Semantics(
-            button: true,
-            toggled: enabled,
-            child: InkWell(
-                key: ValueKey('shade-$name'),
-                borderRadius: BorderRadius.circular(20),
-                onTap: () {
-                  if (name == 'torch') {
-                    _set(name, 'toggle');
-                  } else if (name == 'rotation') {
-                    if (_readings[name]?.enabled == null) {
-                      widget.action('display');
-                    } else {
-                      _set(name, on ? 'off' : 'on');
-                    }
-                  } else {
-                    widget.action(name);
-                  }
-                },
-                child: Column(children: [
-                  AnimatedContainer(
-                      duration: _fade,
-                      width: 57,
-                      height: 57,
-                      decoration: BoxDecoration(
-                          shape: BoxShape.circle, color: _fill(on)),
-                      child: Icon(icon,
-                          size: 25, color: on ? _night : Colors.white)),
-                  const SizedBox(height: 7),
-                  Text(title,
-                      style: const TextStyle(
-                          fontSize: 13, color: Color(0xffdee6f2)),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis),
-                ]))));
-  }
+  Widget _animateInk(
+          BuildContext context, bool on, Widget Function(Color) paint,
+          {bool radio = false}) =>
+      TweenAnimationBuilder<Color?>(
+          tween: ColorTween(end: on ? _night : const Color(0xffe7eef9)),
+          duration: _shadeDuration(context),
+          curve: radio ? Curves.fastOutSlowIn : Curves.easeOutCubic,
+          builder: (_, ink, __) => paint(ink!));
 
-  Widget _level(String name, String title, IconData icon, String page) {
-    final data = _readings[name];
-    return _LevelControl(
-      key: ValueKey('shade-$name'),
-      title: title,
-      icon: icon,
-      value: data?.value,
-      onChanged: (v) => _set(name, 'set', v),
-      onSettings: () => widget.action(page),
-    );
+  Widget _level(String name, String title, IconData icon, String page) =>
+      Builder(
+          builder: (source) => _LevelControl(
+              key: ValueKey('shade-$name'),
+              title: title,
+              icon: icon,
+              value: _readings[name]?.value,
+              panel: true,
+              onChanged: (v) => _set(name, 'set', v),
+              onSettings: () => widget.openSettings(source, page)));
+
+  Widget _autoBrightness() => Builder(builder: (source) {
+        final automatic = _readings['brightness']?.enabled;
+        return Semantics(
+            button: true,
+            toggled: automatic,
+            child: Tooltip(
+                message: '自动亮度',
+                child: _ShadeButton(
+                    key: const Key('shade-auto'),
+                    fill: _fill(automatic == true),
+                    radius: 28,
+                    child: SizedBox.square(
+                        dimension: 52,
+                        child: _animateInk(
+                            context,
+                            automatic == true,
+                            (ink) => Icon(Icons.brightness_auto_rounded,
+                                color: ink, size: 23))),
+                    onTap: () async {
+                      if (automatic == null)
+                        return widget.openSettings(source, 'display');
+                      await _set('brightness', automatic ? 'manual' : 'auto');
+                      // The Android ambient-light controller may settle after the setting changes.
+                      await Future<void>.delayed(
+                          const Duration(milliseconds: 850));
+                      if (mounted &&
+                          widget.active &&
+                          !_busy.contains('brightness')) {
+                        await _read('brightness', _generation);
+                      }
+                    })));
+      });
+
+  // Reuse the same position for pull, settle and interruption. These small
+  // offsets relax as the tray lands. The controls never run an entrance timer.
+  Widget _layer(double offset, Widget child) {
+    final page = widget.page;
+    if (page == null ||
+        MediaQuery.disableAnimationsOf(context) ||
+        conservePower(widget.info)) return child;
+    return AnimatedBuilder(
+        animation: page,
+        child: RepaintBoundary(child: child),
+        builder: (_, content) {
+          final remaining = page.value.clamp(0.0, 1.0);
+          return Transform.translate(
+              offset: Offset(0, -offset * remaining * remaining),
+              child: content);
+        });
   }
 
   @override
   Widget build(BuildContext context) {
     final battery = widget.info['battery'];
     final muted = _readings['volume']?.enabled == false;
+    final compact = MediaQuery.sizeOf(context).width < 365;
+    const gap = SizedBox(width: 8);
+    const rowGap = SizedBox(height: 8);
     return ListView(
-      padding: const EdgeInsets.fromLTRB(22, 12, 22, 16),
-      children: [
-        Row(children: [
-          const Expanded(
-              child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerLeft,
-                  child: Text('控制中心',
-                      style: TextStyle(
-                          fontSize: 27, fontWeight: FontWeight.w500)))),
-          if (battery is num) ...[
-            Icon(
-                widget.info['charging'] == true
-                    ? Icons.battery_charging_full_rounded
-                    : Icons.battery_std_rounded,
-                size: 18),
-            const SizedBox(width: 3),
-            Text('$battery%', style: const TextStyle(fontSize: 14)),
-            const SizedBox(width: 6),
-          ],
-          IconButton(
-              key: widget.settingsKey,
-              tooltip: '系统设置',
-              onPressed: () => widget.action('osSettings'),
-              icon: const Icon(Icons.settings_outlined)),
-          _more(),
-        ]),
-        const SizedBox(height: 27),
-        Row(children: [
-          _link(Icons.wifi_rounded, '无线网络', 'wifi'),
-          const SizedBox(width: 12),
-          _link(Icons.bluetooth_rounded, '蓝牙', 'bluetooth'),
-        ]),
-        const SizedBox(height: 23),
-        Row(children: [
-          Expanded(
-              child: _level(
-                  'brightness', '亮度', Icons.light_mode_rounded, 'display')),
-          const SizedBox(width: 12),
-          IconButton.filled(
-            key: const Key('shade-auto'),
-            tooltip: '自动亮度',
-            icon: const Icon(Icons.brightness_auto_rounded),
-            isSelected: _readings['brightness']?.enabled == true,
-            style: IconButton.styleFrom(
-                fixedSize: const Size.square(56),
-                backgroundColor: _readings['brightness']?.enabled == true
-                    ? _highlight
-                    : Colors.white.withAlpha(28),
-                foregroundColor: _readings['brightness']?.enabled == true
-                    ? _night
-                    : Colors.white),
-            onPressed: () async {
-              final automatic = _readings['brightness']?.enabled;
-              if (automatic == null) return widget.action('display');
-              await _set('brightness', automatic ? 'manual' : 'auto');
-              // Ambient light adaptation can follow the system setting asynchronously.
-              await Future<void>.delayed(const Duration(milliseconds: 850));
-              if (mounted && widget.active && !_busy.contains('brightness')) {
-                await _read('brightness', _generation);
-              }
+        padding:
+            EdgeInsets.fromLTRB(compact ? 14 : 20, 10, compact ? 14 : 20, 10),
+        children: [
+          _layer(
+              24,
+              Column(children: [
+                Row(children: [
+                  const SizedBox(width: 4),
+                  const Expanded(
+                      child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: Alignment.centerLeft,
+                          child: Text('控制中心',
+                              style: TextStyle(
+                                  fontSize: 25,
+                                  color: Color(0xffeef4ff),
+                                  fontWeight: FontWeight.w500,
+                                  letterSpacing: .2)))),
+                  if (battery is num) ...[
+                    Icon(
+                        widget.info['charging'] == true
+                            ? Icons.battery_charging_full_rounded
+                            : Icons.battery_std_rounded,
+                        size: 17,
+                        color: _muted),
+                    const SizedBox(width: 3),
+                    Text('$battery%',
+                        style: const TextStyle(
+                            fontSize: 14, color: Color(0xffe1ebfa))),
+                    const SizedBox(width: 6),
+                  ],
+                  Builder(
+                      builder: (source) => IconButton(
+                          key: widget.settingsKey,
+                          tooltip: '系统设置',
+                          onPressed: () =>
+                              widget.openSettings(source, 'osSettings'),
+                          icon: const Icon(Icons.settings_outlined))),
+                  _more(),
+                ]),
+                const SizedBox(height: 16),
+                Row(children: [
+                  Expanded(
+                      child: _level('brightness', '亮度',
+                          Icons.light_mode_rounded, 'display')),
+                  gap,
+                  _autoBrightness()
+                ]),
+                rowGap,
+                _level(
+                    'volume',
+                    '媒体音量',
+                    muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                    'sound'),
+              ])),
+          const SizedBox(height: 20),
+          _layer(
+              14,
+              Column(children: [
+                Row(children: [
+                  _tile('wifi', '无线网络', Icons.wifi_rounded, radio: true),
+                  gap,
+                  _tile('bluetooth', '蓝牙', Icons.bluetooth_rounded, radio: true)
+                ]),
+                rowGap,
+                Row(children: [
+                  _tile(
+                      'torch',
+                      '手电筒',
+                      _readings['torch']?.enabled == true
+                          ? Icons.flashlight_on_rounded
+                          : Icons.flashlight_off_outlined),
+                  gap,
+                  _tile('rotation', '自动旋转', Icons.screen_rotation_rounded)
+                ]),
+                rowGap,
+                Row(children: [
+                  _tile('dnd', '勿扰', Icons.do_not_disturb_on_outlined),
+                  gap,
+                  _tile('hotspot', '热点', Icons.wifi_tethering_rounded)
+                ]),
+                rowGap,
+                Row(children: [
+                  _tile('battery', '电池', Icons.battery_saver_outlined),
+                  gap,
+                  _tile('camera', '相机', Icons.camera_alt_outlined)
+                ]),
+                rowGap,
+                Row(children: [
+                  _tile('display', '显示', Icons.brightness_6_outlined),
+                  gap,
+                  _tile('sound', '声音', Icons.music_note_rounded)
+                ]),
+              ])),
+          const SizedBox(height: 18),
+          _layer(
+              6,
+              Column(children: [
+                _EnergyStrip(
+                    info: widget.info,
+                    onProfile: widget.profile,
+                    onPrivacy: () => widget.action('privacy')),
+                if (widget.info['global'] == true) ...[
+                  const SizedBox(height: 16),
+                  Row(children: [
+                    _tile(
+                        'notifications', '通知', Icons.notifications_none_rounded,
+                        shortcut: true),
+                    gap,
+                    _tile('quickSettings', '快捷设置',
+                        Icons.dashboard_customize_outlined,
+                        shortcut: true),
+                    gap,
+                    _tile('recents', '最近任务', Icons.view_carousel_outlined,
+                        shortcut: true),
+                    gap,
+                    _tile('lock', '锁屏', Icons.lock_outline_rounded,
+                        shortcut: true)
+                  ]),
+                ],
+              ])),
+        ]);
+  }
+}
+
+Duration _shadeDuration(BuildContext context) =>
+    MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 350);
+
+class _ShadeButton extends StatefulWidget {
+  const _ShadeButton(
+      {super.key,
+      required this.onTap,
+      required this.fill,
+      required this.child,
+      this.radius = 28,
+      this.radio = false});
+  final VoidCallback onTap;
+  final Color fill;
+  final double radius;
+  final bool radio;
+  final Widget child;
+
+  @override
+  State<_ShadeButton> createState() => _ShadeButtonState();
+}
+
+class _ShadeButtonState extends State<_ShadeButton> {
+  bool _held = false;
+  @override
+  Widget build(BuildContext context) {
+    final corner = BorderRadius.circular(widget.radius);
+    final duration = _shadeDuration(context);
+    final press = Material(
+        color: widget.radio ? widget.fill : Colors.transparent,
+        borderRadius: corner,
+        animateColor: true,
+        animationDuration: duration,
+        child: InkWell(
+            onTap: widget.onTap,
+            onHighlightChanged: (v) {
+              if (mounted && _held != v) setState(() => _held = v);
             },
-          ),
-        ]),
-        const SizedBox(height: 12),
-        _level(
-            'volume',
-            '媒体音量',
-            muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
-            'sound'),
-        const SizedBox(height: 32),
-        Row(children: [
-          _button(Icons.flashlight_on_rounded, '手电筒', 'torch'),
-          _button(Icons.screen_rotation_rounded, '自动旋转', 'rotation'),
-          _button(Icons.wifi_tethering_rounded, '热点', 'hotspot'),
-          _button(Icons.camera_alt_outlined, '相机', 'camera'),
-        ]),
-        const SizedBox(height: 23),
-        Row(children: [
-          _button(Icons.do_not_disturb_on_outlined, '勿扰', 'dnd'),
-          _button(Icons.battery_saver_outlined, '电池', 'battery'),
-          _button(Icons.brightness_6_outlined, '显示', 'display'),
-          _button(Icons.music_note_rounded, '声音', 'sound'),
-        ]),
-        const SizedBox(height: 25),
-        _EnergyStrip(
-            info: widget.info,
-            onProfile: widget.profile,
-            onPrivacy: () => widget.action('privacy')),
-        if (widget.info['global'] == true) ...[
-          const SizedBox(height: 23),
-          Row(children: [
-            _button(Icons.notifications_none_rounded, '通知', 'notifications'),
-            _button(
-                Icons.dashboard_customize_outlined, '快捷设置', 'quickSettings'),
-            _button(Icons.view_carousel_outlined, '最近任务', 'recents'),
-            _button(Icons.lock_outline_rounded, '锁屏', 'lock'),
-          ]),
-        ],
-      ],
-    );
+            borderRadius: corner,
+            splashFactory: duration == Duration.zero
+                ? NoSplash.splashFactory
+                : InkRipple.splashFactory,
+            child: widget.child));
+    return AnimatedScale(
+        scale: _held && duration != Duration.zero ? .963 : 1,
+        curve: Curves.easeOutCubic,
+        duration: duration == Duration.zero
+            ? duration
+            : Duration(milliseconds: _held ? 90 : 190),
+        child: widget.radio
+            ? press
+            : AnimatedContainer(
+                duration: duration,
+                curve: Curves.easeOutCubic,
+                decoration:
+                    BoxDecoration(color: widget.fill, borderRadius: corner),
+                child: press));
   }
 }
 
@@ -378,11 +539,13 @@ class _LevelControl extends StatefulWidget {
   const _LevelControl(
       {super.key,
       required this.title,
+      this.panel = false,
       required this.icon,
       required this.value,
       required this.onChanged,
       required this.onSettings});
   final String title;
+  final bool panel;
   final IconData icon;
   final int? value;
   final Future<void> Function(int) onChanged;
@@ -412,29 +575,60 @@ class _LevelControlState extends State<_LevelControl> {
   @override
   Widget build(BuildContext context) {
     final value = (_drag ?? widget.value?.toDouble() ?? 0.0).clamp(0.0, 100.0);
-    return ClipRRect(
-        borderRadius: BorderRadius.circular(30),
-        child: SizedBox(
-            height: 56,
-            child: Stack(fit: StackFit.expand, children: [
-              ColoredBox(color: Colors.white.withAlpha(28)),
-              FractionallySizedBox(
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final track = widget.panel
+        ? Colors.white.withAlpha(30)
+        : colors.surfaceContainerHighest;
+    final active = widget.panel ? const Color(0xffc1dcff) : colors.primary;
+    final text = widget.panel ? const Color(0xfff1f6ff) : colors.onSurface;
+    final activeText = widget.panel ? _night : colors.onPrimary;
+    final radius = BorderRadius.circular(30);
+    final available = widget.value != null;
+    Widget title(Color ink) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 15),
+        child: Row(children: [
+          Icon(widget.icon, color: ink, size: 22),
+          const SizedBox(width: 13),
+          Expanded(
+              child: Align(
                   alignment: Alignment.centerLeft,
-                  widthFactor: value / 100,
-                  child: const ColoredBox(color: Color(0xff47658b))),
-              Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 19),
-                  child: Row(children: [
-                    Icon(widget.icon, size: 24),
-                    const SizedBox(width: 13),
-                    Expanded(
-                        child: Text(widget.title,
-                            style: const TextStyle(fontSize: 15))),
-                    if (_drag != null) Text('${value.round()}%'),
-                    if (widget.value == null)
-                      const Icon(Icons.chevron_right_rounded, size: 20),
-                  ])),
-              if (widget.value != null)
+                  child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(widget.title,
+                          style: TextStyle(
+                              color: ink,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w500))))),
+          if (_drag != null)
+            Text('${value.round()}%',
+                style: TextStyle(color: ink, fontWeight: FontWeight.w600)),
+          if (!available)
+            Icon(Icons.chevron_right_rounded, size: 20, color: ink)
+        ]));
+    // Paint both inks at the same coordinates. A moving clip keeps labels
+    // legible even when the thumb crosses a glyph. No offscreen blend pass.
+    return SizedBox(
+        height: 52,
+        child: ClipRRect(
+            borderRadius: radius,
+            child: Stack(fit: StackFit.expand, children: [
+              ColoredBox(
+                  color: track, child: ExcludeSemantics(child: title(text))),
+              if (available) ...[
+                TweenAnimationBuilder<double>(
+                    duration:
+                        _drag != null || MediaQuery.disableAnimationsOf(context)
+                            ? Duration.zero
+                            : const Duration(milliseconds: 200),
+                    curve: Curves.easeOutCubic,
+                    tween: Tween<double>(end: value / 100),
+                    child: ExcludeSemantics(
+                        child: ColoredBox(
+                            color: active, child: title(activeText))),
+                    builder: (_, amount, child) => ClipRRect(
+                        clipper: _LevelClip(amount, Directionality.of(context)),
+                        child: child)),
                 Semantics(
                     label: widget.title,
                     child: SliderTheme(
@@ -444,17 +638,41 @@ class _LevelControlState extends State<_LevelControl> {
                             thumbShape: SliderComponentShape.noThumb,
                             tickMarkShape: SliderTickMarkShape.noTickMark),
                         child: Slider(
-                          padding: EdgeInsets.zero,
-                          min: 0,
-                          max: 100,
-                          value: value,
-                          onChanged:
-                              _saving ? null : (v) => setState(() => _drag = v),
-                          onChangeEnd: _commit,
-                        )))
-              else
-                GestureDetector(
-                    behavior: HitTestBehavior.opaque, onTap: widget.onSettings),
+                            padding: EdgeInsets.zero,
+                            min: 0,
+                            max: 100,
+                            value: value,
+                            onChanged: _saving
+                                ? null
+                                : (v) => setState(() => _drag = v),
+                            onChangeEnd: _commit)))
+              ] else
+                Semantics(
+                    button: true,
+                    label: widget.title,
+                    child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                            borderRadius: radius, onTap: widget.onSettings)))
             ])));
   }
+}
+
+class _LevelClip extends CustomClipper<RRect> {
+  const _LevelClip(this.fraction, this.direction);
+  final double fraction;
+  final TextDirection direction;
+  @override
+  RRect getClip(Size size) {
+    // The leading icon is the zero position on Android's pill-shaped slider.
+    final cap = math.min(size.height, size.width);
+    final width = cap + (size.width - cap) * fraction;
+    final x = direction == TextDirection.rtl ? size.width - width : 0.0;
+    return RRect.fromRectAndRadius(
+        Rect.fromLTWH(x, 0, width, size.height), Radius.circular(cap * .5));
+  }
+
+  @override
+  bool shouldReclip(_LevelClip old) =>
+      old.fraction != fraction || old.direction != direction;
 }

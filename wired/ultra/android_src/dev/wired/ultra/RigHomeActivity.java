@@ -1,5 +1,6 @@
 package dev.wired.ultra;
 
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.ActivityOptions;
 import android.content.ActivityNotFoundException;
@@ -10,6 +11,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -313,9 +315,12 @@ public class RigHomeActivity extends FlutterActivity {
                     result.success(component != null && open(this, Intent.makeMainActivity(component), call.arguments));
                     return;
                 }
-                case "jimi":
-                    result.success(launchJimi(this));
+                case "jimi": {
+                    RigRoutes.Origin origin = launchOrigin(this, call.arguments);
+                    result.success(origin == null ? launchJimi(this)
+                            : RigRoutes.ordinary(this, origin) || RigRoutes.restore(this, origin));
                     return;
+                }
                 case "control":
                     if (controls == null || !hasWindowFocus() || isFinishing() || isDestroyed()
                             || panels == null || !panels.unlocked()) {
@@ -470,26 +475,46 @@ public class RigHomeActivity extends FlutterActivity {
         return open(this, target, null);
     }
 
-    private static int px(Map<?, ?> bounds, String key, float density, int fallback) {
+    private static double pixels(Map<?, ?> bounds, String key, float density) {
         Object raw = bounds.get(key);
-        if (!(raw instanceof Number)) return fallback;
-        float value = ((Number) raw).floatValue();
-        return Float.isFinite(value) ? Math.round(value * density) : fallback;
+        return raw instanceof Number ? ((Number) raw).doubleValue() * density : Double.NaN;
+    }
+
+    // Flutter sends logical coordinates relative to its content, including icons
+    // partially clipped by a scrolling grid. Never turn its 1 dp sentinel into a launch.
+    private static Rect iconRect(Map<?, ?> bounds, float density, int width, int height) {
+        if (!(density > 0) || !Float.isFinite(density) || width <= 0 || height <= 0) return null;
+        double x = pixels(bounds, "x", density), y = pixels(bounds, "y", density);
+        double w = pixels(bounds, "w", density), h = pixels(bounds, "h", density);
+        if (!(w > density && h > density && w <= width + 1d && h <= height + 1d
+                && x < width && y < height && x + w > 0 && y + h > 0)) return null;
+        Rect local = new Rect((int) Math.round(Math.max(0, x)), (int) Math.round(Math.max(0, y)),
+                (int) Math.round(Math.min(width, x + w)), (int) Math.round(Math.min(height, y + h)));
+        return local.isEmpty() ? null : local;
+    }
+
+    private static RigRoutes.Origin launchOrigin(Context context, Object raw) {
+        if (!(context instanceof Activity) || !(raw instanceof Map)) return null;
+        Activity activity = (Activity) context;
+        if (!activity.hasWindowFocus() || activity.isFinishing() || activity.isDestroyed()) return null;
+        View view = activity.findViewById(android.R.id.content);
+        if (view == null || !view.isAttachedToWindow()) return null;
+        Rect rect = iconRect((Map<?, ?>) raw, view.getResources().getDisplayMetrics().density,
+                view.getWidth(), view.getHeight());
+        if (rect == null) return null;
+        // Scale-up expects coordinates in the source view. Intent bounds are on screen.
+        Bundle options = ValueAnimator.areAnimatorsEnabled()
+                ? ActivityOptions.makeScaleUpAnimation(view, rect.left, rect.top,
+                        rect.width(), rect.height()).toBundle() : null;
+        int[] location = new int[2];
+        view.getLocationOnScreen(location);
+        rect.offset(location[0], location[1]);
+        return new RigRoutes.Origin(rect, options);
     }
 
     private static boolean open(Context context, Intent intent, Object bounds) {
         try {
-            Bundle options = null;
-            if (context instanceof Activity && bounds instanceof Map) {
-                View view = ((Activity) context).getWindow().getDecorView();
-                float density = context.getResources().getDisplayMetrics().density;
-                Map<?, ?> map = (Map<?, ?>) bounds;
-                int w = Math.max(1, px(map, "w", density, Math.round(52 * density)));
-                int h = Math.max(1, px(map, "h", density, w));
-                int left = px(map, "x", density, (view.getWidth() - w) / 2);
-                int top = px(map, "y", density, Math.max(0, view.getHeight() - 2 * h));
-                options = ActivityOptions.makeScaleUpAnimation(view, left, top, w, h).toBundle();
-            }
+            Bundle options = RigRoutes.Origin.apply(intent, launchOrigin(context, bounds));
             context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), options);
             return true;
         } catch (ActivityNotFoundException | SecurityException | IllegalArgumentException e) {

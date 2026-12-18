@@ -35,8 +35,11 @@ String _policyText(Map<String, dynamic> info) => switch (info['policy']) {
     };
 
 class _EnergyStrip extends StatelessWidget {
-  const _EnergyStrip(
-      {required this.info, required this.onProfile, required this.onPrivacy});
+  const _EnergyStrip({
+    required this.info,
+    required this.onProfile,
+    required this.onPrivacy,
+  });
   final Map<String, dynamic> info;
   final VoidCallback onProfile, onPrivacy;
 
@@ -44,69 +47,64 @@ class _EnergyStrip extends StatelessWidget {
   Widget build(BuildContext context) {
     final profile = _profiles[info['profile']] ?? _profiles['normal']!;
     final note = _policyText(info);
+    final compact = MediaQuery.sizeOf(context).width < 365;
     Widget entry(String key, IconData icon, Color color, String title,
-        String detail, VoidCallback action) {
+        VoidCallback action,
+        {String? detail, String? label}) {
       return Expanded(
-          child: InkWell(
-              key: Key(key),
-              borderRadius: BorderRadius.circular(24),
-              onTap: action,
-              child: Padding(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 13, vertical: 15),
-                  child: Row(children: [
-                    Icon(icon, size: 24, color: color),
-                    const SizedBox(width: 10),
-                    Expanded(
-                        child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                          FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Text(title,
-                                  style: const TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w600))),
-                          const SizedBox(height: 3),
-                          FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Text(detail,
-                                  style:
-                                      TextStyle(fontSize: 12, color: color))),
-                        ])),
-                    const Icon(Icons.chevron_right_rounded,
-                        size: 16, color: Colors.white54),
-                  ]))));
+          child: Semantics(
+              button: true,
+              label: label,
+              child: _ShadeButton(
+                  key: Key(key),
+                  onTap: action,
+                  fill: color.withAlpha(24),
+                  radius: 24,
+                  child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 64),
+                      child: Padding(
+                          padding: EdgeInsets.fromLTRB(
+                              compact ? 12 : 16, 10, compact ? 8 : 12, 10),
+                          child: Row(children: [
+                            Icon(icon, size: compact ? 21 : 24, color: color),
+                            SizedBox(width: compact ? 8 : 12),
+                            Expanded(
+                                child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.start,
+                                    children: [
+                                  FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      child: Text(title,
+                                          style: TextStyle(
+                                              fontSize: compact ? 14 : 15,
+                                              fontWeight: FontWeight.w500,
+                                              height: 1.25,
+                                              color: Colors.white))),
+                                  if (detail != null) ...[
+                                    const SizedBox(height: 3),
+                                    Text(detail,
+                                        style: TextStyle(
+                                            fontSize: 12,
+                                            color: color,
+                                            height: 1.3))
+                                  ],
+                                ])),
+                            if (!compact)
+                              Icon(Icons.chevron_right_rounded,
+                                  size: 18, color: color.withAlpha(175)),
+                          ]))))));
     }
 
-    return DecoratedBox(
-        decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(26),
-            border: Border.all(color: Colors.white.withAlpha(38)),
-            gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  profile.$4.withAlpha(41),
-                  const Color(0x13ffffff),
-                  const Color(0x1b9abfea)
-                ])),
-        child: Material(
-            color: Colors.transparent,
-            child: Row(children: [
-              entry(
-                  'shade-profile',
-                  profile.$2,
-                  profile.$4,
-                  '性能模式',
-                  note.isEmpty || info['policy'] == 'running'
-                      ? profile.$1
-                      : note,
-                  onProfile),
-              Container(width: 1, height: 30, color: Colors.white12),
-              entry('shade-privacy', Icons.shield_outlined, _mint, '隐私保护',
-                  '应用与传感器', onPrivacy),
-            ])));
+    return Row(children: [
+      entry(
+          'shade-profile', profile.$2, profile.$4, '${profile.$1}模式', onProfile,
+          label: '性能模式',
+          detail: note.isEmpty || info['policy'] == 'running' ? null : note),
+      const SizedBox(width: 8),
+      entry('shade-privacy', Icons.shield_outlined, _mint, '隐私保护', onPrivacy),
+    ]);
   }
 }
 
@@ -238,133 +236,135 @@ class _PowerPicker extends StatefulWidget {
 
 class _PowerPickerState extends State<_PowerPicker> {
   late String selected = widget.info['profile'] as String? ?? 'normal';
+
+  String get _summary {
+    final detail = (_profiles[selected] ?? _profiles['normal']!).$3;
+    if (selected == 'normal') return '$detail。';
+    final limits = switch (selected) {
+      'save' || 'ultra' => '未授权时仅调整桌面。',
+      'boost' => '不设时限，耗电高。锁屏或监测中断也会退出。',
+      _ => '锁屏或监测中断时退出。',
+    };
+    return '$detail。$limits\n调频需在 Magisk 中授权「JIMI OS 守护」。';
+  }
+
   @override
   Widget build(BuildContext context) {
-    final tint = (_profiles[selected] ?? _profiles['normal']!).$4;
+    final theme = _settingsTheme(context);
+    final colors = theme.colorScheme;
     final note = _policyText(widget.info);
-    final saving = selected == 'save' || selected == 'ultra';
-    return Container(
-        constraints: BoxConstraints(
-            maxHeight: MediaQuery.sizeOf(context).height * .92, maxWidth: 590),
-        decoration: BoxDecoration(
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(34)),
-            border: Border(top: BorderSide(color: tint.withAlpha(90))),
-            gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  Color.alphaBlend(tint.withAlpha(32), const Color(0xf3101b30)),
-                  const Color(0xfa101827),
-                  const Color(0xfc16273b)
-                ])),
-        child: SafeArea(
-            top: false,
-            child: Column(mainAxisSize: MainAxisSize.min, children: [
-              Padding(
-                  padding: const EdgeInsets.fromLTRB(24, 16, 12, 8),
-                  child: Row(children: [
-                    const Expanded(
-                        child: Text('性能模式',
-                            style: TextStyle(
-                                fontSize: 23, fontWeight: FontWeight.w600))),
-                    IconButton(
-                        tooltip: '关闭',
-                        onPressed: () => Navigator.pop(context),
-                        icon: const Icon(Icons.close_rounded))
-                  ])),
-              Flexible(
-                  child: SingleChildScrollView(
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
-                      child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    return Theme(
+        data: theme,
+        child: Material(
+            color: colors.surface,
+            clipBehavior: Clip.antiAlias,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+            child: ConstrainedBox(
+                constraints: BoxConstraints(
+                    maxHeight: MediaQuery.sizeOf(context).height * .92,
+                    maxWidth: 590),
+                child: SafeArea(
+                    top: false,
+                    child: Column(mainAxisSize: MainAxisSize.min, children: [
+                      Padding(
+                          padding: const EdgeInsets.fromLTRB(24, 16, 12, 8),
+                          child: Row(children: [
+                            Expanded(
+                                child: Text('性能模式',
+                                    style: theme.textTheme.headlineSmall)),
+                            IconButton(
+                                tooltip: '关闭',
+                                onPressed: () => Navigator.pop(context),
+                                icon: const Icon(Icons.close_rounded))
+                          ])),
+                      Flexible(
+                          child: SingleChildScrollView(
+                              child: Column(
+                                  crossAxisAlignment:
+                                      CrossAxisAlignment.stretch,
+                                  children: [
                             if (note.isNotEmpty)
                               Padding(
                                   padding:
-                                      const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                                      const EdgeInsets.fromLTRB(24, 0, 24, 8),
                                   child: Text(note,
-                                      style: const TextStyle(color: _muted))),
-                            for (final item in _profiles.entries)
-                              _row(item.key, item.value),
+                                      style: theme.textTheme.bodyMedium
+                                          ?.copyWith(
+                                              color: widget.info['policy'] ==
+                                                      'restore'
+                                                  ? colors.error
+                                                  : colors.onSurfaceVariant))),
+                            RadioGroup<String>(
+                                groupValue: selected,
+                                onChanged: (value) {
+                                  if (value != null && value != selected)
+                                    setState(() => selected = value);
+                                },
+                                child: Column(children: [
+                                  for (final entry in _profiles.entries)
+                                    RadioListTile<String>(
+                                        key: Key('profile-${entry.key}'),
+                                        value: entry.key,
+                                        selected: selected == entry.key,
+                                        controlAffinity:
+                                            ListTileControlAffinity.trailing,
+                                        contentPadding:
+                                            const EdgeInsetsDirectional
+                                                .fromSTEB(24, 0, 12, 0),
+                                        minLeadingWidth: 24,
+                                        horizontalTitleGap: 22,
+                                        secondary: Icon(entry.value.$2),
+                                        title: Text(entry.value.$1))
+                                ])),
                             Padding(
                                 padding:
-                                    const EdgeInsets.fromLTRB(12, 10, 12, 12),
-                                child: Text(
-                                    selected == 'normal'
-                                        ? '释放 JIMI OS 的频率和调度请求。'
-                                        : '内核调度需在 Magisk 授权「JIMI OS 守护」。${saving ? '未授权时仅调整桌面。' : selected == 'boost' ? '无倒计时，持续高耗电。锁屏或监测中断也会退出。' : '锁屏或监测中断时退出。'}',
-                                    style: const TextStyle(
-                                        fontSize: 12.5,
-                                        height: 1.5,
-                                        color: _muted))),
+                                    const EdgeInsets.fromLTRB(24, 12, 24, 8),
+                                child: ConstrainedBox(
+                                    constraints:
+                                        const BoxConstraints(minHeight: 72),
+                                    child: Semantics(
+                                        liveRegion: true,
+                                        child: AnimatedSwitcher(
+                                            duration: reduced
+                                                ? Duration.zero
+                                                : const Duration(
+                                                    milliseconds: 170),
+                                            layoutBuilder:
+                                                (current, outgoing) => Stack(
+                                                        alignment:
+                                                            Alignment.topLeft,
+                                                        children: [
+                                                          ...outgoing,
+                                                          if (current != null)
+                                                            current
+                                                        ]),
+                                            child: Text(_summary,
+                                                key: ValueKey(selected),
+                                                style: theme.textTheme.bodyMedium
+                                                    ?.copyWith(
+                                                        height: 1.5,
+                                                        color: colors
+                                                            .onSurfaceVariant)))))),
                           ]))),
-              Padding(
-                  padding: const EdgeInsets.fromLTRB(22, 4, 22, 16),
-                  child: SizedBox(
-                      width: double.infinity,
-                      height: 52,
-                      child: FilledButton(
-                          key: const Key('profile-apply'),
-                          style: FilledButton.styleFrom(
-                              backgroundColor: tint, foregroundColor: _night),
-                          onPressed: () => Navigator.pop(context, selected),
-                          child: Text(
-                              selected == 'boost'
-                                  ? '启用 Boost'
-                                  : '应用${_profiles[selected]?.$1 ?? ''}模式',
-                              style: const TextStyle(
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w600))))),
-            ])));
-  }
-
-  Widget _row(String key, (String, IconData, String, Color) profile) {
-    final on = key == selected;
-    final tint = profile.$4;
-    return Semantics(
-        selected: on,
-        button: true,
-        child: Material(
-            color: Colors.transparent,
-            child: InkWell(
-                key: Key('profile-$key'),
-                onTap: () => setState(() => selected = key),
-                borderRadius: BorderRadius.circular(21),
-                child: Ink(
-                    decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(21),
-                        border: Border.all(
-                            color:
-                                on ? tint.withAlpha(90) : Colors.transparent),
-                        color: on ? tint.withAlpha(33) : Colors.transparent),
-                    padding: const EdgeInsets.symmetric(
-                        horizontal: 12, vertical: 13),
-                    child: Row(children: [
-                      Icon(profile.$2, color: tint, size: 26),
-                      const SizedBox(width: 14),
-                      Expanded(
-                          child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                            Text(profile.$1,
-                                style: TextStyle(
-                                    color: on ? tint : Colors.white,
-                                    fontSize: 16,
-                                    fontWeight: FontWeight.w600)),
-                            const SizedBox(height: 4),
-                            Text(profile.$3,
-                                style: const TextStyle(
-                                    color: _muted,
-                                    fontSize: 12.5,
-                                    height: 1.4)),
-                          ])),
-                      const SizedBox(width: 6),
-                      Icon(
-                          on
-                              ? Icons.check_circle_rounded
-                              : Icons.circle_outlined,
-                          size: 20,
-                          color: on ? tint : Colors.white30),
+                      Padding(
+                          padding: const EdgeInsets.fromLTRB(24, 8, 24, 16),
+                          child: SizedBox(
+                              width: double.infinity,
+                              height: 52,
+                              child: FilledButton(
+                                  key: const Key('profile-apply'),
+                                  onPressed: () =>
+                                      Navigator.pop(context, selected),
+                                  child: FittedBox(
+                                      fit: BoxFit.scaleDown,
+                                      child: Text(
+                                          selected == 'boost'
+                                              ? '启用 Boost'
+                                              : '应用${_profiles[selected]?.$1 ?? ''}模式',
+                                          style: const TextStyle(
+                                              fontSize: 16,
+                                              fontWeight: FontWeight.w500)))))),
                     ])))));
   }
 }

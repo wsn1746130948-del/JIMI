@@ -381,6 +381,19 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
     }
   }
 
+  // The launcher supplies the wallpaper tint under both tabs and the dock.
+  static const _surface = Color(0xff101723);
+  static const _raised = Color(0xff222e40);
+  static const _tonal = Color(0xff243b56);
+  static const _accent = Color(0xffa6cdff);
+  static const _ink = Color(0xffeff5fd);
+  static const _secondary = Color(0xffb5c1d2);
+  static const _section = TextStyle(
+      color: _ink, fontSize: 19, fontWeight: FontWeight.w500, height: 1.4);
+  static const _body = TextStyle(color: _ink, fontSize: 16, height: 1.4);
+  static const _detail =
+      TextStyle(color: _secondary, fontSize: 14, height: 1.45);
+
   Widget _input({required bool chat}) => TextField(
         key: Key(chat ? 'chat-compose' : 'task-input'),
         controller: _text,
@@ -388,26 +401,38 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
         maxLength: chat ? 2000 : 180,
         minLines: 1,
         maxLines: 3,
+        style: _body,
+        textAlignVertical: TextAlignVertical.center,
         textInputAction: chat ? TextInputAction.newline : TextInputAction.done,
         onSubmitted: chat ? null : (_) => _editTask(),
         decoration: InputDecoration(
           filled: true,
-          fillColor: const Color(0x7a203951),
+          fillColor: _raised,
+          contentPadding: const EdgeInsets.fromLTRB(20, 14, 4, 14),
           border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(23),
+              borderRadius: BorderRadius.circular(26),
               borderSide: BorderSide.none),
           counterText: '',
-          hintText: chat ? '输入消息' : '添加本机待办',
-          suffixIcon: IconButton(
-            key: Key(chat ? 'send-message' : 'add-task'),
-            tooltip: chat ? '发送消息' : '添加待办',
-            onPressed: chat
-                ? (!_opened || _preview || _loading || _sending
-                    ? null
-                    : () => _fetch(send: true))
-                : (_saving ? null : () => _editTask()),
-            icon: Icon(chat ? Icons.arrow_upward_rounded : Icons.add_rounded,
-                color: _mint),
+          hintText: chat ? '输入消息' : '本机待办',
+          hintStyle: _body.copyWith(color: _secondary),
+          suffixIconConstraints:
+              const BoxConstraints(minWidth: 52, minHeight: 52),
+          suffixIcon: Center(
+            widthFactor: 1,
+            heightFactor: 1,
+            child: IconButton.filled(
+              key: Key(chat ? 'send-message' : 'add-task'),
+              tooltip: chat ? '发送消息' : '添加待办',
+              style: IconButton.styleFrom(
+                  foregroundColor: chat ? _surface : _accent,
+                  backgroundColor: chat ? _accent : _tonal),
+              onPressed: chat
+                  ? (!_opened || _preview || _loading || _sending
+                      ? null
+                      : () => _fetch(send: true))
+                  : (_saving ? null : () => _editTask()),
+              icon: Icon(chat ? Icons.arrow_upward_rounded : Icons.add_rounded),
+            ),
           ),
         ),
       );
@@ -431,9 +456,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
         padding: const EdgeInsets.symmetric(vertical: 16),
         child: Column(children: [
           if (reason.isNotEmpty)
-            Text(reason,
-                textAlign: TextAlign.center,
-                style: const TextStyle(color: _muted, height: 1.55)),
+            Text(reason, textAlign: TextAlign.center, style: _detail),
           if (_error == 'login' || _error == 'policy')
             TextButton(
                 onPressed: widget.openAccount,
@@ -457,11 +480,11 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
     final now = DateTime.now();
     return ListView(
         key: const Key('life-content'),
-        padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
+        padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
         children: [
           Text('${now.month}月${now.day}日  星期${'一二三四五六日'[now.weekday - 1]}',
-              style: const TextStyle(color: _muted)),
-          const SizedBox(height: 16),
+              style: _detail),
+          const SizedBox(height: 20),
           Row(children: [
             for (final entry in const [
               ('life', '天气', Icons.wb_cloudy_outlined),
@@ -469,78 +492,93 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
               ('anime', '动漫', Icons.auto_awesome_outlined),
             ])
               Expanded(
-                  child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 3),
-                      child: TextButton(
-                          key: Key('quick-' + entry.$1),
-                          style: TextButton.styleFrom(
-                              foregroundColor: Colors.white),
-                          onPressed: () => _shortcut(entry.$1),
-                          child: Column(children: [
-                            Icon(entry.$3, size: 24),
-                            const SizedBox(height: 5),
-                            Text(entry.$2)
-                          ])))),
+                  child: TextButton(
+                      key: Key('quick-' + entry.$1),
+                      style: TextButton.styleFrom(
+                          foregroundColor: _ink,
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(24))),
+                      onPressed: () => _shortcut(entry.$1),
+                      child: Column(mainAxisSize: MainAxisSize.min, children: [
+                        DecoratedBox(
+                          decoration: const BoxDecoration(
+                              shape: BoxShape.circle, color: _tonal),
+                          child: SizedBox.square(
+                              dimension: 52,
+                              child: Icon(entry.$3, size: 26, color: _accent)),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(entry.$2, style: _detail.copyWith(color: _ink))
+                      ]))),
           ]),
-          const SizedBox(height: 20),
+          const SizedBox(height: 24),
           Row(children: [
-            const Expanded(
-                child: Text('今日待办',
-                    style:
-                        TextStyle(fontSize: 22, fontWeight: FontWeight.w600))),
+            const Expanded(child: Text('今日待办', style: _section)),
             if (_tasks.isNotEmpty)
               Text(
                   '${_tasks.where((row) => row['done'] == true).length} / ${_tasks.length}',
-                  style: const TextStyle(color: _muted)),
+                  style: _detail),
           ]),
           const SizedBox(height: 14),
           _input(chat: false),
-          if (_taskError.isNotEmpty) Text(_taskError),
+          if (_taskError.isNotEmpty)
+            Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(_taskError, style: _detail)),
+          if (_tasks.isNotEmpty) const SizedBox(height: 6),
           for (final task in _tasks)
             ListTile(
                 contentPadding: EdgeInsets.zero,
+                minLeadingWidth: 24,
+                horizontalTitleGap: 14,
                 leading: Icon(
                     task['done'] == true
                         ? Icons.check_circle_rounded
                         : Icons.circle_outlined,
-                    color: task['done'] == true ? _mint : _muted),
+                    color: task['done'] == true ? _accent : _secondary),
                 title: Text(task['text'] as String,
-                    style: TextStyle(
+                    style: _body.copyWith(
                         decoration: task['done'] == true
                             ? TextDecoration.lineThrough
                             : null,
-                        color: task['done'] == true ? _muted : Colors.white)),
+                        color: task['done'] == true ? _secondary : _ink)),
                 onTap: () => _editTask(item: task),
                 trailing: IconButton(
                     tooltip: '删除待办',
                     onPressed: () => _editTask(item: task, remove: true),
-                    icon: const Icon(Icons.close_rounded, size: 19))),
-          const Divider(height: 36, color: Colors.white12),
-          const Text('我的收藏',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
-          if (_error.isNotEmpty)
-            _feedback()
-          else if (_items.isEmpty && !_loading)
-            const Padding(
-                padding: EdgeInsets.only(top: 22),
-                child: Text('暂无收藏', style: TextStyle(color: _muted))),
+                    icon: const Icon(Icons.close_rounded,
+                        size: 20, color: _secondary))),
+          if (_items.isNotEmpty || _error.isNotEmpty) ...[
+            const SizedBox(height: 32),
+            const Text('我的收藏', style: _section),
+            const SizedBox(height: 6),
+          ],
+          if (_error.isNotEmpty) _feedback(),
           for (final item in _items)
             ListTile(
                 contentPadding: EdgeInsets.zero,
+                minLeadingWidth: 24,
+                horizontalTitleGap: 14,
                 leading:
-                    const Icon(Icons.bookmark_border_rounded, color: _mint),
-                title: SelectableText(item['title'] as String? ?? ''),
+                    const Icon(Icons.bookmark_border_rounded, color: _accent),
+                title: SelectableText(item['title'] as String? ?? '',
+                    style: _body),
                 subtitle: Text(item['text'] as String? ?? '',
-                    maxLines: 2, overflow: TextOverflow.ellipsis)),
+                    style: _detail,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis)),
         ]);
   }
 
-  Widget _avatar(String label, Object? id, {double size = 40}) {
+  Widget _avatar(String label, Object? id, {double size = 48}) {
     final fallback = CircleAvatar(
         radius: size / 2,
-        backgroundColor: const Color(0xff294965),
+        backgroundColor: _tonal,
         child: Text(label.isEmpty ? '·' : label.characters.first,
-            style: const TextStyle(color: _mint, fontSize: 15)));
+            style: TextStyle(
+                color: _accent,
+                fontSize: size > 40 ? 18 : 15,
+                fontWeight: FontWeight.w500)));
     if (id is! String || !_photoId.hasMatch(id)) return fallback;
     final photo = _photos.get(id, widget.host);
     return FutureBuilder<Uint8List?>(
@@ -569,25 +607,38 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
       return Center(
           child: _loading && !_preview
               ? null
-              : const Text('暂无会话', style: TextStyle(color: _muted)));
+              : const Text('暂无会话', style: _detail));
     return ListView.builder(
         key: const Key('chat-list'),
+        padding: const EdgeInsets.symmetric(vertical: 8),
         itemCount: _items.length,
         itemBuilder: (context, i) {
           final row = _items[i], title = row['title'] as String? ?? '';
           final unread = row['unread'] as int? ?? 0;
           return ListTile(
               contentPadding:
-                  const EdgeInsets.symmetric(horizontal: 20, vertical: 5),
-              leading: Badge.count(
-                  count: unread,
-                  isLabelVisible: unread > 0,
-                  child: _avatar(title, row['avatar'])),
-              title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  const EdgeInsets.symmetric(horizontal: 24, vertical: 4),
+              leading: _avatar(title, row['avatar']),
+              trailing: unread > 0
+                  ? Badge.count(
+                      count: unread,
+                      backgroundColor: _accent,
+                      textColor: _surface,
+                      largeSize: 22,
+                      textStyle: const TextStyle(
+                          fontSize: 13, fontWeight: FontWeight.w600))
+                  : null,
+              title: Text(title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: _body.copyWith(
+                      fontSize: 17,
+                      fontWeight:
+                          unread > 0 ? FontWeight.w600 : FontWeight.w500)),
               subtitle: Text(row['text'] as String? ?? '',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: _muted)),
+                  style: unread > 0 ? _detail.copyWith(color: _ink) : _detail),
               onTap: () {
                 final id = row['id'] as String? ?? '';
                 if (id.isEmpty || (_loading && !_preview)) return;
@@ -625,7 +676,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
                 ? _name
                 : sender,
         portrait.isEmpty && !mine && sender == _name ? _threadAvatar : portrait,
-        size: 34);
+        size: 36);
     return Padding(
         padding: const EdgeInsets.only(bottom: 14),
         child: Row(
@@ -633,42 +684,48 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
                 mine ? MainAxisAlignment.end : MainAxisAlignment.start,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (!mine) ...[avatar, const SizedBox(width: 8)],
+              if (!mine) ...[avatar, const SizedBox(width: 10)],
               Flexible(
                   child: Container(
                       constraints: BoxConstraints(
-                          maxWidth: MediaQuery.sizeOf(context).width * .66),
+                          maxWidth: MediaQuery.sizeOf(context).width * .70),
                       padding: const EdgeInsets.symmetric(
-                          horizontal: 14, vertical: 10),
+                          horizontal: 16, vertical: 10),
                       decoration: BoxDecoration(
-                          color: mine
-                              ? const Color(0xffb5f4e8)
-                              : const Color(0xff253e57),
-                          borderRadius: BorderRadius.circular(18)),
+                          color: mine ? _accent : _raised,
+                          borderRadius: BorderRadius.circular(20).copyWith(
+                            topLeft: mine ? null : const Radius.circular(6),
+                            topRight: mine ? const Radius.circular(6) : null,
+                          )),
                       child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             if (!mine && sender.isNotEmpty && sender != _name)
-                              Text(sender,
-                                  style: const TextStyle(
-                                      color: _mint, fontSize: 12)),
+                              Padding(
+                                  padding: const EdgeInsets.only(bottom: 3),
+                                  child: Text(sender,
+                                      style: _detail.copyWith(
+                                          color: _accent,
+                                          fontWeight: FontWeight.w500))),
                             SelectableText(row['text'] as String? ?? '',
                                 onTap: id.isNotEmpty && time.isNotEmpty
                                     ? toggleTime
                                     : null,
-                                style: TextStyle(
-                                    color: mine ? _night : Colors.white,
-                                    fontSize: 16)),
+                                style: mine
+                                    ? _body.copyWith(color: _surface)
+                                    : _body),
                             if (_timeFor == id && time.isNotEmpty)
-                              Text(time,
-                                  style: TextStyle(
-                                      color: mine
-                                          ? const Color(0x99081424)
-                                          : _muted,
-                                      fontSize: 11)),
+                              Padding(
+                                  padding: const EdgeInsets.only(top: 4),
+                                  child: Text(time,
+                                      style: TextStyle(
+                                          color: mine
+                                              ? const Color(0xff29405d)
+                                              : _secondary,
+                                          fontSize: 13))),
                           ]))),
-              if (mine) ...[const SizedBox(width: 8), avatar],
+              if (mine) ...[const SizedBox(width: 10), avatar],
             ]));
   }
 
@@ -676,8 +733,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
         if (_offline)
           const Padding(
               padding: EdgeInsets.only(bottom: 8),
-              child:
-                  Text('离线记录', style: TextStyle(color: _muted, fontSize: 12))),
+              child: Text('离线记录', style: _detail)),
         Expanded(
             child: _items.isEmpty && _before == 0
                 ? Center(
@@ -689,11 +745,11 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
                                 : _offline
                                     ? '本机没有这段记录'
                                     : '还没有聊天记录',
-                        style: const TextStyle(color: _muted)))
+                        style: _detail))
                 : ListView.builder(
                     reverse: true,
                     controller: _scroll,
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    padding: const EdgeInsets.fromLTRB(18, 12, 18, 0),
                     itemCount: _items.length + (_before > 0 ? 1 : 0),
                     itemBuilder: (ctx, index) {
                       if (index == _items.length) {
@@ -703,61 +759,91 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
                                 onPressed: _loading || _sending
                                     ? null
                                     : () => _fetch(older: true),
-                                child: const Text('加载更早消息',
-                                    style: TextStyle(color: _mint))));
+                                child: const Text('加载更早消息')));
                       }
                       return _bubble(ctx, _items[_items.length - 1 - index]);
                     })),
-        if (_error.isNotEmpty) _feedback(),
-        Padding(padding: const EdgeInsets.all(12), child: _input(chat: true)),
+        if (_error.isNotEmpty)
+          Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              child: _feedback()),
+        Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
+            child: _input(chat: true)),
       ]);
 
   @override
-  Widget build(BuildContext context) => Padding(
-      padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
-      child: Material(
-          color: const Color(0xbf102039),
-          borderRadius: BorderRadius.circular(24),
-          clipBehavior: Clip.antiAlias,
-          child: Column(children: [
-            Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 10, 6),
-                child: Row(children: [
-                  if (_thread.isNotEmpty)
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final thread = _thread.isNotEmpty;
+    return Theme(
+        data: theme.copyWith(
+            colorScheme: theme.colorScheme.copyWith(
+                primary: _accent,
+                onPrimary: _surface,
+                surface: _surface,
+                onSurface: _ink,
+                onSurfaceVariant: _secondary),
+            textSelectionTheme: const TextSelectionThemeData(
+                cursorColor: _accent,
+                selectionHandleColor: _accent,
+                selectionColor: Color(0x55a6cdff))),
+        child: Material(
+            type: MaterialType.transparency,
+            child: Column(children: [
+              Padding(
+                  padding: thread
+                      ? const EdgeInsets.fromLTRB(6, 8, 10, 8)
+                      : const EdgeInsets.fromLTRB(24, 20, 12, 2),
+                  child: Row(children: [
+                    if (thread) ...[
+                      IconButton(
+                          tooltip: '会话列表',
+                          onPressed: back,
+                          icon: const Icon(Icons.arrow_back_rounded,
+                              color: _ink)),
+                      const SizedBox(width: 4),
+                      _avatar(_name, _threadAvatar, size: 36),
+                      const SizedBox(width: 12),
+                    ],
+                    Expanded(
+                        child: Semantics(
+                            header: true,
+                            child: Text(
+                                thread
+                                    ? _name
+                                    : widget.chat
+                                        ? '聊天'
+                                        : '生活',
+                                style: thread
+                                    ? _section
+                                    : const TextStyle(
+                                        color: _ink,
+                                        fontSize: 32,
+                                        fontWeight: FontWeight.w400,
+                                        height: 1.25),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis))),
                     IconButton(
-                        tooltip: '会话列表',
-                        onPressed: back,
-                        icon: const Icon(Icons.arrow_back_ios_new_rounded)),
-                  if (_thread.isNotEmpty) ...[
-                    _avatar(_name, _threadAvatar, size: 34),
-                    const SizedBox(width: 10),
-                  ],
-                  Expanded(
-                      child: Text(
-                          _thread.isNotEmpty
-                              ? _name
-                              : widget.chat
-                                  ? '聊天'
-                                  : '生活',
-                          style: const TextStyle(
-                              fontSize: 24, fontWeight: FontWeight.w600),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis)),
-                  IconButton(
-                      tooltip: '刷新',
-                      onPressed: _sending || _loading ? null : _load,
-                      icon: const Icon(Icons.refresh_rounded, color: _muted)),
-                ])),
-            SizedBox(
-                height: 2,
-                child: (_loading && !_preview || _sending)
-                    ? const LinearProgressIndicator(minHeight: 2, color: _mint)
-                    : null),
-            Expanded(
-                child: !widget.chat
-                    ? _life()
-                    : _thread.isEmpty
-                        ? _chatList()
-                        : _messages()),
-          ])));
+                        tooltip: '刷新',
+                        onPressed: _sending || _loading ? null : _load,
+                        color: _secondary,
+                        icon: const Icon(Icons.refresh_rounded)),
+                  ])),
+              SizedBox(
+                  height: 2,
+                  child: (_loading && !_preview || _sending)
+                      ? const LinearProgressIndicator(
+                          minHeight: 2,
+                          color: _accent,
+                          backgroundColor: _raised)
+                      : null),
+              Expanded(
+                  child: !widget.chat
+                      ? _life()
+                      : _thread.isEmpty
+                          ? _chatList()
+                          : _messages()),
+            ])));
+  }
 }

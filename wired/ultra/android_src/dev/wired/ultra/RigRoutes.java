@@ -5,6 +5,8 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.graphics.Rect;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -21,6 +23,24 @@ import java.util.Map;
 /** Private one-shot navigation. Never accept a URL, package name, message or intent. */
 final class RigRoutes {
     private RigRoutes() {}
+
+    /** Ephemeral display geometry from this window, never persisted with a route. */
+    static final class Origin {
+        private final Rect screen;
+        private final Bundle options;
+
+        Origin(Rect screen, Bundle options) {
+            this.screen = screen;
+            this.options = options;
+        }
+
+        static Bundle apply(Intent intent, Origin origin) {
+            if (origin == null) return null;
+            intent.setSourceBounds(origin.screen);
+            if (origin.options == null) intent.addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION);
+            return origin.options;
+        }
+    }
 
     private static boolean left(Object value) {
         return "life".equals(value) || "video".equals(value) || "anime".equals(value);
@@ -55,20 +75,30 @@ final class RigRoutes {
     // Public icon aliases only get this fixed destination. The launcher's
     // private MethodChannel is the sole source of shortcut destinations.
     static boolean ordinary(Context context) {
-        return deliver(context, "jimi");
+        return ordinary(context, null);
+    }
+
+    static boolean ordinary(Context context, Origin origin) {
+        return deliver(context, "jimi", origin);
     }
 
     static boolean open(Context context, Object raw) {
         if (!(raw instanceof String) || (!left(raw) && !"chat".equals(raw))) return false;
-        return deliver(context, (String) raw);
+        return deliver(context, (String) raw, null);
     }
 
     /** The original private launcher owns cold starts and task reuse. */
     static boolean restore(Context context) {
+        return restore(context, null);
+    }
+
+    static boolean restore(Context context, Origin origin) {
         try {
-            context.startActivity(new Intent(Intent.ACTION_MAIN)
+            Intent launch = new Intent(Intent.ACTION_MAIN)
                     .setClassName(context, "com.jimi.updatenative.LauncherEntryActivity")
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (origin == null) context.startActivity(launch);
+            else context.startActivity(launch, Origin.apply(launch, origin));
             return true;
         } catch (RuntimeException unavailable) {
             return false;
@@ -79,7 +109,7 @@ final class RigRoutes {
     // Only an explicit icon/shortcut launch may peel off that known overlay,
     // never a permission dialog, deep link, player return, or normal resume.
     @SuppressWarnings("deprecation")
-    private static boolean returnFromPlayer(Context context) {
+    private static boolean returnFromPlayer(Context context, Origin origin) {
         String pkg = context.getPackageName();
         ComponentName main = new ComponentName(pkg, pkg + ".MainActivity");
         try {
@@ -92,8 +122,9 @@ final class RigRoutes {
                 if (!"me.him188.ani.android.activity.MainActivity".equals(name)
                         && !"com.jimi.oxygen.animeko.FullAnimekoActivity".equals(name)
                         && !"com.jimi.liquidglass.AnimePlayerActivity".equals(name)) return false;
-                task.startActivity(context, Intent.makeMainActivity(main)
-                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP), null);
+                Intent launch = Intent.makeMainActivity(main)
+                        .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                task.startActivity(context, launch, Origin.apply(launch, origin));
                 return true;
             }
         } catch (RuntimeException removed) {
@@ -102,7 +133,7 @@ final class RigRoutes {
         return false;
     }
 
-    private static boolean deliver(Context context, String raw) {
+    private static boolean deliver(Context context, String raw, Origin origin) {
         File dir = context.getFilesDir();
         File pending = new File(dir, "rig-route.json");
         File temp = new File(dir, "rig-route.tmp");
@@ -113,7 +144,7 @@ final class RigRoutes {
             Files.write(temp.toPath(), data);
             Files.move(temp.toPath(), pending.toPath(), StandardCopyOption.ATOMIC_MOVE,
                     StandardCopyOption.REPLACE_EXISTING);
-            if (!returnFromPlayer(context) && !restore(context)) {
+            if (!returnFromPlayer(context, origin) && !restore(context, origin)) {
                 pending.delete();
                 return false;
             }
