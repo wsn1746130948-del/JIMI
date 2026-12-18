@@ -176,79 +176,90 @@ class _ControlCenterState extends State<_ControlCenter>
       }
 
       Widget content(Color ink) {
-        final indicator = changing
-            ? SizedBox.square(
-                dimension: 16,
-                child: MediaQuery.disableAnimationsOf(context)
-                    ? Icon(Icons.sync_rounded, color: ink, size: 16)
-                    : CircularProgressIndicator(strokeWidth: 2, color: ink))
-            : Icon(Icons.chevron_right_rounded,
-                color: ink.withAlpha(180), size: 18);
-        final label = FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: Alignment.centerLeft,
-            child: Text(title,
-                maxLines: 1,
-                style: TextStyle(
-                    color: ink,
-                    fontSize: compact ? 14 : 15,
-                    fontWeight: FontWeight.w500,
-                    height: 1.26)));
-        final symbol = Icon(icon,
-            size: shortcut
-                ? 23
-                : compact
-                    ? 21
-                    : 24,
-            color: ink);
-        return shortcut
-            ? SizedBox(
-                height: 66,
-                child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      symbol,
-                      const SizedBox(height: 5),
-                      FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Text(title,
-                              style: const TextStyle(
-                                  color: Color(0xffe7eef9),
+        if (!radio) {
+          final diameter = compact ? 51.0 : 59.0;
+          return Padding(
+              padding: EdgeInsets.symmetric(vertical: shortcut ? 9 : 2),
+              child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    if (shortcut)
+                      Icon(icon, color: ink, size: 23)
+                    else
+                      AnimatedContainer(
+                          duration: _shadeDuration(context),
+                          curve: Curves.easeOutCubic,
+                          width: diameter,
+                          height: diameter,
+                          decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: _fill(on),
+                              border: Border.all(
+                                  color: Colors.white.withAlpha(on ? 70 : 38),
+                                  width: .8)),
+                          child:
+                              Icon(icon, color: ink, size: compact ? 23 : 25)),
+                    SizedBox(height: shortcut ? 6 : 8),
+                    FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(title,
+                            maxLines: 1,
+                            style: TextStyle(
+                                color: const Color(0xfff2f6ff),
+                                fontSize: shortcut || compact ? 12.5 : 14,
+                                height: 1.25))),
+                  ]));
+        }
+        return ConstrainedBox(
+            constraints: BoxConstraints(minHeight: compact ? 69 : 80),
+            child: Padding(
+                padding: EdgeInsets.symmetric(
+                    horizontal: compact ? 10 : 14, vertical: 10),
+                child: Row(children: [
+                  Container(
+                      width: compact ? 32 : 40,
+                      height: compact ? 32 : 40,
+                      decoration: BoxDecoration(
+                          shape: BoxShape.circle, color: ink.withAlpha(24)),
+                      child: Icon(icon, size: compact ? 21 : 24, color: ink)),
+                  SizedBox(width: compact ? 8 : 11),
+                  Expanded(
+                      child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                        FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(title,
+                                maxLines: 1,
+                                style: TextStyle(
+                                    color: ink,
+                                    fontSize: compact ? 14 : 16,
+                                    fontWeight: FontWeight.w500,
+                                    height: 1.3))),
+                        if (ssid != null) ...[
+                          const SizedBox(height: 3),
+                          Text(ssid,
+                              key: const Key('shade-wifi-ssid'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  color: ink.withAlpha(207),
                                   fontSize: 12.5,
-                                  height: 1.3)))
-                    ]))
-            : ConstrainedBox(
-                constraints: BoxConstraints(minHeight: radio ? 68 : 58),
-                child: Padding(
-                    padding: EdgeInsets.fromLTRB(
-                        compact ? 12 : 16, 8, compact ? 9 : 14, 8),
-                    child: Row(children: [
-                      symbol,
-                      SizedBox(width: compact ? 8 : 12),
-                      Expanded(
-                          child: ssid == null
-                              ? label
-                              : Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                      label,
-                                      const SizedBox(height: 2),
-                                      Text(ssid,
-                                          key: const Key('shade-wifi-ssid'),
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                              color: ink.withAlpha(192),
-                                              fontSize: 12.5,
-                                              height: 1.25))
-                                    ])),
-                      if (changing ||
-                          radio ||
-                          name == 'display' ||
-                          name == 'sound')
-                        indicator,
-                    ])));
+                                  height: 1.25))
+                        ]
+                      ])),
+                  if (changing)
+                    SizedBox.square(
+                        dimension: 16,
+                        child: MediaQuery.disableAnimationsOf(context)
+                            ? Icon(Icons.sync_rounded, color: ink, size: 16)
+                            : CircularProgressIndicator(
+                                strokeWidth: 2, color: ink))
+                  else
+                    Icon(Icons.chevron_right_rounded,
+                        color: ink.withAlpha(168), size: 18)
+                ])));
       }
 
       return Semantics(
@@ -260,11 +271,8 @@ class _ControlCenterState extends State<_ControlCenter>
               onTap: open,
               fill: _fill(on),
               radio: radio,
-              radius: shortcut
-                  ? 22
-                  : radio
-                      ? 36
-                      : 30,
+              bare: !radio && !shortcut,
+              radius: radio ? 28 : 22,
               child: _animateInk(context, on, content, radio: radio)));
     }));
   }
@@ -388,7 +396,17 @@ class _ControlCenterState extends State<_ControlCenter>
                           icon: const Icon(Icons.settings_outlined))),
                   _more(),
                 ]),
-                const SizedBox(height: 16),
+                const SizedBox(height: 20),
+                Row(children: [
+                  _tile('wifi', '无线网络', Icons.wifi_rounded, radio: true),
+                  gap,
+                  _tile('bluetooth', '蓝牙', Icons.bluetooth_rounded, radio: true)
+                ]),
+              ])),
+          const SizedBox(height: 18),
+          _layer(
+              16,
+              Column(children: [
                 Row(children: [
                   Expanded(
                       child: _level('brightness', '亮度',
@@ -403,16 +421,10 @@ class _ControlCenterState extends State<_ControlCenter>
                     muted ? Icons.volume_off_rounded : Icons.volume_up_rounded,
                     'sound'),
               ])),
-          const SizedBox(height: 20),
+          const SizedBox(height: 24),
           _layer(
-              14,
+              10,
               Column(children: [
-                Row(children: [
-                  _tile('wifi', '无线网络', Icons.wifi_rounded, radio: true),
-                  gap,
-                  _tile('bluetooth', '蓝牙', Icons.bluetooth_rounded, radio: true)
-                ]),
-                rowGap,
                 Row(children: [
                   _tile(
                       'torch',
@@ -421,28 +433,24 @@ class _ControlCenterState extends State<_ControlCenter>
                           ? Icons.flashlight_on_rounded
                           : Icons.flashlight_off_outlined),
                   gap,
-                  _tile('rotation', '自动旋转', Icons.screen_rotation_rounded)
-                ]),
-                rowGap,
-                Row(children: [
+                  _tile('rotation', '自动旋转', Icons.screen_rotation_rounded),
+                  gap,
                   _tile('dnd', '勿扰', Icons.do_not_disturb_on_outlined),
                   gap,
                   _tile('hotspot', '热点', Icons.wifi_tethering_rounded)
                 ]),
-                rowGap,
+                const SizedBox(height: 16),
                 Row(children: [
                   _tile('battery', '电池', Icons.battery_saver_outlined),
                   gap,
-                  _tile('camera', '相机', Icons.camera_alt_outlined)
-                ]),
-                rowGap,
-                Row(children: [
+                  _tile('camera', '相机', Icons.camera_alt_outlined),
+                  gap,
                   _tile('display', '显示', Icons.brightness_6_outlined),
                   gap,
                   _tile('sound', '声音', Icons.music_note_rounded)
-                ]),
+                ])
               ])),
-          const SizedBox(height: 18),
+          const SizedBox(height: 24),
           _layer(
               6,
               Column(children: [
@@ -485,11 +493,12 @@ class _ShadeButton extends StatefulWidget {
       required this.fill,
       required this.child,
       this.radius = 28,
+      this.bare = false,
       this.radio = false});
   final VoidCallback onTap;
   final Color fill;
   final double radius;
-  final bool radio;
+  final bool radio, bare;
   final Widget child;
 
   @override
@@ -523,7 +532,7 @@ class _ShadeButtonState extends State<_ShadeButton> {
         duration: duration == Duration.zero
             ? duration
             : Duration(milliseconds: _held ? 90 : 190),
-        child: widget.radio
+        child: widget.radio || widget.bare
             ? press
             : AnimatedContainer(
                 duration: duration,

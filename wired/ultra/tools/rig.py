@@ -24,7 +24,7 @@ FLUTTER = WORK / 'flutter'
 SDK = Path(os.environ.get('ANDROID_HOME', Path.home() / 'AppData/Local/Android/Sdk'))
 ID = 'dev.wired.jimirig'
 KEYS = ROOT / '.local'
-OUTPUT = ROOT / 'build/JIMI-OS-0.4.3-arm64.apk'
+OUTPUT = ROOT / 'build/JIMI-OS-0.4.4-arm64.apk'
 # Exact full mobile snapshot used by the signed 0.4 hands-free device build.
 MOBILE_30123 = 'a1d3cb09fb719bbb4a9ad62ad94f6cb0806b47010e27ad87ad39bdde85569427'
 A = '{http://schemas.android.com/apk/res/android}'
@@ -167,6 +167,10 @@ def stage():
     write(APP / 'build.gradle.kts', gradle)
     manifest = ET.fromstring(read(src/'src/main/AndroidManifest.xml').replace('com.flet.jimi.MainActivity',ID+'.MainActivity'))
     app = manifest.find('application')
+    # Keep the embedded client's account and storage contract intact. Exclude
+    # temporary IPC and the device-keyed task store from backup and transfer.
+    app.set(A+'fullBackupContent', '@xml/rig_local_backup')
+    app.set(A+'dataExtractionRules', '@xml/rig_local_transfer')
     for e in [app, *app.findall('activity-alias')]:
         if e.get(A+'label') == 'JIMI':
             e.set(A+'label','JIMI OS')

@@ -145,7 +145,13 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
       if (item == null) _text.clear();
       await _loadTasks();
     } catch (_) {
-      if (mounted) setState(() => _taskError = '保存失败，每条最多 180 字，最多 100 条。');
+      if (mounted) {
+        setState(() => _taskError = content.runes.length > 180
+            ? '每条最多 180 字'
+            : item == null && _tasks.length >= 100
+                ? '最多保存 100 条待办'
+                : '无法保存待办，请稍后重试');
+      }
     } finally {
       if (mounted) setState(() => _saving = false);
     }

@@ -1,8 +1,8 @@
 part of 'wired_ultra.dart';
 
-// Android scales the HOME task independently of its wallpaper. Keep the
-// Flutter plane active for the whole visible session, including still frames.
-// Only a hidden window with a matching wallpaper can retire to the dock strip.
+// Keep the whole scene for regular gestures and idle frames. A hidden window
+// or a system HOME gesture may yield to a matching wallpaper. A null sample
+// height always means full coverage, including after the wallpaper changes.
 class _ArtworkPlane extends SingleChildRenderObjectWidget {
   const _ArtworkPlane(
       {required this.motion, required this.sampleHeight, required super.child});

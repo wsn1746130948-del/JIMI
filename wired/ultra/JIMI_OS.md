@@ -10,6 +10,21 @@
 - 经典桌面可以从 JIMI OS 桌面图标临时打开角色界面，已开启全局侧栏的用户也可点「控制中心」。侧栏仅在本进程内留下最多四秒的一次性打开请求，不允许外部 Intent 注入操作。控制中心内的「快捷设置」仍打开 Android 原面板。
 - 主屏幕进程使用 `rig-appearance-v3`，在 v2 的左侧入口、角色、锁屏偏好、共享构图、性能模式和初始页之后新增 `controlCenter`，仅接受 `jimi` 和 `android`。未设置时默认使用 JIMI OS。兼容 v1 与 v2。普通 HOME 请求关闭临时窗口。完整客户端保持同一签名、账号、主题与登录状态。
 
+## 0.4.4 的本机数据保护
+
+- 「设置 → 数据安全」仅在进入页面及返回前台时读取 `snapshot("dataProtection")`。屏幕锁定来自 KeyguardManager，设备加密来自 DevicePolicyManager，安全补丁取 Build.VERSION.SECURITY_PATCH。屏幕操作检查单独的无障碍服务连接状态。只读状态没有自定义评分，服务暂不可用时显示无法确认。
+- 待办仍由桌面进程中的 RigPanels 按原用户读写，原字段为 `wired.ultra.device.tasks/tasks`。在 Android 解锁状态下，RigPrivateTasks 使用 [Android Keystore](https://developer.android.com/privacy-and-security/keystore) 中的设备密钥。密钥只在首次保存或主动打开数据安全页检查时创建。安全页在工作线程用随机样本往返加解密，再查 KeyInfo，返回密钥保护级别，不返回待办内容或密钥。
+- RigTaskEnvelope 使用 AES-256-GCM、随机 12 字节 IV、128 位认证标签与固定用途的附加认证数据。写入前进行解密核对。旧版列表在读取时保持原样，首次明确保存才替换为带版本标记的密文。旧客户端无法读取该格式。遇到未知版本、校验失败、缺少密钥或锁屏时，不用空白列表覆盖原值。不会自动删除或重建已有密文对应的密钥。
+- 这是同一 Android 用户下的本机列表，不按 JIMI 账户分区。卸载、清除应用数据或跨设备迁移会失去该列表。保留同签名覆盖更新。主包对待办、头像缓存和短期消息文件使用 [Android 备份排除规则](https://developer.android.com/identity/data/autobackup)。现有账号、聊天和第三方应用的数据库没有迁移。Android 13 上使用 [setRecentsScreenshotEnabled](https://developer.android.com/reference/android/app/Activity#setRecentsScreenshotEnabled(boolean)) 限制相关窗口的最近任务截图，用户主动截屏不在此限制内。
+- 整机 [文件级加密](https://source.android.com/docs/security/features/encryption/file-based)、安全锁屏、系统补丁和[启动验证](https://source.android.com/docs/security/features/verifiedboot/boot-flow)各有作用。应用密钥保护无法覆盖已解锁进程里的明文和被篡改的操作系统。不要在未核对系统镜像及数据保留条件时更改引导加载器状态。
+- 复核时先运行 `python -B -m unittest discover -s tools -p 'test_*.py'`。test_private_tasks 用临时样本验证旧列表迁移、锁屏拒绝、密钥缺失、密文篡改、随机性和三组备份规则。真机仅用密钥自检，避免向实际待办插入测试内容。
+
+## 0.4.4 的视觉验收
+
+在下拉面板测试两行圆形快捷操作、无线状态、音量与亮度滑块和底部收起。普通档只有一层随下拉高度裁切的模糊，省电时关闭。设置主次页共享分组、分隔和字体。助手使用 Android 窗口的暗化层，避免半透明方框盖住圆角。
+
+在角色桌面底边连续上滑，录屏对照眼睛与发际线。仅当壁纸 ID 和布局签名匹配时，Flutter 把手势期间重复绘制的画面裁到玻璃取样区域。普通拖动与壁纸不匹配时始终绘制完整角色。保留系统最近任务手势，侧面仍可能露出系统任务卡。
+
 ## 0.4.3 的屏幕操作
 
 全局侧栏、设备助手、独立屏幕操作分别授权。在 Android 无障碍设置中开启「JIMI OS 屏幕操作」。可随时在同一位置关闭，不影响本机语音和普通问答。只有前台已解锁的系统助手响应「识别屏幕」。语音说「点击电池」会先准备请求，不会自行读屏。
@@ -109,7 +124,7 @@ flutter --no-version-check test --no-pub
 python -B -m unittest discover -s tools -p "test_*.py"
 ```
 
-安装顺序为同签名的 `build/JimiGuard-0.4.3.apk`、`build/JIMI-OS-0.4.3-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
+安装顺序为同签名的 `build/JimiGuard-0.4.3.apk`、`build/JIMI-OS-0.4.4-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
 
 验收时分别核对两套 HOME 的系统解析结果、按 Home 和返回手势、默认助手、五档频率读数与正常退出、两档节能拒绝授权的行为、无卡或锁屏时的安全边界。隐私测试使用专用测试应用。未经用户选择不可修改现有应用。用假模型验证操作建议拒绝任意命令、过期、失焦和重复点击。真实账号、云端返回和长期温升需单独验证。
 

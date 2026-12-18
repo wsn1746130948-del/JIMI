@@ -345,6 +345,21 @@ public class RigHomeActivity extends FlutterActivity {
                     } else result.success(action((String) call.arguments));
                     return;
                 case "snapshot": {
+                    if ("dataProtection".equals(call.arguments)) {
+                        if (this instanceof RigAssistActivity || !hasWindowFocus()
+                                || isFinishing() || panels == null || !panels.unlocked()) {
+                            result.error("inactive", "请在解锁后查看", null);
+                            return;
+                        }
+                        Context app = getApplicationContext();
+                        boolean screenReady = RigScreenService.isConnected();
+                        execute(inventory, result, () -> {
+                            Map<String,Object> data = new RigPrivateTasks(app).inspect(app);
+                            data.put("screen", screenReady);
+                            return data;
+                        });
+                        return;
+                    }
                     String profile = RigModes.current(this);
                     String policy = RigModes.status;
                     boolean connected = RigGlobalService.isConnected();

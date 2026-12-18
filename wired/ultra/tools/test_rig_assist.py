@@ -161,7 +161,14 @@ class Check {
     }
 }
 
+class WindowManager { static class LayoutParams { static final int FLAG_DIM_BEHIND = 2; } }
+class Window {
+    void addFlags(int flags) { assert flags == WindowManager.LayoutParams.FLAG_DIM_BEHIND; }
+    void setDimAmount(float amount) { assert amount > 0f && amount < 1f; }
+}
 class RigHomeActivity {
+    final Window window = new Window();
+    Window getWindow() { return window; }
     boolean granted = true, focus, finishing, destroyed;
     Intent intent = new Intent();
     KeyguardManager lock = new KeyguardManager();

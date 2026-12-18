@@ -10,6 +10,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.view.WindowManager;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -44,6 +45,10 @@ public final class RigAssistActivity extends RigHomeActivity {
         // Read before the parent replaces the incoming intent with a clean one.
         if (state == null) invocation = powerPress(getIntent());
         super.onCreate(state);
+        // Dim the whole underlying task, including the area outside the compact
+        // screen picker. A Flutter barrier would end at its square window bounds.
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        getWindow().setDimAmount(.40f);
     }
 
     @Override protected void onNewIntent(Intent intent) {

@@ -123,6 +123,7 @@ class _OsSettingsState extends State<_OsSettings>
     'display': '显示与亮度',
     'sound': '声音与触感',
     'connections': '更多连接',
+    'dataProtection': '数据安全',
     'system': '系统与应用'
   };
   late ThemeData _theme;
@@ -147,6 +148,7 @@ class _OsSettingsState extends State<_OsSettings>
   late final AnimationController _step;
   bool _showTimeout = false;
   final _values = <String, RigControlResult>{};
+  Map<String, dynamic>? _protection;
   final _busy = <String>{};
   int _generation = 0;
   String? _error;
@@ -176,9 +178,25 @@ class _OsSettingsState extends State<_OsSettings>
 
   void _readPage() {
     final id = ++_generation;
+    if (_page == 'dataProtection') {
+      _protection = null;
+      unawaited(_inspectProtection(id));
+    }
     for (final field in _fields[_page] ?? const <String>[]) {
       if (!_busy.contains(field)) unawaited(_read(field, id));
     }
+  }
+
+  Future<void> _inspectProtection(int generation) async {
+    Map<String, dynamic> info;
+    try {
+      info = await widget.host.snapshot(scope: 'dataProtection');
+    } on Exception {
+      info = const {};
+    }
+    if (!mounted || _generation != generation || _page != 'dataProtection')
+      return;
+    setState(() => _protection = info);
   }
 
   Future<void> _read(String field, int id) async {
@@ -284,11 +302,11 @@ class _OsSettingsState extends State<_OsSettings>
   }
 
   Widget _group(List<Widget> rows, {String? title}) => Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
+      padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 16),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         if (title != null)
           Padding(
-              padding: const EdgeInsetsDirectional.fromSTEB(72, 10, 24, 4),
+              padding: const EdgeInsetsDirectional.fromSTEB(16, 6, 16, 9),
               child: Semantics(
                   header: true,
                   child: Text(title,
@@ -296,22 +314,43 @@ class _OsSettingsState extends State<_OsSettings>
                           color: _colors.primary,
                           fontWeight: FontWeight.w500,
                           letterSpacing: 0)))),
-        ...rows
+        Material(
+            color: _colors.brightness == Brightness.dark
+                ? _colors.surfaceContainer
+                : const Color(0xfffcfdff),
+            borderRadius: BorderRadius.circular(24),
+            clipBehavior: Clip.antiAlias,
+            child: Column(children: [
+              for (final (i, row) in rows.indexed) ...[
+                if (i > 0)
+                  Divider(
+                      height: 1,
+                      thickness: .5,
+                      indent: 58,
+                      endIndent: 16,
+                      color: _colors.onSurface.withAlpha(22)),
+                row,
+              ]
+            ]))
       ]));
 
   Widget _row(String id, String title, IconData icon,
-          {String? detail, Widget? trailing, VoidCallback? onTap}) =>
+          {String? detail,
+          Widget? trailing,
+          VoidCallback? onTap,
+          bool readOnly = false,
+          bool attention = false}) =>
       InkWell(
           key: Key('os-$id'),
-          onTap: onTap ?? () => _open(id),
+          onTap: readOnly ? null : onTap ?? () => _open(id),
           child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 64),
+              constraints: const BoxConstraints(minHeight: 59),
               child: Padding(
                   padding: EdgeInsetsDirectional.fromSTEB(
-                      24, 8, trailing == null ? 24 : 16, 8),
+                      17, 8, trailing == null ? 18 : 12, 8),
                   child: Row(children: [
-                    Icon(icon, color: _colors.onSurfaceVariant, size: 24),
-                    const SizedBox(width: 24),
+                    Icon(icon, color: _colors.onSurfaceVariant, size: 23),
+                    const SizedBox(width: 18),
                     Expanded(
                         child: Wrap(
                             alignment: WrapAlignment.spaceBetween,
@@ -325,8 +364,10 @@ class _OsSettingsState extends State<_OsSettings>
                                   letterSpacing: 0)),
                           if (detail != null)
                             Text(detail,
-                                style: _theme.textTheme.bodyLarge?.copyWith(
-                                    color: _colors.onSurfaceVariant,
+                                style: _theme.textTheme.bodyMedium?.copyWith(
+                                    color: attention
+                                        ? _colors.error
+                                        : _colors.onSurfaceVariant,
                                     letterSpacing: 0)),
                         ])),
                     if (trailing != null) ...[
@@ -497,7 +538,84 @@ class _OsSettingsState extends State<_OsSettings>
             ]));
   }
 
+  List<Widget> _dataProtection() {
+    final data = _protection;
+    final unknown = data == null ? '…' : '无法确认';
+    final locked = data?['credential'];
+    final disk = data?['disk'];
+    final patch = data?['patch'];
+    final key = data?['key'];
+    final tasks = data?['tasks'];
+    return [
+      if (data != null && data.isEmpty)
+        Center(
+            child: TextButton.icon(
+                key: const Key('security-retry'),
+                icon: const Icon(Icons.refresh_rounded),
+                onPressed: () => setState(_readPage),
+                label: const Text('重新检查'))),
+      _group([
+        _row(
+            'security',
+            '屏幕锁定',
+            locked == true
+                ? Icons.lock_outline_rounded
+                : Icons.lock_open_rounded,
+            detail: locked == true
+                ? '已设置'
+                : locked == false
+                    ? '未设置'
+                    : unknown,
+            attention: locked == false),
+        _row('disk', '设备加密', Icons.phonelink_lock_rounded,
+            readOnly: true,
+            detail: switch (disk) {
+              'perUser' => '按用户加密',
+              'active' => '已启用',
+              'off' => '未启用',
+              _ => unknown
+            },
+            attention: disk == 'off'),
+        _row('patch', '安全补丁', Icons.security_update_good_rounded,
+            readOnly: true,
+            detail: patch is String && patch.isNotEmpty ? patch : unknown)
+      ], title: '设备'),
+      _group([
+        _row('localTasks', '本机待办', Icons.checklist_rounded,
+            readOnly: true,
+            detail: switch (tasks) {
+              'legacy' => '下次保存时加密',
+              'empty' => '写入时加密',
+              'sealed' => '已加密',
+              _ => unknown
+            }),
+        _row('localKey', '待办密钥', Icons.key_rounded,
+            readOnly: true,
+            attention: key == 'unavailable',
+            detail: switch (key) {
+              'tee' => '可信执行环境',
+              'hardware' => '硬件保护',
+              'strongbox' => 'StrongBox',
+              'software' => '软件保护',
+              'unavailable' => '暂不可用',
+              _ => unknown
+            }),
+        _row('accessibility', '屏幕操作', Icons.touch_app_outlined,
+            detail: switch (data?['screen']) {
+              true => '服务已连接',
+              false => '未连接',
+              _ => unknown
+            })
+      ], title: 'Jimi'),
+      _group([
+        _row('permissionManager', '权限管理', Icons.tune_rounded),
+        _row('androidPrivacy', '系统隐私设置', Icons.privacy_tip_outlined)
+      ], title: '应用权限')
+    ];
+  }
+
   List<Widget> _content(String page) => switch (page) {
+        'dataProtection' => _dataProtection(),
         'appearance' => [
             Padding(
                 padding: const EdgeInsets.fromLTRB(24, 4, 0, 14),
@@ -588,6 +706,7 @@ class _OsSettingsState extends State<_OsSettings>
               _row('sound', '声音与触感', Icons.volume_up_outlined),
               _row('profile', '性能模式', Icons.bolt_rounded,
                   detail: widget.profile),
+              _row('dataProtection', '数据安全', Icons.lock_outline_rounded),
               _row('privacy', '隐私保护', Icons.shield_outlined)
             ], title: '设备'),
             _group([

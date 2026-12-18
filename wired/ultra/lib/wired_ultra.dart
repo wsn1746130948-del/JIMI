@@ -3,6 +3,7 @@ library;
 import 'dart:async';
 import 'dart:io' show Directory, File, FileSystemEvent, Platform;
 import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 import 'package:engine_core/host.dart';
 import 'package:engine_motion/glass.dart';
 import 'package:flutter/material.dart';
@@ -185,9 +186,30 @@ class _SurfaceState extends State<_Surface>
   int _tab = 1;
   bool _customLock = false, _warming = false;
   final _figureKey = GlobalKey();
-  // A system wallpaper and a Flutter cel can have different compositor
-  // zoom. Never hand off between them while the HOME window is visible.
   final _paintScene = ValueNotifier(true);
+  Timer? _homeHandoff;
+  bool _paused = false;
+
+  // Quickstep shrinks and cross-fades a third-party HOME surface over the
+  // stationary wallpaper. Hand off only on the system edge, with the exact
+  // same image/geometry. Keep the glass sampler and live controls in Flutter.
+  void _handoffHome() {
+    if (_character.value != 'anime' ||
+        _sharedArt.isEmpty ||
+        _sharedArt != _frameSignature(context)) return;
+    _homeHandoff?.cancel();
+    _paintScene.value = false;
+    // System gestures commonly cancel the app's pointer stream. Do not rely
+    // on receiving a pointer-up or even another lifecycle notification.
+    _homeHandoff = Timer(const Duration(milliseconds: 820), _restoreHome);
+  }
+
+  void _restoreHome() {
+    _homeHandoff?.cancel();
+    _homeHandoff = null;
+    _paintScene.value = !_paused;
+  }
+
   bool _systemSwipe = false;
   bool _backgrounded = false;
   bool _profilePending = false;
@@ -367,9 +389,11 @@ class _SurfaceState extends State<_Surface>
         shape: const RoundedRectangleBorder(
             borderRadius: BorderRadius.vertical(top: Radius.circular(32))),
         backgroundColor: Colors.transparent,
-        barrierColor: !widget.assistant && _character.value == 'anime'
-            ? const Color(0x60050a1b)
-            : const Color(0xa8050a1b),
+        barrierColor: widget.assistant
+            ? Colors.transparent
+            : _character.value == 'anime'
+                ? const Color(0x60050a1b)
+                : const Color(0xa8050a1b),
         builder: (sheetContext) {
           _sheetContext = sheetContext;
           return _Conversation(host, _info, _character, _setCharacter, _playing,
@@ -579,9 +603,8 @@ class _SurfaceState extends State<_Surface>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // Android's app switcher can expose the HOME buffer on either side of
-    // hidden/inactive. Only a fully paused engine may retire the art plane.
-    _paintScene.value = state != AppLifecycleState.paused;
+    _paused = state == AppLifecycleState.paused;
+    _paintScene.value = !_paused && _homeHandoff == null;
     if (state == AppLifecycleState.resumed) {
       final reload = _backgrounded ||
           _profilePending ||
@@ -647,6 +670,7 @@ class _SurfaceState extends State<_Surface>
     _drawerScroll.dispose();
     _query.dispose();
     _character.dispose();
+    _homeHandoff?.cancel();
     _paintScene.dispose();
     _playing.dispose();
     _page.dispose();
@@ -965,19 +989,24 @@ class _SurfaceState extends State<_Surface>
 
   // Keep the tint outside SafeArea so the clock and the page share one
   // background. Tying it to the drag also handles an interrupted swipe.
+  static final _shadeBlur = ImageFilter.blur(sigmaX: 10, sigmaY: 10);
+
   Widget _tintPage({bool overPortrait = false}) {
     final drawer = _page.value > 1;
     final distance = (_page.value - 1).abs();
     final progress = drawer ? _LauncherMotion.scrim(distance) : distance;
+    final glass = !drawer && distance > 0 && _tab == 1 && !conservePower(_info);
     final panel = drawer
         ? _LauncherMotion.surface(MediaQuery.platformBrightnessOf(context))
-        : const Color(0xf1101723);
+        : glass
+            ? const Color(0x97102035)
+            : const Color(0xf1101723);
     final header = overPortrait
         ? const Color(0x00061529)
         : _tab == 1
             ? const Color(0x33061529)
             : const Color(0xf4101723);
-    return DecoratedBox(
+    final tint = DecoratedBox(
       key: const Key('page-tint'),
       decoration: BoxDecoration(
         gradient: LinearGradient(
@@ -991,6 +1020,22 @@ class _SurfaceState extends State<_Surface>
         ),
       ),
     );
+    if (!glass) return tint;
+    // One clipped filter over a stationary scene, never one per control.
+    // Leave the dock's own refraction and the app drawer out of this pass.
+    return Stack(fit: StackFit.expand, children: [
+      FractionallySizedBox(
+        alignment: Alignment.topCenter,
+        heightFactor: progress,
+        child: ClipRect(
+            child: BackdropFilter(
+          key: const Key('shade-frost'),
+          filter: _shadeBlur,
+          child: const SizedBox.expand(),
+        )),
+      ),
+      tint
+    ]);
   }
 
   @override
@@ -1037,6 +1082,11 @@ class _SurfaceState extends State<_Surface>
                             _page.value == 1 &&
                             d.globalPosition.dy >=
                                 MediaQuery.sizeOf(context).height - edge;
+                        if (_systemSwipe) {
+                          _handoffHome();
+                        } else if (_homeHandoff != null) {
+                          _restoreHome();
+                        }
                       },
                       onVerticalDragStart: (_) {
                         if (_systemSwipe) return;

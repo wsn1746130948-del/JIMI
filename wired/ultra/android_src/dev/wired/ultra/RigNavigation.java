@@ -18,6 +18,7 @@ public final class RigNavigation {
 
     public RigNavigation(Activity activity, boolean anchorHome) {
         this.window = activity.getWindow();
+        if (Build.VERSION.SDK_INT >= 33) activity.setRecentsScreenshotEnabled(false);
         this.anchorHome = anchorHome;
         content = activity.findViewById(android.R.id.content);
         if (Build.VERSION.SDK_INT >= 30) {

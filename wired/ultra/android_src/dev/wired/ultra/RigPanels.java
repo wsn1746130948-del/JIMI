@@ -3,7 +3,6 @@ package dev.wired.ultra;
 import android.app.Activity;
 import android.app.KeyguardManager;
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -17,6 +16,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -51,10 +51,6 @@ final class RigPanels {
         IO.execute(() -> { if (owner == null) clear(); });
     }
 
-    private SharedPreferences tasks() {
-        return app.getSharedPreferences("wired.ultra.device.tasks", Context.MODE_PRIVATE);
-    }
-
     private static boolean text(Object value, int limit) {
         if (!(value instanceof String)) return false;
         String s = (String) value;
@@ -66,9 +62,9 @@ final class RigPanels {
     }
 
     // Serialized by the host's inventory executor and guarded across Activity recreation.
-    List<Map<String, Object>> getTasks() throws JSONException {
+    List<Map<String, Object>> getTasks() throws JSONException, GeneralSecurityException, IOException {
         synchronized (TASKS) {
-            JSONArray rows = new JSONArray(tasks().getString("tasks", "[]"));
+            JSONArray rows = new JSONArray(new RigPrivateTasks(app).read());
             List<Map<String, Object>> out = new ArrayList<>();
             HashSet<String> ids = new HashSet<>();
             if (rows.length() > 100) throw new JSONException("invalid task count");
@@ -87,11 +83,11 @@ final class RigPanels {
         }
     }
 
-    private boolean persist(List<Map<String, Object>> items) {
-        return tasks().edit().putString("tasks", new JSONArray(items).toString()).commit();
+    private boolean persist(List<Map<String, Object>> items) throws GeneralSecurityException, IOException {
+        return new RigPrivateTasks(app).write(new JSONArray(items).toString());
     }
 
-    boolean saveTask(Object raw) throws JSONException {
+    boolean saveTask(Object raw) throws JSONException, GeneralSecurityException, IOException {
         if (!(raw instanceof Map)) return false;
         Map<?, ?> input = (Map<?, ?>) raw;
         if (!(input.get("id") instanceof String) || !text(input.get("text"), 180)
@@ -118,7 +114,7 @@ final class RigPanels {
         }
     }
 
-    boolean removeTask(Object raw) throws JSONException {
+    boolean removeTask(Object raw) throws JSONException, GeneralSecurityException, IOException {
         if (!(raw instanceof String) || !validTaskId((String) raw)) return false;
         synchronized (TASKS) {
             List<Map<String, Object>> all = getTasks();

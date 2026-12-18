@@ -580,12 +580,19 @@ class _ConversationState extends State<_Conversation>
       ));
     }
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text(menu.app, style: const TextStyle(color: _mint, fontSize: 16)),
+      Text(menu.app,
+          style: const TextStyle(
+              color: Colors.white, fontWeight: FontWeight.w500, fontSize: 20)),
       const SizedBox(height: 10),
-      Wrap(spacing: 8, runSpacing: 6, children: [
+      Wrap(spacing: 8, runSpacing: 2, children: [
         for (final entry in menu.items.entries)
           ActionChip(
             key: ValueKey('screen-target-${entry.key}'),
+            backgroundColor: const Color(0xff293749),
+            shape: const StadiumBorder(),
+            side: BorderSide.none,
+            labelStyle: const TextStyle(color: Color(0xffebf3ff), fontSize: 15),
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
             label: Text(entry.value),
             onPressed: () {
               FocusScope.of(context).unfocus();
@@ -743,9 +750,11 @@ class _ConversationState extends State<_Conversation>
             constraints: BoxConstraints(
                 maxHeight: height + MediaQuery.paddingOf(context).bottom,
                 maxWidth: 590),
-            decoration: const BoxDecoration(
-              borderRadius: BorderRadius.vertical(top: Radius.circular(32)),
-              color: Color(0xff151e2b),
+            decoration: BoxDecoration(
+              borderRadius: menu == null
+                  ? const BorderRadius.vertical(top: Radius.circular(32))
+                  : BorderRadius.circular(30),
+              color: const Color(0xff151e2b),
             ),
             child: child),
         child: SafeArea(

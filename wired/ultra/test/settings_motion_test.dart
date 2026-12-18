@@ -23,14 +23,22 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   final actions = <Object?>[];
   final writes = <Object?>[];
+  final security = <String, dynamic>{};
+  var securityReads = 0;
   setUp(() {
     actions.clear();
     writes.clear();
+    security.clear();
+    securityReads = 0;
     messenger.setMockMethodCallHandler(
         SystemChannels.platform, (_) async => null);
     messenger.setMockMethodCallHandler(_host, (call) async {
       switch (call.method) {
         case 'snapshot':
+          if (call.arguments == 'dataProtection') {
+            securityReads++;
+            return {...security};
+          }
           return {'profile': 'normal', 'writeSettings': true};
         case 'apps':
           return <dynamic>[];
@@ -171,6 +179,57 @@ void main() {
     await _open(t, 'os-back');
     expect(_key('home-settings'), findsOneWidget);
   }, size: const Size(320, 568));
+
+  check('Security checks run on demand and refresh without changing settings',
+      (t) async {
+    security.addAll({
+      'credential': false,
+      'patch': '2024-01-05',
+      'disk': 'perUser',
+      'key': 'tee',
+      'tasks': 'legacy',
+      'screen': true
+    });
+    await _open(t, 'home-settings');
+    expect(securityReads, 0);
+    await t.ensureVisible(_key('os-dataProtection'));
+    await _open(t, 'os-dataProtection');
+    expect(securityReads, 1);
+    expect(find.text('未设置'), findsOneWidget);
+    expect(find.text('2024-01-05'), findsOneWidget);
+    expect(find.text('按用户加密'), findsOneWidget);
+    expect(find.text('下次保存时加密'), findsOneWidget);
+    expect(find.text('可信执行环境'), findsOneWidget);
+    expect(find.text('服务已连接'), findsOneWidget);
+    await _open(t, 'os-disk');
+    expect(actions, isEmpty);
+    await _open(t, 'os-security');
+    expect(actions, ['security']);
+    security.addAll({'credential': true, 'tasks': 'sealed', 'screen': false});
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _rest(t);
+    expect(securityReads, 2);
+    expect(find.text('已设置'), findsOneWidget);
+    expect(find.text('已加密'), findsOneWidget);
+    expect(find.text('未连接'), findsOneWidget);
+    await _open(t, 'os-back');
+    expect(_key('os-localTasks'), findsNothing);
+  });
+
+  check('Unknown security states never display a successful result', (t) async {
+    await _open(t, 'home-settings');
+    await t.drag(_key('os-wifi'), const Offset(0, -420));
+    await _rest(t);
+    await _open(t, 'os-dataProtection');
+    expect(find.text('无法确认'), findsWidgets);
+    expect(find.text('已加密'), findsNothing);
+    security.addAll({'tasks': 'empty', 'key': 'software'});
+    await _open(t, 'security-retry');
+    expect(find.text('写入时加密'), findsOneWidget);
+    expect(find.text('软件保护'), findsOneWidget);
+    expect(actions, isEmpty);
+  }, size: const Size(320, 620));
 
   check('With motion reduced both pages can be opened and dismissed in place',
       (t) async {

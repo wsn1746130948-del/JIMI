@@ -25,6 +25,7 @@ public final class RigScreenService extends AccessibilityService {
     private WindowManager.LayoutParams original;
     private boolean subscribed;
     private int generation;
+    static boolean isConnected() { return active != null; }
 
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
@@ -141,7 +142,9 @@ public final class RigScreenService extends AccessibilityService {
             int w = window.getDecorView().getWidth();
             int h = window.getDecorView().getHeight();
             panel.width = Math.min(w - Math.round(24 * density), Math.round(500 * density));
-            panel.height = Math.min(Math.round(h * .63f), Math.round(390 * density));
+            float font = host.getResources().getConfiguration().fontScale;
+            int heightDp = w / density < 375 || font > 1.15f ? 390 : 322;
+            panel.height = Math.min(Math.round(h * .63f), Math.round(heightDp * density));
             panel.y = Math.round(14 * density);
             panel.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL |
                     WindowManager.LayoutParams.FLAG_DIM_BEHIND;

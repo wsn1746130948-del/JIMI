@@ -563,8 +563,9 @@ void main() {
     double angle() =>
         t.widget<ValueListenableBuilder<double>>(pose).valueListenable.value;
 
-    // A matching system wallpaper is only a transition backdrop. Neither the
-    // sky nor the portrait should be clipped to the glass dock while visible.
+    // Only a system swipe over matching art may retire the duplicate layers.
+    t.view.systemGestureInsets = const FakeViewPadding(bottom: 24);
+    addTearDown(t.view.resetSystemGestureInsets);
     int dockClips() {
       final scene = t.widget<GlassScene>(find.byType(GlassScene));
       final sample = scene.captureRegion!;
@@ -594,11 +595,26 @@ void main() {
     expect(angle(), closeTo(0, .01));
     expect(dockClips(), 0);
 
+    final edge = await t.startGesture(const Offset(210, 855));
+    await edge.moveBy(const Offset(0, -60));
+    await t.pump();
+    expect(dockClips(), greaterThan(0));
+    await edge.cancel();
+    await t.pump(const Duration(milliseconds: 240));
+    expect(dockClips(), greaterThan(0));
+    await t.pump(const Duration(milliseconds: 650));
+    expect(dockClips(), 0);
+
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     device.preferences.remove('sharedArt');
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await _frames(t);
     expect(device.args('sharedArt'), isNotEmpty);
+    final unmatched = await t.startGesture(const Offset(210, 855));
+    await unmatched.moveBy(const Offset(0, -60));
+    await t.pump();
+    expect(dockClips(), 0);
+    await unmatched.cancel();
     expect(dockClips(), 0);
     expect(t.getRect(figure), bounds);
     expect(find.byKey(const Key('rig-text')), findsNothing);
