@@ -1,7 +1,7 @@
 library;
 
 import 'dart:async';
-import 'dart:io' show Directory, File, Platform;
+import 'dart:io' show Directory, File, FileSystemEvent, Platform;
 import 'dart:math' as math;
 import 'package:engine_core/host.dart';
 import 'package:engine_motion/glass.dart';
@@ -188,6 +188,9 @@ class _SurfaceState extends State<_Surface>
   // A system wallpaper and a Flutter cel can have different compositor
   // zoom. Never hand off between them while the HOME window is visible.
   final _paintScene = ValueNotifier(true);
+  bool _systemSwipe = false;
+  bool _backgrounded = false;
+  bool _profilePending = false;
   bool _androidCenter = false;
   double _pull = 0;
   final _settingsKey = GlobalKey();
@@ -401,7 +404,8 @@ class _SurfaceState extends State<_Surface>
     }
     _events = host.events.listen((name) {
       if (name == 'profileChanged') {
-        unawaited(_sync());
+        _profilePending = _pulse?.isActive != true;
+        if (!_profilePending) unawaited(_sync());
         return;
       }
       if (name == 'assist' && widget.assistant && !_inConversation) {
@@ -409,6 +413,9 @@ class _SurfaceState extends State<_Surface>
         _talk();
       }
       if (name == 'home' || name == 'openShade') {
+        // Don't let the tail of an interrupted pointer gesture reopen the
+        // drawer after Android already resolved that gesture as HOME.
+        _systemSwipe = true;
         _cancelLaunch();
         final sheet = _sheetContext;
         if (sheet != null && sheet.mounted) {
@@ -431,7 +438,7 @@ class _SurfaceState extends State<_Surface>
               !_ultra &&
               _videoOrigin == null) {
             _pull = 0;
-            _select(1);
+            if (_index != 1 || !_page.isAnimating) _select(1);
             return;
           }
           FocusManager.instance.primaryFocus?.unfocus();
@@ -497,19 +504,20 @@ class _SurfaceState extends State<_Surface>
     _pulse?.cancel();
     final now = DateTime.now();
     final nextMinute = 60000 - now.second * 1000 - now.millisecond;
-    final period = _ultra ? 60000 : 30000;
-    _pulse =
-        Timer(Duration(milliseconds: math.min(period, nextMinute + 35)), () {
+    // Hardware controls need a live reading. A resting launcher can sample
+    // once at the clock rollover. System power protections run independently.
+    final period = _index == 0 ? 30000 : nextMinute + 35;
+    _pulse = Timer(Duration(milliseconds: period), () {
       if (!mounted) return;
       _sync();
       _scheduleSnapshot();
     });
   }
 
-  void _resume() {
+  void _resume({bool refresh = true}) {
     _pulse?.cancel();
     _refreshApps();
-    _sync();
+    if (refresh) _sync();
     _scheduleSnapshot();
     _syncAudio();
   }
@@ -526,66 +534,87 @@ class _SurfaceState extends State<_Surface>
   @override
   void didHaveMemoryPressure() {
     _cancelIconWarmup();
-    _icons.removeWhere((id, _) => !_pins.contains(id));
+    _releaseExtraIcons();
+  }
+
+  void _releaseExtraIcons({int warm = 0}) {
+    final keep = {
+      ..._pins,
+      ..._apps
+          .map((app) => app.id)
+          .where((id) => !_pins.contains(id))
+          .take(warm),
+    };
+    _icons.removeWhere((id, value) {
+      if (keep.contains(id)) return false;
+      if (value is Uint8List) {
+        PaintingBinding.instance.imageCache.evict(_iconProvider(value));
+      }
+      return true;
+    });
   }
 
   void _syncAudio() {
-    _audioPulse?.cancel();
     if (Platform.isAndroid &&
         !_ultra &&
         _index == 1 &&
         _tab == 1 &&
         !_editing &&
         _pulse?.isActive == true) {
-      _audioPulse =
-          Timer.periodic(const Duration(seconds: 1), (_) => _playback());
-      _playback();
+      _audioPulse ??= rigPlaybackSignal(Directory.systemTemp)
+          .listen((playing) => _playing.value = playing);
     } else {
-      _playing.value = false;
+      _stopAudioPulse();
     }
   }
 
-  Timer? _audioPulse;
+  StreamSubscription<bool>? _audioPulse;
   final _playing = ValueNotifier<bool>(false);
 
-  // Only an empty, fresh heartbeat file marks actual JIMI audio playback.
-  // The desktop has no access to text, account tokens, or audio through it.
-  Future<void> _playback() async {
-    if (_tab != 1 || _index != 1 || _editing) return;
-    final marker = File('${Directory.systemTemp.path}/rig-playing');
-    final modified = (await marker.stat()).modified;
-    final age = DateTime.now().difference(modified).inMilliseconds;
-    final playing = age >= 0 && age < 1800;
-    if (mounted && _audioPulse?.isActive == true) {
-      _playing.value = playing;
-    }
+  void _stopAudioPulse() {
+    _audioPulse?.cancel();
+    _audioPulse = null;
+    _playing.value = false;
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Android's app switcher can expose the HOME buffer on either side of
+    // hidden/inactive. Only a fully paused engine may retire the art plane.
+    _paintScene.value = state != AppLifecycleState.paused;
     if (state == AppLifecycleState.resumed) {
-      _paintScene.value = true;
-      _resume();
-      if (Platform.isAndroid && !_editing) unawaited(_refreshCharacter());
-      if (_sharedArt.isNotEmpty) unawaited(_refreshSharedArt());
+      final reload = _backgrounded ||
+          _profilePending ||
+          _index == 0 ||
+          _info['home'] == null ||
+          _lastMinute != DateTime.now().millisecondsSinceEpoch ~/ 60000;
+      _resume(refresh: reload);
+      _profilePending = false;
+      if (_backgrounded && Platform.isAndroid && !_editing) {
+        unawaited(_refreshCharacter());
+      }
+      if (_backgrounded && _sharedArt.isNotEmpty)
+        unawaited(_refreshSharedArt());
+      _backgrounded = false;
     } else {
       if (_info.containsKey('wifiSsid')) {
         setState(_clearNetworkName);
       }
       _chatCache.clear();
       _cancelLaunch();
-      if (state == AppLifecycleState.paused ||
-          state == AppLifecycleState.hidden) {
-        _paintScene.value = false;
+      if (!_backgrounded &&
+          (state == AppLifecycleState.paused ||
+              state == AppLifecycleState.hidden)) {
+        _backgrounded = true;
         _videos.onBackground();
+        if (_index == 1) _releaseExtraIcons(warm: conservePower(_info) ? 0 : 8);
       }
       ++_snapshotGeneration;
       _appRefresh?.cancel();
       _cancelIconWarmup();
       _pulse?.cancel();
       _shadeRetry?.cancel();
-      _audioPulse?.cancel();
-      _playing.value = false;
+      _stopAudioPulse();
     }
   }
 
@@ -793,6 +822,7 @@ class _SurfaceState extends State<_Surface>
   }
 
   void _select(int index, {double velocity = 0}) {
+    if (index == _index && _page.value == index && !_page.isAnimating) return;
     if (index != 2) FocusManager.instance.primaryFocus?.unfocus();
     if (index != _index) HapticFeedback.selectionClick();
     if (index != 0 && _index == 0) _clearNetworkName();
@@ -996,16 +1026,33 @@ class _SurfaceState extends State<_Surface>
                     resizeToAvoidBottomInset: _tab != 1 && _index == 1,
                     body: GestureDetector(
                       behavior: HitTestBehavior.opaque,
+                      onVerticalDragDown: (d) {
+                        // Reserve only the real system gesture edge. Above
+                        // the edge the drawer still follows the same finger.
+                        final edge = math.max(
+                            MediaQuery.systemGestureInsetsOf(context).bottom,
+                            MediaQuery.viewPaddingOf(context).bottom);
+                        _systemSwipe = _index == 1 &&
+                            _tab == 1 &&
+                            _page.value == 1 &&
+                            d.globalPosition.dy >=
+                                MediaQuery.sizeOf(context).height - edge;
+                      },
                       onVerticalDragStart: (_) {
+                        if (_systemSwipe) return;
                         _pull = 0;
                         _page.stop();
                       },
-                      onVerticalDragUpdate: (d) => _dragBy(d.delta.dy),
-                      onVerticalDragEnd: (d) =>
-                          _releasePage(d.primaryVelocity ?? 0),
+                      onVerticalDragUpdate: (d) {
+                        if (!_systemSwipe) _dragBy(d.delta.dy);
+                      },
+                      onVerticalDragEnd: (d) {
+                        if (!_systemSwipe) _releasePage(d.primaryVelocity ?? 0);
+                      },
                       onVerticalDragCancel: () {
                         _pull = 0;
-                        _select(_index);
+                        if (!_systemSwipe && !_page.isAnimating)
+                          _select(_index);
                       },
                       child: ValueListenableBuilder<String>(
                         valueListenable: _character,

@@ -1,6 +1,5 @@
 package dev.wired.guard;
 
-import android.app.Activity;
 import android.app.KeyguardManager;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
@@ -9,20 +8,14 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
-import android.graphics.Color;
-import android.graphics.Insets;
 import android.graphics.Paint;
-import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.LayerDrawable;
-import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
-import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
@@ -37,8 +30,7 @@ import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
 import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 
 /** A local picker. Launching this activity never specifies or changes a HOME. */
-public final class DesktopActivity extends Activity {
-    private static final int WHITE = 0xFFF4F9FF, MUTED = 0xFFBAD0EA, BLUE = 0xFFA2DFFF;
+public final class DesktopActivity extends GuardPage {
     private LinearLayout cards;
     private TextView message, apply, settings;
     private DesktopHome current, selected, pending;
@@ -46,53 +38,10 @@ public final class DesktopActivity extends Activity {
     private volatile int generation;
     private boolean busy, failed;
 
-    private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
-
-    private GradientDrawable glass(int top, int bottom, int stroke) {
-        GradientDrawable fill = new GradientDrawable(GradientDrawable.Orientation.TL_BR, new int[]{top, bottom});
-        fill.setCornerRadius(dp(23));
-        fill.setStroke(dp(1), stroke);
-        return fill;
-    }
-
-    private LinearLayout box(boolean vertical) {
-        LinearLayout layout = new LinearLayout(this);
-        layout.setOrientation(vertical ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
-        if (!vertical) layout.setGravity(Gravity.CENTER_VERTICAL);
-        return layout;
-    }
-
     private void add(LinearLayout parent, View child, int top) {
         LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
         size.topMargin = dp(top);
         parent.addView(child, size);
-    }
-
-    private TextView text(String value, int size, int color, boolean bold) {
-        TextView label = new TextView(this);
-        label.setText(value);
-        label.setTextSize(size);
-        label.setTextColor(color);
-        label.setIncludeFontPadding(false);
-        if (bold) label.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        return label;
-    }
-
-    private void interactive(View view, GradientDrawable background, View.OnClickListener click) {
-        view.setFilterTouchesWhenObscured(true);
-        view.setFocusable(true);
-        view.setBackground(new RippleDrawable(ColorStateList.valueOf(0x36FFFFFF), background, null));
-        view.setOnClickListener(click);
-    }
-
-    private TextView button(String label, boolean primary, View.OnClickListener click) {
-        TextView view = text(label, primary ? 17 : 15, primary ? 0xFF082547 : WHITE, true);
-        view.setGravity(Gravity.CENTER);
-        view.setMinHeight(dp(primary ? 54 : 48));
-        view.setPadding(dp(17), dp(10), dp(17), dp(10));
-        interactive(view, primary ? glass(0xFFB8EBFF, 0xFF8BC6FF, 0xBBD5F6FF)
-                : glass(0x15FFFFFF, 0x07FFFFFF, 0x30FFFFFF), click);
-        return view;
     }
 
     @Override protected void onCreate(Bundle state) {
@@ -100,39 +49,18 @@ public final class DesktopActivity extends Activity {
         Window window = getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         window.setHideOverlayWindows(true);
-        window.setDecorFitsSystemWindows(false);
-        window.setStatusBarColor(Color.TRANSPARENT);
-        window.setNavigationBarColor(Color.TRANSPARENT);
-        window.setNavigationBarContrastEnforced(false);
+        LinearLayout root = box(true);
+        edgeToEdge(root);
+        heading(root, "切换桌面", null, v -> finish());
         ScrollView page = new ScrollView(this);
-        GradientDrawable glow = new GradientDrawable();
-        glow.setGradientType(GradientDrawable.RADIAL_GRADIENT);
-        glow.setGradientCenter(.92f, .07f);
-        glow.setGradientRadius(dp(400));
-        glow.setColors(new int[]{0x724682DB, 0x004682DB});
-        page.setBackground(new LayerDrawable(new android.graphics.drawable.Drawable[]{
-                new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                        new int[]{0xFF10213C, 0xFF071123}), glow}));
-        page.setOnApplyWindowInsetsListener((view, insets) -> {
-            Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            int inset = Math.max(dp(20), (getWindowManager().getCurrentWindowMetrics().getBounds().width()
-                    - bars.left - bars.right - dp(480)) / 2);
-            view.setPadding(bars.left + inset, bars.top + dp(14), bars.right + inset, bars.bottom + dp(24));
-            return insets;
-        });
         page.setVerticalScrollBarEnabled(false);
         LinearLayout body = box(true);
+        body.setPaddingRelative(dp(18), 0, dp(18), dp(24));
         page.addView(body, MATCH_PARENT, WRAP_CONTENT);
-        LinearLayout header = box(false);
-        TextView brand = text("JIMI OS", 15, BLUE, true);
-        brand.setLetterSpacing(.13f);
-        header.addView(brand, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1));
-        header.addView(button("关闭", false, v -> finish()));
-        add(body, header, 0);
-        add(body, text("切换桌面", 30, WHITE, true), 26);
+        root.addView(page, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
         cards = box(true);
-        add(body, cards, 12);
-        message = text("", 14, MUTED, false);
+        add(body, cards, 0);
+        message = text("", 14, muted, false);
         message.setLineSpacing(dp(4), 1);
         message.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(body, message, 18);
@@ -144,10 +72,11 @@ public final class DesktopActivity extends Activity {
                 startActivity(new Intent(Settings.ACTION_HOME_SETTINGS).setPackage("com.android.settings"));
             } catch (RuntimeException missing) {
                 message.setText("请从系统设置的默认应用中选择主屏幕应用");
+                message.setVisibility(View.VISIBLE);
             }
         });
         add(body, settings, 12);
-        setContentView(page);
+        setContentView(root);
     }
 
     private View preview(DesktopHome home) {
@@ -158,26 +87,22 @@ public final class DesktopActivity extends Activity {
                 super.onDraw(canvas);
                 canvas.scale(getWidth() / 60f, getHeight() / 80f);
                 if (character) {
-                    paint.setColor(0xD1E1F3FF);
+                    paint.setColor(accent);
                     canvas.drawCircle(30, 27, 12, paint);
                     canvas.drawRoundRect(11, 41, 49, 68, 13, 13, paint);
                 } else {
-                    int[] palette = {0xFFB0EDFF, 0xFFFFDABD, 0xFFE1D7FF, 0xFFB7F0DF};
+                    paint.setColor(muted);
                     for (int i = 0; i < 9; i++) {
-                        paint.setColor(palette[i % 4]);
                         canvas.drawCircle(14 + i % 3 * 16, 16 + i / 3 * 16, 5, paint);
                     }
                 }
-                paint.setColor(0xDDF7FBFF);
+                paint.setColor(selectedFill);
                 canvas.drawRoundRect(6, 60, 54, 74, 7, 7, paint);
-                paint.setColor(0xFF6286BE);
+                paint.setColor(accent);
                 for (int x = 15; x < 50; x += 10) canvas.drawCircle(x, 67, 3, paint);
             }
         };
-        GradientDrawable fill = character ? glass(0xFF5C87D1, 0xFF315878, 0x5CFFFFFF)
-                : glass(0xFF6266AC, 0xFF373867, 0x5CFFFFFF);
-        fill.setCornerRadius(dp(13));
-        icon.setBackground(fill);
+        icon.setBackground(shape(surface, 13));
         return icon;
     }
 
@@ -188,20 +113,19 @@ public final class DesktopActivity extends Activity {
         tile.addView(preview(home), dp(60), dp(80));
         LinearLayout detail = box(true);
         detail.setPadding(dp(14), 0, 0, 0);
-        if (home == current) add(detail, text("当前桌面", 12, BLUE, true), 0);
-        add(detail, text(home.title, 19, WHITE, true), home == current ? 4 : 0);
-        add(detail, text(home == DesktopHome.CHARACTER ? "角色互动与设备助手" : "原版布局与切换动画",
-                13, MUTED, false), 6);
+        add(detail, text(home.title, 18, ink, false), 0);
+        if (home == current) add(detail, text("当前桌面", 14, accent, false), 5);
         tile.addView(detail, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1));
         RadioButton radio = new RadioButton(this);
-        radio.setButtonTintList(ColorStateList.valueOf(chosen ? BLUE : 0x779AB9DD));
+        radio.setButtonTintList(ColorStateList.valueOf(chosen ? accent : muted));
         radio.setChecked(chosen);
         radio.setClickable(false);
         radio.setFocusable(false);
         radio.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         tile.addView(radio);
-        interactive(tile, chosen ? glass(0x425AABFD, 0x234B93DA, 0xD291D5FF)
-                : glass(0x22ECF6FF, 0x0EBEDAFF, 0x36FFFFFF), v -> {
+        GradientDrawable background = shape(chosen ? selectedFill : container, 22);
+        if (chosen) background.setStroke(dp(2), accent);
+        action(tile, background, v -> {
             if (!foreground() || current == null || busy) return;
             selected = home;
             failed = false;
@@ -214,12 +138,13 @@ public final class DesktopActivity extends Activity {
 
     private void render() {
         cards.removeAllViews();
-        for (DesktopHome home : DesktopHome.values()) add(cards, card(home), 14);
+        for (DesktopHome home : DesktopHome.values()) add(cards, card(home), 12);
         boolean switching = current != selected;
+        message.setVisibility(current == null || failed || switching ? View.VISIBLE : View.GONE);
         message.setText(current == null ? "无法确认两个桌面及当前默认应用，请在系统设置中选择。"
                 : failed ? "未能确认切换结果，可在系统设置中选择桌面。"
                 : switching ? "切换默认桌面时，Magisk 可能会请求授权「JIMI OS 守护」。"
-                : "切换桌面会保留各自的布局和应用数据。");
+                : "");
         apply.setVisibility(current == null ? View.GONE : View.VISIBLE);
         apply.setEnabled(!busy);
         if (selected != null) apply.setText(busy ? "正在确认…" : (switching ? "切换到" : "打开") + selected.title);

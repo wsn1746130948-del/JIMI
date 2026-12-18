@@ -391,7 +391,9 @@ class _ConversationState extends State<_Conversation>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _brain = DeviceBrain(widget.host,
-        changeCharacter: widget.onCharacter, onRoute: widget.onRoute)
+        systemAssistant: widget.system,
+        changeCharacter: widget.onCharacter,
+        onRoute: widget.onRoute)
       ..addListener(_update);
     if (widget.system) {
       _assistEvents = widget.host.events.listen((event) {
@@ -402,7 +404,8 @@ class _ConversationState extends State<_Conversation>
       if (!mounted) return;
       // Do not record through the sheet's dismiss animation.
       ModalRoute.of(context)?.popped.then((_) {
-        if (mounted && (_brain.voiceActive || _brain.planning)) _brain.cancel();
+        if (mounted && (_brain.voiceActive || _planMode || _brain.planning))
+          _brain.cancel();
       });
       if (widget.system) _beginInvocation();
     });
@@ -433,6 +436,10 @@ class _ConversationState extends State<_Conversation>
 
   void _update() {
     if (!mounted) return;
+    if (_brain.state == 'screenRequest') {
+      _planMode = true;
+      _fill(_brain.transcript);
+    }
     if (_brain.transcript != _transcript || _brain.state == 'thinking') {
       _transcript = _brain.transcript;
       if (!_planMode && _transcript.isNotEmpty) _fill(_transcript);
@@ -524,11 +531,13 @@ class _ConversationState extends State<_Conversation>
             border: Border.all(color: Colors.white.withAlpha(28))),
         padding: const EdgeInsets.all(16),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Text(_brain.transcript,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: _muted)),
-          const SizedBox(height: 8),
+          if (_brain.transcript.isNotEmpty) ...[
+            Text(_brain.transcript,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: _muted)),
+            const SizedBox(height: 8)
+          ],
           Semantics(
               liveRegion: true,
               child: Text(shown.description,
@@ -556,6 +565,36 @@ class _ConversationState extends State<_Conversation>
           ),
         ]),
       );
+
+  Widget _screenPanel(ScreenMenu? menu) {
+    if (menu == null) {
+      return Center(
+          child: FilledButton.tonalIcon(
+        key: const Key('screen-scan'),
+        onPressed: () {
+          FocusScope.of(context).unfocus();
+          unawaited(_brain.scanScreen());
+        },
+        icon: const Icon(Icons.center_focus_strong_rounded),
+        label: const Text('识别屏幕'),
+      ));
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(menu.app, style: const TextStyle(color: _mint, fontSize: 16)),
+      const SizedBox(height: 10),
+      Wrap(spacing: 8, runSpacing: 6, children: [
+        for (final entry in menu.items.entries)
+          ActionChip(
+            key: ValueKey('screen-target-${entry.key}'),
+            label: Text(entry.value),
+            onPressed: () {
+              FocusScope.of(context).unfocus();
+              unawaited(_brain.selectButton(menu, entry.key));
+            },
+          )
+      ]),
+    ]);
+  }
 
   Future<void> _copy() async {
     final text = _history.isEmpty ? '' : _history.last.response;
@@ -637,6 +676,7 @@ class _ConversationState extends State<_Conversation>
   Widget build(BuildContext context) {
     final mode = _brain.state;
     final proposal = _brain.proposal;
+    final menu = _brain.menu;
     final portrait = ValueListenableBuilder<String>(
         valueListenable: widget.character,
         builder: (context, value, child) => AnimatedSwitcher(
@@ -676,16 +716,22 @@ class _ConversationState extends State<_Conversation>
         mode != 'error';
     final hasNotice = _notice.isNotEmpty || (!busy && accessHint.isNotEmpty);
     final textHeight = MediaQuery.textScalerOf(context).scale(16);
-    final sheetHeight = shortSheet
-        ? (hasNotice ? 241.0 : 186.0) + math.max(0.0, textHeight - 16) * 3
-        : _history.isEmpty &&
-                (mode == 'listening' ||
-                    _brain.voiceActive ||
-                    mode == 'idle' && _brain.answer.isEmpty)
-            ? 474.0
-            : 580.0;
+    final sheetHeight = _planMode &&
+            widget.system &&
+            menu == null &&
+            proposal == null &&
+            !busy
+        ? 306.0
+        : shortSheet
+            ? (hasNotice ? 241.0 : 186.0) + math.max(0.0, textHeight - 16) * 3
+            : _history.isEmpty &&
+                    (mode == 'listening' ||
+                        _brain.voiceActive ||
+                        mode == 'idle' && _brain.answer.isEmpty)
+                ? 474.0
+                : 580.0;
     return Padding(
-      padding: EdgeInsets.only(bottom: keyboard),
+      padding: EdgeInsets.only(bottom: menu == null ? keyboard : 0),
       child: TweenAnimationBuilder<double>(
         tween: Tween(end: sheetHeight),
         duration: MediaQuery.disableAnimationsOf(context)
@@ -714,7 +760,7 @@ class _ConversationState extends State<_Conversation>
                 Padding(
                   padding: const EdgeInsets.fromLTRB(20, 7, 8, 0),
                   child: Row(children: [
-                    if (compact && !overPortrait)
+                    if (compact && !overPortrait && !_planMode)
                       SizedBox(width: 57, height: 47, child: portrait)
                     else
                       const Icon(Icons.graphic_eq_rounded,
@@ -777,7 +823,12 @@ class _ConversationState extends State<_Conversation>
                       const EdgeInsets.symmetric(horizontal: 19, vertical: 6),
                   children: [
                     if (proposal != null) _confirmation(proposal),
-                    if (!compact && !overPortrait && proposal == null)
+                    if (_planMode && widget.system && proposal == null && !busy)
+                      _screenPanel(menu),
+                    if (!_planMode &&
+                        !compact &&
+                        !overPortrait &&
+                        proposal == null)
                       SizedBox(
                           height: _history.isEmpty && !busy && !_planMode
                               ? (widget.character.value == 'anime' ? 226 : 182)
@@ -849,10 +900,13 @@ class _ConversationState extends State<_Conversation>
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 16),
                   child: Row(children: [
-                    const Expanded(
-                      child: Text('仅将本条发给 AI，确认后才执行',
+                    Expanded(
+                      child: Text(
+                          menu == null
+                              ? '仅将本条发给 AI，确认后才执行'
+                              : '直接点选留在本机，提问会发送按钮名和指令',
                           textAlign: TextAlign.center,
-                          style: TextStyle(color: _muted, fontSize: 13)),
+                          style: const TextStyle(color: _muted, fontSize: 13)),
                     ),
                     if (!showHeader)
                       TextButton(onPressed: _exitPlan, child: const Text('取消')),

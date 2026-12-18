@@ -157,6 +157,7 @@ public class RigHomeActivity extends FlutterActivity {
     }
 
     @Override protected void onPause() {
+        if (this instanceof RigAssistActivity) RigScreenService.leave(this);
         if (panels != null) panels.cancel();
         if (voice != null) voice.cancel();
         super.onPause();
@@ -254,6 +255,9 @@ public class RigHomeActivity extends FlutterActivity {
                 case "aiCancel":
                     ai.cancel();
                     result.success(true);
+                    return;
+                case "screenScan": case "screenCheck": case "screenClick": case "screenClear":
+                    RigScreenService.handle(this, call.method, call.arguments, result);
                     return;
                 case "consumeAssist":
                     if (this instanceof RigAssistActivity) {
@@ -416,7 +420,7 @@ public class RigHomeActivity extends FlutterActivity {
         Intent target;
         switch (name) {
             case "recents":
-                return RigGlobalService.openTaskCards(this) || RigGlobalService.perform("recents");
+                return RigGlobalService.perform("recents") || RigGlobalService.openTaskCards(this);
             case "wifiNamePermission":
                 if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
                         == android.content.pm.PackageManager.PERMISSION_GRANTED) {

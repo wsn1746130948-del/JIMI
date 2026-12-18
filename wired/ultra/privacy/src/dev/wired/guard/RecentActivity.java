@@ -2,20 +2,12 @@ package dev.wired.guard;
 
 import android.Manifest;
 import android.animation.ValueAnimator;
-import android.app.Activity;
 import android.app.ActivityManager;
 import android.app.KeyguardManager;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
-import android.content.res.ColorStateList;
-import android.graphics.Color;
-import android.graphics.Insets;
-import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.LayerDrawable;
-import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.text.TextUtils;
@@ -23,7 +15,6 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
-import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.PathInterpolator;
 import android.widget.ImageView;
@@ -42,9 +33,10 @@ import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
 import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
 
 /** Private foreground switcher. Never captures task contents or launches an app. */
-public final class RecentActivity extends Activity {
-    private static final int WHITE = 0xfff4f9ff, MUTED = 0xffb8cde9;
-    private static final int[] TINTS = {0x47478bff, 0x4459d4d7, 0x404e70fc, 0x448583fd};
+public final class RecentActivity extends GuardPage {
+    // One automatic snapshot per explicit launch. Returning from a system
+    // permission dialog must not silently start another privileged request.
+    private boolean readOnFocus = true;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private Future<?> pending;
     private volatile int generation;
@@ -74,111 +66,39 @@ public final class RecentActivity extends Activity {
 
     @Override public void onBackPressed() { dismissPanel(); }
 
-    private int dp(int n) {
-        return Math.round(n * getResources().getDisplayMetrics().density);
-    }
-
-    private LinearLayout box(boolean vertical) {
-        LinearLayout layout = new LinearLayout(this);
-        layout.setOrientation(vertical ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
-        layout.setGravity(Gravity.CENTER);
-        return layout;
-    }
-
-    private TextView text(String title, int size, int color) {
-        TextView view = new TextView(this);
-        view.setText(title);
-        view.setTextColor(color);
-        view.setTextSize(size);
-        view.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        view.setIncludeFontPadding(false);
-        return view;
-    }
-
-    private GradientDrawable glass(int radius) {
-        GradientDrawable surface = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{0x30dcefff, 0x12c5d5ff, 0x0c7898cf});
-        surface.setCornerRadius(dp(radius));
-        surface.setStroke(dp(1), 0x35e6f5ff);
-        return surface;
-    }
-
-    private GradientDrawable light(int tint, float x, float y, int radius) {
-        GradientDrawable glow = new GradientDrawable();
-        glow.setGradientType(GradientDrawable.RADIAL_GRADIENT);
-        glow.setGradientCenter(x, y);
-        glow.setGradientRadius(dp(radius));
-        glow.setColors(new int[]{tint, tint & 0xffffff});
-        return glow;
-    }
-
-    private void button(View view, Drawable surface, View.OnClickListener click) {
-        view.setFocusable(true);
-        view.setFilterTouchesWhenObscured(true);
-        view.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff), surface, null));
-        view.setOnClickListener(click);
-    }
-
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        readOnFocus = state == null;
         Window window = getWindow();
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         window.setHideOverlayWindows(true);
-        window.setDecorFitsSystemWindows(false);
-        window.setStatusBarColor(Color.TRANSPARENT);
-        window.setNavigationBarColor(Color.TRANSPARENT);
-        window.setNavigationBarContrastEnforced(false);
-
         LinearLayout root = box(true);
+        edgeToEdge(root);
         root.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
         root.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
         root.setSaveFromParentEnabled(false);
-        root.setBackground(new LayerDrawable(new Drawable[]{
-                new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                        new int[]{0xff132848, 0xff071123, 0xff080f1e}),
-                light(0x8a326ecb, .92f, .03f, 360),
-                light(0x4422678b, .01f, .7f, 320)}));
-        root.setOnApplyWindowInsetsListener((view, insets) -> {
-            Insets safe = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            int width = getWindowManager().getCurrentWindowMetrics().getBounds().width();
-            int inset = Math.max(dp(13), (width - safe.left - safe.right - dp(650)) / 2);
-            view.setPadding(safe.left + inset, safe.top + dp(14), safe.right + inset, safe.bottom);
-            return insets;
-        });
-
-        LinearLayout header = box(false);
-        header.setPadding(dp(8), dp(6), dp(6), dp(19));
-        TextView title = text("最近任务", 27, WHITE);
-        title.setAccessibilityHeading(true);
-        header.addView(title, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1));
-        TextView close = text("×", 27, WHITE);
-        close.setGravity(Gravity.CENTER);
-        close.setContentDescription("关闭");
-        button(close, glass(24), view -> dismissPanel());
-        header.addView(close, dp(48), dp(48));
-        root.addView(header, MATCH_PARENT, WRAP_CONTENT);
-
+        heading(root, "最近任务", null, view -> dismissPanel());
         scroll = new ScrollView(this);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         LinearLayout body = box(true);
-        body.setPadding(0, 0, 0, dp(24));
+        body.setGravity(Gravity.CENTER_HORIZONTAL);
+        body.setPaddingRelative(dp(12), 0, dp(12), dp(24));
         grid = box(true);
         body.addView(grid, MATCH_PARENT, WRAP_CONTENT);
-        status = text("", 15, MUTED);
+        status = text("", 15, muted, false);
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         status.setGravity(Gravity.CENTER);
         status.setPadding(dp(16), dp(48), dp(16), dp(20));
         body.addView(status, MATCH_PARENT, WRAP_CONTENT);
-        retry = text("重试", 15, WHITE);
+        retry = text("重新读取", 15, accent, true);
         retry.setGravity(Gravity.CENTER);
         retry.setVisibility(View.GONE);
-        button(retry, glass(24), view -> load(null));
+        action(retry, shape(selectedFill, 24), view -> load(null));
         body.addView(retry, dp(108), dp(48));
         scroll.addView(body, MATCH_PARENT, WRAP_CONTENT);
         root.addView(scroll, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
         setContentView(root);
-        if (state == null) rise(header, 12);
     }
 
     private static final class Card {
@@ -193,23 +113,20 @@ public final class RecentActivity extends Activity {
         }
     }
 
-    private View card(Card item, int index) {
+    private View card(Card item) {
         LinearLayout panel = box(true);
-        panel.setPadding(dp(12), dp(23), dp(12), dp(21));
-        GradientDrawable glow = light(TINTS[index % TINTS.length], .5f, .36f, 100);
-        glow.setCornerRadius(dp(28));
-        button(panel, new LayerDrawable(new Drawable[]{glass(28), glow}), v -> load(item.task));
+        panel.setGravity(Gravity.CENTER);
+        panel.setPadding(dp(12), dp(24), dp(12), dp(20));
+        action(panel, shape(container, 22), v -> load(item.task));
         ImageView icon = new ImageView(this);
         icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        icon.setBackground(glass(19));
-        icon.setClipToOutline(true);
         icon.setImageDrawable(item.icon);
-        panel.addView(icon, dp(64), dp(64));
-        TextView name = text(item.title, 16, WHITE);
+        panel.addView(icon, dp(56), dp(56));
+        TextView name = text(item.title, 16, ink, false);
         name.setSingleLine();
         name.setGravity(Gravity.CENTER);
         name.setEllipsize(TextUtils.TruncateAt.END);
-        name.setPadding(0, dp(15), 0, 0);
+        name.setPadding(0, dp(12), 0, 0);
         panel.addView(name, MATCH_PARENT, WRAP_CONTENT);
         return panel;
     }
@@ -222,7 +139,7 @@ public final class RecentActivity extends Activity {
             LinearLayout row = box(false);
             for (int j = 0; j < columns; j++) {
                 int index = i + j;
-                View cell = index < cards.size() ? card(cards.get(index), index) : new View(this);
+                View cell = index < cards.size() ? card(cards.get(index)) : new View(this);
                 LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1);
                 params.setMargins(dp(6), dp(6), dp(6), dp(6));
                 row.addView(cell, params);
@@ -230,7 +147,7 @@ public final class RecentActivity extends Activity {
             grid.addView(row, MATCH_PARENT, WRAP_CONTENT);
         }
         notice(cards.isEmpty() ? "暂无最近任务" : "", false);
-        if (!cards.isEmpty()) rise(grid, 24);
+        if (!cards.isEmpty()) rise(grid, 14);
     }
 
     private void notice(String text, boolean canRetry) {
@@ -260,6 +177,18 @@ public final class RecentActivity extends Activity {
         } catch (PackageManager.NameNotFoundException | RuntimeException unavailable) {
             return null;
         }
+    }
+
+    private void resumePanel() {
+        if (!resumed || !focused || busy || isFinishing() || isDestroyed()) return;
+        if (readOnFocus) {
+            readOnFocus = false;
+            if (active(generation)) {
+                load(null);
+                return;
+            }
+        }
+        if (grid.getChildCount() == 0 && status.getText().length() == 0) notice("", true);
     }
 
     private void load(TaskCatalog selected) {
@@ -352,21 +281,23 @@ public final class RecentActivity extends Activity {
 
     @Override protected void onNewIntent(Intent ignored) {
         super.onNewIntent(ignored);
+        if (busy) return;
         clear();
-        load(null);
+        readOnFocus = true;
+        resumePanel();
     }
 
     @Override protected void onResume() {
         super.onResume();
         resumed = true;
-        load(null);
+        resumePanel();
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         focused = hasFocus;
         if (hasFocus) {
-            load(null);
+            resumePanel();
         } else {
             boolean leaving = moving;
             clear();

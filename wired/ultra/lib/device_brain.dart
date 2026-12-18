@@ -11,7 +11,9 @@ export 'device_proposal.dart';
 
 /// Device commands stay local. One explicit question can start one AI call.
 class DeviceBrain extends ChangeNotifier {
-  DeviceBrain(this.host, {this.changeCharacter, this.onRoute});
+  DeviceBrain(this.host,
+      {this.changeCharacter, this.onRoute, this.systemAssistant = false});
+  final bool systemAssistant;
   final Future<bool> Function(String)? onRoute;
   final RigHost host;
   final Future<bool> Function(String value)? changeCharacter;
@@ -83,7 +85,7 @@ class DeviceBrain extends ChangeNotifier {
 
   Future<void> startListening({bool forPlan = false}) async {
     if (_closed || state == 'listening' || state == 'thinking') return;
-    _clearPlan();
+    _clearPlan(keepScreen: forPlan && state == 'preview');
     _planning = forPlan;
     final turn = ++_turn;
     _voiceActive = true;
@@ -204,6 +206,11 @@ class DeviceBrain extends ChangeNotifier {
     problem = '';
     transcript = text.trim();
     final key = devicePhrase(transcript);
+    if (systemAssistant && _clickIntent.hasMatch(key)) {
+      forgetTarget();
+      _set(turn, 'screenRequest', '');
+      return;
+    }
     final previous = _previous;
     forgetTarget();
     _set(turn, 'thinking', '正在查看设备…');
@@ -433,8 +440,93 @@ class DeviceBrain extends ChangeNotifier {
   static const _lifetime = Duration(seconds: 30);
   Timer? _expiry;
   Stopwatch? _age;
+  ScreenMenu? _menu;
+  static final _clickIntent =
+      RegExp(r'^(?:帮我|请|替我)?(?:点击|点一下|点开|按一下|识别屏幕|识别当前页面)');
+  ScreenMenu? get menu => _menu;
+  Timer? _screenTimeout;
+  bool _scanning = false;
 
-  void _clearPlan() {
+  void _forgetScreen() {
+    if (_menu == null && !_scanning) return;
+    _menu = null;
+    _scanning = false;
+    _screenTimeout?.cancel();
+    unawaited(_channel.invokeMethod<void>('screenClear').catchError((_) {}));
+  }
+
+  Future<void> scanScreen() async {
+    if (_closed || _planning || _scanning) return;
+    cancel();
+    final turn = ++_turn;
+    transcript = problem = '';
+    _scanning = true;
+    _set(turn, 'thinking', '正在识别按钮…');
+    try {
+      final result = await _channel
+          .invokeMapMethod<String, dynamic>('screenScan')
+          .timeout(const Duration(seconds: 5));
+      if (!_current(turn)) return;
+      _menu = ScreenMenu.read(result);
+      if (_menu == null) {
+        final message = switch (result?['error']) {
+          'disabled' => '请在无障碍设置开启「JIMI OS 屏幕操作」。',
+          'locked' => '解锁后再试。',
+          'unsupported' => '请在系统设置或时钟中使用。',
+          'empty' => '未找到可点击的菜单，滑动页面后再试。',
+          _ => '未能读取当前页面，请重试。',
+        };
+        _set(turn, 'error', message);
+        return;
+      }
+      _scanning = false;
+      _screenTimeout = Timer(const Duration(seconds: 89), () {
+        if (_closed || _menu == null) return;
+        cancel();
+        _set(_turn, 'error', '页面已过期，请重新识别。');
+      });
+      _set(turn, 'preview', '');
+    } catch (_) {
+      if (_current(turn)) _set(turn, 'error', '无法识别当前页面。');
+    }
+  }
+
+  Future<bool> _validScreen(ScreenMenu menu) async {
+    try {
+      return await _channel.invokeMethod<bool>('screenCheck',
+              {'token': menu.token}).timeout(const Duration(seconds: 4)) ==
+          true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> selectButton(ScreenMenu shown, String id) async {
+    if (_closed || _planning || state != 'preview' || !identical(_menu, shown))
+      return;
+    final choice = shown.select(id);
+    if (choice == null) return;
+    _planning = true;
+    final turn = ++_turn;
+    _set(turn, 'thinking', '正在核对页面…');
+    final valid = await _validScreen(shown);
+    if (!_current(turn)) return;
+    if (!valid) {
+      _set(turn, 'error', '页面已变化，请重新识别。');
+      return;
+    }
+    _offer(turn, choice);
+  }
+
+  void _offer(int turn, DeviceProposal choice) {
+    _proposal = choice;
+    _age = Stopwatch()..start();
+    _expiry = Timer(_lifetime, cancelPlan);
+    _set(turn, 'confirm', '');
+  }
+
+  void _clearPlan({bool keepScreen = false}) {
+    if (!keepScreen) _forgetScreen();
     _planning = false;
     _proposal = null;
     _expiry?.cancel();
@@ -443,7 +535,7 @@ class DeviceBrain extends ChangeNotifier {
   }
 
   void cancelPlan() {
-    if (!_planning || _closed) return;
+    if ((!_planning && !_scanning && _menu == null) || _closed) return;
     cancel();
     transcript = problem = '';
     notifyListeners();
@@ -452,7 +544,21 @@ class DeviceBrain extends ChangeNotifier {
   /// Explicit opt-in for one turn. Never fall back to local command parsing.
   Future<void> plan(String text) async {
     if (_closed) return;
-    cancel();
+    if (systemAssistant &&
+        _menu == null &&
+        _clickIntent.hasMatch(devicePhrase(text))) {
+      cancel();
+      transcript = text.trim();
+      _set(_turn, 'screenRequest', '');
+      return;
+    }
+    if (_menu != null &&
+        (state == 'preview' ||
+            (_planning && state == 'thinking' && !_asking))) {
+      _clearPlan(keepScreen: true);
+    } else {
+      cancel();
+    }
     forgetTarget();
     _planning = true;
     problem = '';
@@ -491,6 +597,16 @@ class DeviceBrain extends ChangeNotifier {
         cancelPlan();
         return;
       }
+      if (shown.target == 'screen') {
+        final menu = _menu;
+        final accepted = menu != null &&
+            menu.items.containsKey(shown.operation) &&
+            await _channel.invokeMethod<bool>('screenClick',
+                    {'token': menu.token, 'id': shown.operation}) ==
+                true;
+        _set(turn, accepted ? 'idle' : 'error', accepted ? '' : '页面已变化，未点击。');
+        return;
+      }
       _clearPlan();
       if (shown.target == 'open') {
         final ok = await host.action(shown.operation);
@@ -512,14 +628,25 @@ class DeviceBrain extends ChangeNotifier {
       _set(turn, 'error', _errors['invalid']!);
       return;
     }
-    final text = asPlan ? DeviceProposal.prompt(transcript) : transcript;
+    final menu = asPlan ? _menu : null;
+    final text = asPlan
+        ? (menu?.prompt(transcript) ?? DeviceProposal.prompt(transcript))
+        : transcript;
     if (text.runes.length > 2048) {
       _set(turn, 'error', '请简短描述一项操作。');
       return;
     }
-    _asking = true;
     _set(turn, 'thinking', asPlan ? '正在准备操作…' : '正在思考…');
     if (!_current(turn)) return;
+    if (menu != null) {
+      final valid = await _validScreen(menu);
+      if (!_current(turn)) return;
+      if (!valid) {
+        _set(turn, 'error', '页面已变化，请重新识别。');
+        return;
+      }
+    }
+    _asking = true;
     try {
       final reply = await _channel.invokeMapMethod<String, dynamic>('aiAsk', {
         'text': text,
@@ -535,14 +662,22 @@ class DeviceBrain extends ChangeNotifier {
           _set(turn, 'error', _errors[problem] ?? '暂时无法获取操作建议。');
           return;
         }
-        _proposal = DeviceProposal.parse(response);
-        if (_proposal == null) {
+        final choice = menu == null
+            ? DeviceProposal.parse(response)
+            : menu.parse(response);
+        if (choice == null) {
           _set(turn, 'error', '未能匹配单个可用的操作。');
           return;
         }
-        _age = Stopwatch()..start();
-        _expiry = Timer(_lifetime, cancelPlan);
-        _set(turn, 'confirm', '');
+        if (menu != null) {
+          final valid = await _validScreen(menu);
+          if (!_current(turn)) return;
+          if (!valid) {
+            _set(turn, 'error', '页面已变化，请重新识别。');
+            return;
+          }
+        }
+        _offer(turn, choice);
       } else if (problem.isEmpty && response.isNotEmpty) {
         hasCloudHistory = true;
         _set(turn, 'idle', response);

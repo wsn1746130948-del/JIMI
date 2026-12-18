@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="rig_global_label">JIMI OS 全局侧栏</string>
+    <string name="rig_screen_label">JIMI OS 屏幕操作</string>
+    <string name="rig_screen_description">按需识别系统设置和时钟的导航按钮。可在本机选择，或预览后将按钮名和本次指令交给当前 AI。每次点击需确认。不截图，不监听输入。</string>
     <string name="rig_global_description">在其他应用上方显示可移动的侧栏。轻点展开，拖动换边，长按后滑到按钮并松手即可操作。仅按你的选择执行返回、主页、最近任务、通知、快捷设置或锁屏，也可打开 JIMI OS。无需读取屏幕内容、通知或输入。可随时在此关闭。</string>
 </resources>

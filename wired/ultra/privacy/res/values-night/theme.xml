@@ -1,0 +1,4 @@
+<resources>
+    <color name="guardSurface">#10141B</color>
+    <bool name="guardLightBars">false</bool>
+</resources>

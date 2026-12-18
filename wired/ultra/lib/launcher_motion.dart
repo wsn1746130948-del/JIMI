@@ -1,5 +1,59 @@
 part of 'wired_ultra.dart';
 
+/// Listen for Jimi's empty marker instead of waking the desktop every second.
+/// No speech, credentials or file contents cross into the launcher.
+Stream<bool> rigPlaybackSignal(Directory cache) {
+  final marker = File('${cache.path}${Platform.pathSeparator}rig-playing');
+  final state = StreamController<bool>();
+  StreamSubscription<FileSystemEvent>? events;
+  Timer? expiry, fallback;
+  int generation = 0;
+
+  Future<void> read() async {
+    final request = ++generation;
+    final stamp = await marker.stat();
+    if (!state.hasListener || request != generation) return;
+    expiry?.cancel();
+    final age = DateTime.now().difference(stamp.modified).inMilliseconds;
+    final playing = stamp.size == 0 && age >= 0 && age < 1800;
+    state.add(playing);
+    if (playing) {
+      expiry =
+          Timer(Duration(milliseconds: 1800 - age), () => state.add(false));
+    }
+  }
+
+  void unavailable() {
+    if (!state.hasListener) return;
+    fallback ??= Timer.periodic(const Duration(seconds: 1), (_) => read());
+  }
+
+  state.onListen = () {
+    try {
+      // A file watcher misses first creation and replacement. Observe only
+      // the immediate cache directory and discard unrelated notifications.
+      events = cache.watch().listen((event) {
+        if (event.path == marker.path) unawaited(read());
+      },
+          onError: (_) => unavailable(),
+          onDone: unavailable,
+          cancelOnError: true);
+    } on Exception {
+      unavailable();
+    } on UnsupportedError {
+      unavailable();
+    }
+    unawaited(read());
+  };
+  state.onCancel = () async {
+    generation++;
+    expiry?.cancel();
+    fallback?.cancel();
+    await events?.cancel();
+  };
+  return state.stream.distinct();
+}
+
 /// A single reversible progress for workspace, scrim and drawer. Coordinates
 /// are logical pixels. The 300 dp travel is independent of the grid height.
 class _LauncherMotion {

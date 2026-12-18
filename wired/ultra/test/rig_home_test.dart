@@ -76,6 +76,7 @@ class _Device {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   bool inventoryReady = true;
   int extraApps = 0;
+  Uint8List? appIcon;
   final Map<String, String> preferences = {'left': 'life', 'character': 'fox'};
   Completer<void>? pendingPreferences;
   Completer<Map<String, dynamic>>? pendingSnapshot;
@@ -245,7 +246,7 @@ class _Device {
         pins = List<String>.from(call.arguments);
         return true;
       case 'icon':
-        return null;
+        return appIcon;
       case 'consumeAssist':
         final grant = powerPress;
         powerPress = false;
@@ -1585,6 +1586,46 @@ void main() {
     expect(device.args('snapshot'), hasLength(initial + 1));
   });
 
+  _homeTest('A power change while unfocused waits for the next foreground',
+      (t) async {
+    await mount(t);
+    final count = device.args('snapshot').length;
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    device.profile = 'ultra';
+    await device.emit('profileChanged');
+    await t.pump();
+    expect(device.args('snapshot'), hasLength(count));
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pump();
+    await t.pump();
+    expect(find.byKey(const Key('essential-home')), findsOneWidget);
+    expect(device.args('snapshot'), hasLength(count + 1));
+  });
+
+  _homeTest('The launcher keeps pinned and warm icons across backgrounding',
+      (t) async {
+    device.extraApps = 18;
+    device.appIcon = await _avatarPng(t);
+    await mount(t);
+    Future<void> open() async {
+      await t.dragFrom(const Offset(170, 633), const Offset(0, -395));
+      await _frames(t);
+    }
+
+    int count(String id) => device.args('icon').where((v) => v == id).length;
+    const cold = 'org.demo.app15/.Main';
+    await open();
+    expect(count(cold), 1);
+    await _tab(t, 'drawer-return');
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _frames(t);
+    await open();
+    expect(count(_dialer), 1);
+    expect(count(_notes), 1);
+    expect(count(cold), 2);
+  });
+
   _homeTest('Resume ignores a snapshot completed while backgrounded',
       (t) async {
     await mount(t);
@@ -1622,6 +1663,88 @@ void main() {
     expect(find.text('JIMI OS'), findsOneWidget);
     expect(find.text('全局侧栏'), findsNothing);
     expect(device.args('action'), isEmpty);
+  });
+
+  _homeTest('System edge and repeated HOME cannot flash the drawer', (t) async {
+    device.preferences['character'] = 'anime';
+    t.view.systemGestureInsets = const FakeViewPadding(bottom: 24);
+    addTearDown(t.view.resetSystemGestureInsets);
+    await mount(t);
+    final bounds = t.getRect(find.byKey(const Key('rig-full-body')));
+    final before = device.args('snapshot').length;
+    final drawer = find.byKey(const Key('search'));
+    final drag = await t.startGesture(const Offset(201, 850));
+    await drag.moveBy(const Offset(0, -40));
+    await drag.moveBy(const Offset(0, -126));
+    await t.pump();
+    expect(drawer, findsNothing);
+    await device.emit('home');
+    await drag.moveBy(const Offset(0, -243));
+    await drag.up();
+    await device.emit('home');
+    await t.pump();
+    expect(drawer, findsNothing);
+    expect(t.getRect(find.byKey(const Key('rig-full-body'))), bounds);
+    expect(device.args('snapshot'), hasLength(before));
+    await t.dragFrom(const Offset(205, 640), const Offset(0, -360));
+    await _frames(t);
+    expect(drawer, findsOneWidget);
+  });
+
+  _homeTest('An interrupted drag holds the portrait and resumes the same beat',
+      (t) async {
+    device.preferences['character'] = 'anime';
+    await mount(t);
+    final frames = t
+        .widget<ValueListenableBuilder<int>>(find.descendant(
+            of: find.byKey(const Key('frieren')),
+            matching: find.byType(ValueListenableBuilder<int>)))
+        .valueListenable;
+    await t.pump(const Duration(milliseconds: 2500));
+    final held = frames.value;
+    expect(held, greaterThan(0));
+    final gesture = await t.startGesture(const Offset(175, 500));
+    await gesture.moveBy(const Offset(0, -36));
+    await gesture.moveBy(const Offset(0, -68));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 200));
+    expect(frames.value, held);
+    await device.emit('home');
+    await gesture.moveBy(const Offset(0, -260));
+    await gesture.up();
+    await _frames(t);
+    expect(find.byKey(const Key('search')), findsNothing);
+    expect(frames.value, held);
+    await t.pump(const Duration(milliseconds: 55));
+    expect(frames.value, held + 1);
+  });
+
+  _homeTest('Focus-only HOME freezes animation without a telemetry reload',
+      (t) async {
+    device.preferences['character'] = 'anime';
+    await mount(t);
+    final frames = t
+        .widget<ValueListenableBuilder<int>>(find.descendant(
+            of: find.byKey(const Key('frieren')),
+            matching: find.byType(ValueListenableBuilder<int>)))
+        .valueListenable;
+    await t.pump(const Duration(milliseconds: 2450));
+    final held = frames.value;
+    final before = device.args('snapshot').length;
+    final minute = DateTime.now().minute;
+    expect(held, greaterThan(0));
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await device.emit('home');
+    await t.pump(const Duration(milliseconds: 220));
+    expect(frames.value, held);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pump();
+    expect(frames.value, held);
+    if (minute == DateTime.now().minute) {
+      expect(device.args('snapshot'), hasLength(before));
+    }
+    await t.pump(const Duration(milliseconds: 60));
+    expect(frames.value, held + 1);
   });
 
   _homeTest('Previewing and toggling the Jimi lock screen preserve wallpapers',

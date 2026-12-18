@@ -24,11 +24,15 @@ public final class RigNavigation {
             // Leave the FlutterView's own IME/inset listeners intact.
             content.setOnApplyWindowInsetsListener((view, insets) -> {
                 boolean typing = insets.isVisible(WindowInsets.Type.ime());
-                if (typing != keyboard) {
+                boolean navigationVisible = insets.isVisible(WindowInsets.Type.navigationBars());
+                if (typing != keyboard || (!typing && navigationVisible)) {
                     keyboard = typing;
-                    content.removeCallbacks(restore);
-                    // Android temporarily protects navigation after keyboard dismissal.
-                    if (!typing) content.postDelayed(restore, 1100);
+                    // System gestures and the IME can reveal the bar without a new
+                    // focus event. Recheck once, never spin a frame callback.
+                    if (typing) content.removeCallbacks(restore);
+                    else if (!content.getHandler().hasCallbacks(restore)) {
+                        content.postDelayed(restore, navigationVisible ? 650 : 240);
+                    }
                 }
                 if (!this.anchorHome) return insets;
                 // The registered HOME wallpaper, actor and dock share a stable
@@ -51,7 +55,7 @@ public final class RigNavigation {
 
     @SuppressWarnings("deprecation")
     public void apply() {
-        if (keyboard || !content.isAttachedToWindow()) return;
+        if (keyboard || !content.isAttachedToWindow() || !content.hasWindowFocus()) return;
         configure();
         if (Build.VERSION.SDK_INT >= 30) {
             WindowInsetsController bars = window.getInsetsController();

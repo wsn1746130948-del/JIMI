@@ -24,7 +24,7 @@ FLUTTER = WORK / 'flutter'
 SDK = Path(os.environ.get('ANDROID_HOME', Path.home() / 'AppData/Local/Android/Sdk'))
 ID = 'dev.wired.jimirig'
 KEYS = ROOT / '.local'
-OUTPUT = ROOT / 'build/JIMI-OS-0.4.2-arm64.apk'
+OUTPUT = ROOT / 'build/JIMI-OS-0.4.3-arm64.apk'
 # Exact full mobile snapshot used by the signed 0.4 hands-free device build.
 MOBILE_30123 = 'a1d3cb09fb719bbb4a9ad62ad94f6cb0806b47010e27ad87ad39bdde85569427'
 A = '{http://schemas.android.com/apk/res/android}'
@@ -345,6 +345,10 @@ def verify():
         if launcher.get('label') != 'JIMI OS':
             raise ValueError('Default desktop must be named JIMI OS')
         service = components['dev.wired.ultra.RigGlobalService']
+        screen = components['dev.wired.ultra.RigScreenService']
+        if (screen.get('permission') != 'android.permission.BIND_ACCESSIBILITY_SERVICE'
+                or screen.get('process') != ':rig_home'):
+            raise ValueError('Invalid screen service binding')
         client = components['dev.wired.ultra.RigClientService']
         if client.get('exported') != 0 or client.get('process', ID) != ID:
             raise ValueError('Client service must be private to the main process')

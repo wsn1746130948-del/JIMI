@@ -10,6 +10,8 @@
   <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
   <queries>
     <package android:name="dev.wired.guard" />
+    <package android:name="com.android.settings" />
+    <package android:name="com.android.deskclock" />
     <intent>
       <action android:name="android.intent.action.MAIN" />
       <category android:name="android.intent.category.LAUNCHER" />
@@ -69,6 +71,14 @@
         android:taskAffinity="${applicationId}.rig.lock"
         android:theme="@style/RigLockTheme" android:showWhenLocked="true"
         android:excludeFromRecents="true" android:hardwareAccelerated="true" />
+    <service android:name="dev.wired.ultra.RigScreenService"
+        android:label="@string/rig_screen_label"
+        android:description="@string/rig_screen_description"
+        android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+        android:exported="true" android:process=":rig_home">
+      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+      <meta-data android:name="android.accessibilityservice" android:resource="@xml/rig_screen_service" />
+    </service>
     <service android:name="dev.wired.ultra.RigGlobalService"
         android:label="@string/rig_global_label"
         android:description="@string/rig_global_description"

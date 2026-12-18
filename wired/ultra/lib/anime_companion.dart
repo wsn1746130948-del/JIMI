@@ -85,15 +85,17 @@ class _AnimeCompanionState extends State<AnimeCompanion>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _allowed = !MediaQuery.disableAnimationsOf(context) &&
-        TickerMode.valuesOf(context).enabled;
-    _schedule();
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    final allowed = !reduced && TickerMode.valuesOf(context).enabled;
+    if (allowed == _allowed && !reduced) return;
+    _allowed = allowed;
+    _schedule(hold: !reduced);
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _visible = state == AppLifecycleState.resumed;
-    _schedule();
+    _schedule(hold: state == AppLifecycleState.inactive || _visible);
   }
 
   @override
@@ -116,8 +118,20 @@ class _AnimeCompanionState extends State<AnimeCompanion>
     if (resting && _idle != null && _frame.value == 0) _schedule();
   }
 
-  void _schedule() {
+  void _schedule({bool hold = false}) {
     _timer?.cancel();
+    // A system swipe or a partially opened drawer may only interrupt us for a
+    // frame. Freeze that exact pose, then continue rather than jumping to zero.
+    if (hold &&
+        _idle != null &&
+        _frame.value != 0 &&
+        !_active &&
+        !conservePower(widget.info)) {
+      if (_allowed && _visible) {
+        _timer = Timer(const Duration(milliseconds: 50), _tick);
+      }
+      return;
+    }
     _frame.value = 0;
     _idle = null;
     if (!_allowed || !_visible || _active || conservePower(widget.info)) {
@@ -128,7 +142,11 @@ class _AnimeCompanionState extends State<AnimeCompanion>
       _tick();
     } else if (widget.fullBody && !conservePower(widget.info)) {
       _idle = _IdleBeat.values[_beat % _IdleBeat.values.length];
-      final extra = _unattendedBeats >= _IdleBeat.values.length ? 7000 : 0;
+      final extra = _unattendedBeats >= _IdleBeat.values.length * 2
+          ? 20000
+          : _unattendedBeats >= _IdleBeat.values.length
+              ? 7000
+              : 0;
       _timer = Timer(Duration(milliseconds: _idle!.pauseMs + extra), _tick);
     } else if (!conservePower(widget.info)) {
       // A slightly irregular pause between blinks, including a quiet hold.

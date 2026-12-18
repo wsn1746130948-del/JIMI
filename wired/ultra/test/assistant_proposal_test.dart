@@ -20,12 +20,20 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   final controls = <Object?>[];
   final prompts = <String>[];
+  const token = '01817888-1122-3344-5566-778899aabbcc';
+  var valid = true;
+  var scans = 0;
+  var cleared = 0;
+  var speech = '调亮一些';
   late Object response;
   int cancellations = 0;
 
   setUp(() {
     controls.clear();
     prompts.clear();
+    valid = true;
+    scans = cleared = 0;
+    speech = '调亮一些';
     cancellations = 0;
     response = {'answer': 'brightness up'};
     messenger.setMockMethodCallHandler(
@@ -36,6 +44,25 @@ void main() {
           return {'writeSettings': true};
         case 'aiStatus':
           return 'ready';
+        case 'screenScan':
+          scans++;
+          return {
+            'ok': true,
+            'token': token,
+            'app': '设置',
+            'items': [
+              {'id': '1', 'label': '电池'},
+              {'id': '2', 'label': '显示'},
+            ]
+          };
+        case 'screenClear':
+          cleared++;
+          return null;
+        case 'screenCheck':
+          return valid && call.arguments['token'] == token;
+        case 'screenClick':
+          controls.add(call.arguments);
+          return valid;
         case 'aiAsk':
           prompts.add(call.arguments['text'] as String);
           return response;
@@ -54,7 +81,7 @@ void main() {
         case 'listenEndpoint':
           return true;
         case 'listenStop':
-          return '调亮一些';
+          return speech;
         default:
           return null;
       }
@@ -140,6 +167,84 @@ void main() {
     expect(find.text('设备助手'), findsOneWidget);
     expect(controls, isEmpty);
   });
+
+  check(
+      'Preview sends just labels, then resolves a model ID with one local confirmation',
+      (t) async {
+    expect(scans, 0);
+    await _tap(t, 'screen-scan');
+    expect(find.text('显示'), findsOneWidget);
+    expect(prompts, isEmpty);
+    response = {'answer': 'tap 2'};
+    await t.enterText(_key('rig-text'), '打开调屏幕的地方');
+    await _tap(t, 'rig-ask');
+    expect(prompts.single, contains('显示'));
+    expect(prompts.single, isNot(contains(token)));
+    expect(find.text('在设置中点击「显示」'), findsOneWidget);
+    expect(controls, isEmpty);
+    await _tap(t, 'rig-plan-confirm');
+    expect(controls, [
+      {'token': token, 'id': '2'}
+    ]);
+    expect(cleared, 1);
+  });
+
+  check('Selecting a recognized button locally never uses the model',
+      (t) async {
+    await _tap(t, 'screen-scan');
+    await _tap(t, 'screen-target-1');
+    expect(controls, isEmpty);
+    expect(find.text('在设置中点击「电池」'), findsOneWidget);
+    await _tap(t, 'rig-plan-confirm');
+    expect(prompts, isEmpty);
+    expect(controls, [
+      {'token': token, 'id': '1'}
+    ]);
+  });
+
+  check('A changed screen or a background transition invalidates preview',
+      (t) async {
+    await _tap(t, 'screen-scan');
+    valid = false;
+    await t.enterText(_key('rig-text'), '显示');
+    await _tap(t, 'rig-ask');
+    expect(prompts, isEmpty);
+    expect(cleared, 1);
+    expect(controls, isEmpty);
+    await _tap(t, 'rig-plan');
+    await _tap(t, 'screen-scan');
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pump();
+    expect(cleared, 2);
+    expect(_key('screen-target-1'), findsNothing);
+  });
+
+  check('A voice click starts with release of the mic and a local opt-in',
+      (t) async {
+    speech = '点击电池';
+    await _tap(t, 'rig-mic');
+    expect(prompts, isEmpty);
+    expect(scans, 0);
+    await _tap(t, 'screen-scan');
+    response = {'answer': 'tap 1'};
+    await _tap(t, 'rig-mic');
+    expect(prompts.single, contains('点击电池'));
+    expect(_key('rig-confirmation'), findsOneWidget);
+    expect(controls, isEmpty);
+  });
+
+  for (final invalid in ['tap 3', 'tap 1\ntap 2', 'open wifi', 'tap 300 400']) {
+    check('Screen mode rejects unlisted or mixed output $invalid', (t) async {
+      await _tap(t, 'screen-scan');
+      response = {'answer': invalid};
+      await t.enterText(_key('rig-text'), '随便点一下');
+      await _tap(t, 'rig-ask');
+      expect(_key('rig-confirmation'), findsNothing);
+      expect(controls, isEmpty);
+      expect(cleared, 1);
+    });
+  }
 
   for (final close in [true, false]) {
     check('A delayed reply is discarded on ${close ? "close" : "back"}',

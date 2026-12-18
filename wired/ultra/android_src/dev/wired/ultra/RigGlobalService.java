@@ -265,7 +265,7 @@ public final class RigGlobalService extends AccessibilityService {
                         .getString("controlCenter", "jimi"));
                 ok = (system && perform(command)) || RigHomeEntry.controls(this);
             } else if ("recents".equals(command)) {
-                ok = openTaskCards(this) || perform(command);
+                ok = perform(command) || openTaskCards(this);
             } else if ("jimi".equals(command)) {
                 ok = RigHomeActivity.launchJimi(this);
             } else if ("settings".equals(command)) {

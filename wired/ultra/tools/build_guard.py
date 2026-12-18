@@ -11,7 +11,7 @@ import rig
 
 def build():
     src = rig.ROOT / 'privacy'
-    target = rig.ROOT / 'build/JimiGuard-0.4.1.apk'
+    target = rig.ROOT / 'build/JimiGuard-0.4.3.apk'
     tools = rig.SDK / 'build-tools/36.0.0'
     android = rig.SDK / 'platforms/android-36/android.jar'
     java = rig.JAVA / 'bin/java.exe'
