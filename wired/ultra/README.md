@@ -1,10 +1,14 @@
 # JIMI OS 0.4 · Wired Ultra
 
-JIMI OS 是搭载 Wired Ultra 的 Android 系统定制层，沿用 JimiRig 的包名和签名。工程把原有手机版 JIMI 和一套可用作 HOME 的 Flutter 桌面编进同一个 ARM64 安装包。当前实验机是 MIX 2（chiron），系统是 Android 13 和 LineageOS 20。应用 ID 为 `dev.wired.jimirig`，与原版客户端的应用数据、签名相互独立。Ultra 版本为 0.4.0，嵌入客户端沿用 3.1.1 / 30123 以保持已有协议语义。独立签名不适用原版 APK 覆盖更新。
+JIMI OS 是搭载 Wired Ultra 的 Android 系统定制层，沿用 JimiRig 的包名和签名。工程把原有手机版 JIMI 和一套可用作 HOME 的 Flutter 桌面编进同一个 ARM64 安装包。当前实验机是 MIX 2（chiron），系统是 Android 13 和 LineageOS 20。应用 ID 为 `dev.wired.jimirig`，与原版客户端的应用数据、签名相互独立。Ultra 版本为 0.4.1，嵌入客户端沿用 3.1.1 / 30123 以保持已有协议语义。独立签名不适用原版 APK 覆盖更新。
+
+## 0.4.1 · 桌面与系统外观
+
+在首页齿轮的「外观」里选择下拉面板。主页一直保持相同的人物画面，应用抽屉复用已解码的图标。显示、声音、性能、最近任务和隐私均可从本地设置进入。守护组件提供 14 类隐私策略，按应用或权限查看，默认不套用任何策略。适用范围、权限和恢复步骤见 [系统定制指南](JIMI_OS.md)。
 
 ## 2026 年 12 月 18 日 · 双桌面与系统调度
 
-见 [MIX 2 使用、接口与恢复](JIMI_OS.md)。角色桌面下拉控制中心可选性能模式或通讯录保护。点齿轮进入 JIMI OS 设置，选「切换桌面」。经典桌面从应用列表点「切换桌面」可回到角色桌面。开机动画和离线守护组件均可单独卸载。以下按日期记录的 JimiRig 包名、构建产物与验收数据属于早先版本。
+见 [MIX 2 使用、接口与恢复](JIMI_OS.md)。角色桌面下拉控制中心可选性能模式或隐私保护。点齿轮进入 JIMI OS 设置，选「切换桌面」。经典桌面从应用列表点「切换桌面」可回到角色桌面。开机动画和离线守护组件均可单独卸载。以下按日期记录的 JimiRig 包名、构建产物与验收数据属于早先版本。
 
 ## 从 Jimi 桌面开始
 
@@ -29,7 +33,7 @@ JIMI OS 是搭载 Wired Ultra 的 Android 系统定制层，沿用 JimiRig 的�
 
 桌面在打开控制中心、回到前台或收到 `shadeChanged` 事件时，通过 `snapshot('shade')` 读取可选的 `wifi`、`bluetooth`、`dnd`、`powerSave`、`hotspot` 布尔值。遇到 `wifiChanging` 或 `bluetoothChanging` 时，每半秒再查一次，最多 8 次。离开面板、切到后台或读到稳定状态时停止重试。日常桌面快照不查询无线开关。
 
-Android 端通过 [WifiManager](https://developer.android.com/reference/android/net/wifi/WifiManager#getWifiState()) 和 [BluetoothAdapter](https://developer.android.com/reference/android/bluetooth/BluetoothAdapter#getState()) 读取开关。清单增加普通权限 `ACCESS_WIFI_STATE` 和仅限 Android 11 及以下的 `BLUETOOTH`。不扫描周边设备或读取网络名称。MIX 2 的 [LineageOS 20 热点实现](https://github.com/LineageOS/android_packages_modules_Wifi/blob/lineage-20.0/service/java/com/android/server/wifi/SoftApManager.java) 发送非粘性广播。桌面窗口存续期间只记录共享热点的变化，忽略仅本地使用的热点。若热点在桌面进程启动前就已打开且没有新的广播，按钮会保持中性。
+Android 端通过 [WifiManager](https://developer.android.com/reference/android/net/wifi/WifiManager#getWifiState()) 和 [BluetoothAdapter](https://developer.android.com/reference/android/bluetooth/BluetoothAdapter#getState()) 读取开关。清单增加普通权限 `ACCESS_WIFI_STATE` 和仅限 Android 11 及以下的 `BLUETOOTH`。0.4.1 另声明前台定位权限，只在解锁且控制中心可见时读取已经连接的网络名称 `wifiSsid`，未连接或没有授权时隐藏第二行。不扫描周边热点。MIX 2 的 [LineageOS 20 热点实现](https://github.com/LineageOS/android_packages_modules_Wifi/blob/lineage-20.0/service/java/com/android/server/wifi/SoftApManager.java) 发送非粘性广播。桌面窗口存续期间只记录共享热点的变化，忽略仅本地使用的热点。若热点在桌面进程启动前就已打开且没有新的广播，按钮会保持中性。
 
 ## 桌面直接访问客户端能力
 
@@ -56,15 +60,15 @@ Android 端通过 [WifiManager](https://developer.android.com/reference/android/
 
 桌面、立绘底部阴影和壁纸导出共用同一张原画及渐变。两种系统界面都需要补偿居中裁切。Android 11 及以上从系统资源 `config_wallpaperMaxScale` 读取比例，MIX 2 当前系统返回 1.1。若没有此资源或比例不在 1 至 1.25 之间，则原样输出。其他 ROM 可能采用不同的动态缩放，请用实际过渡帧复核。锁屏的时钟、日期和标志使用原生控件，跟手动作只移动底部上滑提示。
 
-系统壁纸编号和当前构图一致时，桌面静止期间直接显示系统壁纸，只在玻璃底栏下方绘制折射所需的区域。角色的手势区域保持可用。拖动、眨眼、说话和上下翻页期间由 Flutter 完整绘制场景，结束后恢复共享显示。若用户在系统中换过壁纸，回到桌面时恢复独立绘制。搜索键盘不会改变立绘的底部安全区。
+0.4.1 起，无论系统壁纸编号是否匹配，前台的静置、拖动、眨眼、说话和面板切换均保留 Flutter 场景，避免系统对壁纸的额外缩放。仅在窗口隐藏且共享构图有效时可以缩减到玻璃底栏所需区域。搜索键盘不会改变立绘的底部安全区。
 
 立绘桌面下拉控制中心、上滑应用抽屉时，固定角色的布局、暂停待机动作并屏蔽角色触摸。页签和图标在前景移动，顶部时钟原地淡出。覆盖层关闭后才恢复交互。生活和聊天仍各自使用原有界面。
 
 ## 桌面帧调度
 
-系统主屏、Jimi 图标与全局侧栏复用 HOME 任务，原完整客户端图标保留独立入口。冷启动时 RigHomeActivity 从本地读取左侧入口、桌面伙伴、锁屏开关和壁纸构图，通过 `rigHome(List<String> args)` 将带有 `rig-appearance-v2` 标记的外观、模式和初始页面交给 Dart。只使用桌面内部偏好，不接收外部 Intent 提供的参数。缺少这组参数的宿主继续通过原有通道读取。立绘预加载超时仍能显示首帧。窗口切换期间保留系统壁纸。收到 HOME 指令时立即收起临时界面和未完成的滑动，普通前台恢复不会强行重置当前页面。
+系统主屏、Jimi 图标与全局侧栏复用 HOME 任务，原完整客户端图标保留独立入口。冷启动时 RigHomeActivity 从本地读取左侧入口、桌面伙伴、锁屏开关和壁纸构图，通过 `rigHome(List<String> args)` 将带有 `rig-appearance-v3` 标记的外观、模式、初始页面和下拉面板选择交给 Dart。只使用桌面内部偏好，不接收外部 Intent 提供的参数。缺少这组参数的宿主继续通过原有通道读取。立绘预加载超时仍能显示首帧。窗口切换期间保留系统壁纸。收到 HOME 指令时立即收起临时界面和未完成的滑动，普通前台恢复不会强行重置当前页面。
 
-滑动期间复用各页组件，使用平移代替多层全屏缩放和透明混合，暂停离开当前位置的角色。立绘桌面随底栏移动裁切玻璃采样区，两侧页面同样限于底栏。正常时按设备像素比的 50% 采样，系统节能或过热时为 34%，手选省电时为 30%。后台停止刷新并丢弃过期读数。回到前台只在时钟、设备状态或可见内容需要变化时重绘。此绘制策略只影响桌面进程，保留系统温控和功耗管理。
+滑动期间复用各页组件，使用平移代替多层全屏缩放和透明混合，暂停离开当前位置的角色。立绘桌面随底栏移动裁切玻璃采样区，两侧页面同样限于底栏。正常时按设备像素比的 50% 采样，系统节能或过热时为 34%，手选省电时为 30%。上拉时底栏移出 32 dp 后暂停折射采样，回落后恢复。后台停止刷新并丢弃过期读数。回到前台只在时钟、设备状态或可见内容需要变化时重绘。此绘制策略只影响桌面进程，保留系统温控和功耗管理。
 
 ## 设备助手与数据边界
 
@@ -113,6 +117,9 @@ Android 端通过 [WifiManager](https://developer.android.com/reference/android/
 | lib/wired_ultra.dart、rig_host.dart | 装配 RigHostModule，复用 engine_core、engine_motion 和 Android 宿主 |
 | lib/system_bars.dart | 桌面与完整客户端启动页共用透明状态栏，按背景亮度选择时间和图标的颜色 |
 | lib/panels.dart、control_center.dart、personalize.dart、daily.dart | 角色和应用层、控制中心、偏好、生活和聊天 |
+| lib/os_settings.dart、Android 宿主下的 RigTuning | 设置来源动画、控制中心偏好、音量与显示设置 |
+| privacy 下的 GuardActivity、ContactShield、RecentActivity、TaskCatalog | 离线保护、恢复、最近任务的读取和切换 |
+| tools/system_style.py、privacy_probe.py | 系统资源检查与还原、隔离测试包构建 |
 | lib/chat_cache.dart、media.dart | 前台会话预览、头像缓存、视频页及播放返回 |
 | android_src 下的 RigClientService、RigMedia | 客户端绑定及视图复用、番剧库和播放器直达 |
 | lib/companion.dart、device_brain.dart、rig_voice.dart | 指令、语音识别、问答和朗读状态 |
@@ -223,6 +230,6 @@ python -B -m unittest discover -s tools -p "test_*.py"
 python -B tools/rig.py build
 ```
 
-主程序构建输出为 build/JIMI-OS-0.4.0-arm64.apk，附带 SHA-256。只复核已有成品可执行 python -B tools/rig.py verify。默认要求旧工程的移动源码与基准 AAR 一致。固定 30123 整包的复现方法见 [JIMI OS 构建说明](JIMI_OS.md)。若原工程升级，需使用新的独立缓存目录并重新核对构建号、Flutter 引擎指纹、脚本中的生命周期接入点、署名与第三方许可。不可直接向服务器发布此实验包。
+主程序构建输出为 build/JIMI-OS-0.4.1-arm64.apk，附带 SHA-256。只复核已有成品可执行 python -B tools/rig.py verify。默认要求旧工程的移动源码与基准 AAR 一致。固定 30123 整包的复现方法见 [JIMI OS 构建说明](JIMI_OS.md)。若原工程升级，需使用新的独立缓存目录并重新核对构建号、Flutter 引擎指纹、脚本中的生命周期接入点、署名与第三方许可。不可直接向服务器发布此实验包。
 
 真机验收应分别检查原默认桌面是否保留、两个入口、应用抽屉、动态角色、设备读数、实机语音、授权后侧栏、切换账号后的问答和会话隔离、同包番剧返回和云端朗读。真实账号、播放和远程服务需要独立环境，离线测试通过不代表上述功能全部在真机验证。

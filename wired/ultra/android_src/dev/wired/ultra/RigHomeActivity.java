@@ -69,9 +69,9 @@ public class RigHomeActivity extends FlutterActivity {
     @Override public List<String> getDartEntrypointArgs() {
         Map<String, String> prefs = appearance();
         boolean controls = !(this instanceof RigAssistActivity) && RigHomeEntry.takeControls();
-        return java.util.Arrays.asList("rig-appearance-v2", prefs.get("left"),
+        return java.util.Arrays.asList("rig-appearance-v3", prefs.get("left"),
                 prefs.get("character"), prefs.get("customLock"), prefs.get("sharedArt"), prefs.get("profile"),
-                controls ? "shade" : "home");
+                controls ? "shade" : "home", prefs.get("controlCenter"));
     }
 
     @Override public void onFlutterSurfaceViewCreated(FlutterSurfaceView view) {
@@ -97,6 +97,7 @@ public class RigHomeActivity extends FlutterActivity {
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
         if (focus && navigation != null) navigation.apply();
+        if (focus && shade != null && channel != null) channel.invokeMethod("shadeChanged", null);
         if (!focus && voice != null) voice.cancel();
     }
 
@@ -320,8 +321,12 @@ public class RigHomeActivity extends FlutterActivity {
                             || panels == null || !panels.unlocked()) {
                         result.error("inactive", "请回到桌面再试", null);
                     } else {
-                        controls.run(call.argument("target"), call.argument("operation"),
-                                call.argument("value"), result);
+                        String name = call.argument("target");
+                        if (RigTuning.handles(name)) {
+                            result.success(RigTuning.change(this, name, call.argument("operation"), call.argument("value")));
+                        } else {
+                            controls.run(name, call.argument("operation"), call.argument("value"), result);
+                        }
                     }
                     return;
                 case "action":
@@ -336,10 +341,19 @@ public class RigHomeActivity extends FlutterActivity {
                     boolean connected = RigGlobalService.isConnected();
                     boolean visible = RigGlobalService.isVisible();
                     RigShade switches = "shade".equals(call.arguments) ? shade : null;
+                    boolean foregroundShade = switches != null && hasWindowFocus() && !isFinishing()
+                            && !isDestroyed() && panels != null && panels.unlocked();
                     execute(inventory, result, () -> {
+                        if ("capabilities".equals(call.arguments)) {
+                            Map<String,Object> permissions = new java.util.HashMap<>();
+                            permissions.put("writeSettings", Settings.System.canWrite(this));
+                            permissions.put("camera", checkSelfPermission(android.Manifest.permission.CAMERA)
+                                    == android.content.pm.PackageManager.PERMISSION_GRANTED);
+                            return permissions;
+                        }
                         Map<String,Object> values = RigDevice.snapshot(getApplicationContext(), connected,
                                 call.arguments);
-                        if (switches != null) switches.read(getApplicationContext(), values);
+                        if (switches != null) switches.read(getApplicationContext(), values, foregroundShade);
                         values.put("overlayReady", visible);
                         values.put("profile", profile);
                         values.put("policy", policy);
@@ -396,6 +410,18 @@ public class RigHomeActivity extends FlutterActivity {
         }
         Intent target;
         switch (name) {
+            case "recents":
+                return RigGlobalService.openTaskCards(this) || RigGlobalService.perform("recents");
+            case "wifiNamePermission":
+                if (checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    return action("location");
+                }
+                requestPermissions(new String[]{android.Manifest.permission.ACCESS_COARSE_LOCATION,
+                        android.Manifest.permission.ACCESS_FINE_LOCATION}, 5046);
+                return true;
+            case "androidPrivacy": target = new Intent(Settings.ACTION_PRIVACY_SETTINGS); break;
+            case "permissionManager": target = new Intent("android.intent.action.MANAGE_PERMISSIONS"); break;
             case "desktopChoice":
                 if (!RigModes.trusted(this)) return false;
                 target = new Intent().setClassName("dev.wired.guard", "dev.wired.guard.DesktopActivity");
@@ -436,7 +462,7 @@ public class RigHomeActivity extends FlutterActivity {
             case "clock": target = new Intent(AlarmClock.ACTION_SHOW_ALARMS); break;
             case "camera": target = new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA); break;
             case "phone": target = new Intent(Intent.ACTION_DIAL, Uri.parse("tel:")); break;
-            case "notifications": case "quickSettings": case "recents":
+            case "notifications": case "quickSettings":
             case "lock": case "back": case "home":
                 return RigGlobalService.perform(name);
             default: return false;

@@ -2,13 +2,16 @@ part of 'wired_ultra.dart';
 
 class _ControlCenter extends StatefulWidget {
   const _ControlCenter(
-      {required this.host,
+      {super.key,
+      required this.host,
+      required this.settingsKey,
       required this.info,
       required this.active,
       required this.profile,
       required this.action,
       required this.error});
   final RigHost host;
+  final GlobalKey settingsKey;
   final Map<String, dynamic> info;
   final bool active;
   final VoidCallback profile;
@@ -139,8 +142,19 @@ class _ControlCenterState extends State<_ControlCenter>
     final enabled = widget.info[name] as bool?;
     final on = enabled == true;
     final changing = widget.info['${name}Changing'] == true;
+    final network = name == 'wifi' && widget.active && on && !changing
+        ? widget.info['wifiSsid']
+        : null;
+    final ssid =
+        network is String && network.trim().isNotEmpty ? network : null;
     final ink = on ? _night : Colors.white;
     final corners = BorderRadius.circular(24);
+    final label = FittedBox(
+        fit: BoxFit.scaleDown,
+        alignment: Alignment.centerLeft,
+        child: Text(title,
+            style: TextStyle(
+                color: ink, fontSize: 16, fontWeight: FontWeight.w500)));
     return Expanded(
         child: Semantics(
             key: ValueKey('shade-$name'),
@@ -156,20 +170,31 @@ class _ControlCenterState extends State<_ControlCenter>
                     onTap: () => widget.action(name),
                     borderRadius: corners,
                     child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 16, vertical: 22),
+                        padding: ssid == null
+                            ? const EdgeInsets.symmetric(
+                                horizontal: 16, vertical: 22)
+                            : const EdgeInsets.symmetric(
+                                horizontal: 12, vertical: 15),
                         child: Row(children: [
                           Icon(icon, color: ink, size: 26),
-                          const SizedBox(width: 10),
+                          SizedBox(width: ssid == null ? 10 : 8),
                           Expanded(
-                              child: FittedBox(
-                                  fit: BoxFit.scaleDown,
-                                  alignment: Alignment.centerLeft,
-                                  child: Text(title,
-                                      style: TextStyle(
-                                          color: ink,
-                                          fontSize: 16,
-                                          fontWeight: FontWeight.w500)))),
+                              child: ssid == null
+                                  ? label
+                                  : Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                          label,
+                                          Text(ssid,
+                                              key: const Key('shade-wifi-ssid'),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                  color: ink.withAlpha(190),
+                                                  fontSize: 13)),
+                                        ])),
                           if (changing)
                             const SizedBox.square(
                                 dimension: 18,
@@ -265,6 +290,7 @@ class _ControlCenterState extends State<_ControlCenter>
             const SizedBox(width: 6),
           ],
           IconButton(
+              key: widget.settingsKey,
               tooltip: '系统设置',
               onPressed: () => widget.action('osSettings'),
               icon: const Icon(Icons.settings_outlined)),

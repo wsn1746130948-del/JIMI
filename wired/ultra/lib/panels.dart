@@ -42,7 +42,6 @@ extension _Panels on _SurfaceState {
               onTap: _talk,
               reading: reading,
               anime: illustrated,
-              motion: illustrated ? _moving : null,
               bottomExtension: bottomExtension),
         ),
       );
@@ -69,6 +68,12 @@ extension _Panels on _SurfaceState {
                                     letterSpacing: .1)),
                           ])))),
               const Spacer(),
+              Builder(
+                  builder: (source) => IconButton(
+                      key: const Key('home-settings'),
+                      onPressed: () => _osSettings(origin: _bounds(source)),
+                      tooltip: 'JIMI OS 设置',
+                      icon: const Icon(Icons.settings_outlined))),
               IconButton(
                   onPressed: _personalize,
                   tooltip: '桌面偏好',
@@ -196,6 +201,25 @@ extension _Panels on _SurfaceState {
     });
   }
 
+  Widget _appIcon(String id) {
+    const fallback = Icon(Icons.apps_rounded, size: 34, color: _muted);
+    Widget image(Uint8List bytes) => Image(
+          image: _iconProvider(bytes),
+          gaplessPlayback: true,
+          errorBuilder: (_, error, trace) => fallback,
+        );
+    // A completed Future still gives FutureBuilder a waiting frame when
+    // a scrolled-out tile is recreated. Render warm icons synchronously.
+    final icon = _loadIcon(id);
+    if (icon is Uint8List) return image(icon);
+    if (icon is! Future<Uint8List?>) return fallback;
+    return FutureBuilder<Uint8List?>(
+      future: icon,
+      builder: (_, snapshot) =>
+          snapshot.hasData ? image(snapshot.data!) : fallback,
+    );
+  }
+
   Widget _tile(RigApp app, bool drawer) => Builder(builder: (ctx) {
         final pinned = _pins.contains(app.id);
         return Semantics(
@@ -205,28 +229,17 @@ extension _Panels on _SurfaceState {
           child: InkWell(
             key: ValueKey('app-' + app.id),
             borderRadius: BorderRadius.circular(18),
-            onTap: () => _run(
-                () => host.launch(app.id, _bounds(ctx)), '无法打开 ' + app.name),
+            onTap: app.packageName == 'com.android.settings'
+                ? () => _osSettings(origin: _bounds(ctx))
+                : () => _run(() => host.launch(app.id, _bounds(ctx)),
+                    '无法打开 ' + app.name),
             onLongPress: () => _pin(app),
             child:
                 Column(mainAxisAlignment: MainAxisAlignment.center, children: [
               SizedBox.square(
                   dimension: 52,
                   child: Stack(fit: StackFit.expand, children: [
-                    FutureBuilder<Uint8List?>(
-                      future:
-                          _icons.putIfAbsent(app.id, () => _loadIcon(app.id)),
-                      builder: (context, snapshot) {
-                        const fallback =
-                            Icon(Icons.apps_rounded, size: 34, color: _muted);
-                        return snapshot.hasData
-                            ? Image.memory(snapshot.data!,
-                                cacheWidth: 140,
-                                gaplessPlayback: true,
-                                errorBuilder: (_, error, trace) => fallback)
-                            : fallback;
-                      },
-                    ),
+                    _appIcon(app.id),
                     if (drawer && pinned)
                       const Positioned(
                           right: 0,
@@ -269,16 +282,23 @@ extension _Panels on _SurfaceState {
           valueListenable: _query,
           builder: (context, value, _) {
             final text = value.text.toLowerCase().trim();
-            final matches = _apps
-                .where((app) =>
-                    app.name.toLowerCase().contains(text) ||
-                    app.packageName.toLowerCase().contains(text))
-                .toList();
+            final matches = text.isEmpty
+                ? _apps
+                : _apps
+                    .where((app) =>
+                        app.name.toLowerCase().contains(text) ||
+                        app.packageName.toLowerCase().contains(text))
+                    .toList();
             return Column(children: [
               if (!keyboard)
                 _header(
                     '应用',
                     Row(mainAxisSize: MainAxisSize.min, children: [
+                      IconButton(
+                          key: const Key('drawer-tasks'),
+                          tooltip: '最近任务',
+                          onPressed: () => _action('recents'),
+                          icon: const Icon(Icons.view_carousel_outlined)),
                       IconButton(
                           key: const Key('drawer-return'),
                           tooltip: '返回桌面',
@@ -319,6 +339,8 @@ extension _Panels on _SurfaceState {
                         : matches.isEmpty
                             ? const Center(child: Text('未找到应用'))
                             : GridView.builder(
+                                scrollCacheExtent:
+                                    const ScrollCacheExtent.pixels(72),
                                 padding: const EdgeInsets.only(top: 12),
                                 keyboardDismissBehavior:
                                     ScrollViewKeyboardDismissBehavior.onDrag,
@@ -343,7 +365,9 @@ extension _Panels on _SurfaceState {
       );
 
   Widget _controls() => _ControlCenter(
+      key: _controlKey,
       host: host,
+      settingsKey: _settingsKey,
       info: _info,
       active: _index == 0,
       profile: _chooseProfile,

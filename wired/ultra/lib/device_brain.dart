@@ -480,7 +480,7 @@ class DeviceBrain extends ChangeNotifier {
       };
       if (permission != null) {
         // Check locally after consent. Never send the snapshot to the model.
-        final data = await host.snapshot(scope: 'shade');
+        final data = await host.snapshot(scope: 'capabilities');
         if (!_current(turn)) return;
         if (data[permission] != true) {
           _set(turn, 'error', '没有所需的系统权限，本次操作已取消。');

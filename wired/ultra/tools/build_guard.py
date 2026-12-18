@@ -11,7 +11,7 @@ import rig
 
 def build():
     src = rig.ROOT / 'privacy'
-    target = rig.ROOT / 'build/JimiGuard-0.4.0.apk'
+    target = rig.ROOT / 'build/JimiGuard-0.4.1.apk'
     tools = rig.SDK / 'build-tools/36.0.0'
     android = rig.SDK / 'platforms/android-36/android.jar'
     java = rig.JAVA / 'bin/java.exe'
@@ -53,7 +53,8 @@ def build():
         perms = subprocess.check_output([tools / 'aapt.exe', 'dump', 'permissions', 'signed.apk'],
                                         cwd=work, encoding='utf-8')
         granted = {line.split("'")[1] for line in perms.splitlines() if line.startswith('uses-permission:')}
-        if granted != {'android.permission.QUERY_ALL_PACKAGES', 'android.permission.HIDE_OVERLAY_WINDOWS'}:
+        if granted != {'android.permission.QUERY_ALL_PACKAGES', 'android.permission.HIDE_OVERLAY_WINDOWS',
+                       'android.permission.REORDER_TASKS'}:
             raise ValueError('Unexpected permissions: ' + perms)
         shutil.copyfile(work / 'signed.apk', target)
         print('Verified', target, target.stat().st_size)

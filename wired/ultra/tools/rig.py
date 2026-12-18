@@ -24,7 +24,7 @@ FLUTTER = WORK / 'flutter'
 SDK = Path(os.environ.get('ANDROID_HOME', Path.home() / 'AppData/Local/Android/Sdk'))
 ID = 'dev.wired.jimirig'
 KEYS = ROOT / '.local'
-OUTPUT = ROOT / 'build/JIMI-OS-0.4.0-arm64.apk'
+OUTPUT = ROOT / 'build/JIMI-OS-0.4.1-arm64.apk'
 # Exact full mobile snapshot used by the signed 0.4 hands-free device build.
 MOBILE_30123 = 'a1d3cb09fb719bbb4a9ad62ad94f6cb0806b47010e27ad87ad39bdde85569427'
 A = '{http://schemas.android.com/apk/res/android}'
@@ -333,7 +333,7 @@ def verify():
         entry = components['dev.wired.ultra.RigHomeEntry']
         required = {'android.permission.' + name for name in
                     ('SET_WALLPAPER', 'CAMERA', 'MODIFY_AUDIO_SETTINGS', 'WRITE_SETTINGS',
-                     'ACCESS_WIFI_STATE', 'BLUETOOTH')}
+                     'ACCESS_WIFI_STATE', 'ACCESS_FINE_LOCATION', 'ACCESS_COARSE_LOCATION', 'BLUETOOTH')}
         if (not required.issubset(permissions)
                 or 'dev.wired.guard.permission.PROFILE' not in permissions
                 or lock.get('exported') != 0 or not lock.get('showWhenLocked')

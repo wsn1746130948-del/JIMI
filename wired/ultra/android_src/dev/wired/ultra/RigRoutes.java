@@ -32,6 +32,7 @@ final class RigRoutes {
         Object page = current.get("left");
         result.put("left", left(page) ? (String) page : "life");
         result.put("character", "anime".equals(current.get("character")) ? "anime" : "fox");
+        result.put("controlCenter", "android".equals(current.get("controlCenter")) ? "android" : "jimi");
         return result;
     }
 
@@ -44,6 +45,8 @@ final class RigRoutes {
             if (!left(value)) return false;
         } else if ("character".equals(key)) {
             if (!"fox".equals(value) && !"anime".equals(value)) return false;
+        } else if ("controlCenter".equals(key)) {
+            if (!"jimi".equals(value) && !"android".equals(value)) return false;
         } else return false;
         store.edit().putString((String) key, (String) value).apply();
         return true;

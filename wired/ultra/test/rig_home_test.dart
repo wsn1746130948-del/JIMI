@@ -89,7 +89,7 @@ class _Device {
   String status = 'ready';
   Completer<Map<String, String>>? reply;
   bool? validated;
-  final shade = <String, bool>{};
+  final shade = <String, Object>{};
   bool global = false;
   bool canLaunch = true;
   bool signedIn = false;
@@ -541,7 +541,7 @@ void main() {
     await _frames(t);
   });
 
-  _homeTest('Shared wallpaper supports dragging and falls back after a change',
+  _homeTest('Flutter paints the complete foreground with or without shared art',
       (t) async {
     device.preferences.addAll({
       'character': 'anime',
@@ -554,9 +554,8 @@ void main() {
     double angle() =>
         t.widget<ValueListenableBuilder<double>>(pose).valueListenable.value;
 
-    // Both the sky and the portrait should paint only under the dock when
-    // the system supplies a matching still image. Inspect the backdrop alone
-    // so the glass controls' own clips cannot satisfy this check.
+    // A matching system wallpaper is only a transition backdrop. Neither the
+    // sky nor the portrait should be clipped to the glass dock while visible.
     int dockClips() {
       final scene = t.widget<GlassScene>(find.byType(GlassScene));
       final sample = scene.captureRegion!;
@@ -570,7 +569,7 @@ void main() {
           .length;
     }
 
-    expect(dockClips(), 2);
+    expect(dockClips(), 0);
     final drag = await t.startGesture(bounds.center);
     await drag.moveBy(const Offset(26, 0));
     await t.pump();
@@ -580,10 +579,11 @@ void main() {
     expect(dockClips(), 0);
     await drag.up();
     await t.pump();
+    expect(dockClips(), 0);
     await t.pump(const Duration(milliseconds: 1800));
     await t.pump();
     expect(angle(), closeTo(0, .01));
-    expect(dockClips(), 2);
+    expect(dockClips(), 0);
 
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     device.preferences.remove('sharedArt');
@@ -819,6 +819,118 @@ void main() {
     expect(device.args('apps'), hasLength(1));
   });
 
+  _homeTest('Settings keep page controls local and reverse to the source',
+      (t) async {
+    device.controlReply = {
+      'ok': true,
+      'message': '已读取',
+      'value': 60,
+      'enabled': true
+    };
+    await mount(t);
+    await t.tap(find.byKey(const Key('home-settings')));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 90));
+    final origin = t.getCenter(find.byKey(const Key('home-settings')));
+    final back = find.byKey(const Key('os-back'));
+    final inFlight = t.getCenter(back);
+    await _frames(t);
+    expect((origin - inFlight).distance,
+        lessThan((origin - t.getCenter(back)).distance));
+    await _tab(t, 'os-display');
+    expect(find.text('1 分钟'), findsOneWidget);
+    await _tab(t, 'os-sleepAfter');
+    await _tab(t, 'timeout-120');
+    await _frames(t);
+    expect(
+        device.args('control'),
+        contains(equals(
+            {'target': 'sleepAfter', 'operation': 'set', 'value': 120})));
+    expect(find.text('1 分钟'), findsOneWidget,
+        reason: 'A readback overrides an unconfirmed request.');
+    await t.binding.handlePopRoute();
+    await _frames(t);
+    await _tab(t, 'os-sound');
+    for (final key in [
+      'volume',
+      'ringVolume',
+      'alarmVolume',
+      'haptics',
+      'touchSounds'
+    ]) {
+      expect(find.byKey(Key('os-$key')), findsOneWidget);
+    }
+    await _tab(t, 'os-haptics');
+    expect(device.args('control'),
+        contains(equals({'target': 'haptics', 'operation': 'off'})));
+    await device.emit('home');
+    await _frames(t);
+    expect(back, findsNothing);
+    expect(device.args('action'), isEmpty);
+    expect(device.args('aiAsk'), isEmpty);
+  });
+
+  _homeTest('Appearance switches pull-down between Android and JIMI controls',
+      (t) async {
+    await mount(t);
+    Future<void> choose(String name) async {
+      await _tab(t, 'home-settings');
+      await _tab(t, 'os-appearance');
+      await _tab(t, 'center-$name');
+      expect(device.args('preference').last,
+          {'key': 'controlCenter', 'value': name});
+      expect(device.preferences['controlCenter'], name);
+      await _tab(t, 'os-back');
+      await _tab(t, 'os-back');
+      expect(find.byKey(const Key('home-settings')), findsOneWidget);
+    }
+
+    await choose('android');
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    expect(device.args('action'), ['quickSettings']);
+    expect(find.byKey(const Key('shade-grip')), findsNothing);
+    expect(device.args('snapshot'), isNot(contains('shade')));
+
+    await choose('jimi');
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    expect(device.args('action'), ['quickSettings']);
+    expect(find.byKey(const Key('shade-grip')), findsOneWidget);
+    expect(device.args('snapshot').last, 'shade');
+  });
+
+  _homeTest('Cold v3 appearance restores Android pull-down with local fallback',
+      (t) async {
+    await configureViewport(t, const Size(432, 864));
+    await startRigHome(arguments: const [
+      'rig-appearance-v3',
+      'life',
+      'fox',
+      'off',
+      '',
+      'normal',
+      'home',
+      'android',
+    ]);
+    await _frames(t);
+    expect(device.args('getPreferences'), isEmpty);
+    final saved = t.widget<RigHome>(find.byType(RigHome)).appearance;
+    expect(saved['controlCenter'], 'android');
+    expect(saved['entry'], 'home');
+    expect(device.args('action'), isEmpty);
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    expect(device.args('action'), ['quickSettings']);
+    expect(find.byKey(const Key('shade-grip')), findsNothing);
+    device.canLaunch = false;
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    expect(device.args('action'), ['quickSettings', 'quickSettings']);
+    expect(find.byKey(const Key('shade-grip')), findsOneWidget);
+    expect(device.args('preference'), isEmpty);
+  });
+
   _homeTest('Shade prioritizes controls and keeps diagnostics off the surface',
       (t) async {
     await mount(t);
@@ -922,6 +1034,86 @@ void main() {
     expect(tile('dnd'), off);
     expect(tile('battery'), on);
     expect(tile('display'), off);
+  });
+
+  _homeTest('SSID follows the Wi-Fi link, not public Internet validation',
+      (t) async {
+    const first = 'Test-LAN-01234567890123456789012';
+    const second = '测试网络 B';
+    final label = find.byKey(const Key('shade-wifi-ssid'));
+    device.validated = false;
+    device.shade.addAll({'wifi': true, 'wifiSsid': first});
+    await mount(t, size: const Size(320, 568));
+    expect(label, findsNothing);
+    await t.dragFrom(const Offset(150, 115), const Offset(0, 338));
+    await _frames(t);
+    final text = t.widget<Text>(label);
+    expect(text.data, first);
+    expect(text.maxLines, 1);
+    expect(text.overflow, TextOverflow.ellipsis);
+    await _tab(t, 'shade-wifi');
+    expect(device.args('action'), ['wifi']);
+
+    Future<void> update(Map<String, Object> status) async {
+      device.shade
+        ..clear()
+        ..addAll(status);
+      await device.emit('shadeChanged');
+      await _frames(t);
+    }
+
+    await update({'wifi': true, 'wifiChanging': true, 'wifiSsid': first});
+    expect(label, findsNothing);
+    await update({'wifi': true, 'wifiSsid': second});
+    expect(find.text(first), findsNothing);
+    expect(t.widget<Text>(label).data, second);
+    await update({'wifi': true});
+    expect(label, findsNothing);
+    expect(find.text('无线网络'), findsOneWidget);
+    await update({'wifi': false, 'wifiSsid': first});
+    expect(label, findsNothing);
+    expect(device.args('aiAsk'), isEmpty);
+    expect(device.args('preference'), isEmpty);
+  });
+
+  _homeTest('SSID is cleared on background and cannot return from a stale read',
+      (t) async {
+    const name = 'Test-Private-LAN';
+    device.shade.addAll({'wifi': true, 'wifiSsid': name});
+    await mount(t);
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    expect(find.text(name), findsOneWidget);
+    final late = device.pendingSnapshot = Completer<Map<String, dynamic>>();
+    await device.emit('shadeChanged');
+    await t.pump();
+    // Inactive is the last frame before Android stops drawing the window.
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await t.pump();
+    expect(find.text(name), findsNothing);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    device.pendingSnapshot = null;
+    device.shade.remove('wifiSsid');
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await _frames(t);
+    late.complete({'wifi': true, 'wifiSsid': name});
+    await _frames(t);
+    expect(find.text(name), findsNothing);
+
+    device.shade['wifiSsid'] = name;
+    await device.emit('shadeChanged');
+    await _frames(t);
+    expect(find.text(name), findsOneWidget);
+    await _tab(t, 'shade-grip');
+    final fresh = device.pendingSnapshot = Completer<Map<String, dynamic>>();
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    expect(find.byKey(const Key('shade-grip')), findsOneWidget);
+    expect(find.text(name), findsNothing);
+    device.pendingSnapshot = null;
+    fresh.complete({'wifi': true, 'wifiSsid': 'Test-New-LAN'});
+    await _frames(t);
+    expect(find.text('Test-New-LAN'), findsOneWidget);
   });
 
   _homeTest('Radio transitions settle without a broadcast and stop retrying',

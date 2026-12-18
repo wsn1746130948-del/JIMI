@@ -6,7 +6,8 @@ import 'dart:math' as math;
 import 'package:engine_core/host.dart';
 import 'package:engine_motion/glass.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart' show PipelineOwner, RenderProxyBox;
+import 'package:flutter/rendering.dart'
+    show PipelineOwner, RenderProxyBox, ScrollCacheExtent;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 
@@ -19,6 +20,7 @@ part 'companion.dart';
 part 'panels.dart';
 part 'control_center.dart';
 part 'power.dart';
+part 'os_settings.dart';
 part 'daily.dart';
 part 'chat_cache.dart';
 part 'media.dart';
@@ -33,6 +35,15 @@ const _night = Color(0xff081424);
 /// frame. Other hosts can still use the preferences channel.
 Future<Map<String, String>> rigHomeAppearance(
     List<String> arguments, Future<Map<String, String>> Function() read) async {
+  if (arguments.length == 8 &&
+      arguments.first == 'rig-appearance-v3' &&
+      const {'android', 'jimi'}.contains(arguments.last)) {
+    return {
+      ...await rigHomeAppearance(
+          ['rig-appearance-v2', ...arguments.sublist(1, 7)], read),
+      'controlCenter': arguments.last
+    };
+  }
   if (arguments.length == 7 &&
       arguments.first == 'rig-appearance-v2' &&
       const {'shade', 'home'}.contains(arguments.last)) {
@@ -84,7 +95,7 @@ Future<void> startRigHome(
     build: (engine) => engine.service<RigHost>(),
   ).start();
   // The window is backed by the system wallpaper until the saved scene is ready.
-  final assistant = (arguments.length >= 6 && arguments.length <= 8) &&
+  final assistant = (arguments.length >= 6 && arguments.length <= 9) &&
       arguments.first == 'rig-assist-v1';
   final appearance = await rigHomeAppearance(
       assistant ? arguments.sublist(1) : arguments, session.root.preferences);
@@ -135,10 +146,10 @@ class _Surface extends StatefulWidget {
 class _SurfaceState extends State<_Surface>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final _query = TextEditingController();
-  late final _page =
-      AnimationController(vsync: this, lowerBound: 0, upperBound: 2, value: 1);
+  late final AnimationController _page;
   late final StreamSubscription<String> _events;
-  final Map<String, Future<Uint8List?>> _icons = {};
+  final Map<String, FutureOr<Uint8List?>> _icons = {};
+  Timer? _iconWarmup;
   Timer? _pulse;
   Timer? _shadeRetry;
   Timer? _appRefresh;
@@ -156,10 +167,23 @@ class _SurfaceState extends State<_Surface>
   int _tab = 1;
   bool _customLock = false, _warming = false;
   final _figureKey = GlobalKey();
-  final _moving = ValueNotifier(false);
-  final _paintScene = ValueNotifier(false);
-  void _syncScene() {
-    _paintScene.value = _moving.value || _page.value != 1;
+  // A system wallpaper and a Flutter cel can have different compositor
+  // zoom. Never hand off between them while the HOME window is visible.
+  final _paintScene = ValueNotifier(true);
+  bool _androidCenter = false;
+  double _pull = 0;
+  final _settingsKey = GlobalKey();
+  final _controlKey = GlobalKey<_ControlCenterState>();
+
+  Future<bool> _switchCenter(bool useAndroid) async {
+    if (!await host.preference(
+            'controlCenter', useAndroid ? 'android' : 'jimi') ||
+        !mounted) return false;
+    setState(() {
+      _androidCenter = useAndroid;
+      _pull = 0;
+    });
+    return true;
   }
 
   String _sharedArt = '';
@@ -340,10 +364,11 @@ class _SurfaceState extends State<_Surface>
   @override
   void initState() {
     super.initState();
+    _page = AnimationController(
+        vsync: this, lowerBound: 0, upperBound: 2, value: 1);
     WidgetsBinding.instance.addObserver(this);
-    _moving.addListener(_syncScene);
-    _page.addListener(_syncScene);
     final prefs = widget.appearance;
+    _androidCenter = prefs['controlCenter'] == 'android';
     _info = {'profile': prefs['profile'] ?? 'normal'};
     _sharedArt = prefs['sharedArt'] ?? '';
     if (_sections.containsKey(prefs['left'])) _left = prefs['left']!;
@@ -375,6 +400,7 @@ class _SurfaceState extends State<_Surface>
           FocusManager.instance.primaryFocus?.unfocus();
           _query.clear();
           _page.value = 1;
+          _clearNetworkName();
           setState(() {
             _videoOrigin = null;
             _index = _tab = 1;
@@ -455,12 +481,14 @@ class _SurfaceState extends State<_Surface>
     _appRefresh?.cancel();
     if (!_inventoryDirty || _floating || _ultra || !mounted) return;
     _inventoryDirty = false;
+    _cancelIconWarmup();
     _icons.clear();
     _loadApps();
   }
 
   @override
   void didHaveMemoryPressure() {
+    _cancelIconWarmup();
     _icons.removeWhere((id, _) => !_pins.contains(id));
   }
 
@@ -499,18 +527,24 @@ class _SurfaceState extends State<_Surface>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      _paintScene.value = true;
       _resume();
       if (Platform.isAndroid && !_editing) unawaited(_refreshCharacter());
       if (_sharedArt.isNotEmpty) unawaited(_refreshSharedArt());
     } else {
+      if (_info.containsKey('wifiSsid')) {
+        setState(_clearNetworkName);
+      }
       _chatCache.clear();
       _cancelLaunch();
       if (state == AppLifecycleState.paused ||
           state == AppLifecycleState.hidden) {
+        _paintScene.value = false;
         _videos.onBackground();
       }
       ++_snapshotGeneration;
       _appRefresh?.cancel();
+      _cancelIconWarmup();
       _pulse?.cancel();
       _shadeRetry?.cancel();
       _audioPulse?.cancel();
@@ -539,18 +573,23 @@ class _SurfaceState extends State<_Surface>
     _pulse?.cancel();
     _shadeRetry?.cancel();
     _appRefresh?.cancel();
+    _cancelIconWarmup();
     _audioPulse?.cancel();
     _events.cancel();
     _chatCache.clear();
     _videos.clear();
     _query.dispose();
     _character.dispose();
-    _moving.dispose();
     _paintScene.dispose();
     _playing.dispose();
     _page.dispose();
     widget.onDispose?.call();
     super.dispose();
+  }
+
+  void _clearNetworkName() {
+    _snapshotGeneration++;
+    _info = Map.of(_info)..remove('wifiSsid');
   }
 
   Future<void> _sync({int retries = 8}) async {
@@ -563,6 +602,12 @@ class _SurfaceState extends State<_Surface>
       return;
     }
     if (mounted && request == _snapshotGeneration) {
+      if (_index != 0 ||
+          _pulse?.isActive != true ||
+          status['wifi'] != true ||
+          status['wifiChanging'] == true) {
+        status = Map.of(status)..remove('wifiSsid');
+      }
       // Returning from Settings can precede the radio's final state. Some
       // ROMs also withhold the completion broadcast. Never poll at rest.
       if (retries == 0) {
@@ -603,6 +648,7 @@ class _SurfaceState extends State<_Surface>
           _cancelLaunch();
           ++_generation;
           _apps = [];
+          _cancelIconWarmup();
           _icons.clear();
           _chatCache.clear();
           _videos.clear();
@@ -638,6 +684,7 @@ class _SurfaceState extends State<_Surface>
         _loading = false;
         _failed = false;
       });
+      _warmDrawerIcons();
     } catch (_) {
       if (mounted && request == _generation)
         setState(() {
@@ -700,8 +747,8 @@ class _SurfaceState extends State<_Surface>
   }
 
   void _action(String name) {
-    if (name == 'osSettings') {
-      unawaited(_osSettings());
+    if (name == 'osSettings' || name == 'display' || name == 'sound') {
+      unawaited(_osSettings(initial: name));
     } else {
       _run(() => host.action(name));
     }
@@ -713,6 +760,7 @@ class _SurfaceState extends State<_Surface>
       _query.clear();
     }
     if (index != _index) HapticFeedback.selectionClick();
+    if (index != 0 && _index == 0) _clearNetworkName();
     setState(() => _index = index);
     _syncAudio();
     _shadeRetry?.cancel();
@@ -721,20 +769,36 @@ class _SurfaceState extends State<_Surface>
     if (MediaQuery.disableAnimationsOf(context)) {
       _page.value = index.toDouble();
     } else {
+      final progress = (index - _page.value).abs().clamp(.08, 1.0);
       _page.animateTo(index.toDouble(),
-          duration: Duration(milliseconds: _save ? 225 : 340),
-          curve: Curves.easeOutCubic);
+          duration: Duration(
+              milliseconds:
+                  ((_save ? 225 : 325) * math.sqrt(progress)).round()),
+          curve: const Cubic(.18, .78, .18, 1));
     }
   }
 
   void _drag(DragUpdateDetails d) {
     final distance = MediaQuery.sizeOf(context).height * .55;
+    if (_androidCenter &&
+        _index == 1 &&
+        _page.value == 1 &&
+        (_pull > 0 || d.delta.dy > 0)) {
+      _pull = math.max(0, _pull + d.delta.dy);
+      return;
+    }
     _page.value = (_page.value - d.delta.dy / distance)
         .clamp(_index == 2 ? 1.0 : 0.0, _index == 0 ? 1.0 : 2.0);
   }
 
   void _endDrag(DragEndDetails d) {
     final velocity = d.primaryVelocity ?? 0;
+    if (_pull > 0 && _index == 1 && _androidCenter) {
+      final reveal = velocity > 420 || (_pull >= 56 && velocity > -240);
+      _pull = 0;
+      if (reveal) unawaited(_showAndroidCenter());
+      return;
+    }
     final value = _page.value;
     final goal = velocity.abs() > 320
         ? (velocity < 0 ? value.ceil() : value.floor())
@@ -742,17 +806,85 @@ class _SurfaceState extends State<_Surface>
     _select(goal.clamp(0, 2));
   }
 
+  Future<void> _showAndroidCenter() async {
+    try {
+      if (await host.action('quickSettings')) return;
+    } on Exception {
+      // An unavailable system panel must not make the pull gesture unusable.
+    }
+    if (!mounted || _index != 1 || _ultra) return;
+    _select(0);
+    _tip('系统面板暂不可用，已打开 JIMI 控制中心');
+  }
+
   Rect _bounds(BuildContext context) {
     final box = context.findRenderObject() as RenderBox;
     return box.localToGlobal(Offset.zero) & box.size;
   }
 
-  Future<Uint8List?> _loadIcon(String id) async {
-    try {
-      return await host.icon(id);
-    } catch (_) {
-      return null;
+  FutureOr<Uint8List?> _loadIcon(String id) {
+    final cached = _icons[id];
+    if (cached != null) return cached;
+    late final Future<Uint8List?> pending;
+    pending = Future<Uint8List?>.microtask(() => host.icon(id))
+        .onError((_, __) => null)
+        .then((bytes) {
+      // Package replacement or a memory warning may have invalidated the
+      // request while Android was rendering the icon.
+      if (!mounted || !identical(_icons[id], pending)) return null;
+      if (bytes == null || bytes.isEmpty) {
+        _icons.remove(id);
+        return null;
+      }
+      _icons[id] = bytes;
+      return bytes;
+    });
+    return _icons[id] = pending;
+  }
+
+  ImageProvider _iconProvider(Uint8List bytes) =>
+      ResizeImage.resizeIfNeeded(140, null, MemoryImage(bytes));
+
+  void _cancelIconWarmup() {
+    _iconWarmup?.cancel();
+    _iconWarmup = null;
+  }
+
+  void _warmDrawerIcons() {
+    _cancelIconWarmup();
+    if (!Platform.isAndroid || _floating || conservePower(_info)) return;
+    final apps =
+        _apps.take(12).where((app) => !_pins.contains(app.id)).take(8).iterator;
+    late Timer timer;
+    bool idle() =>
+        mounted &&
+        identical(timer, _iconWarmup) &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+        !_inventoryDirty &&
+        !_inConversation &&
+        !_editing &&
+        !_busy &&
+        !_page.isAnimating &&
+        _page.value == 1 &&
+        _index == 1 &&
+        _tab == 1 &&
+        !conservePower(_info);
+
+    // Serialize small batches instead of competing with the first gesture,
+    // the wallpaper decode, or pinned icons for both native worker threads.
+    Future<void> next() async {
+      if (!idle() || !apps.moveNext()) return;
+      final bytes = await _loadIcon(apps.current.id);
+      if (!idle()) return;
+      if (bytes != null) {
+        await precacheImage(_iconProvider(bytes), context, onError: (_, __) {});
+      }
+      if (idle()) {
+        _iconWarmup = timer = Timer(const Duration(milliseconds: 90), next);
+      }
     }
+
+    _iconWarmup = timer = Timer(const Duration(milliseconds: 650), next);
   }
 
   // Keep the tint outside SafeArea so the clock and the page share one
@@ -817,10 +949,16 @@ class _SurfaceState extends State<_Surface>
                     resizeToAvoidBottomInset: _tab != 1 && _index == 1,
                     body: GestureDetector(
                       behavior: HitTestBehavior.opaque,
-                      onVerticalDragStart: (_) => _page.stop(),
+                      onVerticalDragStart: (_) {
+                        _pull = 0;
+                        _page.stop();
+                      },
                       onVerticalDragUpdate: _drag,
                       onVerticalDragEnd: _endDrag,
-                      onVerticalDragCancel: () => _select(_index),
+                      onVerticalDragCancel: () {
+                        _pull = 0;
+                        _select(_index);
+                      },
                       child: ValueListenableBuilder<String>(
                         valueListenable: _character,
                         builder: (context, value, _) =>
@@ -903,7 +1041,20 @@ class _SurfaceState extends State<_Surface>
               (size.height - height - math.max(0.0, position - 1) * travel)
                   .clamp(0.0, size.height - height);
           return GlassScene(
-            theme: theme,
+            theme: position == 1
+                ? theme
+                : theme.copyWith(
+                    sampleScale: position == 0 || position == 2
+                        ? theme.sampleScale
+                        : _save
+                            ? .20
+                            : .26,
+                    // The moving dock is a translated, already-painted layer.
+                    // Keep the glass rim and lens, but suspend the extra GPU
+                    // readback once the drawer has lifted the dock by 32 dp.
+                    enableRefraction: position > 1 &&
+                            (position - 1) * travel < 32 ||
+                        position < 1 && (1 - position) * travel < extension),
             captureRegion: art || _tab != 1
                 ? Rect.fromLTWH(0, top, size.width, height)
                 : null,

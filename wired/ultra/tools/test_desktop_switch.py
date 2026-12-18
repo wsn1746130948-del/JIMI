@@ -29,7 +29,8 @@ class DesktopSwitchTests(unittest.TestCase):
         self.assertEqual({entry.get(ANDROID + "name") for entry in picker.findall("intent-filter/*")},
                          {"android.intent.action.MAIN", "android.intent.category.LAUNCHER"})
         self.assertEqual({p.get(ANDROID + "name") for p in manifest.findall("uses-permission")},
-                         {"android.permission.QUERY_ALL_PACKAGES", "android.permission.HIDE_OVERLAY_WINDOWS"})
+                         {"android.permission.QUERY_ALL_PACKAGES", "android.permission.HIDE_OVERLAY_WINDOWS",
+                          "android.permission.REORDER_TASKS"})
         self.assertNotRegex(SOURCE, r"getIntent\(|get(?:\w+)?Extra[s]?\(|Runtime\.getRuntime|sendBroadcast")
         self.assertEqual(SOURCE.count("DesktopHome.choose("), 1)
         self.assertEqual(SOURCE.count("new ProcessBuilder("), 1)

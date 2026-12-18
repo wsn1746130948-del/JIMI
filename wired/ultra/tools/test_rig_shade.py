@@ -20,7 +20,7 @@ class RigShadeTests(unittest.TestCase):
             path.write_text(source + HARNESS, encoding="utf-8")
             subprocess.run(["javac", "-encoding", "UTF-8", "-proc:none", path.name],
                            cwd=cwd, check=True, timeout=30)
-            for case in ("states", "permissions", "hotspot"):
+            for case in ("states", "permissions", "hotspot", "ssid", "privacy", "roaming"):
                 with self.subTest(case=case):
                     subprocess.run(["java", "-ea", "-cp", ".", "Check", case],
                                    cwd=cwd, check=True, timeout=15)
@@ -33,7 +33,7 @@ class Check {
     static final RigShade shade = new RigShade(() -> changes++);
     static Map<String,Object> read() {
         Map<String,Object> data = new java.util.HashMap<>();
-        shade.read(home, data);
+        shade.read(home, data, true);
         return data;
     }
     static void expect(Map<String,Boolean> expected) {
@@ -86,6 +86,88 @@ class Check {
                 ap(1, 11, false);
                 ap(1, 14, false); // failed
                 break;
+            case "ssid":
+                // A connected Wi-Fi LAN does not need an Internet capability,
+                // public validation or to be the system's default network.
+                home.network.info.state = NetworkInfo.State.CONNECTED;
+                for (String value : new String[]{"\"Cafe\"", "Cafe", " \"Cafe\" "}) {
+                    home.wifi.link.name = value;
+                    assert "Cafe".equals(read().get("wifiSsid"));
+                }
+                home.wifi.link.name = "\"楼下\"客厅\" 🌊\"";
+                assert "楼下\"客厅\" 🌊".equals(read().get("wifiSsid"));
+                home.wifi.link.name = "\"A\nB\u202eC\u2066D\"";
+                assert "A BCD".equals(read().get("wifiSsid"));
+                home.wifi.link.name = "\"12345678901234567890123456789012\"";
+                assert "12345678901234567890123456789012".equals(read().get("wifiSsid"));
+                for (String value : new String[]{null, "", " ", "\"\"", "<unknown ssid>",
+                        "\"<UNKNOWN SSID>\"", "\u200e\r\n"}) {
+                    home.wifi.link.name = value;
+                    assert !read().containsKey("wifiSsid");
+                }
+                home.wifi.link.name = "\"Test\"";
+                home.wifi.link.state = SupplicantState.ASSOCIATING;
+                assert !read().containsKey("wifiSsid");
+                home.wifi.link = null;
+                assert !read().containsKey("wifiSsid");
+                break;
+            case "privacy":
+                home.network.info.state = NetworkInfo.State.CONNECTED;
+                Map<String,Object> data = new java.util.HashMap<>();
+                data.put("wifiSsid", "old");
+                shade.read(home, data, false);
+                assert !data.containsKey("wifiSsid");
+                home.permission = false;
+                assert !read().containsKey("wifiSsid");
+                home.permission = true;
+                home.location.on = false;
+                assert !read().containsKey("wifiSsid");
+                home.location.on = true;
+                home.lock.locked = true;
+                assert !read().containsKey("wifiSsid");
+                home.lock.locked = false;
+                home.lock.keyguard = true;
+                assert !read().containsKey("wifiSsid");
+                home.lock.keyguard = false;
+                home.power.awake = false;
+                assert !read().containsKey("wifiSsid");
+                home.power.awake = true;
+                for (int state : new int[]{0, 1, 2, 4}) {
+                    home.wifi.state = state;
+                    assert !read().containsKey("wifiSsid");
+                }
+                home.wifi.state = 3;
+                home.denied = ConnectivityManager.class;
+                expect(Map.of("wifi", true, "bluetooth", false, "dnd", false));
+                assert home.wifi.reads == 0;
+                home.denied = null;
+                home.wifi.restricted = true;
+                expect(Map.of("wifi", true, "bluetooth", false, "dnd", false));
+                assert home.wifi.reads == 1;
+                break;
+            case "roaming":
+                Intent transition = new Intent(WifiManager.NETWORK_STATE_CHANGED_ACTION);
+                assert !read().containsKey("wifiSsid");
+                home.network.info.state = NetworkInfo.State.CONNECTING;
+                assert Boolean.TRUE.equals(read().get("wifiChanging"));
+                assert !read().containsKey("wifiSsid");
+                assert home.wifi.reads == 0;
+                home.network.info.state = NetworkInfo.State.CONNECTED;
+                shade.onReceive(home, transition);
+                assert changes == 1 && home.wifi.reads == 0;
+                assert "A".equals(read().get("wifiSsid"));
+                home.wifi.duringRead = () -> shade.onReceive(home, transition);
+                assert !read().containsKey("wifiSsid");
+                home.wifi.duringRead = null;
+                home.wifi.link.name = "\"B\"";
+                assert "B".equals(read().get("wifiSsid"));
+                home.wifi.duringRead = () -> home.lock.locked = true;
+                assert !read().containsKey("wifiSsid");
+                home.lock.locked = false;
+                home.wifi.duringRead = null;
+                home.network.info.state = NetworkInfo.State.DISCONNECTED;
+                assert !read().containsKey("wifiSsid");
+                break;
             default: throw new AssertionError(args[0]);
         }
     }
@@ -93,9 +175,49 @@ class Check {
 
 class WifiManager {
     static final String WIFI_STATE_CHANGED_ACTION = "wifi";
+    static final String NETWORK_STATE_CHANGED_ACTION = "network";
+    static final String UNKNOWN_SSID = "<unknown ssid>";
     static final int WIFI_STATE_DISABLING=0, WIFI_STATE_DISABLED=1, WIFI_STATE_ENABLING=2, WIFI_STATE_ENABLED=3;
     int state = WIFI_STATE_ENABLED;
     int getWifiState() { return state; }
+    int reads;
+    boolean restricted;
+    Runnable duringRead;
+    WifiInfo link = new WifiInfo();
+    WifiInfo getConnectionInfo() {
+        reads++;
+        if (restricted) throw new SecurityException();
+        if (duringRead != null) duringRead.run();
+        return link;
+    }
+}
+enum SupplicantState { COMPLETED, ASSOCIATING }
+class WifiInfo {
+    String name = "\"A\"";
+    SupplicantState state = SupplicantState.COMPLETED;
+    SupplicantState getSupplicantState() { return state; }
+    String getSSID() { return name; }
+}
+class ConnectivityManager {
+    static final int TYPE_WIFI = 1;
+    final NetworkInfo info = new NetworkInfo();
+    NetworkInfo getNetworkInfo(int type) { assert type == TYPE_WIFI; return info; }
+}
+class NetworkInfo {
+    enum State { CONNECTING, CONNECTED, DISCONNECTED }
+    State state = State.DISCONNECTED;
+    State getState() { return state; }
+    boolean isConnected() { return state == State.CONNECTED; }
+}
+class LocationManager {
+    static final String MODE_CHANGED_ACTION = "location";
+    boolean on = true;
+    boolean isLocationEnabled() { return on; }
+}
+class KeyguardManager {
+    boolean locked, keyguard;
+    boolean isDeviceLocked() { return locked; }
+    boolean isKeyguardLocked() { return keyguard; }
 }
 class BluetoothAdapter {
     static final String ACTION_STATE_CHANGED = "bluetooth";
@@ -114,20 +236,41 @@ class NotificationManager {
     int filter = INTERRUPTION_FILTER_ALL;
     int getCurrentInterruptionFilter() { return filter; }
 }
-class PowerManager { static final String ACTION_POWER_SAVE_MODE_CHANGED = "save"; }
+class PowerManager {
+    static final String ACTION_POWER_SAVE_MODE_CHANGED = "save";
+    boolean awake = true;
+    boolean isInteractive() { return awake; }
+}
+class Manifest { static class permission { static final String ACCESS_FINE_LOCATION = "fine"; } }
+class PackageManager { static final int PERMISSION_GRANTED = 0; }
 class Build { static class VERSION { static int SDK_INT = 33; } }
 class Context {
     static final int RECEIVER_NOT_EXPORTED = 4;
     WifiManager wifi = new WifiManager();
+    LocationManager location = new LocationManager();
+    KeyguardManager lock = new KeyguardManager();
+    PowerManager power = new PowerManager();
+    ConnectivityManager network = new ConnectivityManager();
+    boolean permission = true;
+    int checkSelfPermission(String name) {
+        assert name.equals("fine");
+        return permission ? 0 : -1;
+    }
     BluetoothManager bt = new BluetoothManager();
     NotificationManager dnd = new NotificationManager();
     Class<?> denied;
     <T> T getSystemService(Class<T> type) {
         if (type == denied) throw new SecurityException();
+        if (type == LocationManager.class) return type.cast(location);
+        if (type == KeyguardManager.class) return type.cast(lock);
+        if (type == PowerManager.class) return type.cast(power);
+        if (type == ConnectivityManager.class) return type.cast(network);
         return type.cast(type == WifiManager.class ? wifi : type == BluetoothManager.class ? bt : dnd);
     }
     void registerReceiver(BroadcastReceiver receiver, IntentFilter filter, int... flags) {
         assert filter.actions.contains(Intent.AP);
+        assert filter.actions.contains(WifiManager.NETWORK_STATE_CHANGED_ACTION);
+        assert filter.actions.contains(LocationManager.MODE_CHANGED_ACTION);
     }
 }
 abstract class BroadcastReceiver {
@@ -142,11 +285,13 @@ class IntentFilter {
 class Intent {
     static final String AP = "android.net.wifi.WIFI_AP_STATE_CHANGED";
     final Map<String,Integer> extras;
+    String action = AP;
+    Intent(String action) { this.action = action; extras = Map.of(); }
     Intent(int mode, int state) {
         extras = mode < 0 ? Map.of("wifi_state", state)
                 : Map.of("android.net.wifi.extra.WIFI_AP_MODE", mode, "wifi_state", state);
     }
-    String getAction() { return AP; }
+    String getAction() { return action; }
     int getIntExtra(String key, int fallback) { return extras.getOrDefault(key, fallback); }
 }
 """

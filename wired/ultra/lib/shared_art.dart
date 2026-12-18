@@ -1,9 +1,8 @@
 part of 'wired_ultra.dart';
 
-// Android scales the HOME task independently of its wallpaper. A second
-// portrait on that task would briefly expose two faces. Keep gesture targets
-// and animation state mounted, painting the Flutter artwork only for motion
-// and for the narrow sample under the liquid glass lens.
+// Android scales the HOME task independently of its wallpaper. Keep the
+// Flutter plane active for the whole visible session, including still frames.
+// Only a hidden window with a matching wallpaper can retire to the dock strip.
 class _ArtworkPlane extends SingleChildRenderObjectWidget {
   const _ArtworkPlane(
       {required this.motion, required this.sampleHeight, required super.child});

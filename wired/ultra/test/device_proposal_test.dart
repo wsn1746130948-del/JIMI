@@ -146,7 +146,7 @@ void main() {
     expect(actions, isEmpty);
     await Future.wait(
         [brain.confirmProposal(second), brain.confirmProposal(second)]);
-    expect(reads, ['shade']);
+    expect(reads, ['capabilities']);
     expect(actions, [
       {'target': 'brightness', 'operation': 'set', 'value': 53}
     ]);

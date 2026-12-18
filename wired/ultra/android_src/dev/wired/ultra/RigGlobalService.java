@@ -44,6 +44,16 @@ public final class RigGlobalService extends AccessibilityService {
     private final DecelerateInterpolator easing = new DecelerateInterpolator(1.7f);
 
     public static boolean isConnected() { return connected != null; }
+    static boolean openTaskCards(Context context) {
+        if (!RigModes.trusted(context)) return false;
+        try {
+            context.startActivity(new Intent().setClassName("dev.wired.guard", "dev.wired.guard.RecentActivity")
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            return true;
+        } catch (SecurityException | android.content.ActivityNotFoundException ignored) {
+            return false;
+        }
+    }
     static void profileChanged() {
         if (connected != null) connected.refreshGrip();
     }
@@ -251,7 +261,11 @@ public final class RigGlobalService extends AccessibilityService {
             if ("rig".equals(command)) {
                 ok = RigHomeEntry.open(this);
             } else if ("quickSettings".equals(command)) {
-                ok = RigHomeEntry.controls(this);
+                boolean system = "android".equals(getSharedPreferences("wired.ultra.home", MODE_PRIVATE)
+                        .getString("controlCenter", "jimi"));
+                ok = (system && perform(command)) || RigHomeEntry.controls(this);
+            } else if ("recents".equals(command)) {
+                ok = openTaskCards(this) || perform(command);
             } else if ("jimi".equals(command)) {
                 ok = RigHomeActivity.launchJimi(this);
             } else if ("settings".equals(command)) {
