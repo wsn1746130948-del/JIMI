@@ -10,6 +10,14 @@
 - 经典桌面可以从 JIMI OS 桌面图标临时打开角色界面，已开启全局侧栏的用户也可点「控制中心」。侧栏仅在本进程内留下最多四秒的一次性打开请求，不允许外部 Intent 注入操作。控制中心内的「快捷设置」仍打开 Android 原面板。
 - 主屏幕进程使用 `rig-appearance-v3`，在 v2 的左侧入口、角色、锁屏偏好、共享构图、性能模式和初始页之后新增 `controlCenter`，仅接受 `jimi` 和 `android`。未设置时默认使用 JIMI OS。兼容 v1 与 v2。普通 HOME 请求关闭临时窗口。完整客户端保持同一签名、账号、主题与登录状态。
 
+## 0.4.7 的设置页动效
+
+设置窗口依旧从点击位置展开。打开二级设置时，当前页保持不透明并略微向后移动，二级页从阅读方向的末端滑入。两层文字各自随页面移动。边缘使用窄渐变，位移取整到物理像素。触摸未稳定时页面内的设置项不接收点击。点系统返回可在展开途中反向。
+
+在二级设置页，从返回箭头右侧的工具栏横向拖动，越过约三分之一屏宽后松手即可返回。轻拖后松手、反向拖回或系统取消都应留在当前页。手势区避开状态栏、系统边缘和下方滑杆。系统移除动画时不显示拖动预览。打开设置时，省电模式、未充电时的低电量或温度触发 `conservePower` 会缩短过渡并省去视差和边缘渐变。
+
+用 `flutter test --no-pub test/rig_home_test.dart --plain-name "Settings motion"` 测试中途返回、取消、跟手距离、节能与移除动画。实机从控制中心进入设置，下滑列表后进入「数据安全」，先轻拖回弹，再完整拖回。检查标题边缘、列表位置和屏幕底色。此过程无需改变锁屏、权限或其他偏好。
+
 ## 0.4.6 的手势和输入法验收
 
 控制中心、「显示与亮度」和「声音与触感」共用 `_LevelControl`。手指按下时不提交。以起点为准，移动超过系统触摸阈值时记录方向。只有横向位移较大并且滑杆得到手势时才预览，松手提交一次。竖向滚动、取消和重复点选当前值均不写入。键盘和读屏仍使用 Flutter 的 Slider，名称、百分比和增减动作归入同一个语义节点。
@@ -144,7 +152,7 @@ flutter --no-version-check test --no-pub
 python -B -m unittest discover -s tools -p "test_*.py"
 ```
 
-安装顺序为同签名的 `build/JimiGuard-0.4.3.apk`、`build/JIMI-OS-0.4.6-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
+安装顺序为同签名的 `build/JimiGuard-0.4.3.apk`、`build/JIMI-OS-0.4.7-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
 
 验收时分别核对两套 HOME 的系统解析结果、按 Home 和返回手势、默认助手、五档频率读数与正常退出、两档节能拒绝授权的行为、无卡或锁屏时的安全边界。隐私测试使用专用测试应用。未经用户选择不可修改现有应用。用假模型验证操作建议拒绝任意命令、过期、失焦和重复点击。真实账号、云端返回和长期温升需单独验证。
 

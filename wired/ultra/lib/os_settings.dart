@@ -51,15 +51,18 @@ extension _SystemPanel on _SurfaceState {
     final button = _settingsKey.currentContext;
     final start = origin ?? (button == null ? null : _bounds(button));
     final still = MediaQuery.disableAnimationsOf(context);
+    final saving = conservePower(_info);
     String? target;
     try {
       // An opaque route retires the animated desktop after the reveal. Keep
       // this route on the stack when Android opens an external settings page.
       target = await Navigator.of(context).push(PageRouteBuilder<String>(
-          transitionDuration:
-              still ? Duration.zero : Duration(milliseconds: _save ? 220 : 400),
-          reverseTransitionDuration:
-              still ? Duration.zero : Duration(milliseconds: _save ? 180 : 300),
+          transitionDuration: still
+              ? Duration.zero
+              : Duration(milliseconds: saving ? 220 : 400),
+          reverseTransitionDuration: still
+              ? Duration.zero
+              : Duration(milliseconds: saving ? 180 : 300),
           transitionsBuilder: (context, animation, _, child) =>
               _revealSettings(context, animation, start, child),
           pageBuilder: (sheet, _, __) {
@@ -68,6 +71,7 @@ extension _SystemPanel on _SurfaceState {
                 host: host,
                 initial: initial,
                 android: _androidCenter,
+                saving: saving,
                 chooseCenter: _switchCenter,
                 profile: _profiles[_info['profile']]?.$1 ?? '普通');
           }));
@@ -105,11 +109,12 @@ class _OsSettings extends StatefulWidget {
       {required this.host,
       required this.initial,
       required this.android,
+      required this.saving,
       required this.chooseCenter,
       required this.profile});
   final RigHost host;
   final String initial, profile;
-  final bool android;
+  final bool android, saving;
   final Future<bool> Function(bool) chooseCenter;
   @override
   State<_OsSettings> createState() => _OsSettingsState();
@@ -136,6 +141,10 @@ class _OsSettingsState extends State<_OsSettings>
   void didChangeDependencies() {
     super.didChangeDependencies();
     _still = MediaQuery.disableAnimationsOf(context);
+    if (_still && _draggingTitle) {
+      _draggingTitle = false;
+      _step.value = 1;
+    }
     _theme = _settingsTheme(context);
   }
 
@@ -146,6 +155,7 @@ class _OsSettingsState extends State<_OsSettings>
   late String _page = widget.initial;
   late bool _android = widget.android;
   late final AnimationController _step;
+  bool _draggingTitle = false;
   bool _showTimeout = false;
   final _values = <String, RigControlResult>{};
   Map<String, dynamic>? _protection;
@@ -158,8 +168,8 @@ class _OsSettingsState extends State<_OsSettings>
     super.initState();
     _step = AnimationController(
         vsync: this,
-        duration: const Duration(milliseconds: 300),
-        reverseDuration: const Duration(milliseconds: 245));
+        duration: Duration(milliseconds: widget.saving ? 205 : 335),
+        reverseDuration: Duration(milliseconds: widget.saving ? 175 : 285));
     WidgetsBinding.instance.addObserver(this);
     _readPage();
   }
@@ -272,7 +282,8 @@ class _OsSettingsState extends State<_OsSettings>
       if (_still) {
         _step.value = 1;
       } else {
-        _step.forward(from: 0);
+        _step.value = 0;
+        _step.animateTo(1, curve: const Cubic(.22, .65, .19, 1));
       }
     }
   }
@@ -287,10 +298,15 @@ class _OsSettingsState extends State<_OsSettings>
       return;
     }
     if (_step.status == AnimationStatus.reverse) return;
+    _draggingTitle = false;
     if (_still) {
       _step.value = 0;
     } else {
-      await _step.reverse();
+      try {
+        await _step.animateBack(0, curve: Curves.easeOutCubic).orCancel;
+      } on TickerCanceled {
+        return;
+      }
     }
     if (mounted) {
       setState(() {
@@ -758,24 +774,92 @@ class _OsSettingsState extends State<_OsSettings>
                     ]))));
   }
 
-  // Material shared X axis. Moving both surfaces in the same direction gives
-  // a stable spatial cue even when the user reverses halfway through a push.
+  // Only the unused toolbar space owns this gesture. Leave the Android edge,
+  // arrow, status bar, scroll view and sliders to their own recognizers.
+  Widget _titleDrag() {
+    final sign = Directionality.of(context) == TextDirection.rtl ? -1.0 : 1.0;
+    final width = math.max(1.0, MediaQuery.sizeOf(context).width);
+    void restore() {
+      if (!_draggingTitle) return;
+      _draggingTitle = false;
+      _step.animateTo(1, curve: Curves.easeOutCubic);
+    }
+
+    return PositionedDirectional(
+        start: 64,
+        end: 24,
+        top: MediaQuery.paddingOf(context).top,
+        height: kToolbarHeight,
+        child: Listener(
+            onPointerCancel: (_) => restore(),
+            child: GestureDetector(
+              key: const Key('os-pull-back'),
+              dragStartBehavior: DragStartBehavior.down,
+              excludeFromSemantics: true,
+              // Keep the cancel listener in the hit path on empty toolbar space.
+              behavior: HitTestBehavior.opaque,
+              onHorizontalDragStart: (_) {
+                if (_step.isCompleted) _draggingTitle = true;
+              },
+              onHorizontalDragUpdate: (d) {
+                if (_draggingTitle) {
+                  _step.value -= sign * d.delta.dx / width;
+                }
+              },
+              onHorizontalDragCancel: restore,
+              onHorizontalDragEnd: (d) {
+                if (!_draggingTitle) return;
+                final speed = sign * (d.primaryVelocity ?? 0);
+                if (speed > 520 || (speed >= -410 && _step.value < .66)) {
+                  unawaited(_back());
+                } else {
+                  restore();
+                }
+              },
+            )));
+  }
+
+  // Keep both text layers opaque. The leading edge reveals the parent in
+  // place, with a small parallax and a gradient instead of a blurred shadow.
   Widget _axis(String page, {required bool incoming}) {
-    final rtl = Directionality.of(context) == TextDirection.rtl;
+    final sign = Directionality.of(context) == TextDirection.rtl ? -1.0 : 1.0;
+    final width = MediaQuery.sizeOf(context).width;
+    final density = MediaQuery.devicePixelRatioOf(context);
+    final surface = RepaintBoundary(
+        key: Key(incoming ? 'os-detail-surface' : 'os-root-surface'),
+        child: _body(page));
     return AnimatedBuilder(
         animation: _step,
-        child: RepaintBoundary(child: _body(page)),
+        child: !incoming || widget.saving || _still
+            ? surface
+            : Stack(fit: StackFit.expand, clipBehavior: Clip.none, children: [
+                const PositionedDirectional(
+                    key: Key('os-detail-edge'),
+                    top: 0,
+                    bottom: 0,
+                    start: -18,
+                    width: 18,
+                    child: DecoratedBox(
+                        decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                                begin: AlignmentDirectional.centerStart,
+                                end: AlignmentDirectional.centerEnd,
+                                colors: [
+                          Color(0x0012243b),
+                          Color(0x2412243b)
+                        ])))),
+                surface,
+              ]),
         builder: (context, child) {
-          final t = Curves.fastOutSlowIn.transform(_step.value);
-          final alpha = incoming
-              ? ((t - .18) / .74).clamp(0.0, 1.0)
-              : (1 - t / .8).clamp(0.0, 1.0);
+          final t = _step.value;
+          final rootOffset = widget.saving ? 0.0 : -.24 * t;
+          final x = (incoming ? 1 - t : rootOffset) * width * sign;
           return Offstage(
               offstage: !incoming && t == 1,
               child: Transform.translate(
-                  offset: Offset(
-                      (rtl ? -30 : 30) * ((incoming ? 1.0 : 0.0) - t), 0),
-                  child: Opacity(opacity: alpha, child: child)));
+                  offset: Offset((x * density).round() / density, 0),
+                  child: IgnorePointer(
+                      ignoring: incoming && t < 1, child: child)));
         });
   }
 
@@ -799,5 +883,6 @@ class _OsSettingsState extends State<_OsSettings>
                             ignoring: _detail,
                             child: _axis(widget.initial, incoming: false))),
                     if (_detail) _axis(_page, incoming: true),
+                    if (_detail && !_showTimeout && !_still) _titleDrag(),
                   ])))));
 }

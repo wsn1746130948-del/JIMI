@@ -996,6 +996,92 @@ void main() {
     expect(device.args('aiAsk'), isEmpty);
   });
 
+  _homeTest('Settings motion keeps text opaque and reverses during entry',
+      (t) async {
+    await mount(t);
+    await _tab(t, 'home-settings');
+    final row = find.byKey(const Key('os-appearance'));
+    final resting = t.getCenter(row);
+    await t.tap(row);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 93));
+    final detail = find.byKey(const Key('os-detail-surface'));
+    final split = t.getTopLeft(detail).dx;
+    expect(split, inExclusiveRange(1, 431));
+    expect(t.getCenter(row).dx, lessThan(resting.dx));
+    for (final surface in [detail, find.byKey(const Key('os-root-surface'))]) {
+      final fades = t.widgetList<Opacity>(
+          find.ancestor(of: surface, matching: find.byType(Opacity)));
+      expect(fades.every((w) => w.opacity == 1), isTrue);
+    }
+    await t.binding.handlePopRoute();
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 50));
+    expect(t.getTopLeft(detail).dx, greaterThan(split));
+    await _frames(t);
+    expect(detail, findsNothing);
+    expect(t.getCenter(row), resting);
+    expect(device.args('preference'), isEmpty);
+  });
+
+  _homeTest('Settings motion tracks a title swipe and cancels without writes',
+      (t) async {
+    await mount(t);
+    await _tab(t, 'home-settings');
+    await _tab(t, 'os-sound');
+    final detail = find.byKey(const Key('os-detail-surface'));
+    final title = t.getCenter(find.byKey(const Key('os-pull-back')));
+    final touch = await t.startGesture(title);
+    await touch.moveBy(const Offset(30, 1));
+    await touch.moveBy(const Offset(64, 2));
+    await t.pump();
+    expect(t.getTopLeft(detail).dx, closeTo(94, 1));
+    await touch.moveBy(const Offset(85, 0));
+    await t.pump();
+    await touch.cancel();
+    await _frames(t);
+    expect(t.getTopLeft(detail).dx, 0);
+    await t.dragFrom(title, const Offset(181, 0));
+    await _frames(t);
+    expect(detail, findsNothing);
+    expect(
+        device
+            .args('control')
+            .cast<Map>()
+            .every((m) => m['operation'] == 'query'),
+        isTrue);
+    expect(device.args('action'), isEmpty);
+  });
+
+  for (final still in [false, true]) {
+    _homeTest(
+        'Settings motion trims layers on save and respects disabled animations ($still)',
+        (t) async {
+      t.platformDispatcher.accessibilityFeaturesTestValue =
+          FakeAccessibilityFeatures(disableAnimations: still);
+      addTearDown(t.platformDispatcher.clearAccessibilityFeaturesTestValue);
+      if (!still) device.profile = 'save';
+      await mount(t);
+      await _tab(t, 'home-settings');
+      await t.tap(find.byKey(const Key('os-appearance')));
+      await t.pump();
+      final detail = find.byKey(const Key('os-detail-surface'));
+      expect(find.byKey(const Key('os-detail-edge')), findsNothing);
+      if (still) {
+        expect(find.byKey(const Key('os-pull-back')), findsNothing);
+      } else {
+        await t.pump(const Duration(milliseconds: 90));
+        expect(t.getTopLeft(detail).dx, greaterThan(0));
+        expect(t.getTopLeft(find.byKey(const Key('os-root-surface'))).dx, 0);
+        await t.pump(const Duration(milliseconds: 125));
+      }
+      expect(t.getTopLeft(detail).dx, 0);
+      await t.binding.handlePopRoute();
+      await _frames(t);
+      expect(detail, findsNothing);
+    });
+  }
+
   _homeTest('Appearance switches pull-down between Android and JIMI controls',
       (t) async {
     await mount(t);

@@ -1,6 +1,11 @@
 # JIMI OS 0.4 · Wired Ultra
 
-JIMI OS 是搭载 Wired Ultra 的 Android 系统定制层，沿用 JimiRig 的包名和签名。工程把原有手机版 JIMI 和一套可用作 HOME 的 Flutter 桌面编进同一个 ARM64 安装包。当前实验机是 MIX 2（chiron），系统是 Android 13 和 LineageOS 20。应用 ID 为 `dev.wired.jimirig`，与原版客户端的应用数据、签名相互独立。Ultra 版本为 0.4.6，嵌入客户端沿用 3.1.1 / 30123 以保持已有协议语义。独立签名不适用原版 APK 覆盖更新。
+JIMI OS 是搭载 Wired Ultra 的 Android 系统定制层，沿用 JimiRig 的包名和签名。工程把原有手机版 JIMI 和一套可用作 HOME 的 Flutter 桌面编进同一个 ARM64 安装包。当前实验机是 MIX 2（chiron），系统是 Android 13 和 LineageOS 20。应用 ID 为 `dev.wired.jimirig`，与原版客户端的应用数据、签名相互独立。Ultra 版本为 0.4.7，嵌入客户端沿用 3.1.1 / 30123 以保持已有协议语义。独立签名不适用原版 APK 覆盖更新。
+
+## 0.4.7 · 设置页转场
+
+- 打开二级设置时，新页面从右侧推入。返回时沿原路收起，上级列表留在原来的滚动位置。移动过程中两层文字不再交叉淡化。
+- 在返回箭头右侧的工具栏向右拖可以预览上级列表。拖回或被系统中断时保留当前页。省电状态缩短过渡，开启「移除动画」后直接切页。
 
 ## 0.4.6 · 滑杆与输入法
 
@@ -255,6 +260,6 @@ python -B -m unittest discover -s tools -p "test_*.py"
 python -B tools/rig.py build
 ```
 
-主程序构建输出为 build/JIMI-OS-0.4.6-arm64.apk，附带 SHA-256。只复核已有成品可执行 python -B tools/rig.py verify。默认要求旧工程的移动源码与基准 AAR 一致。固定 30123 整包的复现方法见 [JIMI OS 构建说明](JIMI_OS.md)。若原工程升级，需使用新的独立缓存目录并重新核对构建号、Flutter 引擎指纹、脚本中的生命周期接入点、署名与第三方许可。不可直接向服务器发布此实验包。
+主程序构建输出为 build/JIMI-OS-0.4.7-arm64.apk，附带 SHA-256。只复核已有成品可执行 python -B tools/rig.py verify。默认要求旧工程的移动源码与基准 AAR 一致。固定 30123 整包的复现方法见 [JIMI OS 构建说明](JIMI_OS.md)。若原工程升级，需使用新的独立缓存目录并重新核对构建号、Flutter 引擎指纹、脚本中的生命周期接入点、署名与第三方许可。不可直接向服务器发布此实验包。
 
 真机验收应分别检查原默认桌面是否保留、两个入口、应用抽屉、动态角色、设备读数、实机语音、授权后侧栏、切换账号后的问答和会话隔离、同包番剧返回和云端朗读。真实账号、播放和远程服务需要独立环境，离线测试通过不代表上述功能全部在真机验证。
