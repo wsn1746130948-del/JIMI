@@ -34,7 +34,10 @@ extension _Panels on _SurfaceState {
           MediaQuery.textScalerOf(context).scale(14) > 17;
       final companion = TickerMode(
         key: illustrated ? _figureKey : null,
-        enabled: !_inConversation && !_editing && _index == 1,
+        enabled: !_editing &&
+            _index == 1 &&
+            (!_inConversation ||
+                (illustrated && MediaQuery.viewInsetsOf(context).bottom == 0)),
         child: ValueListenableBuilder<bool>(
           valueListenable: _playing,
           builder: (_, reading, child) => _CompanionButton(

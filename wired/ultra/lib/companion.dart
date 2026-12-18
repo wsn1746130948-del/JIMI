@@ -7,6 +7,27 @@ Widget _portrait(bool anime, String mode, Map<String, dynamic> info) {
   return RepaintBoundary(child: body);
 }
 
+// Keep the live eyes and mouth in the same coordinates as the large portrait.
+// The eyes sit a little over a quarter of the way down the illustration.
+Widget _portraitBadge(Widget portrait, bool anime) => SizedBox.square(
+    dimension: 42,
+    key: const Key('assistant-portrait'),
+    child: anime
+        ? ClipOval(
+            child: ColoredBox(
+              color: const Color(0xff374352),
+              child: OverflowBox(
+                alignment: const Alignment(0, -.82),
+                minWidth: 66,
+                maxWidth: 66,
+                minHeight: 99,
+                maxHeight: 99,
+                child: portrait,
+              ),
+            ),
+          )
+        : portrait);
+
 class _CompanionButton extends StatelessWidget {
   const _CompanionButton(
       {required this.info,
@@ -130,6 +151,9 @@ class _FoxState extends State<_Fox> with WidgetsBindingObserver {
           onPointerUp: (_) => _look(null),
           onPointerCancel: (_) => _look(null),
           child: CustomPaint(
+            // AnimatedSwitcher lays out its children loosely. Without an
+            // explicit size the childless painter collapses to zero.
+            size: Size.infinite,
             painter:
                 _FoxPainter(_time, widget.mode, widget.info, _point, _still),
           ),
@@ -393,6 +417,7 @@ class _ConversationState extends State<_Conversation>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    widget.character.addListener(_characterChanged);
     _brain = DeviceBrain(widget.host,
         systemAssistant: widget.system,
         changeCharacter: widget.onCharacter,
@@ -414,6 +439,8 @@ class _ConversationState extends State<_Conversation>
     });
     _checkAccess();
   }
+
+  void _characterChanged() => setState(() {});
 
   void _beginInvocation() {
     if (mounted &&
@@ -483,6 +510,7 @@ class _ConversationState extends State<_Conversation>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    widget.character.removeListener(_characterChanged);
     _assistEvents?.cancel();
     _brain.removeListener(_update);
     _brain.dispose();
@@ -687,21 +715,16 @@ class _ConversationState extends State<_Conversation>
     final mode = _brain.state;
     final proposal = _brain.proposal;
     final menu = _brain.menu;
-    final portrait = ValueListenableBuilder<String>(
-        valueListenable: widget.character,
-        builder: (context, value, child) => AnimatedSwitcher(
-              duration: MediaQuery.disableAnimationsOf(context)
-                  ? Duration.zero
-                  : const Duration(milliseconds: 360),
-              child: KeyedSubtree(
-                  key: ValueKey(value),
-                  child: ValueListenableBuilder<bool>(
-                      valueListenable: widget.reading,
-                      builder: (_, reading, child) => _portrait(
-                          value == 'anime',
-                          mode == 'idle' && reading ? 'speaking' : mode,
-                          widget.info))),
-            ));
+    final anime = widget.character.value == 'anime';
+    final portrait = AnimatedSwitcher(
+        duration: MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 360),
+        child: ValueListenableBuilder<bool>(
+            key: ValueKey(anime),
+            valueListenable: widget.reading,
+            builder: (_, reading, child) => _portrait(anime,
+                mode == 'idle' && reading ? 'speaking' : mode, widget.info)));
     final busy = mode == 'listening' || mode == 'thinking';
     final status = switch (mode) {
       'listening' => '正在聆听',
@@ -717,7 +740,7 @@ class _ConversationState extends State<_Conversation>
       _ => '',
     };
     final keyboard = MediaQuery.viewInsetsOf(context).bottom;
-    final overPortrait = !widget.system && widget.character.value == 'anime';
+    final overPortrait = !widget.system && anime;
     final shortSheet = overPortrait &&
         !_planMode &&
         _history.isEmpty &&
@@ -726,28 +749,39 @@ class _ConversationState extends State<_Conversation>
         mode != 'error';
     final hasNotice = _notice.isNotEmpty || (!busy && accessHint.isNotEmpty);
     final textHeight = MediaQuery.textScalerOf(context).scale(16);
-    final sheetHeight = _planMode &&
-            widget.system &&
-            menu == null &&
-            proposal == null &&
-            !busy
-        ? 306.0
-        : shortSheet
-            ? (hasNotice ? 241.0 : 186.0) + math.max(0.0, textHeight - 16) * 3
-            : _history.isEmpty &&
-                    (mode == 'listening' ||
-                        _brain.voiceActive ||
-                        mode == 'idle' && _brain.answer.isEmpty)
-                ? 474.0
-                : 580.0;
+    // Leave the upper half of the desktop clear through the entire transition.
+    // The standing character's chin and earrings end just above mid-screen.
+    final desktopRoom = MediaQuery.sizeOf(context).height * .48 -
+        MediaQuery.viewPaddingOf(context).bottom;
+    final useDesktop = overPortrait && keyboard == 0 && desktopRoom >= 242;
+    final preparing = _planMode && menu == null && proposal == null && !busy;
+    double sheetHeight() {
+      if (menu != null && proposal != null) {
+        return (textHeight > 19 ? 302.0 : 228.0) +
+            (_brain.transcript.isEmpty ? 0.0 : 46.0);
+      }
+      if (preparing && widget.system) return 372;
+      if (useDesktop) {
+        if (shortSheet || (preparing && _brain.answer.isEmpty)) {
+          final compact =
+              (hasNotice ? 241.0 : 186.0) + math.max(0.0, textHeight - 16) * 3;
+          return math.min(desktopRoom, compact);
+        }
+        return math.min(desktopRoom, 580.0);
+      }
+      if (overPortrait) return 580;
+      return _history.isEmpty &&
+              (mode == 'listening' ||
+                  _brain.voiceActive ||
+                  mode == 'idle' && _brain.answer.isEmpty)
+          ? 474
+          : 580;
+    }
+
     return Padding(
       padding: EdgeInsets.only(bottom: menu == null ? keyboard : 0),
       child: TweenAnimationBuilder<double>(
-        tween: Tween(
-            end: menu != null && proposal != null
-                ? (textHeight > 19 ? 302.0 : 228.0) +
-                    (_brain.transcript.isEmpty ? 0.0 : 46.0)
-                : sheetHeight),
+        tween: Tween(end: sheetHeight()),
         duration: MediaQuery.disableAnimationsOf(context)
             ? Duration.zero
             : const Duration(milliseconds: 240),
@@ -769,18 +803,33 @@ class _ConversationState extends State<_Conversation>
           minimum: const EdgeInsets.only(bottom: 12),
           child: LayoutBuilder(builder: (context, constraints) {
             final compact = constraints.maxHeight < 420;
-            final showHeader = constraints.maxHeight > 220 ||
-                (menu != null &&
-                    proposal != null &&
-                    constraints.maxHeight >= 190) ||
-                (overPortrait && constraints.maxHeight >= 170);
+            final showHeader = constraints.maxHeight >= 170 || proposal != null;
+            // Never put the assistant in the scrolling transcript or button list.
+            // On a tall desktop the keyboard still leaves room for a bust
+            // above the draft. Reserve the badge for genuinely tight layouts.
+            final roomAboveKeyboard =
+                overPortrait && !compact && textHeight <= 19;
+            final showPortrait = !useDesktop &&
+                (keyboard == 0 || roomAboveKeyboard) &&
+                menu == null &&
+                proposal == null &&
+                (_planMode
+                    ? constraints.maxHeight >= 290 && textHeight <= 19
+                    : !compact);
+            final badge = !useDesktop && !showPortrait;
+            final portraitHeight = _planMode
+                ? (constraints.maxHeight - 214).clamp(76.0, 156.0)
+                : _history.isEmpty && mode != 'error'
+                    ? math.min(
+                        anime ? 226.0 : 182.0, constraints.maxHeight - 236)
+                    : 136.0;
             return Column(children: [
               if (showHeader)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(20, 7, 8, 0),
                   child: Row(children: [
-                    if (compact && !overPortrait && !_planMode)
-                      SizedBox(width: 57, height: 47, child: portrait)
+                    if (badge)
+                      _portraitBadge(portrait, anime)
                     else
                       const Icon(Icons.graphic_eq_rounded,
                           size: 22, color: Colors.white70),
@@ -793,8 +842,8 @@ class _ConversationState extends State<_Conversation>
                                 color: Colors.white, fontSize: 16))),
                     if (!_planMode &&
                         _history.isNotEmpty &&
-                        !compact &&
-                        constraints.maxWidth >= 350) ...[
+                        (!compact || useDesktop) &&
+                        constraints.maxWidth >= (badge ? 390 : 350)) ...[
                       IconButton(
                         tooltip: '复制回答',
                         icon: const Icon(Icons.copy_rounded, size: 18),
@@ -813,7 +862,7 @@ class _ConversationState extends State<_Conversation>
                     ],
                     if (!_planMode) ...[
                       if (_history.isEmpty ||
-                          compact ||
+                          (compact && !useDesktop) ||
                           constraints.maxWidth >= 440)
                         TextButton(
                             key: const Key('rig-plan'),
@@ -835,6 +884,12 @@ class _ConversationState extends State<_Conversation>
                         onPressed: () => Navigator.of(context).pop()),
                   ]),
                 ),
+              if (showPortrait)
+                SizedBox(
+                    key: const Key('assistant-portrait'),
+                    width: double.infinity,
+                    height: portraitHeight,
+                    child: portrait),
               Expanded(
                 child: ListView(
                   controller: _scroll,
@@ -844,15 +899,6 @@ class _ConversationState extends State<_Conversation>
                     if (proposal != null) _confirmation(proposal),
                     if (_planMode && widget.system && proposal == null && !busy)
                       _screenPanel(menu),
-                    if (!_planMode &&
-                        !compact &&
-                        !overPortrait &&
-                        proposal == null)
-                      SizedBox(
-                          height: _history.isEmpty && !busy && !_planMode
-                              ? (widget.character.value == 'anime' ? 226 : 182)
-                              : 120,
-                          child: portrait),
                     if (_notice.isNotEmpty)
                       Text(_notice,
                           textAlign: TextAlign.center,
@@ -937,6 +983,7 @@ class _ConversationState extends State<_Conversation>
                 Padding(
                   padding: const EdgeInsets.fromLTRB(14, 6, 14, 4),
                   child: Row(children: [
+                    if (!showHeader) _portraitBadge(portrait, anime),
                     IconButton.filled(
                       tooltip: mode == 'listening'
                           ? '结束录音'

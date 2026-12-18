@@ -8,6 +8,33 @@ import 'package:wired_ultra/wired_ultra.dart';
 const _host = MethodChannel('dev.wired.ultra/host');
 Finder _key(String name) => find.byKey(Key(name));
 
+void _expectVisiblePortrait(WidgetTester t) {
+  final panel = _key('assistant-surface');
+  final portrait =
+      find.descendant(of: panel, matching: _key('assistant-portrait'));
+  expect(portrait, findsOneWidget);
+  // The character ignores pointer events. Its layout bounds must stay inside
+  // the assistant panel and above the keyboard.
+  final view = t.view;
+  final visible = Rect.fromLTWH(
+      0,
+      0,
+      view.physicalSize.width / view.devicePixelRatio,
+      (view.physicalSize.height - view.viewInsets.bottom) /
+          view.devicePixelRatio);
+  final bounds = t.getRect(portrait);
+  expect(bounds.isEmpty, isFalse);
+  expect(bounds.intersect(t.getRect(panel).intersect(visible)), bounds);
+  // AnimatedSwitcher gives its children loose constraints. The slot alone
+  // can have a size even if the fox or the facial animation paints nothing.
+  final painter = find.descendant(
+      of: portrait,
+      matching:
+          find.byWidgetPredicate((w) => w is CustomPaint && w.painter != null));
+  expect(painter, findsOneWidget);
+  expect(t.getRect(painter).intersect(bounds).isEmpty, isFalse);
+}
+
 Future<void> _tap(WidgetTester t, String key) async {
   await t.tap(_key(key));
   await t.pump();
@@ -92,7 +119,8 @@ void main() {
     messenger.setMockMethodCallHandler(SystemChannels.platform, null);
   });
 
-  void check(String name, WidgetTesterCallback run) {
+  void check(String name, WidgetTesterCallback run,
+      {String character = 'fox'}) {
     testWidgets(name, (t) async {
       t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       t.view.devicePixelRatio = 1;
@@ -101,11 +129,11 @@ void main() {
       addTearDown(t.view.resetDevicePixelRatio);
       addTearDown(t.view.resetViewInsets);
       try {
-        await startRigHome(arguments: const [
+        await startRigHome(arguments: [
           'rig-assist-v1',
           'rig-appearance-v1',
           'life',
-          'fox',
+          character,
           'off',
           ''
         ]);
@@ -113,8 +141,10 @@ void main() {
           await t.pump(const Duration(milliseconds: 200));
         }
         expect(find.text('设备助手'), findsOneWidget);
+        _expectVisiblePortrait(t);
         await _tap(t, 'rig-plan');
         expect(find.text('仅将本条发给 AI，确认后才执行'), findsOneWidget);
+        _expectVisiblePortrait(t);
         expect(prompts, isEmpty);
         await run(t);
       } finally {
@@ -126,15 +156,25 @@ void main() {
 
   check('Small-screen keyboard, one-shot confirmation and ordinary local mic',
       (t) async {
+    t.view.viewInsets = const FakeViewPadding(bottom: 410);
+    await t.pump();
+    expect(find.byTooltip('关闭助手'), findsNothing);
+    _expectVisiblePortrait(t);
+    expect(_key('rig-text').hitTestable(), findsOneWidget);
+    t.view.viewInsets = const FakeViewPadding(bottom: 350);
+    await t.pump();
+    _expectVisiblePortrait(t);
     t.view.viewInsets = const FakeViewPadding(bottom: 280);
     await t.pump();
     await t.enterText(_key('rig-text'), '亮一点');
+    _expectVisiblePortrait(t);
     await _tap(t, 'rig-ask');
     expect(prompts.single, contains('亮一点'));
     expect(controls, isEmpty);
     expect(find.text('调亮屏幕一档'), findsOneWidget);
     expect(find.text('brightness up'), findsNothing);
     expect(_key('rig-text'), findsNothing);
+    _expectVisiblePortrait(t);
     await t.tap(_key('rig-plan-confirm'));
     await t.tap(_key('rig-plan-confirm'));
     await t.pump();
@@ -145,10 +185,11 @@ void main() {
     ]);
     expect(find.text('设备助手'), findsOneWidget);
     expect(find.text('已调亮。'), findsOneWidget);
+    _expectVisiblePortrait(t);
     await _tap(t, 'rig-mic');
     expect(controls, hasLength(2));
     expect(prompts, hasLength(1));
-  });
+  }, character: 'anime');
 
   check('Voice plan waits for consent and is revoked on cancel and background',
       (t) async {
@@ -174,6 +215,7 @@ void main() {
     expect(scans, 0);
     await _tap(t, 'screen-scan');
     expect(find.text('显示'), findsOneWidget);
+    _expectVisiblePortrait(t);
     expect(prompts, isEmpty);
     response = {'answer': 'tap 2'};
     await t.enterText(_key('rig-text'), '打开调屏幕的地方');
@@ -181,13 +223,14 @@ void main() {
     expect(prompts.single, contains('显示'));
     expect(prompts.single, isNot(contains(token)));
     expect(find.text('在设置中点击「显示」'), findsOneWidget);
+    _expectVisiblePortrait(t);
     expect(controls, isEmpty);
     await _tap(t, 'rig-plan-confirm');
     expect(controls, [
       {'token': token, 'id': '2'}
     ]);
     expect(cleared, 1);
-  });
+  }, character: 'anime');
 
   check('Selecting a recognized button locally never uses the model',
       (t) async {
@@ -301,6 +344,7 @@ void main() {
       response = reply.future;
       await _tap(t, 'rig-mic');
       expect(prompts, hasLength(1));
+      _expectVisiblePortrait(t);
       if (close) {
         await t.tap(find.byTooltip('关闭助手'));
       } else {

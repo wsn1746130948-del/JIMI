@@ -1554,6 +1554,69 @@ void main() {
     expect(find.text('设备状态'), findsOneWidget);
   });
 
+  _homeTest(
+      'Desktop assistant keeps one visible portrait through keyboard, scroll and reset',
+      (t) async {
+    device.preferences['character'] = 'anime';
+    await mount(t);
+    await _tab(t, 'companion');
+    final surface = find.byKey(const Key('assistant-surface'));
+    final inset = find.descendant(
+        of: surface, matching: find.byKey(const Key('assistant-portrait')));
+    final face =
+        find.descendant(of: inset, matching: find.byKey(const Key('frieren')));
+    final standing = find.byKey(const Key('rig-full-body'));
+    void visibleDesktop() {
+      expect(find.byKey(const Key('frieren')), findsOneWidget);
+      expect(inset, findsNothing);
+      expect(t.getRect(surface).top, greaterThanOrEqualTo(864 / 2));
+      expect(t.getRect(standing).contains(const Offset(216, 330)), isTrue);
+    }
+
+    visibleDesktop();
+    await _tab(t, 'rig-plan');
+    visibleDesktop();
+    await t.tap(find.text('取消'));
+    await _frames(t);
+
+    addTearDown(t.view.resetViewInsets);
+    t.view.viewInsets = const FakeViewPadding(bottom: 372);
+    await _frames(t);
+    expect(face, findsOneWidget);
+    expect(t.getRect(inset).bottom, lessThanOrEqualTo(864 - 372));
+    expect(t.getRect(inset).height, greaterThan(160));
+    await t.enterText(find.byKey(const Key('rig-text')), '为什么会有潮汐？');
+    device.answer = List.filled(32, '月球和太阳的引力会引起潮汐。').join();
+    await _tab(t, 'rig-ask');
+    expect(t.getRect(inset).height, greaterThan(100));
+    expect(t.getRect(inset).bottom,
+        lessThan(t.getTopLeft(find.text(device.answer)).dy));
+    t.view.viewInsets = const FakeViewPadding(bottom: 520);
+    await _frames(t);
+    expect(face, findsOneWidget);
+    expect(t.getSize(inset), const Size.square(42));
+    expect(t.getRect(inset).bottom, lessThanOrEqualTo(864 - 520));
+    t.view.resetViewInsets();
+    await _frames(t);
+    visibleDesktop();
+    final frame = t.getRect(standing);
+    final transcript =
+        find.descendant(of: surface, matching: find.byType(ListView));
+    expect(t.getRect(transcript).height, greaterThan(180));
+    final answer = find.text(device.answer);
+    final before = t.getTopLeft(answer);
+    await t.drag(transcript, const Offset(0, -260));
+    await _frames(t);
+    expect(t.getTopLeft(answer).dy, lessThan(before.dy));
+    expect(t.getRect(standing), frame);
+    visibleDesktop();
+    await t.tap(find.text('新对话'));
+    await _frames(t);
+    expect(inset, findsNothing);
+    expect(find.byKey(const Key('frieren')), findsOneWidget);
+    expect(device.args('preference'), isEmpty);
+  });
+
   _homeTest('Reduced motion keeps the companion static and tappable',
       (t) async {
     t.platformDispatcher.accessibilityFeaturesTestValue =
