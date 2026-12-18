@@ -29,7 +29,7 @@ final class RigEdgePanel extends LinearLayout {
     static View handle(Context context) {
         int unit = Math.max(1, Math.round(context.getResources().getDisplayMetrics().density));
         View grip = new View(context);
-        grip.setContentDescription("JimiRig 全局侧栏，轻触打开，长按滑动选择，拖动调整位置");
+        grip.setContentDescription("JIMI OS 全局侧栏，轻触打开，长按滑动选择，拖动调整位置");
         GradientDrawable mark = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{0xe8c2fff4, 0xfa88e7fc, 0xe1a19aff});
         mark.setCornerRadius(12 * unit);
@@ -61,7 +61,7 @@ final class RigEdgePanel extends LinearLayout {
         head.addView(headerAction("收起", "close"), dp(55), LayoutParams.MATCH_PARENT);
         addView(head, new LayoutParams(LayoutParams.MATCH_PARENT, dp(45)));
         String[] tags = {"rig", "jimi", "recents", "back", "notifications", "quickSettings", "home", "lock"};
-        String[] labels = {"Jimi", "JimiRig", "最近任务", "返回", "通知", "控制中心", "系统主页", "锁屏"};
+        String[] labels = {"Jimi", "JIMI OS", "最近任务", "返回", "通知", "控制中心", "系统主页", "锁屏"};
         for (int row = 0; row < 2; row++) {
             LinearLayout line = new LinearLayout(context);
             addView(line, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1));

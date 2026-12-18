@@ -1,11 +1,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
   <uses-permission android:name="android.permission.SET_WALLPAPER" />
+  <uses-permission android:name="dev.wired.guard.permission.PROFILE" />
   <uses-permission android:name="android.permission.CAMERA" />
   <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
   <uses-permission android:name="android.permission.WRITE_SETTINGS" />
   <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
   <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
   <queries>
+    <package android:name="dev.wired.guard" />
     <intent>
       <action android:name="android.intent.action.MAIN" />
       <category android:name="android.intent.category.LAUNCHER" />
@@ -19,7 +21,7 @@
     <service android:name="dev.wired.ultra.RigClientService"
         android:exported="false" />
     <activity android:name="dev.wired.ultra.RigHomeActivity"
-        android:label="Jimi" android:process=":rig_home"
+        android:label="JIMI OS" android:process=":rig_home"
         android:exported="true" android:launchMode="singleTask"
         android:excludeFromRecents="true"
         android:taskAffinity="${applicationId}.rig.home"
@@ -35,7 +37,7 @@
       <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/RigHomeTheme"/>
     </activity>
     <activity android:name="dev.wired.ultra.RigAssistActivity"
-        android:label="Jimi" android:icon="@drawable/rig_orbit"
+        android:label="JIMI OS" android:icon="@drawable/rig_orbit"
           android:permission="android.permission.STATUS_BAR_SERVICE"
         android:process=":rig_home" android:exported="true"
         android:launchMode="singleTask" android:taskAffinity="${applicationId}.rig.assist"
@@ -49,7 +51,7 @@
       <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/RigAssistTheme"/>
     </activity>
     <activity android:name="dev.wired.ultra.RigHomeEntry"
-        android:label="Jimi" android:icon="@drawable/rig_orbit"
+        android:label="JIMI OS" android:icon="@drawable/rig_orbit"
         android:process=":rig_home" android:exported="true"
         android:taskAffinity="${applicationId}.rig.home.icon"
         android:noHistory="true" android:excludeFromRecents="true"
@@ -60,7 +62,7 @@
       </intent-filter>
     </activity>
     <activity android:name="dev.wired.ultra.RigLockActivity"
-        android:label="Jimi" android:process=":rig_home"
+        android:label="JIMI OS" android:process=":rig_home"
         android:exported="false" android:launchMode="singleTask"
         android:taskAffinity="${applicationId}.rig.lock"
         android:theme="@style/RigLockTheme" android:showWhenLocked="true"

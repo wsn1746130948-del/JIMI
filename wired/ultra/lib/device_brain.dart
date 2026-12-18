@@ -4,7 +4,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'device_command.dart';
 import 'device_navigation.dart';
+import 'device_proposal.dart';
 import 'rig_host.dart';
+
+export 'device_proposal.dart';
 
 /// Device commands stay local. One explicit question can start one AI call.
 class DeviceBrain extends ChangeNotifier {
@@ -15,11 +18,18 @@ class DeviceBrain extends ChangeNotifier {
   static const _channel = MethodChannel('dev.wired.ultra/host');
   String state = 'idle', answer = '', transcript = '';
   String problem = '';
-  static String _newThread() {
+  // The local AI bridge recognizes this prefix as a stateless, silent request.
+  // Keep the existing 32-hex-character wire format.
+  static const _planPrefix = '706c616e';
+  static String _newThread({bool plan = false}) {
     final random = Random.secure();
-    return List.generate(
-            16, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'))
-        .join();
+    String thread;
+    do {
+      thread = List.generate(
+              16, (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'))
+          .join();
+    } while (thread.startsWith(_planPrefix));
+    return plan ? _planPrefix + thread.substring(_planPrefix.length) : thread;
   }
 
   String _thread = _newThread();
@@ -47,6 +57,7 @@ class DeviceBrain extends ChangeNotifier {
   bool _current(int turn) => !_closed && _turn == turn;
   void _set(int turn, String next, String message) {
     if (!_current(turn)) return;
+    if (next == 'idle' || next == 'error') _clearPlan();
     state = next;
     answer = message;
     notifyListeners();
@@ -70,13 +81,16 @@ class DeviceBrain extends ChangeNotifier {
   bool _voiceActive = false;
   bool get voiceActive => _voiceActive;
 
-  Future<void> startListening() async {
+  Future<void> startListening({bool forPlan = false}) async {
     if (_closed || state == 'listening' || state == 'thinking') return;
+    _clearPlan();
+    _planning = forPlan;
     final turn = ++_turn;
     _voiceActive = true;
     problem = '';
     transcript = '';
     _set(turn, 'thinking', '正在准备麦克风…');
+    if (!_current(turn)) return;
     try {
       final ok = await _channel.invokeMethod<bool>('listenStart');
       if (!_current(turn)) return;
@@ -86,6 +100,7 @@ class DeviceBrain extends ChangeNotifier {
         return;
       }
       _set(turn, 'listening', '');
+      if (!_current(turn) || state != 'listening') return;
       _timeout = Timer(const Duration(seconds: 10), () {
         if (_current(turn)) unawaited(stopListening());
       });
@@ -121,6 +136,7 @@ class DeviceBrain extends ChangeNotifier {
     _timeout?.cancel();
     final turn = _turn;
     _set(turn, 'thinking', '正在本机识别…');
+    if (!_current(turn)) return;
     try {
       final text = (await _channel
                   .invokeMethod<String>('listenStop')
@@ -131,6 +147,8 @@ class DeviceBrain extends ChangeNotifier {
       _voiceActive = false;
       if (text.isEmpty) {
         _set(turn, 'idle', '没听清，请再说一次。');
+      } else if (_planning) {
+        await plan(text);
       } else {
         await ask(text);
       }
@@ -259,7 +277,7 @@ class DeviceBrain extends ChangeNotifier {
         final ok = route == 'weather'
             ? await host.route('life')
             : await (onRoute ?? host.route)(route);
-        _set(turn, ok ? 'idle' : 'error', ok ? '已请求打开。' : '请检查 JimiRig 的登录状态。');
+        _set(turn, ok ? 'idle' : 'error', ok ? '已请求打开。' : '请检查 JIMI OS 的登录状态。');
         return;
       }
       final action = deviceAction(key);
@@ -285,15 +303,15 @@ class DeviceBrain extends ChangeNotifier {
             ok
                 ? deviceActionReply(action)
                 : global
-                    ? '请先在无障碍设置中启用 JimiRig 全局侧栏。'
+                    ? '请先在无障碍设置中启用 JIMI OS 全局侧栏。'
                     : '当前系统无法打开这个入口。');
         return;
       }
-      if (const {'打开jimi', '打开jimirig', '打开小基米', '打开基米', '打开鸡米'}
+      if (const {'打开jimi', '打开jimios', '打开jimirig', '打开小基米', '打开基米', '打开鸡米'}
           .contains(key.toLowerCase())) {
         final ok = await host.jimi(const Rect.fromLTWH(0, 0, 1, 1));
         _set(turn, ok ? 'idle' : 'error',
-            ok ? '已打开 JimiRig。' : 'JimiRig 暂时无法打开。');
+            ok ? '已打开 JIMI OS。' : 'JIMI OS 暂时无法打开。');
         return;
       }
       if (key.startsWith('打开') &&
@@ -396,10 +414,10 @@ class DeviceBrain extends ChangeNotifier {
 
   static const _errors = {
     'start': '本机账号服务启动失败，请稍后重试。',
-    'login': '请先登录 JimiRig，再回到桌面提问。',
+    'login': '请先登录 JIMI OS，再回到桌面提问。',
     'disabled': '当前账号的 AI 助手未启用。',
-    'policy': '账号暂不可用或有待确认的协议，请在 JimiRig 查看。',
-    'model': '请先在 JimiRig 选择一个可用的 AI 模型。',
+    'policy': '账号暂不可用或有待确认的协议，请在 JIMI OS 查看。',
+    'model': '请先在 JIMI OS 选择一个可用的 AI 模型。',
     'unavailable': '本机账号服务暂时不可用，请稍后再试。',
     'busy': '上一个问题仍在处理，请稍后再试。',
     'invalid': '请输入 1 至 2048 个字。',
@@ -408,23 +426,124 @@ class DeviceBrain extends ChangeNotifier {
     'cancelled': '本次提问已停止。',
   };
 
-  Future<void> _askCloud(int turn) async {
+  DeviceProposal? _proposal;
+  DeviceProposal? get proposal => _proposal;
+  bool _planning = false;
+  bool get planning => _planning;
+  static const _lifetime = Duration(seconds: 30);
+  Timer? _expiry;
+  Stopwatch? _age;
+
+  void _clearPlan() {
+    _planning = false;
+    _proposal = null;
+    _expiry?.cancel();
+    _expiry = null;
+    _age = null;
+  }
+
+  void cancelPlan() {
+    if (!_planning || _closed) return;
+    cancel();
+    transcript = problem = '';
+    notifyListeners();
+  }
+
+  /// Explicit opt-in for one turn. Never fall back to local command parsing.
+  Future<void> plan(String text) async {
+    if (_closed) return;
+    cancel();
+    forgetTarget();
+    _planning = true;
+    problem = '';
+    transcript = text.trim();
+    await _askCloud(++_turn, asPlan: true);
+  }
+
+  /// A callback from an older confirmation card cannot approve a newer one.
+  Future<void> confirmProposal(DeviceProposal shown) async {
+    if (_closed || state != 'confirm' || !identical(_proposal, shown)) return;
+    final age = _age!;
+    if (age.elapsed >= _lifetime) {
+      cancelPlan();
+      return;
+    }
+    _proposal = null;
+    final turn = ++_turn;
+    _set(turn, 'thinking', '正在执行…');
     if (!_current(turn)) return;
-    if (transcript.runes.length > 2048) {
+    try {
+      final permission = switch (shown.target) {
+        'brightness' || 'rotation' => 'writeSettings',
+        'torch' => 'camera',
+        _ => null,
+      };
+      if (permission != null) {
+        // Check locally after consent. Never send the snapshot to the model.
+        final data = await host.snapshot(scope: 'shade');
+        if (!_current(turn)) return;
+        if (data[permission] != true) {
+          _set(turn, 'error', '没有所需的系统权限，本次操作已取消。');
+          return;
+        }
+      }
+      if (age.elapsed >= _lifetime) {
+        cancelPlan();
+        return;
+      }
+      _clearPlan();
+      if (shown.target == 'open') {
+        final ok = await host.action(shown.operation);
+        _set(turn, ok ? 'idle' : 'error',
+            ok ? '已${shown.description}。' : '无法打开这项设置。');
+      } else {
+        final result = await host.control(shown.target, shown.operation,
+            value: shown.value);
+        _set(turn, result.ok ? 'idle' : 'error', result.message);
+      }
+    } catch (_) {
+      _set(turn, 'error', '未能确认本次操作的结果。');
+    }
+  }
+
+  Future<void> _askCloud(int turn, {bool asPlan = false}) async {
+    if (!_current(turn)) return;
+    if (transcript.isEmpty || transcript.runes.length > 2048) {
       _set(turn, 'error', _errors['invalid']!);
       return;
     }
+    final text = asPlan ? DeviceProposal.prompt(transcript) : transcript;
+    if (text.runes.length > 2048) {
+      _set(turn, 'error', '请简短描述一项操作。');
+      return;
+    }
     _asking = true;
-    _set(turn, 'thinking', '正在思考…');
+    _set(turn, 'thinking', asPlan ? '正在准备操作…' : '正在思考…');
+    if (!_current(turn)) return;
     try {
       final reply = await _channel.invokeMapMethod<String, dynamic>('aiAsk', {
-        'text': transcript,
-        'thread': _thread
+        'text': text,
+        'thread': asPlan ? _newThread(plan: true) : _thread
       }).timeout(const Duration(seconds: 110));
       if (!_current(turn)) return;
+      _asking = false;
       final response = (reply?['answer'] as String?)?.trim() ?? '';
       problem = (reply?['error'] as String?)?.trim() ?? '';
-      if (problem.isEmpty && response.isNotEmpty) {
+      if (asPlan) {
+        if (problem.isNotEmpty) {
+          if (!_errors.containsKey(problem)) problem = '';
+          _set(turn, 'error', _errors[problem] ?? '暂时无法获取操作建议。');
+          return;
+        }
+        _proposal = DeviceProposal.parse(response);
+        if (_proposal == null) {
+          _set(turn, 'error', '未能匹配单个可用的操作。');
+          return;
+        }
+        _age = Stopwatch()..start();
+        _expiry = Timer(_lifetime, cancelPlan);
+        _set(turn, 'confirm', '');
+      } else if (problem.isEmpty && response.isNotEmpty) {
         hasCloudHistory = true;
         _set(turn, 'idle', response);
       } else {
@@ -439,7 +558,7 @@ class DeviceBrain extends ChangeNotifier {
       _cancelCloud();
       _set(turn, 'error', _errors['timeout']!);
     } catch (_) {
-      _set(turn, 'error', '暂时无法连接 JimiRig 的 AI 服务，请稍后重试。');
+      _set(turn, 'error', '暂时无法连接 JIMI OS 的 AI 服务，请稍后重试。');
     } finally {
       if (_current(turn)) _asking = false;
     }
@@ -451,6 +570,7 @@ class DeviceBrain extends ChangeNotifier {
   }
 
   void cancel() {
+    _clearPlan();
     _turn++;
     _voiceActive = false;
     _timeout?.cancel();

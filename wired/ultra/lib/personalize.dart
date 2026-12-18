@@ -149,6 +149,17 @@ extension _Personalize on _SurfaceState {
                                   style: TextStyle(
                                       fontSize: 23,
                                       fontWeight: FontWeight.w600))),
+                          IconButton(
+                              key: const Key('desktop-choice'),
+                              tooltip: '切换桌面',
+                              onPressed: saving
+                                  ? null
+                                  : () {
+                                      Navigator.pop(sheet);
+                                      _action('desktopChoice');
+                                    },
+                              icon: const Icon(
+                                  Icons.dashboard_customize_outlined)),
                           TextButton(
                               onPressed: () => Navigator.pop(sheet),
                               child: const Text('完成')),

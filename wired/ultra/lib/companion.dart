@@ -386,6 +386,7 @@ class _ConversationState extends State<_Conversation>
   String _notice = '', _access = '';
   final _history = <({String question, String response})>[];
   final _scroll = ScrollController();
+  bool _planMode = false;
   int _checkId = 0;
 
   @override
@@ -404,7 +405,7 @@ class _ConversationState extends State<_Conversation>
       if (!mounted) return;
       // Do not record through the sheet's dismiss animation.
       ModalRoute.of(context)?.popped.then((_) {
-        if (mounted && _brain.voiceActive) _brain.cancel();
+        if (mounted && (_brain.voiceActive || _brain.planning)) _brain.cancel();
       });
       if (widget.system) _beginInvocation();
     });
@@ -414,6 +415,7 @@ class _ConversationState extends State<_Conversation>
   void _beginInvocation() {
     if (mounted &&
         ModalRoute.of(context)?.isCurrent == true &&
+        !_planMode &&
         _text.text.isEmpty &&
         !widget.reading.value) {
       unawaited(_brain.listenOnAssist());
@@ -436,8 +438,9 @@ class _ConversationState extends State<_Conversation>
     if (!mounted) return;
     if (_brain.transcript != _transcript || _brain.state == 'thinking') {
       _transcript = _brain.transcript;
-      if (_transcript.isNotEmpty) _fill(_transcript);
+      if (!_planMode && _transcript.isNotEmpty) _fill(_transcript);
     }
+    if (_brain.state == 'idle' || _brain.state == 'error') _planMode = false;
     if (_brain.state == 'idle' &&
         _transcript.isNotEmpty &&
         _brain.answer.isNotEmpty) {
@@ -463,6 +466,7 @@ class _ConversationState extends State<_Conversation>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) _checkAccess();
     if (state == AppLifecycleState.paused) _brain.forgetTarget();
+    if (state != AppLifecycleState.resumed && _planMode) _exitPlan();
     if (state != AppLifecycleState.resumed && _brain.voiceActive) {
       _brain.cancel();
       setState(() => _notice = '');
@@ -481,15 +485,80 @@ class _ConversationState extends State<_Conversation>
   }
 
   void _ask([String? example]) {
+    if (_brain.planning) return;
     final query = (example ?? _text.text).trim();
     if (query.isEmpty) {
       setState(() => _notice = '先输入一个问题，或点麦克风说话');
       return;
     }
     FocusScope.of(context).unfocus();
+    if (_planMode) {
+      _text.clear();
+      unawaited(_brain.plan(query));
+      return;
+    }
     _fill(query);
     _brain.ask(query);
   }
+
+  void _enterPlan() {
+    // Invalidate a delayed power-key microphone grant before opting in.
+    _brain.cancel();
+    setState(() {
+      _notice = '';
+      _planMode = true;
+    });
+  }
+
+  void _exitPlan() {
+    _brain.cancelPlan();
+    _text.clear();
+    setState(() {
+      _notice = '';
+      _planMode = false;
+    });
+  }
+
+  Widget _confirmation(DeviceProposal shown) => Container(
+        key: const Key('rig-confirmation'),
+        decoration: BoxDecoration(
+            color: Colors.white.withAlpha(18),
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: Colors.white.withAlpha(28))),
+        padding: const EdgeInsets.all(16),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(_brain.transcript,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(color: _muted)),
+          const SizedBox(height: 8),
+          Semantics(
+              liveRegion: true,
+              child: Text(shown.description,
+                  style: const TextStyle(
+                      color: Colors.white, fontSize: 20, height: 1.4))),
+          const SizedBox(height: 14),
+          Align(
+            alignment: Alignment.centerRight,
+            child: Wrap(spacing: 8, children: [
+              TextButton(
+                  key: const Key('rig-plan-cancel'),
+                  onPressed: _exitPlan,
+                  child: const Text('取消')),
+              FilledButton(
+                  key: const Key('rig-plan-confirm'),
+                  onPressed: () {
+                    if (ModalRoute.of(context)?.isCurrent == true &&
+                        WidgetsBinding.instance.lifecycleState ==
+                            AppLifecycleState.resumed) {
+                      unawaited(_brain.confirmProposal(shown));
+                    }
+                  },
+                  child: const Text('确认执行')),
+            ]),
+          ),
+        ]),
+      );
 
   Future<void> _copy() async {
     final text = _history.isEmpty ? '' : _history.last.response;
@@ -510,11 +579,16 @@ class _ConversationState extends State<_Conversation>
         break;
       case 'speaking':
       case 'thinking':
+        if (_planMode) {
+          _exitPlan();
+          return;
+        }
         _brain.cancel();
         setState(() => _notice = '');
         break;
       default:
-        _brain.startListening();
+        if (_planMode) _text.clear();
+        _brain.startListening(forPlan: _planMode);
     }
   }
 
@@ -565,6 +639,7 @@ class _ConversationState extends State<_Conversation>
   @override
   Widget build(BuildContext context) {
     final mode = _brain.state;
+    final proposal = _brain.proposal;
     final portrait = ValueListenableBuilder<String>(
         valueListenable: widget.character,
         builder: (context, value, child) => AnimatedSwitcher(
@@ -585,10 +660,11 @@ class _ConversationState extends State<_Conversation>
       'listening' => '正在聆听',
       'thinking' => '正在处理',
       'speaking' => '正在朗读',
-      _ => '设备助手',
+      'confirm' => '确认操作',
+      _ => _planMode ? 'AI 操作' : '设备助手',
     };
     final accessHint = switch (_access) {
-      'login' => '登录 JimiRig',
+      'login' => '登录 JIMI OS',
       'model' => '选择模型',
       'policy' => '查看账号状态',
       _ => '',
@@ -637,7 +713,8 @@ class _ConversationState extends State<_Conversation>
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                                 color: Colors.white, fontSize: 16))),
-                    if (_history.isNotEmpty &&
+                    if (!_planMode &&
+                        _history.isNotEmpty &&
                         !compact &&
                         constraints.maxWidth >= 350) ...[
                       IconButton(
@@ -656,7 +733,24 @@ class _ConversationState extends State<_Conversation>
                         child: const Text('新对话'),
                       ),
                     ],
-                    _menu(busy),
+                    if (!_planMode) ...[
+                      if (_history.isEmpty ||
+                          compact ||
+                          constraints.maxWidth >= 440)
+                        TextButton(
+                            key: const Key('rig-plan'),
+                            onPressed: busy ? null : _enterPlan,
+                            child: const Text('AI 操作'))
+                      else
+                        IconButton(
+                            key: const Key('rig-plan'),
+                            tooltip: 'AI 操作',
+                            onPressed: busy ? null : _enterPlan,
+                            icon: const Icon(Icons.auto_awesome_rounded,
+                                size: 19)),
+                      _menu(busy),
+                    ] else if (proposal == null)
+                      TextButton(onPressed: _exitPlan, child: const Text('取消')),
                     IconButton(
                         tooltip: '关闭助手',
                         icon: const Icon(Icons.close),
@@ -669,9 +763,10 @@ class _ConversationState extends State<_Conversation>
                   padding:
                       const EdgeInsets.symmetric(horizontal: 19, vertical: 6),
                   children: [
-                    if (!compact)
+                    if (proposal != null) _confirmation(proposal),
+                    if (!compact && proposal == null)
                       SizedBox(
-                          height: _history.isEmpty && !busy
+                          height: _history.isEmpty && !busy && !_planMode
                               ? (widget.character.value == 'anime' ? 226 : 182)
                               : 120,
                           child: portrait),
@@ -690,7 +785,8 @@ class _ConversationState extends State<_Conversation>
                             textAlign: TextAlign.center,
                             style: const TextStyle(fontSize: 17, height: 1.5),
                           )),
-                    if (!busy &&
+                    if (!_planMode &&
+                        !busy &&
                         accessHint.isNotEmpty &&
                         (mode == 'error' || _history.isEmpty))
                       Center(
@@ -705,80 +801,95 @@ class _ConversationState extends State<_Conversation>
                                   // Stay in the conversation and keep the draft.
                                 }
                                 if (mounted)
-                                  setState(() => _notice = '暂时无法打开 JimiRig');
+                                  setState(() => _notice = '暂时无法打开 JIMI OS');
                               },
                               icon: const Icon(Icons.person_outline_rounded),
                               label: Text(accessHint))),
-                    for (final exchange in _history.reversed)
-                      Padding(
-                          padding: const EdgeInsets.only(top: 14, bottom: 10),
-                          child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Text(exchange.question,
-                                    style: const TextStyle(
-                                        fontSize: 14,
-                                        color: _muted,
-                                        height: 1.45)),
-                                const SizedBox(height: 7),
-                                Semantics(
-                                    liveRegion: exchange == _history.last,
-                                    child: SelectableText(exchange.response,
-                                        style: const TextStyle(
-                                            fontSize: 17, height: 1.55))),
-                              ])),
+                    if (!_planMode)
+                      for (final exchange in _history.reversed)
+                        Padding(
+                            padding: const EdgeInsets.only(top: 14, bottom: 10),
+                            child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Text(exchange.question,
+                                      style: const TextStyle(
+                                          fontSize: 14,
+                                          color: _muted,
+                                          height: 1.45)),
+                                  const SizedBox(height: 7),
+                                  Semantics(
+                                      liveRegion: exchange == _history.last,
+                                      child: SelectableText(exchange.response,
+                                          style: const TextStyle(
+                                              fontSize: 17, height: 1.55))),
+                                ])),
                   ],
                 ),
               ),
-              if (constraints.maxHeight >= 375 && keyboard == 0)
+              if (!_planMode && constraints.maxHeight >= 375 && keyboard == 0)
                 _controls(busy),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 6, 14, 4),
-                child: Row(children: [
-                  IconButton.filled(
-                    tooltip: mode == 'listening'
-                        ? '结束录音'
-                        : busy || mode == 'speaking'
-                            ? '停止'
-                            : '开始说话',
-                    key: const Key('rig-mic'),
-                    style: IconButton.styleFrom(
-                        backgroundColor: busy || mode == 'speaking'
-                            ? const Color(0xffffc09d)
-                            : const Color(0xffd4e5ff),
-                        foregroundColor: _night),
-                    onPressed: _mic,
-                    icon: Icon(busy || mode == 'speaking'
-                        ? Icons.stop_rounded
-                        : Icons.mic_rounded),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                      child: TextField(
-                    key: const Key('rig-text'),
-                    controller: _text,
-                    readOnly: busy,
-                    textInputAction: TextInputAction.send,
-                    onSubmitted: busy ? null : _ask,
-                    decoration: InputDecoration(
-                      isDense: true,
-                      filled: true,
-                      fillColor: Colors.white.withAlpha(22),
-                      border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(25),
-                          borderSide: BorderSide.none),
-                      hintText: '问 Jimi',
-                      hintStyle: const TextStyle(color: Colors.white54),
-                      suffixIcon: IconButton(
-                          key: const Key('rig-ask'),
-                          tooltip: '问设备助手',
-                          onPressed: busy ? null : _ask,
-                          icon: const Icon(Icons.arrow_upward_rounded,
-                              color: Colors.white)),
+              if (_planMode && !busy && proposal == null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Row(children: [
+                    const Expanded(
+                      child: Text('仅将本条发给 AI，确认后才执行',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: _muted, fontSize: 13)),
                     ),
-                  )),
-                ]),
-              ),
+                    if (constraints.maxHeight <= 220)
+                      TextButton(onPressed: _exitPlan, child: const Text('取消')),
+                  ]),
+                ),
+              if (proposal == null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 6, 14, 4),
+                  child: Row(children: [
+                    IconButton.filled(
+                      tooltip: mode == 'listening'
+                          ? '结束录音'
+                          : busy || mode == 'speaking'
+                              ? '停止'
+                              : '开始说话',
+                      key: const Key('rig-mic'),
+                      style: IconButton.styleFrom(
+                          backgroundColor: busy || mode == 'speaking'
+                              ? const Color(0xffffc09d)
+                              : const Color(0xffd4e5ff),
+                          foregroundColor: _night),
+                      onPressed: _mic,
+                      icon: Icon(busy || mode == 'speaking'
+                          ? Icons.stop_rounded
+                          : Icons.mic_rounded),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                        child: TextField(
+                      key: const Key('rig-text'),
+                      controller: _text,
+                      readOnly: busy,
+                      textInputAction: TextInputAction.send,
+                      onSubmitted: busy ? null : _ask,
+                      decoration: InputDecoration(
+                        isDense: true,
+                        filled: true,
+                        fillColor: Colors.white.withAlpha(22),
+                        border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(25),
+                            borderSide: BorderSide.none),
+                        hintText: _planMode ? '让 AI 帮我操作' : '问 Jimi',
+                        hintStyle: const TextStyle(color: Colors.white54),
+                        suffixIcon: IconButton(
+                            key: const Key('rig-ask'),
+                            tooltip: _planMode ? '获取操作建议' : '问设备助手',
+                            onPressed: busy ? null : _ask,
+                            icon: const Icon(Icons.arrow_upward_rounded,
+                                color: Colors.white)),
+                      ),
+                    )),
+                  ]),
+                ),
             ]);
           }),
         ),

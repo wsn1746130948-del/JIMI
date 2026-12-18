@@ -437,7 +437,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
           if (_error == 'login' || _error == 'policy')
             TextButton(
                 onPressed: widget.openAccount,
-                child: Text(_error == 'login' ? '登录 JimiRig' : '查看账号状态')),
+                child: Text(_error == 'login' ? '登录 JIMI OS' : '查看账号状态')),
           if (_error == 'unavailable' || _error == 'start')
             TextButton(onPressed: _load, child: const Text('重试')),
         ]));
@@ -450,7 +450,7 @@ class _DailyState extends State<_Daily> with WidgetsBindingObserver {
     } on PlatformException {
       // Remain on the launcher if Android declined the activity.
     }
-    if (mounted) setState(() => _taskError = '暂时无法打开，请检查 JimiRig 的账号状态。');
+    if (mounted) setState(() => _taskError = '暂时无法打开，请检查 JIMI OS 的账号状态。');
   }
 
   Widget _life() {

@@ -37,7 +37,7 @@ import io.flutter.plugin.common.MethodChannel;
 public class RigHomeActivity extends FlutterActivity {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService inventory = Executors.newSingleThreadExecutor();
-    private final ExecutorService icons = Executors.newFixedThreadPool(2);
+    private final ExecutorService icons = RigWorkers.icons();
     private RigApps apps;
     private RigVoice voice;
     private RigControls controls;
@@ -60,6 +60,7 @@ public class RigHomeActivity extends FlutterActivity {
         Map<String, String> prefs = RigRoutes.preferences(pins());
         prefs.put("customLock", RigLockController.enabled(this) ? "on" : "off");
         prefs.put("sharedArt", RigWallpaper.sharedArt(this));
+        prefs.put("profile", RigModes.current(this));
         return prefs;
     }
 
@@ -67,8 +68,10 @@ public class RigHomeActivity extends FlutterActivity {
     // incoming HOME intent. No channel round trip before the first frame.
     @Override public List<String> getDartEntrypointArgs() {
         Map<String, String> prefs = appearance();
-        return java.util.Arrays.asList("rig-appearance-v1", prefs.get("left"),
-                prefs.get("character"), prefs.get("customLock"), prefs.get("sharedArt"));
+        boolean controls = !(this instanceof RigAssistActivity) && RigHomeEntry.takeControls();
+        return java.util.Arrays.asList("rig-appearance-v2", prefs.get("left"),
+                prefs.get("character"), prefs.get("customLock"), prefs.get("sharedArt"), prefs.get("profile"),
+                controls ? "shade" : "home");
     }
 
     @Override public void onFlutterSurfaceViewCreated(FlutterSurfaceView view) {
@@ -131,6 +134,9 @@ public class RigHomeActivity extends FlutterActivity {
         else registerReceiver(changes, filter);
         listening = true;
         if (!(this instanceof RigAssistActivity)) {
+            RigModes.listen(this, () -> {
+                if (channel != null) channel.invokeMethod("profileChanged", null);
+            });
             shade = new RigShade(() -> {
                 if (channel != null && hasWindowFocus()) channel.invokeMethod("shadeChanged", null);
             });
@@ -140,6 +146,10 @@ public class RigHomeActivity extends FlutterActivity {
 
     @Override protected void onResume() {
         super.onResume();
+        if (this instanceof RigAssistActivity && "ultra".equals(RigModes.current(this))) {
+            finish();
+            return;
+        }
         if (!(this instanceof RigAssistActivity)) RigLockController.homeResumed(this);
     }
 
@@ -157,6 +167,7 @@ public class RigHomeActivity extends FlutterActivity {
     }
 
     @Override public void cleanUpFlutterEngine(FlutterEngine engine) {
+        RigModes.detach(this);
         if (panels != null) panels.cancel();
         RigClientService.release(this);
         panels = null;
@@ -183,7 +194,7 @@ public class RigHomeActivity extends FlutterActivity {
         if (channel != null && this instanceof RigAssistActivity) {
             channel.invokeMethod("assist", null);
         } else if (channel != null && Intent.ACTION_MAIN.equals(intent.getAction())) {
-            channel.invokeMethod("home", null);
+            channel.invokeMethod(RigHomeEntry.takeControls() ? "openShade" : "home", null);
         }
     }
 
@@ -314,9 +325,14 @@ public class RigHomeActivity extends FlutterActivity {
                     }
                     return;
                 case "action":
-                    result.success(action((String) call.arguments));
+                    if (!hasWindowFocus() || isFinishing() || isDestroyed()
+                            || panels == null || !panels.unlocked()) {
+                        result.error("inactive", "请解锁后回到前台", null);
+                    } else result.success(action((String) call.arguments));
                     return;
                 case "snapshot": {
+                    String profile = RigModes.current(this);
+                    String policy = RigModes.status;
                     boolean connected = RigGlobalService.isConnected();
                     boolean visible = RigGlobalService.isVisible();
                     RigShade switches = "shade".equals(call.arguments) ? shade : null;
@@ -325,6 +341,8 @@ public class RigHomeActivity extends FlutterActivity {
                                 call.arguments);
                         if (switches != null) switches.read(getApplicationContext(), values);
                         values.put("overlayReady", visible);
+                        values.put("profile", profile);
+                        values.put("policy", policy);
                         return values;
                     });
                     return;
@@ -372,8 +390,21 @@ public class RigHomeActivity extends FlutterActivity {
     }
 
     private boolean action(String name) {
+        if (name.startsWith("profile.")) {
+            return !(this instanceof RigAssistActivity)
+                    && RigModes.select(this, name.substring(8));
+        }
         Intent target;
         switch (name) {
+            case "desktopChoice":
+                if (!RigModes.trusted(this)) return false;
+                target = new Intent().setClassName("dev.wired.guard", "dev.wired.guard.DesktopActivity");
+                break;
+            case "privacy":
+                if (!RigModes.trusted(this)) return false;
+                target = new Intent().setClassName("dev.wired.guard", "dev.wired.guard.GuardActivity");
+                break;
+            case "sms": target = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MESSAGING); break;
             case "settings": target = new Intent(Settings.ACTION_SETTINGS); break;
             case "permissions": target = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())); break;
             case "dateSettings": target = new Intent(Settings.ACTION_DATE_SETTINGS); break;

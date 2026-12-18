@@ -18,6 +18,7 @@ import 'system_bars.dart';
 part 'companion.dart';
 part 'panels.dart';
 part 'control_center.dart';
+part 'power.dart';
 part 'daily.dart';
 part 'chat_cache.dart';
 part 'media.dart';
@@ -32,6 +33,23 @@ const _night = Color(0xff081424);
 /// frame. Other hosts can still use the preferences channel.
 Future<Map<String, String>> rigHomeAppearance(
     List<String> arguments, Future<Map<String, String>> Function() read) async {
+  if (arguments.length == 7 &&
+      arguments.first == 'rig-appearance-v2' &&
+      const {'shade', 'home'}.contains(arguments.last)) {
+    return {
+      ...await rigHomeAppearance(arguments.sublist(0, 6), read),
+      'entry': arguments.last
+    };
+  }
+  if (arguments.length == 6 &&
+      arguments.first == 'rig-appearance-v2' &&
+      _profiles.containsKey(arguments.last)) {
+    return {
+      ...await rigHomeAppearance(
+          ['rig-appearance-v1', ...arguments.sublist(1, 5)], read),
+      'profile': arguments.last
+    };
+  }
   if (arguments.length == 5 &&
       arguments.first == 'rig-appearance-v1' &&
       _sections.containsKey(arguments[1]) &&
@@ -66,7 +84,8 @@ Future<void> startRigHome(
     build: (engine) => engine.service<RigHost>(),
   ).start();
   // The window is backed by the system wallpaper until the saved scene is ready.
-  final assistant = arguments.length == 6 && arguments.first == 'rig-assist-v1';
+  final assistant = (arguments.length >= 6 && arguments.length <= 8) &&
+      arguments.first == 'rig-assist-v1';
   final appearance = await rigHomeAppearance(
       assistant ? arguments.sublist(1) : arguments, session.root.preferences);
   runApp(RigHome(
@@ -89,7 +108,7 @@ class RigHome extends StatelessWidget {
   final VoidCallback? onDispose;
   @override
   Widget build(BuildContext context) => MaterialApp(
-        title: 'Jimi',
+        title: 'JIMI OS',
         debugShowCheckedModeBanner: false,
         theme: ThemeData(
           colorScheme: ColorScheme.fromSeed(
@@ -122,6 +141,10 @@ class _SurfaceState extends State<_Surface>
   final Map<String, Future<Uint8List?>> _icons = {};
   Timer? _pulse;
   Timer? _shadeRetry;
+  Timer? _appRefresh;
+  bool _inventoryDirty = false;
+  bool get _ultra => _info['profile'] == 'ultra';
+  bool get _save => _info['profile'] == 'save';
   int _index = 1, _generation = 0, _snapshotGeneration = 0;
   List<RigApp> _apps = [];
   List<String> _pins = [];
@@ -182,6 +205,7 @@ class _SurfaceState extends State<_Surface>
       _tab = _videoOrigin ?? 1;
       _videoOrigin = null;
     });
+    _syncAudio();
   }
 
   Future<bool> _openMedia(String target) async {
@@ -194,6 +218,7 @@ class _SurfaceState extends State<_Surface>
         _tab = 0;
       });
       if (_index != 1) _select(1);
+      _syncAudio();
       return true;
     }
     if (target != 'anime') return false;
@@ -249,6 +274,7 @@ class _SurfaceState extends State<_Surface>
       });
     }
     if (_index != 1) _select(1);
+    _syncAudio();
   }
 
   Future<bool> _conversationRoute(String target) async {
@@ -271,7 +297,10 @@ class _SurfaceState extends State<_Surface>
   final _character = ValueNotifier<String>('fox');
   bool _editing = false;
   void _edit(bool editing) {
-    if (mounted) setState(() => _editing = editing);
+    if (mounted) {
+      setState(() => _editing = editing);
+      _syncAudio();
+    }
   }
 
   BuildContext? _sheetContext;
@@ -281,7 +310,7 @@ class _SurfaceState extends State<_Surface>
   }
 
   Future<void> _talk() async {
-    if (_inConversation || !mounted) return;
+    if (_inConversation || !mounted || _ultra) return;
     HapticFeedback.selectionClick();
     setState(() => _inConversation = true);
     try {
@@ -315,17 +344,26 @@ class _SurfaceState extends State<_Surface>
     _moving.addListener(_syncScene);
     _page.addListener(_syncScene);
     final prefs = widget.appearance;
+    _info = {'profile': prefs['profile'] ?? 'normal'};
     _sharedArt = prefs['sharedArt'] ?? '';
     if (_sections.containsKey(prefs['left'])) _left = prefs['left']!;
     if (prefs['character'] == 'anime') _character.value = 'anime';
     _customLock = prefs['customLock'] == 'on';
     _floating = widget.assistant;
+    if (!_floating && !_ultra && prefs['entry'] == 'shade') {
+      _index = 0;
+      _page.value = 0;
+    }
     _events = host.events.listen((name) {
+      if (name == 'profileChanged') {
+        unawaited(_sync());
+        return;
+      }
       if (name == 'assist' && widget.assistant && !_inConversation) {
         setState(() => _floating = true);
         _talk();
       }
-      if (name == 'home') {
+      if (name == 'home' || name == 'openShade') {
         _cancelLaunch();
         final sheet = _sheetContext;
         if (sheet != null && sheet.mounted) {
@@ -343,21 +381,26 @@ class _SurfaceState extends State<_Surface>
             _shadeRetry?.cancel();
           });
           if (_pulse?.isActive == true) _scheduleSnapshot();
+          _syncAudio();
         }
+        if (name == 'openShade' && !_floating && !_ultra) _select(0);
       }
       if (name == 'shadeChanged' && _index == 0 && _pulse?.isActive == true) {
         unawaited(_sync());
       }
       if (name == 'appsChanged' && !_floating) {
-        _icons.clear();
-        _loadApps();
+        _inventoryDirty = true;
+        _appRefresh?.cancel();
+        if (!_ultra && _pulse?.isActive == true) {
+          _appRefresh = Timer(const Duration(milliseconds: 180), _refreshApps);
+        }
       }
     });
     if (_floating) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _talk();
       });
-    } else {
+    } else if (!_ultra) {
       _loadApps();
     }
     _resume();
@@ -367,6 +410,7 @@ class _SurfaceState extends State<_Surface>
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (!_floating &&
+        !_ultra &&
         !_warming &&
         Platform.isAndroid &&
         _character.value == 'anime') {
@@ -390,7 +434,7 @@ class _SurfaceState extends State<_Surface>
     _pulse?.cancel();
     final now = DateTime.now();
     final nextMinute = 60000 - now.second * 1000 - now.millisecond;
-    const period = 30000;
+    final period = _ultra ? 60000 : 30000;
     _pulse =
         Timer(Duration(milliseconds: math.min(period, nextMinute + 35)), () {
       if (!mounted) return;
@@ -401,13 +445,38 @@ class _SurfaceState extends State<_Surface>
 
   void _resume() {
     _pulse?.cancel();
+    _refreshApps();
     _sync();
     _scheduleSnapshot();
+    _syncAudio();
+  }
+
+  void _refreshApps() {
+    _appRefresh?.cancel();
+    if (!_inventoryDirty || _floating || _ultra || !mounted) return;
+    _inventoryDirty = false;
+    _icons.clear();
+    _loadApps();
+  }
+
+  @override
+  void didHaveMemoryPressure() {
+    _icons.removeWhere((id, _) => !_pins.contains(id));
+  }
+
+  void _syncAudio() {
     _audioPulse?.cancel();
-    if (Platform.isAndroid) {
+    if (Platform.isAndroid &&
+        !_ultra &&
+        _index == 1 &&
+        _tab == 1 &&
+        !_editing &&
+        _pulse?.isActive == true) {
       _audioPulse =
           Timer.periodic(const Duration(seconds: 1), (_) => _playback());
       _playback();
+    } else {
+      _playing.value = false;
     }
   }
 
@@ -441,6 +510,7 @@ class _SurfaceState extends State<_Surface>
         _videos.onBackground();
       }
       ++_snapshotGeneration;
+      _appRefresh?.cancel();
       _pulse?.cancel();
       _shadeRetry?.cancel();
       _audioPulse?.cancel();
@@ -468,6 +538,7 @@ class _SurfaceState extends State<_Surface>
     WidgetsBinding.instance.removeObserver(this);
     _pulse?.cancel();
     _shadeRetry?.cancel();
+    _appRefresh?.cancel();
     _audioPulse?.cancel();
     _events.cancel();
     _chatCache.clear();
@@ -489,7 +560,7 @@ class _SurfaceState extends State<_Surface>
     try {
       status = await host.snapshot(scope: _index == 0 ? 'shade' : 'home');
     } catch (_) {
-      status = {};
+      return;
     }
     if (mounted && request == _snapshotGeneration) {
       // Returning from Settings can precede the radio's final state. Some
@@ -508,7 +579,12 @@ class _SurfaceState extends State<_Surface>
         });
       }
       final minute = DateTime.now().millisecondsSinceEpoch ~/ 60000;
+      final wasUltra = _ultra;
+      final changed = _info['profile'] != status['profile'];
       final redraw = _index == 0 ||
+          (_ultra && _info['battery'] != status['battery']) ||
+          changed ||
+          _info['policy'] != status['policy'] ||
           _lastMinute != minute ||
           _info['home'] != status['home'] ||
           conservePower(_info) != conservePower(status) ||
@@ -518,6 +594,26 @@ class _SurfaceState extends State<_Surface>
                   _info['temp'] != status['temp']));
       _lastMinute = minute;
       _info = status;
+      if (_ultra != wasUltra) {
+        _page.value = 1;
+        _index = _tab = 1;
+        _query.clear();
+        _videoOrigin = null;
+        if (_ultra) {
+          _cancelLaunch();
+          ++_generation;
+          _apps = [];
+          _icons.clear();
+          _chatCache.clear();
+          _videos.clear();
+          _inventoryDirty = true;
+        } else if (!_floating) {
+          _inventoryDirty = true;
+          _refreshApps();
+        }
+        if (_pulse?.isActive == true) _scheduleSnapshot();
+        _syncAudio();
+      }
       if (redraw) setState(() {});
     }
   }
@@ -603,7 +699,14 @@ class _SurfaceState extends State<_Surface>
     }
   }
 
-  void _action(String name) => _run(() => host.action(name));
+  void _action(String name) {
+    if (name == 'osSettings') {
+      unawaited(_osSettings());
+    } else {
+      _run(() => host.action(name));
+    }
+  }
+
   void _select(int index) {
     if (index != 2) {
       FocusManager.instance.primaryFocus?.unfocus();
@@ -611,6 +714,7 @@ class _SurfaceState extends State<_Surface>
     }
     if (index != _index) HapticFeedback.selectionClick();
     setState(() => _index = index);
+    _syncAudio();
     _shadeRetry?.cancel();
     if (index == 0) _sync();
     if (_pulse?.isActive == true) _scheduleSnapshot();
@@ -618,7 +722,7 @@ class _SurfaceState extends State<_Surface>
       _page.value = index.toDouble();
     } else {
       _page.animateTo(index.toDouble(),
-          duration: const Duration(milliseconds: 340),
+          duration: Duration(milliseconds: _save ? 225 : 340),
           curve: Curves.easeOutCubic);
     }
   }
@@ -686,43 +790,45 @@ class _SurfaceState extends State<_Surface>
     return JimiSystemBars(
       backgroundBrightness: Brightness.dark,
       transparentNavigation: true,
-      child: _floating
-          ? const SizedBox.expand()
-          : PopScope(
-              canPop: !_launchingAnime &&
-                  _index == 1 &&
-                  _tab == 1 &&
-                  (widget.assistant || _info['home'] == false),
-              onPopInvokedWithResult: (popped, _) {
-                if (popped) return;
-                if (_launchingAnime) {
-                  _cancelLaunch();
-                } else if (_index != 1) {
-                  _select(1);
-                } else if (_videoOrigin != null) {
-                  _closeVideos();
-                } else if (_tab != 1 &&
-                    _panelKey.currentState?.back() != true) {
-                  _openTab(1);
-                }
-              },
-              child: Scaffold(
-                backgroundColor: Colors.transparent,
-                resizeToAvoidBottomInset: _tab != 1 && _index == 1,
-                body: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onVerticalDragStart: (_) => _page.stop(),
-                  onVerticalDragUpdate: _drag,
-                  onVerticalDragEnd: _endDrag,
-                  onVerticalDragCancel: () => _select(_index),
-                  child: ValueListenableBuilder<String>(
-                    valueListenable: _character,
-                    builder: (context, value, _) =>
-                        _scene(context, value == 'anime', keyboard),
+      child: _ultra
+          ? _essentialHome()
+          : _floating
+              ? const SizedBox.expand()
+              : PopScope(
+                  canPop: !_launchingAnime &&
+                      _index == 1 &&
+                      _tab == 1 &&
+                      (widget.assistant || _info['home'] == false),
+                  onPopInvokedWithResult: (popped, _) {
+                    if (popped) return;
+                    if (_launchingAnime) {
+                      _cancelLaunch();
+                    } else if (_index != 1) {
+                      _select(1);
+                    } else if (_videoOrigin != null) {
+                      _closeVideos();
+                    } else if (_tab != 1 &&
+                        _panelKey.currentState?.back() != true) {
+                      _openTab(1);
+                    }
+                  },
+                  child: Scaffold(
+                    backgroundColor: Colors.transparent,
+                    resizeToAvoidBottomInset: _tab != 1 && _index == 1,
+                    body: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onVerticalDragStart: (_) => _page.stop(),
+                      onVerticalDragUpdate: _drag,
+                      onVerticalDragEnd: _endDrag,
+                      onVerticalDragCancel: () => _select(_index),
+                      child: ValueListenableBuilder<String>(
+                        valueListenable: _character,
+                        builder: (context, value, _) =>
+                            _scene(context, value == 'anime', keyboard),
+                      ),
+                    ),
                   ),
                 ),
-              ),
-            ),
     );
   }
 
@@ -779,7 +885,13 @@ class _SurfaceState extends State<_Surface>
       final travel =
           size.height - math.max(8.0, MediaQuery.paddingOf(context).top);
       final theme = GlassControlTheme(
-          sampleScale: conservePower(_info) ? .34 : .50,
+          sampleScale: _save
+              ? .30
+              : conservePower(_info)
+                  ? .34
+                  : .50,
+          specularStrength: _save ? .72 : 1,
+          refraction: _save ? .60 : 1,
           tint: const Color(0xaa14263e));
       return AnimatedBuilder(
         animation: _page,

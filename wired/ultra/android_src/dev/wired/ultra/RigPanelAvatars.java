@@ -17,7 +17,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
@@ -28,7 +27,7 @@ import io.flutter.plugin.common.MethodChannel;
 final class RigPanelAvatars {
     // Never park the chat executor while waiting for images. Polling is
     // scheduled, not blocking, and only a single decode can run at once.
-    private static final ScheduledExecutorService IO = Executors.newSingleThreadScheduledExecutor();
+    private static final ScheduledExecutorService IO = RigWorkers.avatars();
     private static final int MAX_BYTES = 5 * 1024 * 1024;
     private static final int SIZE = 96;
 
@@ -131,7 +130,7 @@ final class RigPanelAvatars {
             // The peer atomically replaces .img before removing .want.
             // If the marker disappears between probes, re-open the image.
             if (job.image.exists() || !job.marker.exists()) {
-                byte[] png = thumbnail(job.image);
+                byte[] png = thumbnail(job);
                 if (png != null && !job.cancelled && current.equals(panels.avatarSession())) {
                     finish(job, png);
                 } else {
@@ -159,7 +158,9 @@ final class RigPanelAvatars {
         });
     }
 
-    private static byte[] thumbnail(File image) throws IOException {
+    private static byte[] thumbnail(Job job) throws IOException {
+        File image = job.image;
+        if (job.cancelled) return null;
         if (!Files.isRegularFile(image.toPath(), LinkOption.NOFOLLOW_LINKS)) return null;
         long length = image.length();
         if (length < 12 || length > MAX_BYTES) return null;
@@ -168,6 +169,7 @@ final class RigPanelAvatars {
             input.readFully(bytes);
             if (input.read() != -1) return null;
         }
+        if (job.cancelled) return null;
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
@@ -181,10 +183,12 @@ final class RigPanelAvatars {
         options.inSampleSize = 1;
         while (Math.max(w, h) / options.inSampleSize > 2 * SIZE) options.inSampleSize *= 2;
         // Decode only the first frame. Re-encoding removes original metadata.
+        if (job.cancelled) return null;
         Bitmap source = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
         if (source == null) return null;
         Bitmap output = source;
         try {
+            if (job.cancelled) return null;
             w = source.getWidth();
             h = source.getHeight();
             int longer = Math.max(w, h);
@@ -192,6 +196,7 @@ final class RigPanelAvatars {
                 output = Bitmap.createScaledBitmap(source,
                         Math.max(1, w * SIZE / longer), Math.max(1, h * SIZE / longer), true);
             }
+            if (job.cancelled) return null;
             ByteArrayOutputStream result = new ByteArrayOutputStream();
             if (!output.compress(Bitmap.CompressFormat.PNG, 100, result)) return null;
             return result.toByteArray();

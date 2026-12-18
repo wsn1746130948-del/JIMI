@@ -660,6 +660,28 @@ class Draft(unittest.TestCase):
         svc.sync()
         self.assertNotEqual(first["session"], svc.token)
 
+    def test_ai_plan_is_stateless_silent_and_preserves_chat(self):
+        self.ui.call_api.return_value = {"answer": "答复"}
+        self.ai_answer(text="普通问题")
+        service = self.ui._rig_ai
+        history = list(service.history)
+        self.ui._speech_config = {"voices": ["example"]}
+        service.speech = NS(auto_enabled=True, finished=Mock(), reset=Mock())
+        self.ui.call_api.return_value = {"answer": "torch on"}
+        with patch.dict(sys.modules, jimi_assistant_speech=NS(AssistantSpeech=Mock())):
+            for suffix in ("a", "b"):
+                result = self.ai_answer(thread="706c616e" + suffix * 24, text="操作建议")
+                self.assertEqual(result["answer"], "torch on")
+                self.ui.call_api.assert_awaited_with(self.ui._run_ai, "操作建议", [])
+                self.assertEqual(service.thread, "c" * 32)
+                self.assertEqual(service.history, history)
+                service.speech.finished.assert_not_called()
+                service.speech.reset.assert_not_called()
+            self.ui.call_api.return_value = {"answer": "继续答复"}
+            result = self.ai_answer()
+            self.ui.call_api.assert_awaited_with(self.ui._run_ai, "续问", history)
+            service.speech.finished.assert_called_once_with(result["id"], "继续答复")
+
     def test_ai_thread_context_auto_tts_and_errors(self):
         self.ui.call_api.return_value = {"answer": "答复"}
         for i in range(6):

@@ -80,6 +80,7 @@ class _Device {
   Completer<Map<String, dynamic>>? pendingSnapshot;
   String spoken = '设备状态';
   bool powerPress = false;
+  String profile = 'normal', policy = 'idle';
   Completer<bool>? endpoint;
   Map<String, Object> controlReply = {'ok': true, 'message': '系统已确认操作。'};
   int systemPops = 0;
@@ -213,6 +214,8 @@ class _Device {
         if (pending != null) return pending.future;
         return {
           'model': 'Mi MIX 2',
+          'profile': profile,
+          'policy': policy,
           if (validated != null) 'online': validated,
           if (call.arguments == 'shade') ...shade,
           'autoTime': true,
@@ -259,6 +262,12 @@ class _Device {
       case 'jimi':
       case 'launch':
       case 'action':
+        final value = call.arguments;
+        if (value is String && value.startsWith('profile.')) {
+          profile = value.substring(8);
+          policy = profile == 'normal' ? 'idle' : 'running';
+          await emit('profileChanged');
+        }
         return canLaunch;
       default:
         throw MissingPluginException(call.method);
@@ -304,7 +313,7 @@ Future<void> _checkLocalPanels(WidgetTester t, _Device device) async {
   expect(device.args('getTasks'), isNotEmpty);
   checkNavigation();
   await _tab(t, 'chat');
-  expect(find.text('登录 JimiRig'), findsOneWidget);
+  expect(find.text('登录 JIMI OS'), findsOneWidget);
   expect(device.args('panelRequest'), isNotEmpty);
   expect(
       device
@@ -675,7 +684,7 @@ void main() {
     });
   }
 
-  _homeTest('Home opens JimiRig and sends the pressed activity bounds',
+  _homeTest('Home opens JIMI OS and sends the pressed activity bounds',
       (t) async {
     await mount(t);
     expect(find.text('拨号测试'), findsOneWidget);
@@ -722,6 +731,92 @@ void main() {
     await _frames(t);
     expect(find.text('笔记测试'), findsNothing);
     expect(device.args('apps'), hasLength(2));
+  });
+
+  _homeTest('Power menu applies only after approval and ultra is reversible',
+      (t) async {
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await mount(t);
+    await t.dragFrom(const Offset(200, 115), const Offset(0, 405));
+    await _frames(t);
+    await t.tap(find.byTooltip('系统设置'));
+    await _frames(t);
+    await _tab(t, 'os-wifi');
+    expect(device.args('action'), ['wifi']);
+    await _tab(t, 'shade-privacy');
+    expect(device.args('action'), ['wifi', 'privacy']);
+    for (final name in ['save', 'performance', 'boost', 'normal', 'ultra']) {
+      await _tab(t, 'shade-profile');
+      await _tab(t, 'profile-$name');
+      expect(device.args('action').last, isNot('profile.$name'));
+      await _tab(t, 'profile-apply');
+      await _frames(t);
+      expect(device.args('action').last, 'profile.$name');
+      if (name == 'save') {
+        expect(t.widget<GlassScene>(find.byType(GlassScene)).theme!.sampleScale,
+            .30);
+      }
+    }
+    expect(find.byKey(const Key('essential-home')), findsOneWidget);
+    expect(find.byType(GlassScene), findsNothing);
+    expect(find.byKey(const Key('chat')), findsNothing);
+    await _tab(t, 'essential-phone');
+    expect(device.args('action').last, 'phone');
+    await _tab(t, 'essential-exit');
+    expect(device.args('action').last, 'profile.normal');
+    expect(find.byKey(const Key('chat')), findsOneWidget);
+    expect(device.args('aiAsk'), isEmpty);
+  });
+
+  _homeTest('Classic desktop opens local controls on warm and cold launches',
+      (t) async {
+    await configureViewport(t, const Size(432, 864));
+    await startRigHome(arguments: const [
+      'rig-appearance-v2',
+      'life',
+      'anime',
+      'off',
+      '',
+      'normal',
+      'shade'
+    ]);
+    await _frames(t);
+    expect(find.byKey(const Key('shade-grip')), findsOneWidget);
+    await device.emit('home');
+    await _frames(t);
+    expect(find.byKey(const Key('shade-grip')), findsNothing);
+    await device.emit('openShade');
+    await _frames(t);
+    await t.tap(find.byTooltip('系统设置'));
+    await _frames(t);
+    await _tab(t, 'os-desktopChoice');
+    expect(device.args('action'), ['desktopChoice']);
+    expect(device.args('aiAsk'), isEmpty);
+  });
+
+  _homeTest('Ultra cold start skips inventory, character and assistant',
+      (t) async {
+    device.profile = 'ultra';
+    device.policy = 'local';
+    await configureViewport(t, const Size(320, 568));
+    await startRigHome(arguments: const [
+      'rig-appearance-v2',
+      'anime',
+      'anime',
+      'on',
+      '',
+      'ultra'
+    ]);
+    await _frames(t);
+    expect(find.text('仅桌面节能'), findsOneWidget);
+    await device.emit('appsChanged');
+    await t.dragFrom(const Offset(120, 110), const Offset(0, 350));
+    await _frames(t);
+    for (final op in ['apps', 'icon', 'aiAsk', 'listenStart', 'panelRequest']) {
+      expect(device.args(op), isEmpty);
+    }
+    await _tab(t, 'essential-exit');
+    expect(device.args('apps'), hasLength(1));
   });
 
   _homeTest('Shade prioritizes controls and keeps diagnostics off the surface',
@@ -1201,7 +1296,7 @@ void main() {
     expect(find.text('无法打开 笔记测试'), findsOneWidget);
     // The drawer exits independently of the desktop tab strip.
     await _tab(t, 'drawer-return');
-    expect(find.text('JimiRig'), findsOneWidget);
+    expect(find.text('JIMI OS'), findsOneWidget);
     await t.pump(const Duration(seconds: 3));
     await _frames(t);
     expect(find.text('无法打开 笔记测试'), findsNothing);
@@ -1257,7 +1352,7 @@ void main() {
     await device.emit('home');
     await t.pump();
     expect(find.byKey(const Key('shade-grip')), findsNothing);
-    expect(find.text('JimiRig'), findsOneWidget);
+    expect(find.text('JIMI OS'), findsOneWidget);
     expect(find.text('全局侧栏'), findsNothing);
     expect(device.args('action'), isEmpty);
   });
@@ -1534,7 +1629,7 @@ void main() {
     device.signedIn = false;
     await t.tap(find.byTooltip('刷新'));
     await _frames(t);
-    expect(find.text('登录 JimiRig'), findsOneWidget);
+    expect(find.text('登录 JIMI OS'), findsOneWidget);
     expect(find.text('一条未读的测试消息'), findsNothing);
     expect(find.text('临时草稿'), findsNothing);
     expect(compose, findsNothing);
@@ -1608,7 +1703,7 @@ void main() {
     device.status = 'login';
     await mount(t);
     await _tab(t, 'companion');
-    expect(find.text('登录 JimiRig'), findsOneWidget);
+    expect(find.text('登录 JIMI OS'), findsOneWidget);
     expect(device.args('jimi'), isEmpty);
     await t.enterText(find.byKey(const Key('rig-text')), '仅输入，不发送');
     await t.pump();

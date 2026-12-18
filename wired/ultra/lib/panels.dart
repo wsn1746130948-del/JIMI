@@ -55,7 +55,7 @@ extension _Panels on _SurfaceState {
                       key: illustrated ? const Key('jimi') : null,
                       borderRadius: BorderRadius.circular(18),
                       onTap: () =>
-                          _run(() => host.jimi(_bounds(ctx)), '无法打开 JimiRig'),
+                          _run(() => host.jimi(_bounds(ctx)), '无法打开 JIMI OS'),
                       child: const SizedBox(
                           height: 46,
                           child: Row(mainAxisSize: MainAxisSize.min, children: [
@@ -148,13 +148,13 @@ extension _Panels on _SurfaceState {
           Builder(
               builder: (ctx) => GlassControl(
                     key: const Key('jimi'),
-                    semanticLabel: '打开 JimiRig',
+                    semanticLabel: '打开 JIMI OS',
                     radius: 28,
                     tint: const Color(0xbb152641),
                     padding: const EdgeInsets.symmetric(
                         horizontal: 18, vertical: 18),
                     onPressed: () =>
-                        _run(() => host.jimi(_bounds(ctx)), '无法打开 JimiRig'),
+                        _run(() => host.jimi(_bounds(ctx)), '无法打开 JIMI OS'),
                     child: Row(children: [
                       const CustomPaint(
                           size: Size.square(42), painter: RigMark()),
@@ -163,7 +163,7 @@ extension _Panels on _SurfaceState {
                           child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                            Text('JimiRig',
+                            Text('JIMI OS',
                                 style: TextStyle(
                                     fontSize: 23,
                                     fontWeight: FontWeight.w600,
@@ -346,6 +346,7 @@ extension _Panels on _SurfaceState {
       host: host,
       info: _info,
       active: _index == 0,
+      profile: _chooseProfile,
       action: _action,
       error: _tip);
 }

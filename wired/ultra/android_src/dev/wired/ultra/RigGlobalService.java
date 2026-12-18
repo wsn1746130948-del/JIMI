@@ -27,7 +27,7 @@ import android.view.animation.DecelerateInterpolator;
 import android.widget.Toast;
 
 /**
- * Optional, user-enabled JimiRig edge actions. Two small independent surfaces avoid
+ * Optional, user-enabled JIMI OS edge actions. Two small independent surfaces avoid
  * placing a full-screen input layer over other apps. No accessibility events requested.
  */
 public final class RigGlobalService extends AccessibilityService {
@@ -44,6 +44,9 @@ public final class RigGlobalService extends AccessibilityService {
     private final DecelerateInterpolator easing = new DecelerateInterpolator(1.7f);
 
     public static boolean isConnected() { return connected != null; }
+    static void profileChanged() {
+        if (connected != null) connected.refreshGrip();
+    }
     public static boolean isVisible() {
         return connected != null && connected.grip != null && connected.grip.isAttachedToWindow();
     }
@@ -152,11 +155,11 @@ public final class RigGlobalService extends AccessibilityService {
 
     private void refreshGrip() {
         clearWindows();
-        if (!unlocked()) return;
+        if (!unlocked() || "ultra".equals(RigModes.current(this))) return;
         updateBounds();
         right = placement.getBoolean("right", true);
         fraction = placement.getFloat("position", 0.49f);
-        gripParams = layout(dp(23), dp(74), "JimiRig Edge");
+        gripParams = layout(dp(23), dp(74), "JIMI OS Edge");
         gripParams.x = sideX();
         gripParams.y = safe.top + Math.round(fraction * travel());
         grip = RigEdgePanel.handle(this);
@@ -198,7 +201,7 @@ public final class RigGlobalService extends AccessibilityService {
         if (grip == null || panel != null || !unlocked()) return;
         int width = Math.min(dp(306), safe.width());
         int height = Math.min(dp(207), safe.height());
-        WindowManager.LayoutParams p = layout(width, height, "JimiRig Actions");
+        WindowManager.LayoutParams p = layout(width, height, "JIMI OS Actions");
         p.flags |= WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
         p.x = right ? safe.right - width : safe.left;
         p.y = Math.max(safe.top, Math.min(safe.bottom - height,
@@ -247,6 +250,8 @@ public final class RigGlobalService extends AccessibilityService {
         try {
             if ("rig".equals(command)) {
                 ok = RigHomeEntry.open(this);
+            } else if ("quickSettings".equals(command)) {
+                ok = RigHomeEntry.controls(this);
             } else if ("jimi".equals(command)) {
                 ok = RigHomeActivity.launchJimi(this);
             } else if ("settings".equals(command)) {

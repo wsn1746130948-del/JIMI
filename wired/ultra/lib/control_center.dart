@@ -5,11 +5,13 @@ class _ControlCenter extends StatefulWidget {
       {required this.host,
       required this.info,
       required this.active,
+      required this.profile,
       required this.action,
       required this.error});
   final RigHost host;
   final Map<String, dynamic> info;
   final bool active;
+  final VoidCallback profile;
   final ValueChanged<String> action;
   final ValueChanged<String> error;
 
@@ -99,8 +101,8 @@ class _ControlCenterState extends State<_ControlCenter>
   Widget _more() {
     final d = widget.info;
     final items = [
-      ('默认助手', 'assistantSettings', d['assistant'] == true ? 'Jimi' : ''),
-      ('默认桌面', 'homeSettings', d['home'] == true ? 'Jimi' : ''),
+      ('默认助手', 'assistantSettings', d['assistant'] == true ? 'JIMI OS' : ''),
+      ('默认桌面', 'homeSettings', d['home'] == true ? 'JIMI OS' : ''),
       ('应用权限', 'permissions', ''),
       ('修改系统设置', 'writeSettings', d['writeSettings'] == true ? '已允许' : ''),
       ('自动校时', 'dateSettings', d['autoTime'] == true ? '已开启' : ''),
@@ -264,7 +266,7 @@ class _ControlCenterState extends State<_ControlCenter>
           ],
           IconButton(
               tooltip: '系统设置',
-              onPressed: () => widget.action('settings'),
+              onPressed: () => widget.action('osSettings'),
               icon: const Icon(Icons.settings_outlined)),
           _more(),
         ]),
@@ -325,6 +327,11 @@ class _ControlCenterState extends State<_ControlCenter>
           _button(Icons.brightness_6_outlined, '显示', 'display'),
           _button(Icons.music_note_rounded, '声音', 'sound'),
         ]),
+        const SizedBox(height: 25),
+        _EnergyStrip(
+            info: widget.info,
+            onProfile: widget.profile,
+            onPrivacy: () => widget.action('privacy')),
         if (widget.info['global'] == true) ...[
           const SizedBox(height: 23),
           Row(children: [

@@ -1157,15 +1157,19 @@ class _DesktopAI:
     async def answer(self, key, token, thread, text):
         if not self.active(key, token):
             return
-        if not thread or self.thread != thread:
+        # DeviceBrain reserves the hex prefix "plan" for one-use proposals.
+        # Do not mix them with ordinary conversation or auto-narrate commands.
+        planning = bool(thread and thread.startswith("706c616e"))
+        if not planning and (not thread or self.thread != thread):
             self.thread, self.history = thread, []
-        if self.speech:
+        if self.speech and not planning:
             self.speech.reset()
         answer = error = ""
         try:
             # call_api freezes the initiating model and account. _run_ai checks
             # quota, reserves a slot and commits it only on a valid answer.
-            result = await self.ui.call_api(self.ui._run_ai, text, list(self.history))
+            history = [] if planning else list(self.history)
+            result = await self.ui.call_api(self.ui._run_ai, text, history)
             value = result.get("answer") if isinstance(result, dict) else None
             if isinstance(value, str) and value.strip():
                 answer = value.strip()[:12000]
@@ -1179,6 +1183,8 @@ class _DesktopAI:
         if thread:
             reply["thread"] = thread
         self.write("reply.json", reply)
+        if planning:
+            return
         if answer and thread:
             self.history = (self.history + [{"role": "user", "content": text},
                                             {"role": "assistant", "content": answer}])[-8:]

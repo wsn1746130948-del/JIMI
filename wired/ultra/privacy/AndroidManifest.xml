@@ -1,0 +1,27 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.wired.guard"
+    android:versionCode="1" android:versionName="0.4.0">
+  <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="33"/>
+  <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"/>
+  <uses-permission android:name="android.permission.HIDE_OVERLAY_WINDOWS"/>
+  <permission android:name="dev.wired.guard.permission.PROFILE" android:protectionLevel="signature"/>
+  <application android:allowBackup="false" android:allowTaskReparenting="false"
+      android:usesCleartextTraffic="false" android:icon="@drawable/ic_shield"
+      android:theme="@android:style/Theme.Material.NoActionBar" android:label="JIMI OS 守护">
+    <activity android:name=".GuardActivity" android:exported="true" android:taskAffinity=""
+        android:label="Jimi 隐私" android:launchMode="singleTask" android:excludeFromRecents="true">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+    <activity android:name=".DesktopActivity" android:exported="true" android:taskAffinity=""
+        android:label="切换桌面" android:icon="@drawable/ic_desktop"
+        android:launchMode="singleTask" android:excludeFromRecents="true">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN"/>
+        <category android:name="android.intent.category.LAUNCHER"/>
+      </intent-filter>
+    </activity>
+    <service android:name=".PowerService" android:exported="true" android:permission="dev.wired.guard.permission.PROFILE"/>
+  </application>
+</manifest>

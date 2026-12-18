@@ -15,6 +15,8 @@ part 'wallpaper.dart';
 String? rigAssetPackage;
 
 bool conservePower(Map<String, dynamic> data) =>
+    data['profile'] == 'save' ||
+    data['profile'] == 'ultra' ||
     data['powerSave'] == true ||
     (data['thermal'] as num? ?? 0) >= 2 ||
     (data['temp'] as num? ?? 0) >= 40 ||

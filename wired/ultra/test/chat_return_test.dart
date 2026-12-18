@@ -211,7 +211,7 @@ void main() {
     expect(find.text('甲的消息'), findsNothing);
     fresh.complete({'error': 'login'});
     await _frames(t);
-    expect(find.text('登录 JimiRig'), findsOneWidget);
+    expect(find.text('登录 JIMI OS'), findsOneWidget);
   });
 
   _chatTest('Warmup retries are bounded and never replay a send',

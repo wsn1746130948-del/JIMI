@@ -24,7 +24,9 @@ FLUTTER = WORK / 'flutter'
 SDK = Path(os.environ.get('ANDROID_HOME', Path.home() / 'AppData/Local/Android/Sdk'))
 ID = 'dev.wired.jimirig'
 KEYS = ROOT / '.local'
-OUTPUT = ROOT / 'build/JimiRig-0.4.0-arm64.apk'
+OUTPUT = ROOT / 'build/JIMI-OS-0.4.0-arm64.apk'
+# Exact full mobile snapshot used by the signed 0.4 hands-free device build.
+MOBILE_30123 = 'a1d3cb09fb719bbb4a9ad62ad94f6cb0806b47010e27ad87ad39bdde85569427'
 A = '{http://schemas.android.com/apk/res/android}'
 ET.register_namespace('android', A[1:-1])
 ET.register_namespace('tools', 'http://schemas.android.com/tools')
@@ -130,9 +132,13 @@ def check_base():
     if meta['build_number'] != 30123 or meta['upstream'] != 'v6.4.1':
         raise ValueError('Expected full 30123 Animeko host')
     with zipfile.ZipFile(BASE / 'host/app/android/jimiRuntime/serious_python_android.aar') as aar:
-        with zipfile.ZipFile(io.BytesIO(aar.read('assets/app.zip'))) as payload:
+        bundle = aar.read('assets/app.zip')
+        pinned = os.environ.get('RIG_MOBILE_SNAPSHOT') == '30123'
+        if pinned and hashlib.sha256(bundle).hexdigest() != MOBILE_30123:
+            raise ValueError('Unrecognized JIMI 30123 payload')
+        with zipfile.ZipFile(io.BytesIO(bundle)) as payload:
             for f in payload.namelist():
-                if '/' not in f and f.endswith('.py') and (JIMI / f).is_file():
+                if not pinned and '/' not in f and f.endswith('.py') and (JIMI / f).is_file():
                     if (JIMI / f).read_bytes() != payload.read(f):
                         raise ValueError('JIMI snapshot is stale: ' + f)
             if not {'jimitalk_phone.py', 'jimi_assistant_speech.py', 'jimi_oxygen_anime.py'} <= set(payload.namelist()):
@@ -163,7 +169,7 @@ def stage():
     app = manifest.find('application')
     for e in [app, *app.findall('activity-alias')]:
         if e.get(A+'label') == 'JIMI':
-            e.set(A+'label','JimiRig')
+            e.set(A+'label','JIMI OS')
     # Keep the original private launcher (and notification target metadata).
     # Android requires the alias target activity to precede its aliases.
     icons = [e for e in app.findall('activity-alias')
@@ -261,7 +267,7 @@ Future<void> rigHome(List<String> args) async {
 }
 """)
     write(FLUTTER/'lib/jimi_boot_screen.dart',
-          replace_one(read(src/'lib/jimi_boot_screen.dart'),"Text('JIMI',","Text('JimiRig',"))
+          replace_one(read(src/'lib/jimi_boot_screen.dart'),"Text('JIMI',","Text('JIMI OS',"))
     sdk = shutil.which('flutter.bat')
     if not sdk:
         raise EnvironmentError('Flutter 3.44.8 must be on PATH')
@@ -329,14 +335,15 @@ def verify():
                     ('SET_WALLPAPER', 'CAMERA', 'MODIFY_AUDIO_SETTINGS', 'WRITE_SETTINGS',
                      'ACCESS_WIFI_STATE', 'BLUETOOTH')}
         if (not required.issubset(permissions)
+                or 'dev.wired.guard.permission.PROFILE' not in permissions
                 or lock.get('exported') != 0 or not lock.get('showWhenLocked')
                 or lock.get('process') != ':rig_home' or not entry.get('noHistory')
                 or entry.get('process') != ':rig_home' or not entry.get('exported')
                 or not all(x.get('excludeFromRecents') for x in (entry, lock, launcher))
                 or len({x.get('taskAffinity') for x in (entry, lock, launcher)}) != 3):
             raise ValueError('Unexpected desktop or lock screen task configuration')
-        if launcher.get('label') != 'Jimi':
-            raise ValueError('Default desktop must be named Jimi')
+        if launcher.get('label') != 'JIMI OS':
+            raise ValueError('Default desktop must be named JIMI OS')
         service = components['dev.wired.ultra.RigGlobalService']
         client = components['dev.wired.ultra.RigClientService']
         if client.get('exported') != 0 or client.get('process', ID) != ID:

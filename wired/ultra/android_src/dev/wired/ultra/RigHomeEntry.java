@@ -9,6 +9,23 @@ import android.os.Bundle;
 
 /** Route an icon tap via Android's HOME resolver to reuse the system home task. */
 public final class RigHomeEntry extends Activity {
+    // Only a tap on our own system panel can set this in-process ticket.
+    // An exported HOME intent must never carry a route or an action payload.
+    private static long controlsUntil;
+
+    static boolean controls(Context context) {
+        controlsUntil = android.os.SystemClock.elapsedRealtime() + 4000;
+        if (open(context)) return true;
+        controlsUntil = 0;
+        return false;
+    }
+
+    static boolean takeControls() {
+        boolean open = controlsUntil > android.os.SystemClock.elapsedRealtime();
+        controlsUntil = 0;
+        return open;
+    }
+
     static boolean open(Context context) {
         Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
