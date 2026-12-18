@@ -10,13 +10,15 @@
 - 经典桌面可以从 JIMI OS 桌面图标临时打开角色界面，已开启全局侧栏的用户也可点「控制中心」。侧栏仅在本进程内留下最多四秒的一次性打开请求，不允许外部 Intent 注入操作。控制中心内的「快捷设置」仍打开 Android 原面板。
 - 主屏幕进程使用 `rig-appearance-v3`，在 v2 的左侧入口、角色、锁屏偏好、共享构图、性能模式和初始页之后新增 `controlCenter`，仅接受 `jimi` 和 `android`。未设置时默认使用 JIMI OS。兼容 v1 与 v2。普通 HOME 请求关闭临时窗口。完整客户端保持同一签名、账号、主题与登录状态。
 
-## 0.4.9 的助手角色
+## 0.4.10 的助手角色
 
-桌面面板在键盘收起且下方空间足够时，与桌面共用一个动画角色。展开回答和「AI 操作」时，面板连同底部安全区最多占屏幕高度的 48%，回答独立滚动。键盘展开后，桌面问答区可用高度达到 420 个逻辑像素、字号允许时显示动态半身像。可用空间过小或正在确认操作时，人物移到标题栏。如果键盘挤掉标题栏，头像移到输入行。
+桌面点击角色后，问答浮窗从打开时就独立绘制人物。0.4.9 只让桌面人物露在浮窗上方的方式已移除。桌面人物在浮窗打开时淡出，暂停动画并保留解码后的图像。关闭浮窗时复用原图，避免重新加载。省电或减少动画时直接切换。
+
+桌面问答区高度达到 420 个逻辑像素且未显示确认卡时，采用固定在对话滚动区上方的半身像。正常高度下，首次打开和收到回答后立绘高度均为 226 个逻辑像素。键盘展开时会根据剩余高度及文字大小调整布局，空间不足时保留标题栏头像。如果键盘挤掉标题栏，头像移到输入行。
 
 独立唤起的系统助手在面板内保留一个角色位置。大图放在滚动区外，屏幕按钮列表和确认卡使用标题栏头像。头像复用原有的角色绘制、表情和省电逻辑。小助手画布在切换动画的宽松布局约束下填满可用区域，避免空画布。
 
-回归时运行 `flutter test test/assistant_proposal_test.dart test/rig_home_test.dart`。分别检查小助手和芙莉莲，在 320 × 568 小屏幕、输入法展开、屏幕识别和确认时检查角色实际绘制区域与可见区域的交集。桌面长回答滚动时，观察角色位置是否保持固定，点「新对话」后检查桌面只剩一个角色。屏幕识别和执行仍需用户主动操作。
+回归时运行 `flutter test test/assistant_proposal_test.dart test/rig_home_test.dart`。在 320 × 568 和 432 × 864 下点击桌面人物，先不打开键盘，确认 `assistant-surface` 内的 `assistant-portrait` 实际包含 `assets/frieren.png`，图片有可见尺寸且位于浮窗内。仅找到桌面上的同名角色不能通过验收。再检查输入、长回答滚动、新对话和「AI 操作」。关闭浮窗后桌面人物应恢复。屏幕识别和执行仍需用户主动操作。
 
 ## 0.4.8 的桌面切换
 
@@ -175,7 +177,7 @@ flutter --no-version-check test --no-pub
 python -B -m unittest discover -s tools -p "test_*.py"
 ```
 
-安装顺序为同签名的 `build/JimiGuard-0.4.3.apk`、`build/JIMI-OS-0.4.9-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
+安装顺序为同签名的 `build/JimiGuard-0.4.3.apk`、`build/JIMI-OS-0.4.10-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
 
 验收时分别核对两套 HOME 的系统解析结果、按 Home 和返回手势、默认助手、五档频率读数与正常退出、两档节能拒绝授权的行为、无卡或锁屏时的安全边界。隐私测试使用专用测试应用。未经用户选择不可修改现有应用。用假模型验证操作建议拒绝任意命令、过期、失焦和重复点击。真实账号、云端返回和长期温升需单独验证。
 

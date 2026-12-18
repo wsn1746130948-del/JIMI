@@ -740,36 +740,20 @@ class _ConversationState extends State<_Conversation>
       _ => '',
     };
     final keyboard = MediaQuery.viewInsetsOf(context).bottom;
-    final overPortrait = !widget.system && anime;
-    final shortSheet = overPortrait &&
-        !_planMode &&
-        _history.isEmpty &&
-        proposal == null &&
-        _brain.answer.isEmpty &&
-        mode != 'error';
-    final hasNotice = _notice.isNotEmpty || (!busy && accessHint.isNotEmpty);
+    final desktopAnime = !widget.system && anime;
     final textHeight = MediaQuery.textScalerOf(context).scale(16);
-    // Leave the upper half of the desktop clear through the entire transition.
-    // The standing character's chin and earrings end just above mid-screen.
-    final desktopRoom = MediaQuery.sizeOf(context).height * .48 -
-        MediaQuery.viewPaddingOf(context).bottom;
-    final useDesktop = overPortrait && keyboard == 0 && desktopRoom >= 242;
     final preparing = _planMode && menu == null && proposal == null && !busy;
     double sheetHeight() {
       if (menu != null && proposal != null) {
         return (textHeight > 19 ? 302.0 : 228.0) +
             (_brain.transcript.isEmpty ? 0.0 : 46.0);
       }
-      if (preparing && widget.system) return 372;
-      if (useDesktop) {
-        if (shortSheet || (preparing && _brain.answer.isEmpty)) {
-          final compact =
-              (hasNotice ? 241.0 : 186.0) + math.max(0.0, textHeight - 16) * 3;
-          return math.min(desktopRoom, compact);
-        }
-        return math.min(desktopRoom, 580.0);
+      if (preparing) return 372;
+      if (desktopAnime) {
+        // Keep the bust at the same scale when the first answer arrives.
+        // Expand the transcript below it instead of scaling down the face.
+        return _history.isEmpty && _brain.answer.isEmpty ? 474 : 600;
       }
-      if (overPortrait) return 580;
       return _history.isEmpty &&
               (mode == 'listening' ||
                   _brain.voiceActive ||
@@ -808,18 +792,17 @@ class _ConversationState extends State<_Conversation>
             // On a tall desktop the keyboard still leaves room for a bust
             // above the draft. Reserve the badge for genuinely tight layouts.
             final roomAboveKeyboard =
-                overPortrait && !compact && textHeight <= 19;
-            final showPortrait = !useDesktop &&
-                (keyboard == 0 || roomAboveKeyboard) &&
+                desktopAnime && !compact && textHeight <= 19;
+            final showPortrait = (keyboard == 0 || roomAboveKeyboard) &&
                 menu == null &&
                 proposal == null &&
                 (_planMode
                     ? constraints.maxHeight >= 290 && textHeight <= 19
                     : !compact);
-            final badge = !useDesktop && !showPortrait;
+            final badge = !showPortrait;
             final portraitHeight = _planMode
                 ? (constraints.maxHeight - 214).clamp(76.0, 156.0)
-                : _history.isEmpty && mode != 'error'
+                : desktopAnime || (_history.isEmpty && mode != 'error')
                     ? math.min(
                         anime ? 226.0 : 182.0, constraints.maxHeight - 236)
                     : 136.0;
@@ -842,7 +825,7 @@ class _ConversationState extends State<_Conversation>
                                 color: Colors.white, fontSize: 16))),
                     if (!_planMode &&
                         _history.isNotEmpty &&
-                        (!compact || useDesktop) &&
+                        !compact &&
                         constraints.maxWidth >= (badge ? 390 : 350)) ...[
                       IconButton(
                         tooltip: '复制回答',
@@ -862,7 +845,7 @@ class _ConversationState extends State<_Conversation>
                     ],
                     if (!_planMode) ...[
                       if (_history.isEmpty ||
-                          (compact && !useDesktop) ||
+                          compact ||
                           constraints.maxWidth >= 440)
                         TextButton(
                             key: const Key('rig-plan'),
@@ -956,10 +939,7 @@ class _ConversationState extends State<_Conversation>
                   ],
                 ),
               ),
-              if (!_planMode &&
-                  (constraints.maxHeight >= 375 ||
-                      (overPortrait && constraints.maxHeight >= 170)) &&
-                  keyboard == 0)
+              if (!_planMode && constraints.maxHeight >= 375 && keyboard == 0)
                 _controls(busy),
               if (_planMode && !busy && proposal == null)
                 Padding(

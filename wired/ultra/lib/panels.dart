@@ -34,10 +34,7 @@ extension _Panels on _SurfaceState {
           MediaQuery.textScalerOf(context).scale(14) > 17;
       final companion = TickerMode(
         key: illustrated ? _figureKey : null,
-        enabled: !_editing &&
-            _index == 1 &&
-            (!_inConversation ||
-                (illustrated && MediaQuery.viewInsetsOf(context).bottom == 0)),
+        enabled: !_editing && _index == 1 && !_inConversation,
         child: ValueListenableBuilder<bool>(
           valueListenable: _playing,
           builder: (_, reading, child) => _CompanionButton(
@@ -149,8 +146,19 @@ extension _Panels on _SurfaceState {
                 motion: _paintScene,
                 sampleHeight: shared ? bottomExtension + _glassOverscan : null,
                 child: Stack(fit: StackFit.expand, children: [
-                  Padding(
-                      padding: const EdgeInsets.only(top: 7), child: companion),
+                  // Keep the decoded desktop figure mounted for the way back.
+                  // Only the portrait inside the sheet animates while open.
+                  AnimatedOpacity(
+                      key: const Key('desktop-character-fade'),
+                      duration: MediaQuery.disableAnimationsOf(context) ||
+                              conservePower(_info)
+                          ? Duration.zero
+                          : const Duration(milliseconds: 160),
+                      curve: Curves.easeOutCubic,
+                      opacity: _inConversation ? 0 : 1,
+                      child: Padding(
+                          padding: const EdgeInsets.only(top: 7),
+                          child: companion)),
                   // A soft shadow behind the icons leaves the hem and sleeves
                   // visible all the way through the glass to the gesture area.
                   const IgnorePointer(

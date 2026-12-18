@@ -400,7 +400,7 @@ class _SurfaceState extends State<_Surface>
         barrierColor: widget.assistant
             ? Colors.transparent
             : _character.value == 'anime'
-                ? const Color(0x26050a1b)
+                ? const Color(0x66050a1b)
                 : const Color(0xa8050a1b),
         builder: (sheetContext) {
           _sheetContext = sheetContext;

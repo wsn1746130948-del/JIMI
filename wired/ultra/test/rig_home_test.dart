@@ -311,6 +311,44 @@ Future<void> _tab(WidgetTester t, String key) async {
   await _frames(t);
 }
 
+// The standing desktop figure can remain mounted behind the modal barrier.
+// Only a real half-body illustration inside the assistant counts here.
+Rect _expectAssistantIllustration(WidgetTester t, {bool initial = false}) {
+  final surface = find.byKey(const Key('assistant-surface'));
+  final inset = find.descendant(
+      of: surface, matching: find.byKey(const Key('assistant-portrait')));
+  final face =
+      find.descendant(of: inset, matching: find.byKey(const Key('frieren')));
+  expect(inset, findsOneWidget);
+  expect(face, findsOneWidget);
+  expect(t.widget<AnimeCompanion>(face).fullBody, isFalse);
+  final image = find.descendant(of: face, matching: find.byType(Image));
+  expect(image, findsOneWidget);
+  final provider = t.widget<Image>(image).image;
+  final source = provider is ResizeImage ? provider.imageProvider : provider;
+  expect(
+      source,
+      isA<AssetImage>().having(
+          (asset) => asset.assetName, 'assetName', 'assets/frieren.png'));
+
+  final view = t.view;
+  final screen = Rect.fromLTWH(
+      0,
+      0,
+      view.physicalSize.width / view.devicePixelRatio,
+      (view.physicalSize.height - view.viewInsets.bottom) /
+          view.devicePixelRatio);
+  final panel = t.getRect(surface).intersect(screen);
+  final artwork = t.getRect(image);
+  for (final bounds in [t.getRect(inset), t.getRect(face), artwork]) {
+    expect(bounds.isEmpty, isFalse);
+    expect(bounds.intersect(panel), bounds);
+  }
+  expect(artwork.size.aspectRatio, closeTo(2 / 3, .01));
+  if (initial) expect(artwork.height, closeTo(226, 2));
+  return artwork;
+}
+
 Future<void> _checkLocalPanels(WidgetTester t, _Device device) async {
   final opened = device.args('jimi').length;
   void checkNavigation() {
@@ -1555,7 +1593,7 @@ void main() {
   });
 
   _homeTest(
-      'Desktop assistant keeps one visible portrait through keyboard, scroll and reset',
+      'Desktop assistant shows its own portrait through planning, typing, scroll and reset',
       (t) async {
     device.preferences['character'] = 'anime';
     await mount(t);
@@ -1563,43 +1601,31 @@ void main() {
     final surface = find.byKey(const Key('assistant-surface'));
     final inset = find.descendant(
         of: surface, matching: find.byKey(const Key('assistant-portrait')));
-    final face =
-        find.descendant(of: inset, matching: find.byKey(const Key('frieren')));
-    final standing = find.byKey(const Key('rig-full-body'));
-    void visibleDesktop() {
-      expect(find.byKey(const Key('frieren')), findsOneWidget);
-      expect(inset, findsNothing);
-      expect(t.getRect(surface).top, greaterThanOrEqualTo(864 / 2));
-      expect(t.getRect(standing).contains(const Offset(216, 330)), isTrue);
-    }
-
-    visibleDesktop();
+    _expectAssistantIllustration(t, initial: true);
     await _tab(t, 'rig-plan');
-    visibleDesktop();
+    _expectAssistantIllustration(t);
     await t.tap(find.text('取消'));
     await _frames(t);
+    _expectAssistantIllustration(t, initial: true);
 
     addTearDown(t.view.resetViewInsets);
     t.view.viewInsets = const FakeViewPadding(bottom: 372);
     await _frames(t);
-    expect(face, findsOneWidget);
-    expect(t.getRect(inset).bottom, lessThanOrEqualTo(864 - 372));
-    expect(t.getRect(inset).height, greaterThan(160));
     await t.enterText(find.byKey(const Key('rig-text')), '为什么会有潮汐？');
+    expect(_expectAssistantIllustration(t).height, greaterThan(160));
     device.answer = List.filled(32, '月球和太阳的引力会引起潮汐。').join();
     await _tab(t, 'rig-ask');
-    expect(t.getRect(inset).height, greaterThan(100));
+    expect(_expectAssistantIllustration(t).height, greaterThan(100));
     expect(t.getRect(inset).bottom,
         lessThan(t.getTopLeft(find.text(device.answer)).dy));
     t.view.viewInsets = const FakeViewPadding(bottom: 520);
     await _frames(t);
-    expect(face, findsOneWidget);
-    expect(t.getSize(inset), const Size.square(42));
-    expect(t.getRect(inset).bottom, lessThanOrEqualTo(864 - 520));
+    _expectAssistantIllustration(t);
+    expect(t.getSize(inset).shortestSide, greaterThanOrEqualTo(40));
     t.view.resetViewInsets();
     await _frames(t);
-    visibleDesktop();
-    final frame = t.getRect(standing);
+    expect(_expectAssistantIllustration(t).height, greaterThanOrEqualTo(200));
+    final frame = t.getRect(inset);
     final transcript =
         find.descendant(of: surface, matching: find.byType(ListView));
     expect(t.getRect(transcript).height, greaterThan(180));
@@ -1608,12 +1634,12 @@ void main() {
     await t.drag(transcript, const Offset(0, -260));
     await _frames(t);
     expect(t.getTopLeft(answer).dy, lessThan(before.dy));
-    expect(t.getRect(standing), frame);
-    visibleDesktop();
+    _expectAssistantIllustration(t);
+    expect(t.getRect(inset), frame);
     await t.tap(find.text('新对话'));
     await _frames(t);
-    expect(inset, findsNothing);
-    expect(find.byKey(const Key('frieren')), findsOneWidget);
+    _expectAssistantIllustration(t, initial: true);
+    expect(answer, findsNothing);
     expect(device.args('preference'), isEmpty);
   });
 
@@ -1682,11 +1708,12 @@ void main() {
       await _frames(t);
       expect(device.args('jimi'), hasLength(1));
       await _checkLocalPanels(t, device);
+      final fade = find.byKey(const Key('desktop-character-fade'));
+      expect(t.widget<AnimatedOpacity>(fade).opacity, 1);
       await t.tap(companion);
       await _frames(t);
-      expect(portrait, findsOneWidget);
-      expect(t.getSize(find.byKey(const Key('assistant-surface'))).height,
-          lessThan(220));
+      _expectAssistantIllustration(t, initial: true);
+      expect(t.widget<AnimatedOpacity>(fade).opacity, 0);
       expect(
           find.byKey(const Key('rig-control-0')).hitTestable(), findsOneWidget);
       expect(find.byKey(const Key('rig-plan')).hitTestable(), findsOneWidget);
@@ -1694,6 +1721,9 @@ void main() {
       expect(device.args('aiAsk'), isEmpty);
       await t.tap(find.byTooltip('关闭助手'));
       await _frames(t);
+      expect(find.byKey(const Key('assistant-surface')), findsNothing);
+      expect(portrait, findsOneWidget);
+      expect(t.widget<AnimatedOpacity>(fade).opacity, 1);
       await choose('fox');
       expect(portrait, findsNothing);
       expect(find.text('和我说话'), findsNothing);
