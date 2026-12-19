@@ -5,6 +5,8 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Rect;
 import android.os.Bundle;
 import android.os.Handler;
@@ -46,13 +48,39 @@ final class RigRoutes {
         return "life".equals(value) || "video".equals(value) || "anime".equals(value);
     }
 
-    static Map<String, String> preferences(SharedPreferences store) {
+    private static boolean validGuide(Object value) {
+        if (!(value instanceof String)) return false;
+        String page = (String) value;
+        return "off".equals(page) || (page.length() == 1
+                && page.charAt(0) >= '0' && page.charAt(0) <= '9');
+    }
+
+    private static String guide(Context context, SharedPreferences store, Map<String, ?> current) {
+        if (!current.isEmpty()) {
+            Object page = current.get("guide");
+            return validGuide(page) ? (String) page : "off";
+        }
+        // An upgrade can have no saved preferences. Decide once, before
+        // a shortcut or the assistant has a chance to change any settings.
+        try {
+            PackageInfo app = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            String page = app.firstInstallTime > 0 && app.firstInstallTime == app.lastUpdateTime
+                    ? "0" : "off";
+            store.edit().putString("guide", page).apply();
+            return page;
+        } catch (PackageManager.NameNotFoundException | RuntimeException unavailable) {
+            return "off";
+        }
+    }
+
+    static Map<String, String> preferences(Context context, SharedPreferences store) {
         Map<String, ?> current = store.getAll();
         Map<String, String> result = new HashMap<>();
         Object page = current.get("left");
         result.put("left", left(page) ? (String) page : "life");
         result.put("character", "anime".equals(current.get("character")) ? "anime" : "fox");
         result.put("controlCenter", "jimi".equals(current.get("controlCenter")) ? "jimi" : "android");
+        result.put("guide", guide(context, store, current));
         return result;
     }
 
@@ -67,6 +95,8 @@ final class RigRoutes {
             if (!"fox".equals(value) && !"anime".equals(value)) return false;
         } else if ("controlCenter".equals(key)) {
             if (!"jimi".equals(value) && !"android".equals(value)) return false;
+        } else if ("guide".equals(key)) {
+            if (!validGuide(value)) return false;
         } else return false;
         store.edit().putString((String) key, (String) value).apply();
         return true;

@@ -64,7 +64,7 @@ public class RigHomeActivity extends FlutterActivity {
     @Override public String getDartEntrypointFunctionName() { return "rigHome"; }
 
     private Map<String, String> appearance() {
-        Map<String, String> prefs = RigRoutes.preferences(pins());
+        Map<String, String> prefs = RigRoutes.preferences(this, pins());
         prefs.put("customLock", RigLockController.enabled(this) ? "on" : "off");
         prefs.put("sharedArt", RigWallpaper.sharedArt(this));
         prefs.put("profile", RigModes.current(this));
@@ -76,9 +76,9 @@ public class RigHomeActivity extends FlutterActivity {
     @Override public List<String> getDartEntrypointArgs() {
         Map<String, String> prefs = appearance();
         String entry = this instanceof RigAssistActivity ? "home" : RigHomeEntry.takeEntry();
-        return java.util.Arrays.asList("rig-appearance-v3", prefs.get("left"),
+        return java.util.Arrays.asList("rig-appearance-v4", prefs.get("left"),
                 prefs.get("character"), prefs.get("customLock"), prefs.get("sharedArt"), prefs.get("profile"),
-                entry, prefs.get("controlCenter"));
+                entry, prefs.get("controlCenter"), prefs.get("guide"));
     }
 
     @Override public void onFlutterSurfaceViewCreated(FlutterSurfaceView view) {
@@ -496,6 +496,7 @@ public class RigHomeActivity extends FlutterActivity {
             case "settings": target = new Intent(Settings.ACTION_SETTINGS); break;
             case "permissions": target = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())); break;
             case "dateSettings": target = new Intent(Settings.ACTION_DATE_SETTINGS); break;
+            case "language": target = new Intent(Settings.ACTION_LOCALE_SETTINGS); break;
             case "wifi": target = new Intent(Settings.ACTION_WIFI_SETTINGS); break;
             case "bluetooth": target = new Intent(Settings.ACTION_BLUETOOTH_SETTINGS); break;
             case "hotspot": target = new Intent("android.settings.TETHER_SETTINGS"); break;
@@ -512,6 +513,10 @@ public class RigHomeActivity extends FlutterActivity {
             case "appsSettings": target = new Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS); break;
             case "notificationSettings": target = new Intent("android.settings.NOTIFICATION_SETTINGS"); break;
             case "security": target = new Intent(Settings.ACTION_SECURITY_SETTINGS); break;
+            case "fingerprint":
+                String enroll = Build.VERSION.SDK_INT >= 30
+                        ? Settings.ACTION_BIOMETRIC_ENROLL : Settings.ACTION_FINGERPRINT_ENROLL;
+                return open(this, new Intent(enroll), null) || action("security");
             case "keyboard": target = new Intent(Settings.ACTION_INPUT_METHOD_SETTINGS); break;
             case "display": target = new Intent(Settings.ACTION_DISPLAY_SETTINGS); break;
             case "battery": target = new Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS); break;

@@ -8,7 +8,18 @@
 - 角色桌面使用 Jimi 的交互人物、生活或视频或动漫入口、聊天和应用抽屉。经典桌面直接使用本机 QuickstepLauncher，保留它的图标数据库、文件夹和系统手势。两套布局各自保存，共用系统壁纸、守护组件和助手角色。不会把已有桌面数据复制到另一套布局。
 - 守护组件只核对主用户下签名相符的角色桌面和系统提供的经典桌面。两者须同时能解析 HOME，当前默认也须是其中之一。显式选择才尝试修改默认项，并读回验证。无权限时可进入系统的主屏幕应用设置。卸载前先换回可用的系统桌面。
 - 经典桌面可以从 Jimi 桌面图标临时打开角色界面，已开启全局侧栏的用户也可点「控制中心」。侧栏仅在本进程内留下最多四秒的一次性打开请求，不允许外部 Intent 注入操作。控制中心内的「快捷设置」仍打开 Android 原面板。
-- 主屏幕进程使用 `rig-appearance-v3`，在 v2 的左侧入口、角色、锁屏偏好、共享构图、性能模式和初始页之后新增 `controlCenter`，仅接受 `jimi` 和 `android`。未设置时默认使用系统原生面板。兼容 v1 与 v2。普通 HOME 请求关闭临时窗口。完整客户端保持同一签名、账号、主题与登录状态。
+- 主屏幕进程使用 `rig-appearance-v4`。保留 v2 的左侧入口、角色、锁屏偏好、共享构图、性能模式和初始页，以及 v3 的 `controlCenter`（`jimi` 或 `android`，默认使用系统原生面板）。v4 追加引导进度。兼容 v1 至 v3。完整客户端保持同一签名、账号、主题与登录状态。
+
+## 0.4.13 的首次使用与验收
+
+引导在系统初始化完成、首次进入 Jimi 桌面时运行。原有 LineageOS 初始化、系统认证和开机动画保持不变。仅当桌面私有偏好为空，且安装时间与最后更新时间一致时默认开启。升级、旧宿主或状态无效时不自动打开。不会重置系统的设备初始化标记。
+
+进度保存在主屏幕私有偏好 `wired.ultra.home` 的 `guide` 字段。十页依次为欢迎、连接、安全、账号、桌面、伙伴与性能、上滑、下滑、长按和完成。字段仅接受单个数字字符串 `0` 至 `9` 或 `off`。首次引导每次翻页都保存当前页，跳过或点「开始使用」后保存 `off`。手动重看不改进度。助手、控制中心、性能磁贴与超级省电优先响应对应操作。
+
+语言与地区、无线网络、屏幕锁定和指纹由 Android 处理，指纹录入不可用时尝试打开安全设置。账号页仅在主动点「打开 Jimi」时打开现有客户端。桌面切换和隐私操作交给原守护组件。角色点选即保存，性能沿用原确认页。演练只在当前控件内识别滑动和持续按压，不触发硬件按键、录音或云端请求。
+
+- 用 `flutter test --no-pub test/rig_home_test.dart --plain-name Guide` 验证新装、进度、跳过、重看、快捷入口和紧凑屏。用 `flutter test --no-pub test/guide_practice_test.dart` 验证练习动作、取消、无障碍与减少动画。
+- 用 `python -B -m unittest discover -s tools -p 'test_first_guide.py'` 验证首次识别、升级和状态校验。实机升级后从「Jimi 设置 → 使用指南」重看即可，不需要清除应用数据。只按继续、练习和完成，核对桌面、默认助手、快捷按钮与锁屏配置不变。
 
 ## 0.4.12 的显示名称
 
@@ -27,7 +38,7 @@ JIMI OS 指整套系统定制方案。应用信息、两种图标、应用启动
 | 隐私保护 | 打开同签名守护组件的隐私页 | 打开页面不会修改任何应用的保护策略 |
 | 切换桌面 | 打开同签名桌面选择页 | 返回时原默认桌面不变 |
 
-四项均在 `:rig_home` 进程中实现 [Android TileService](https://developer.android.com/reference/android/service/quicksettings/TileService)，由系统的 `BIND_QUICK_SETTINGS_TILE` 权限限制绑定。锁定时先交给系统解锁。性能按钮仅生成在本进程内有效四秒的单次页面请求。冷启动使用 `rig-appearance-v3` 的 `power` 入口，热启动发送 `openPower`。普通 HOME 和助手不会从外部 Intent 读取档位或命令。磁贴本身不会请求超级用户权限。
+四项均在 `:rig_home` 进程中实现 [Android TileService](https://developer.android.com/reference/android/service/quicksettings/TileService)，由系统的 `BIND_QUICK_SETTINGS_TILE` 权限限制绑定。锁定时先交给系统解锁。性能按钮仅生成在本进程内有效四秒的单次页面请求。冷启动使用 `rig-appearance-v4` 的 `power` 入口，热启动发送 `openPower`。普通 HOME 和助手不会从外部 Intent 读取档位或命令。磁贴本身不会请求超级用户权限。
 
 若守护已获授权，仍反复出现「已授予超级用户权限」，可在 Magisk 的超级用户列表中只关闭「Jimi 守护」的通知，保留日志和授权策略。重新打开同一项即可恢复。此选项属于设备设置，安装包不会改动它。
 
@@ -200,7 +211,7 @@ flutter --no-version-check test --no-pub
 python -B -m unittest discover -s tools -p "test_*.py"
 ```
 
-安装顺序为同签名的 `build/JimiGuard-0.4.5.apk`、`build/Jimi-0.4.12-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
+安装顺序为同签名的 `build/JimiGuard-0.4.5.apk`、`build/Jimi-0.4.13-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
 
 验收时分别核对两套 HOME 的系统解析结果、按 Home 和返回手势、默认助手、五档频率读数与正常退出、两档节能拒绝授权的行为、无卡或锁屏时的安全边界。隐私测试使用专用测试应用。未经用户选择不可修改现有应用。用假模型验证操作建议拒绝任意命令、过期、失焦和重复点击。真实账号、云端返回和长期温升需单独验证。
 

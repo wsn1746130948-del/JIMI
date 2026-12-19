@@ -16,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'aurora.dart';
 import 'anime_companion.dart';
 import 'device_brain.dart';
+import 'guide_practice.dart';
 import 'rig_host.dart';
 import 'system_bars.dart';
 part 'companion.dart';
@@ -24,6 +25,7 @@ part 'launcher_motion.dart';
 part 'control_center.dart';
 part 'power.dart';
 part 'os_settings.dart';
+part 'guide.dart';
 part 'daily.dart';
 part 'chat_cache.dart';
 part 'media.dart';
@@ -38,6 +40,15 @@ const _night = Color(0xff081424);
 /// frame. Other hosts can still use the preferences channel.
 Future<Map<String, String>> rigHomeAppearance(
     List<String> arguments, Future<Map<String, String>> Function() read) async {
+  if (arguments.length == 9 &&
+      arguments.first == 'rig-appearance-v4' &&
+      (arguments.last == 'off' || _guideStep(arguments.last) != null)) {
+    return {
+      ...await rigHomeAppearance(
+          ['rig-appearance-v3', ...arguments.sublist(1, 8)], read),
+      'guide': arguments.last
+    };
+  }
   if (arguments.length == 8 &&
       arguments.first == 'rig-appearance-v3' &&
       const {'android', 'jimi'}.contains(arguments.last)) {
@@ -98,7 +109,7 @@ Future<void> startRigHome(
     build: (engine) => engine.service<RigHost>(),
   ).start();
   // The window is backed by the system wallpaper until the saved scene is ready.
-  final assistant = (arguments.length >= 6 && arguments.length <= 9) &&
+  final assistant = (arguments.length >= 6 && arguments.length <= 10) &&
       arguments.first == 'rig-assist-v1';
   final appearance = await rigHomeAppearance(
       assistant ? arguments.sublist(1) : arguments, session.root.preferences);
@@ -183,6 +194,20 @@ class _SurfaceState extends State<_Surface>
   bool _loading = true, _failed = false, _saving = false, _busy = false;
   bool _inConversation = false;
   bool _floating = false;
+  int? _pendingGuide;
+  bool _guideCover = false, _guiding = false;
+
+  void _startGuideWhenReady() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_guideCover) setState(() => _guideCover = false);
+      if (_pendingGuide != null && _index == 1 && _tab == 1) {
+        unawaited(_showGuide());
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
   String _left = 'life';
   int _tab = 1;
   bool _customLock = false, _warming = false;
@@ -430,6 +455,13 @@ class _SurfaceState extends State<_Surface>
     if (prefs['character'] == 'anime') _character.value = 'anime';
     _customLock = prefs['customLock'] == 'on';
     _floating = widget.assistant;
+    if (!widget.assistant) {
+      _pendingGuide = _guideStep(prefs['guide']);
+      if (prefs['entry'] == null || prefs['entry'] == 'home') {
+        _guideCover = !_ultra && _pendingGuide != null;
+        if (_guideCover) _startGuideWhenReady();
+      }
+    }
     if (!_floating && !_ultra && prefs['entry'] == 'shade') {
       _index = 0;
       _page.value = 0;
@@ -449,6 +481,7 @@ class _SurfaceState extends State<_Surface>
         _talk();
       }
       if (name == 'home' || name == 'openShade' || name == 'openPower') {
+        if (name == 'home' && _guiding) return;
         if (name == 'home' && _homeHandoff != null) _handoffHome();
         // Don't let the tail of an interrupted pointer gesture reopen the
         // drawer after Android already resolved that gesture as HOME.
@@ -476,6 +509,7 @@ class _SurfaceState extends State<_Surface>
               _videoOrigin == null) {
             _pull = 0;
             if (_index != 1 || !_page.isAnimating) _select(1);
+            if (_pendingGuide != null) _startGuideWhenReady();
             return;
           }
           FocusManager.instance.primaryFocus?.unfocus();
@@ -492,6 +526,7 @@ class _SurfaceState extends State<_Surface>
         }
         if (name == 'openShade' && !_floating && !_ultra) _select(0);
         if (name == 'openPower' && !_floating) _openPowerPicker();
+        if (name == 'home' && _pendingGuide != null) _startGuideWhenReady();
       }
       if (name == 'shadeChanged' && _index == 0 && _pulse?.isActive == true) {
         unawaited(_sync());
@@ -762,6 +797,7 @@ class _SurfaceState extends State<_Surface>
         } else if (!_floating) {
           _inventoryDirty = true;
           _refreshApps();
+          if (_pendingGuide != null) _startGuideWhenReady();
         }
         if (_pulse?.isActive == true) _scheduleSnapshot();
         _syncAudio();
@@ -1055,6 +1091,7 @@ class _SurfaceState extends State<_Surface>
 
   @override
   Widget build(BuildContext context) {
+    if (_guideCover) return const ColoredBox(color: Colors.black);
     final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
     return JimiSystemBars(
       backgroundBrightness: Brightness.dark,

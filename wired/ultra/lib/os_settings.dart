@@ -82,6 +82,7 @@ extension _SystemPanel on _SurfaceState {
     if (_index == 0) _controlKey.currentState?._refresh();
     if (target == 'style') return _personalize();
     if (target == 'profile') return _chooseProfile();
+    if (target == 'guide') return _showGuide(replay: true);
   }
 }
 
@@ -280,7 +281,7 @@ class _OsSettingsState extends State<_OsSettings>
   }
 
   void _open(String name) {
-    if (name == 'style' || name == 'profile') {
+    if (name == 'style' || name == 'profile' || name == 'guide') {
       Navigator.pop(context, name);
     } else if (!_titles.containsKey(name)) {
       unawaited(_external(name));
@@ -735,6 +736,7 @@ class _OsSettingsState extends State<_OsSettings>
             ], title: '设备'),
             _group([
               _row('system', '系统与应用', Icons.tune_rounded),
+              _row('guide', '使用指南', Icons.explore_outlined),
               _row('settings', '全部系统设置', Icons.settings_outlined)
             ], title: '系统')
           ]

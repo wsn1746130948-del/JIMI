@@ -425,6 +425,230 @@ void main() {
     await _frames(t);
   }
 
+  Finder guide(String id) => find.byKey(Key('guide-$id'));
+
+  Future<void> guideTap(WidgetTester t, String id) async {
+    final button = guide(id);
+    await t.ensureVisible(button);
+    await t.pump();
+    expect(button.hitTestable(), findsOneWidget);
+    await t.tap(button);
+    await _frames(t);
+    await _frames(t);
+  }
+
+  Future<void> coldGuide(WidgetTester t, String launch) async {
+    await configureViewport(t, const Size(432, 864));
+    if (launch == 'ultra') device.profile = 'ultra';
+    await startRigHome(arguments: [
+      if (launch == 'assistant') 'rig-assist-v1',
+      'rig-appearance-v4',
+      'video',
+      'fox',
+      'off',
+      '',
+      device.profile,
+      const {'shade', 'power'}.contains(launch) ? launch : 'home',
+      'android',
+      '0',
+    ]);
+    await _frames(t);
+    await _frames(t);
+    expect(device.args('getPreferences'), isEmpty);
+    final saved = t.widget<RigHome>(find.byType(RigHome)).appearance;
+    expect(saved['guide'], '0');
+    expect(saved['left'], 'video');
+    expect(saved['controlCenter'], 'android');
+  }
+
+  _homeTest('Guide resumes from the last page and remembers a skip', (t) async {
+    await coldGuide(t, 'home');
+    expect(guide('page-0'), findsOneWidget);
+    await guideTap(t, 'next');
+    await guideTap(t, 'next');
+    expect(device.preferences['guide'], '2');
+    await guideTap(t, 'back');
+    expect(device.preferences['guide'], '1');
+    await t.pumpWidget(const SizedBox.shrink());
+    await t.pump();
+    await mount(t);
+    await _frames(t);
+    expect(guide('page-1'), findsOneWidget);
+    await guideTap(t, 'skip');
+    expect(device.preferences['guide'], 'off');
+    expect(
+        find.byKey(const Key('home-settings')).hitTestable(), findsOneWidget);
+    await device.emit('home');
+    await _frames(t);
+    expect(guide('page-0'), findsNothing);
+    expect(guide('page-1'), findsNothing);
+    expect(device.args('action'), isEmpty);
+  });
+
+  for (final launch in ['assistant', 'power', 'shade', 'ultra']) {
+    _homeTest('Guide leaves a cold $launch entry alone', (t) async {
+      await coldGuide(t, launch);
+      final target = switch (launch) {
+        'assistant' => 'assistant-surface',
+        'power' => 'profile-apply',
+        'shade' => 'shade-grip',
+        _ => 'essential-home',
+      };
+      expect(find.byKey(Key(target)), findsOneWidget);
+      expect(guide('page-0'), findsNothing);
+      expect(device.args('preference'), isEmpty);
+      expect(device.args('listenStart'), isEmpty);
+      if (launch == 'power' || launch == 'shade') {
+        await device.emit('home');
+        await _frames(t);
+        await _frames(t);
+        expect(guide('page-0'), findsOneWidget);
+      }
+    });
+  }
+
+  _homeTest('Guide on a compact screen finishes with local practice only',
+      (t) async {
+    device.preferences.addAll({'guide': '0', 'controlCenter': 'android'});
+    final original = Map.of(device.preferences);
+    await mount(t, size: const Size(320, 568));
+    await _frames(t);
+    for (var page = 0; page < 6; page++) {
+      expect(guide('page-$page'), findsOneWidget);
+      await guideTap(t, 'next');
+      expect(device.preferences['guide'], '${page + 1}');
+    }
+    for (final dy in [-110.0, 110.0]) {
+      final page = dy < 0 ? 6 : 7;
+      expect(guide('page-$page'), findsOneWidget);
+      await t.drag(guide('swipe'), Offset(0, dy));
+      await _frames(t);
+      await _frames(t);
+      await _frames(t);
+    }
+    expect(guide('page-8'), findsOneWidget);
+    final hold = await t.startGesture(t.getCenter(guide('hold')));
+    await t.pump(const Duration(milliseconds: 800));
+    await hold.up();
+    await _frames(t);
+    await _frames(t);
+    await _frames(t);
+    expect(guide('page-9'), findsOneWidget);
+    await guideTap(t, 'next');
+    expect(
+        find.byKey(const Key('home-settings')).hitTestable(), findsOneWidget);
+    expect(device.preferences, {...original, 'guide': 'off'});
+    for (final op in [
+      'action',
+      'control',
+      'listenStart',
+      'aiAsk',
+      'jimi',
+      'panelRequest',
+      'customLock',
+      'applyWallpaper'
+    ]) {
+      expect(device.args(op), isEmpty, reason: op);
+    }
+    expect(t.takeException(), isNull);
+  });
+
+  _homeTest('Guide delegates optional setup to explicit actions', (t) async {
+    device.preferences['guide'] = '1';
+    await mount(t);
+    await _frames(t);
+    for (final id in ['language', 'wifi']) {
+      await guideTap(t, id);
+      expect(device.args('action').last, id);
+    }
+    await guideTap(t, 'next');
+    for (final id in ['security', 'fingerprint', 'privacy']) {
+      await guideTap(t, id);
+      expect(device.args('action').last, id);
+    }
+    await guideTap(t, 'next');
+    expect(device.args('jimi'), isEmpty);
+    await guideTap(t, 'jimi');
+    expect(device.args('jimi'), hasLength(1));
+    await guideTap(t, 'next');
+    await guideTap(t, 'desktopChoice');
+    expect(device.args('action').last, 'desktopChoice');
+    await guideTap(t, 'next');
+    await guideTap(t, 'profile');
+    expect(find.byKey(const Key('profile-apply')), findsOneWidget);
+    await t.binding.handlePopRoute();
+    await _frames(t);
+    expect(guide('page-5'), findsOneWidget);
+    expect(device.args('action'), hasLength(6));
+    expect(device.args('control'), isEmpty);
+    expect(device.args('customLock'), isEmpty);
+  });
+
+  _homeTest(
+      'Guide keeps an explicit character choice across interrupted practice',
+      (t) async {
+    t.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(t.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    device.preferences.addAll({'guide': '5', 'left': 'video'});
+    await mount(t);
+    await _frames(t);
+    await guideTap(t, 'character-anime');
+    expect(device.preferences['character'], 'anime');
+    await guideTap(t, 'next');
+    await t.drag(guide('swipe'), const Offset(0, -110));
+    await t.pump();
+    // Back wins even if the practice success animation already started.
+    await t.binding.handlePopRoute();
+    await _frames(t);
+    await _frames(t);
+    expect(guide('page-5'), findsOneWidget);
+    expect(device.preferences['guide'], '5');
+    await guideTap(t, 'next');
+    await guideTap(t, 'pass');
+    expect(guide('page-7'), findsOneWidget);
+    await guideTap(t, 'skip');
+    expect(device.preferences,
+        {'guide': 'off', 'left': 'video', 'character': 'anime'});
+    expect(find.byKey(const Key('frieren')), findsOneWidget);
+    expect(device.args('applyWallpaper'), isEmpty);
+    expect(device.args('action'), isEmpty);
+  });
+
+  for (final saved in [null, 'off']) {
+    _homeTest('Guide replays from Settings without writes (saved $saved)',
+        (t) async {
+      device.preferences.addAll({
+        'character': 'anime',
+        'left': 'video',
+        if (saved != null) 'guide': saved,
+      });
+      final original = Map.of(device.preferences);
+      await mount(t);
+      expect(guide('page-0'), findsNothing);
+      await _tab(t, 'home-settings');
+      final row = find.text('使用指南');
+      await t.scrollUntilVisible(row, 230,
+          scrollable: find
+              .descendant(
+                  of: find.byKey(const PageStorageKey('system-osSettings')),
+                  matching: find.byType(Scrollable))
+              .first);
+      await _frames(t);
+      await t.tap(row);
+      await _frames(t);
+      await _frames(t);
+      expect(guide('page-0'), findsOneWidget);
+      await guideTap(t, 'next');
+      expect(guide('page-1'), findsOneWidget);
+      await guideTap(t, 'skip');
+      expect(guide('page-1'), findsNothing);
+      expect(device.preferences, original);
+      expect(device.args('preference'), isEmpty);
+      expect(device.args('action'), isEmpty);
+    });
+  }
+
   _homeTest('Android starts with the saved scene even on a cold channel',
       (t) async {
     await configureViewport(t, const Size(432, 864));

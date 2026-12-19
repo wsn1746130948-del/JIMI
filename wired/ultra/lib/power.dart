@@ -115,8 +115,9 @@ extension _PowerPanel on _SurfaceState {
     if (mounted && !_floating && _sheetContext == null) await _chooseProfile();
   }
 
-  Future<void> _chooseProfile() async {
-    if (_sheetContext != null) return;
+  Future<void> _chooseProfile({bool fromGuide = false}) async {
+    final parent = _sheetContext;
+    if (parent != null && !(fromGuide && _guiding)) return;
     String? choice;
     try {
       choice = await showModalBottomSheet<String>(
@@ -131,7 +132,7 @@ extension _PowerPanel on _SurfaceState {
             return _PowerPicker(info: _info);
           });
     } finally {
-      _sheetContext = null;
+      _sheetContext = parent != null && parent.mounted ? parent : null;
     }
     if (mounted &&
         choice != null &&
