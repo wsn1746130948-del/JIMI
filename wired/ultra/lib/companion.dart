@@ -734,7 +734,7 @@ class _ConversationState extends State<_Conversation>
       _ => _planMode ? 'AI 操作' : '设备助手',
     };
     final accessHint = switch (_access) {
-      'login' => '登录 JIMI OS',
+      'login' => '登录 Jimi',
       'model' => '选择模型',
       'policy' => '查看账号状态',
       _ => '',
@@ -779,7 +779,7 @@ class _ConversationState extends State<_Conversation>
               borderRadius: menu == null
                   ? const BorderRadius.vertical(top: Radius.circular(32))
                   : BorderRadius.circular(30),
-              color: const Color(0xff151e2b),
+              color: _darkCard,
             ),
             child: child),
         child: SafeArea(
@@ -913,7 +913,7 @@ class _ConversationState extends State<_Conversation>
                                   // Stay in the conversation and keep the draft.
                                 }
                                 if (mounted)
-                                  setState(() => _notice = '暂时无法打开 JIMI OS');
+                                  setState(() => _notice = '暂时无法打开 Jimi');
                               },
                               icon: const Icon(Icons.person_outline_rounded),
                               label: Text(accessHint))),

@@ -49,7 +49,7 @@ Future<Map<String, String>> rigHomeAppearance(
   }
   if (arguments.length == 7 &&
       arguments.first == 'rig-appearance-v2' &&
-      const {'shade', 'home'}.contains(arguments.last)) {
+      const {'shade', 'home', 'power'}.contains(arguments.last)) {
     return {
       ...await rigHomeAppearance(arguments.sublist(0, 6), read),
       'entry': arguments.last
@@ -122,14 +122,14 @@ class RigHome extends StatelessWidget {
   final VoidCallback? onDispose;
   @override
   Widget build(BuildContext context) => MaterialApp(
-        title: 'JIMI OS',
+        title: 'Jimi',
         debugShowCheckedModeBanner: false,
         theme: ThemeData(
           colorScheme: ColorScheme.fromSeed(
                   seedColor: const Color(0xff38618e),
                   brightness: Brightness.dark)
               .copyWith(
-                  primary: const Color(0xffa6cdff),
+                  primary: _darkAccent,
                   onPrimary: const Color(0xff062f50),
                   surface: const Color(0xff101723),
                   onSurface: const Color(0xffeff5fd),
@@ -448,7 +448,7 @@ class _SurfaceState extends State<_Surface>
         setState(() => _floating = true);
         _talk();
       }
-      if (name == 'home' || name == 'openShade') {
+      if (name == 'home' || name == 'openShade' || name == 'openPower') {
         if (name == 'home' && _homeHandoff != null) _handoffHome();
         // Don't let the tail of an interrupted pointer gesture reopen the
         // drawer after Android already resolved that gesture as HOME.
@@ -491,6 +491,7 @@ class _SurfaceState extends State<_Surface>
           _syncAudio();
         }
         if (name == 'openShade' && !_floating && !_ultra) _select(0);
+        if (name == 'openPower' && !_floating) _openPowerPicker();
       }
       if (name == 'shadeChanged' && _index == 0 && _pulse?.isActive == true) {
         unawaited(_sync());
@@ -507,8 +508,9 @@ class _SurfaceState extends State<_Surface>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _talk();
       });
-    } else if (!_ultra) {
-      _loadApps();
+    } else {
+      if (!_ultra) _loadApps();
+      if (prefs['entry'] == 'power') _openPowerPicker();
     }
     _resume();
   }
@@ -928,7 +930,6 @@ class _SurfaceState extends State<_Surface>
     }
     if (!mounted || _index != 1 || _ultra) return;
     _select(0);
-    _tip('系统面板暂不可用，已打开 JIMI 控制中心');
   }
 
   Rect _bounds(BuildContext context) {

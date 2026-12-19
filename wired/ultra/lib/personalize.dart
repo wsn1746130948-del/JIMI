@@ -75,7 +75,7 @@ extension _Personalize on _SurfaceState {
     try {
       await showModalBottomSheet<void>(
         context: context,
-        backgroundColor: const Color(0xff151e2b),
+        backgroundColor: _darkCard,
         barrierColor: const Color(0x96061325),
         showDragHandle: true,
         useSafeArea: true,

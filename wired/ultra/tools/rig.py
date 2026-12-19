@@ -24,7 +24,7 @@ FLUTTER = WORK / 'flutter'
 SDK = Path(os.environ.get('ANDROID_HOME', Path.home() / 'AppData/Local/Android/Sdk'))
 ID = 'dev.wired.jimirig'
 KEYS = ROOT / '.local'
-OUTPUT = ROOT / 'build/JIMI-OS-0.4.10-arm64.apk'
+OUTPUT = ROOT / 'build/Jimi-0.4.12-arm64.apk'
 # Exact full mobile snapshot used by the signed 0.4 hands-free device build.
 MOBILE_30123 = 'a1d3cb09fb719bbb4a9ad62ad94f6cb0806b47010e27ad87ad39bdde85569427'
 A = '{http://schemas.android.com/apk/res/android}'
@@ -173,7 +173,7 @@ def stage():
     app.set(A+'dataExtractionRules', '@xml/rig_local_transfer')
     for e in [app, *app.findall('activity-alias')]:
         if e.get(A+'label') == 'JIMI':
-            e.set(A+'label','JIMI OS')
+            e.set(A+'label','Jimi')
     # Keep the original private launcher (and notification target metadata).
     # Android requires the alias target activity to precede its aliases.
     icons = [e for e in app.findall('activity-alias')
@@ -271,7 +271,7 @@ Future<void> rigHome(List<String> args) async {
 }
 """)
     write(FLUTTER/'lib/jimi_boot_screen.dart',
-          replace_one(read(src/'lib/jimi_boot_screen.dart'),"Text('JIMI',","Text('JIMI OS',"))
+          replace_one(read(src/'lib/jimi_boot_screen.dart'),"Text('JIMI',","Text('Jimi',"))
     sdk = shutil.which('flutter.bat')
     if not sdk:
         raise EnvironmentError('Flutter 3.44.8 must be on PATH')
@@ -315,11 +315,14 @@ def verify():
         prefix = b'JIMI-AXML-SEMANTICS-1\0'
         if not parsed.startswith(prefix):
             raise ValueError('Bad binary Android manifest')
-        components, permissions = {}, set()
+        components, permissions, app_label = {}, set(), None
         for item in json.loads(parsed[len(prefix):]):
-            if item[0] != 0x102 or item[2] not in ('activity','activity-alias','provider','service','uses-permission'):
+            if item[0] != 0x102 or item[2] not in ('application','activity','activity-alias','provider','service','uses-permission'):
                 continue
             attrs = {v[1]:v[4][1] for v in item[3] if v[0]=='http://schemas.android.com/apk/res/android'}
+            if item[2] == 'application':
+                app_label = attrs.get('label')
+                continue
             if item[2] == 'uses-permission':
                 permissions.add(attrs.get('name'))
                 continue
@@ -346,9 +349,17 @@ def verify():
                 or not all(x.get('excludeFromRecents') for x in (entry, lock, launcher))
                 or len({x.get('taskAffinity') for x in (entry, lock, launcher)}) != 3):
             raise ValueError('Unexpected desktop or lock screen task configuration')
-        if launcher.get('label') != 'JIMI OS':
-            raise ValueError('Default desktop must be named JIMI OS')
+        if (app_label != 'Jimi' or launcher.get('label') != 'Jimi'
+                or entry.get('label') != 'Jimi 桌面' or assistant.get('label') != 'Jimi 助手'
+                or any(components[ID+'.'+name].get('label') != 'Jimi'
+                       for name in ('JimiClassicIcon', 'JimiCatIcon'))):
+            raise ValueError('Unexpected Jimi application, icon, desktop or assistant name')
         service = components['dev.wired.ultra.RigGlobalService']
+        for name in ('Assistant', 'Power', 'Privacy', 'Desktop'):
+            tile = components['dev.wired.ultra.Rig' + name + 'Tile']
+            if (tile.get('permission') != 'android.permission.BIND_QUICK_SETTINGS_TILE'
+                    or tile.get('process') != ':rig_home' or not tile.get('exported')):
+                raise ValueError('Invalid quick settings tile: ' + name)
         screen = components['dev.wired.ultra.RigScreenService']
         if (screen.get('permission') != 'android.permission.BIND_ACCESSIBILITY_SERVICE'
                 or screen.get('process') != ':rig_home'):

@@ -55,7 +55,7 @@ extension _Panels on _SurfaceState {
                       key: illustrated ? const Key('jimi') : null,
                       borderRadius: BorderRadius.circular(18),
                       onTap: () =>
-                          _run(() => host.jimi(_bounds(ctx)), '无法打开 JIMI OS'),
+                          _run(() => host.jimi(_bounds(ctx)), '无法打开 Jimi'),
                       child: const SizedBox(
                           width: 58,
                           height: 48,
@@ -72,7 +72,7 @@ extension _Panels on _SurfaceState {
                   builder: (source) => IconButton(
                       key: const Key('home-settings'),
                       onPressed: () => _osSettings(origin: _bounds(source)),
-                      tooltip: 'JIMI OS 设置',
+                      tooltip: 'Jimi 设置',
                       icon: const Icon(Icons.settings_outlined,
                           size: 22, color: Color(0xddeff5ff)))),
             ])),
@@ -183,16 +183,16 @@ extension _Panels on _SurfaceState {
                       child: InkWell(
                           key: const Key('jimi'),
                           borderRadius: BorderRadius.circular(26),
-                          onTap: () => _run(
-                              () => host.jimi(_bounds(ctx)), '无法打开 JIMI OS'),
+                          onTap: () =>
+                              _run(() => host.jimi(_bounds(ctx)), '无法打开 Jimi'),
                           child: const Padding(
                               padding: EdgeInsets.symmetric(
                                   horizontal: 22, vertical: 15),
                               child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   children: [
-                                    Text('JIMI OS',
-                                        semanticsLabel: '打开 JIMI OS',
+                                    Text('打开 Jimi',
+                                        semanticsLabel: '打开 Jimi',
                                         style: TextStyle(fontSize: 17)),
                                     SizedBox(width: 12),
                                     Icon(Icons.north_east_rounded, size: 18),
@@ -246,7 +246,7 @@ extension _Panels on _SurfaceState {
     final light = brightness == Brightness.light;
     final ink = light ? const Color(0xff263343) : const Color(0xffe6eefc);
     final card = light ? const Color(0xffdfe6f0) : const Color(0xff243042);
-    final accent = light ? const Color(0xff215f97) : const Color(0xffa6cdff);
+    final accent = light ? _lightAccent : _darkAccent;
     final width = math.min(590.0, MediaQuery.sizeOf(context).width);
     final scale = MediaQuery.textScalerOf(context);
     final columns =

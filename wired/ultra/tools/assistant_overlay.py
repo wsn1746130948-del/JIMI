@@ -424,16 +424,16 @@ def _ai_failure(exc):
             return "AI 服务达到调用限制，请稍后重试。"
         return "AI 服务暂时拒绝了请求，请稍后重试或换一个模型。"
     if str(code).startswith("AI_CONFIG"):
-        return "当前 AI 模型不可用，请在 JimiRig 中检查模型设置。"
+        return "当前 AI 模型不可用，请在 Jimi 中检查模型设置。"
     return {
         "PLUS_LIMIT_REACHED": "本周期提问次数已用完，请等待额度重置。",
         "PLUS_COUNTER_UNAVAILABLE": "暂时无法读取提问额度，请检查设备存储空间。",
-        "PLUS_STATUS_UNAVAILABLE": "提问额度尚未同步，请在 JimiRig 联网同步后再试。",
+        "PLUS_STATUS_UNAVAILABLE": "提问额度尚未同步，请在 Jimi 联网同步后再试。",
         "AI_CONNECTION_ERROR": "无法连接所选 AI 服务，请检查网络或切换模型。",
         "AI_INVALID_RESPONSE": "AI 服务没有返回有效回答，请稍后重试。",
         "AI_CONTEXT_CHANGED": "账号或服务已切换，请重新提问。",
         "AI_REDIRECT_ERROR": "AI 服务地址不可用，请检查模型配置。",
-        "POLICY_REQUIRED": "请先在 JimiRig 确认用户协议。",
+        "POLICY_REQUIRED": "请先在 Jimi 确认用户协议。",
     }.get(code, "暂时无法获取 AI 回答，请检查模型设置后重试。")
 
 
@@ -908,7 +908,7 @@ class _LocalPanels:
                 error = "暂时无法读取本机记录，请稍后再试。"
             elif getattr(exc, "code", "") in ("FEATURE_DISABLED", "MODERATION_UNAVAILABLE",
                     "CONTENT_FULL_BANNED", "ACCOUNT_FULL_BANNED", "POLICY_REQUIRED", "CONTENT_BLOCKED"):
-                error = "消息未发送，请在 JimiRig 查看权限或内容限制。"
+                error = "消息未发送，请在 Jimi 查看权限或内容限制。"
             else:
                 error = "发送结果未确认，请先核对聊天记录，避免重复发送。"
         if self.active(key, token):
@@ -1326,6 +1326,11 @@ def _rewrite_zip(source, destination, updates):
 def _phone(source):
     if b"import rig_assistant" in source:
         return source
+    # Display titles only. Preserve the original client's IDs, data keys,
+    # network messages and the two supported launcher icon aliases.
+    for label in (b'APP_NAME = "JIMI"', b'APP_TASK_TITLE = "JIMI"',
+                  b'ft.Text("JIMI", size=34, weight=ft.FontWeight.W_600'):
+        source = source.replace(label, label.replace(b'"JIMI"', b'"Jimi"'))
     hooks = {
         "import jimi_assistant_voice_prefs as voice_prefs": "import rig_assistant",
         "    page.data = ui": "    rig_assistant.revoke(ui)\n    rig_assistant.start(ui)",

@@ -52,7 +52,7 @@ final class RigRoutes {
         Object page = current.get("left");
         result.put("left", left(page) ? (String) page : "life");
         result.put("character", "anime".equals(current.get("character")) ? "anime" : "fox");
-        result.put("controlCenter", "android".equals(current.get("controlCenter")) ? "android" : "jimi");
+        result.put("controlCenter", "jimi".equals(current.get("controlCenter")) ? "jimi" : "android");
         return result;
     }
 

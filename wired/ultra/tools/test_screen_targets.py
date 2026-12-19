@@ -171,7 +171,7 @@ class Probe {
     public static void main(String[] args) {
         RigScreenTargets t = new RigScreenTargets();
         AccessibilityService svc = new AccessibilityService();
-        AccessibilityWindowInfo assistant = new AccessibilityWindowInfo(svc.getPackageName(), "JIMI OS");
+        AccessibilityWindowInfo assistant = new AccessibilityWindowInfo(svc.getPackageName(), "Jimi");
         AccessibilityWindowInfo target = new AccessibilityWindowInfo(pkg, null);
         svc.windows.add(assistant);
         svc.windows.add(target);

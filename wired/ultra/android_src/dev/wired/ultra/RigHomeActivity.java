@@ -75,10 +75,10 @@ public class RigHomeActivity extends FlutterActivity {
     // incoming HOME intent. No channel round trip before the first frame.
     @Override public List<String> getDartEntrypointArgs() {
         Map<String, String> prefs = appearance();
-        boolean controls = !(this instanceof RigAssistActivity) && RigHomeEntry.takeControls();
+        String entry = this instanceof RigAssistActivity ? "home" : RigHomeEntry.takeEntry();
         return java.util.Arrays.asList("rig-appearance-v3", prefs.get("left"),
                 prefs.get("character"), prefs.get("customLock"), prefs.get("sharedArt"), prefs.get("profile"),
-                controls ? "shade" : "home", prefs.get("controlCenter"));
+                entry, prefs.get("controlCenter"));
     }
 
     @Override public void onFlutterSurfaceViewCreated(FlutterSurfaceView view) {
@@ -214,7 +214,9 @@ public class RigHomeActivity extends FlutterActivity {
         if (channel != null && this instanceof RigAssistActivity) {
             channel.invokeMethod("assist", null);
         } else if (channel != null && Intent.ACTION_MAIN.equals(intent.getAction())) {
-            channel.invokeMethod(RigHomeEntry.takeControls() ? "openShade" : "home", null);
+            String entry = RigHomeEntry.takeEntry();
+            channel.invokeMethod("power".equals(entry) ? "openPower"
+                    : "shade".equals(entry) ? "openShade" : "home", null);
         }
     }
 

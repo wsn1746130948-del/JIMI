@@ -115,8 +115,11 @@ public final class GuardActivity extends GuardPage {
         title = heading(root, "隐私保护", button("系统权限", false,
                 v -> system("android.intent.action.MANAGE_PERMISSIONS", null)), v -> navigateBack());
         tabs = box(false);
-        tabs.setPaddingRelative(dp(12), 0, dp(12), dp(6));
-        append(root, tabs, 0);
+        tabs.setBackground(shape(container, 28));
+        tabs.setPadding(dp(4), dp(4), dp(4), dp(4));
+        LinearLayout.LayoutParams tabBounds = new LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT);
+        tabBounds.setMargins(dp(16), 0, dp(16), dp(6));
+        root.addView(tabs, tabBounds);
         result = text("", 15, accent, true);
         result.setPaddingRelative(dp(24), 0, dp(24), dp(8));
         result.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
@@ -125,7 +128,7 @@ public final class GuardActivity extends GuardPage {
         scroll = new ScrollView(this);
         scroll.setVerticalScrollBarEnabled(false);
         list = box(true, 0);
-        list.setPadding(0, 0, 0, dp(26));
+        list.setPadding(dp(16), 0, dp(16), dp(26));
         scroll.addView(list, MATCH_PARENT, WRAP_CONTENT);
         root.addView(scroll, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
         setContentView(root);
@@ -191,7 +194,7 @@ public final class GuardActivity extends GuardPage {
         String[] names = {"按权限", "按应用", "恢复记录"};
         for (int i = 0; i < names.length; i++) {
             final int tab = i;
-            TextView choice = text(names[i], 15, page == i ? accent : muted, true);
+            TextView choice = text(names[i], 15, page == i ? ink : muted, true);
             choice.setGravity(Gravity.CENTER);
             choice.setMinHeight(dp(48));
             choice.setSelected(page == i);
@@ -312,10 +315,11 @@ public final class GuardActivity extends GuardPage {
             overview();
             return;
         }
+        LinearLayout entries = box(true);
         int count = 0;
         for (Row row : apps) {
             if (page == 1 && selectedPackage == null) {
-                append(list, tile(row, null), 0);
+                append(entries, tile(row, null), 0);
                 count++;
                 continue;
             }
@@ -326,10 +330,11 @@ public final class GuardActivity extends GuardPage {
             }
             for (Target target : row.targets) {
                 if (page == 0 && category != target.group || page == 2 && !target.restore) continue;
-                append(list, tile(row, target), 0);
+                append(entries, tile(row, target), 0);
                 count++;
             }
         }
+        if (count > 0) group(entries);
         if (count == 0) note(page == 2 ? "暂无可恢复的记录" : "暂无符合条件的应用");
         else if (page == 2) note("卸载守护组件前请先恢复。");
         if (page == 1 && selectedPackage != null) {
@@ -340,9 +345,18 @@ public final class GuardActivity extends GuardPage {
         }
     }
 
+    private void group(LinearLayout rows) {
+        rows.setBackground(shape(container, 24));
+        rows.setClipToOutline(true);
+        append(list, rows, 6);
+    }
+
     private void overview() {
-        shortcut("相机与麦克风总开关", "android.settings.PRIVACY_CONTROLS");
+        LinearLayout sensors = box(true);
+        shortcut(sensors, "相机与麦克风总开关", "android.settings.PRIVACY_CONTROLS");
+        group(sensors);
         section("第三方应用权限");
+        LinearLayout permissions = box(true);
         for (Group group : Group.values()) {
             int count = 0;
             for (Row app : apps) {
@@ -358,47 +372,50 @@ public final class GuardActivity extends GuardPage {
             icon.setColorFilter(muted);
             icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             line.addView(icon, dp(24), dp(24));
-            expand(line, text(group.title, 17, ink, false), 24);
+            expand(line, text(group.title, 17, ink, false), 16);
             line.addView(text(count + " 个应用", 15, count == 0 ? muted : accent, false));
             action(line, shape(Color.TRANSPARENT, 0), v -> navigate(0, group, null));
-            append(list, line, 0);
+            append(permissions, line, 0);
         }
+        group(permissions);
         section("更多系统权限");
-        shortcut("通知", "android.settings.NOTIFICATION_SETTINGS");
-        shortcut("读取通知", Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
-        shortcut("所有文件访问", Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
-        shortcut("使用情况访问", Settings.ACTION_USAGE_ACCESS_SETTINGS);
-        shortcut("悬浮窗", Settings.ACTION_MANAGE_OVERLAY_PERMISSION);
-        shortcut("无障碍服务", Settings.ACTION_ACCESSIBILITY_SETTINGS);
-        shortcut("修改系统设置", Settings.ACTION_MANAGE_WRITE_SETTINGS);
+        LinearLayout others = box(true);
+        shortcut(others, "通知", "android.settings.NOTIFICATION_SETTINGS");
+        shortcut(others, "读取通知", Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS);
+        shortcut(others, "所有文件访问", Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+        shortcut(others, "使用情况访问", Settings.ACTION_USAGE_ACCESS_SETTINGS);
+        shortcut(others, "悬浮窗", Settings.ACTION_MANAGE_OVERLAY_PERMISSION);
+        shortcut(others, "无障碍服务", Settings.ACTION_ACCESSIBILITY_SETTINGS);
+        shortcut(others, "修改系统设置", Settings.ACTION_MANAGE_WRITE_SETTINGS);
+        group(others);
     }
 
     private LinearLayout row() {
         LinearLayout line = box(false);
         line.setMinimumHeight(dp(64));
-        line.setPaddingRelative(dp(24), dp(8), dp(24), dp(8));
+        line.setPaddingRelative(dp(16), dp(8), dp(16), dp(8));
         return line;
     }
 
     private void section(String label) {
         TextView header = text(label, 14, accent, true);
-        header.setPaddingRelative(dp(24), dp(12), dp(24), dp(4));
+        header.setPaddingRelative(dp(16), dp(16), dp(16), dp(4));
         header.setAccessibilityHeading(true);
         append(list, header, 0);
     }
 
     private void note(String label) {
         TextView subtitle = text(label, 15, muted, false);
-        subtitle.setPaddingRelative(dp(24), dp(8), dp(24), dp(8));
+        subtitle.setPaddingRelative(dp(16), dp(8), dp(16), dp(8));
         append(list, subtitle, 0);
     }
 
-    private void shortcut(String label, String intent) {
+    private void shortcut(LinearLayout rows, String label, String intent) {
         LinearLayout line = row();
         expand(line, text(label, 17, ink, false), 0);
         line.addView(text("›", 22, muted, false));
         action(line, shape(Color.TRANSPARENT, 0), v -> system(intent, null));
-        append(list, line, 0);
+        append(rows, line, 0);
     }
 
     // Resolve the system's own permission artwork off the UI thread. Missing
@@ -466,7 +483,7 @@ public final class GuardActivity extends GuardPage {
         window.setDimAmount(.42f);
         boolean restore = target.restore;
         LinearLayout sheet = box(true, 22);
-        sheet.setBackground(shape(surface, 26));
+        sheet.setBackground(shape(container, 26));
         append(sheet, text((restore ? "恢复" : "保护") + target.label + "？", 21, ink, true), 0);
         append(sheet, text(row.name, 16, ink, true), 18);
         append(sheet, text(target.pkg, 14, accent, false), 5);

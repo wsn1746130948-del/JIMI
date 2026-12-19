@@ -1,5 +1,5 @@
 <resources>
-    <color name="guardSurface">#EFF5FD</color>
+    <color name="guardSurface">#DCEAF9</color>
     <bool name="guardLightBars">true</bool>
     <style name="GuardTheme" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/guardSurface</item>

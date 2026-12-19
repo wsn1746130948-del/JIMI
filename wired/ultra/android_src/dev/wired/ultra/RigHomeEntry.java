@@ -11,19 +11,32 @@ import android.os.Bundle;
 public final class RigHomeEntry extends Activity {
     // Only a tap on our own system panel can set this in-process ticket.
     // An exported HOME intent must never carry a route or an action payload.
-    private static long controlsUntil;
+    private static long entryUntil;
+    private static String entry;
+
+    private static void request(String page) {
+        entry = page;
+        entryUntil = android.os.SystemClock.elapsedRealtime() + 4000;
+    }
 
     static boolean controls(Context context) {
-        controlsUntil = android.os.SystemClock.elapsedRealtime() + 4000;
+        request("shade");
         if (open(context)) return true;
-        controlsUntil = 0;
+        entry = null;
         return false;
     }
 
-    static boolean takeControls() {
-        boolean open = controlsUntil > android.os.SystemClock.elapsedRealtime();
-        controlsUntil = 0;
-        return open;
+    static Intent powerIntent(Context context) {
+        request("power");
+        return new Intent(context, RigHomeActivity.class)
+                .setAction(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+    }
+
+    static String takeEntry() {
+        String page = entry;
+        entry = null;
+        return page != null && entryUntil > android.os.SystemClock.elapsedRealtime()
+                ? page : "home";
     }
 
     static boolean open(Context context) {

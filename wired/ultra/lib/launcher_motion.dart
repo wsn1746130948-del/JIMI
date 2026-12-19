@@ -63,9 +63,8 @@ class _LauncherMotion {
   static double grid(double p) => phase(p, .34, .76);
   static double workspace(double p) => 1 - phase(p, 0, .38);
   static double scrim(double p) => Curves.easeInOut.transform(phase(p, 0, .58));
-  static Color surface(Brightness brightness) => brightness == Brightness.dark
-      ? const Color(0xff10141b)
-      : const Color(0xffeff5fd);
+  static Color surface(Brightness brightness) =>
+      brightness == Brightness.dark ? _darkSurface : _lightSurface;
 
   // Keep the release tangent continuous when the user flings. The last
   // control point is horizontal so a stop never overshoots a page boundary.

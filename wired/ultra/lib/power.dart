@@ -109,6 +109,12 @@ class _EnergyStrip extends StatelessWidget {
 }
 
 extension _PowerPanel on _SurfaceState {
+  Future<void> _openPowerPicker() async {
+    // Let a previous route finish closing. The tile never chooses a profile.
+    await WidgetsBinding.instance.endOfFrame;
+    if (mounted && !_floating && _sheetContext == null) await _chooseProfile();
+  }
+
   Future<void> _chooseProfile() async {
     if (_sheetContext != null) return;
     String? choice;
@@ -154,7 +160,7 @@ extension _PowerPanel on _SurfaceState {
                             child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  Text('JIMI OS',
+                                  Text('Jimi',
                                       style: TextStyle(
                                           letterSpacing: 3.5,
                                           fontWeight: FontWeight.w600,
@@ -245,7 +251,40 @@ class _PowerPickerState extends State<_PowerPicker> {
       'boost' => '不设时限，耗电高。锁屏或监测中断也会退出。',
       _ => '锁屏或监测中断时退出。',
     };
-    return '$detail。$limits\n调频需在 Magisk 中授权「JIMI OS 守护」。';
+    return '$detail。$limits';
+  }
+
+  Widget _choice(String name, ColorScheme colors, bool reduced) {
+    final entry = _profiles[name]!;
+    final active = selected == name;
+    final ink = active ? colors.onPrimary : colors.onSurface;
+    return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 3),
+        child: Material(
+            color: active ? colors.primary : colors.surfaceContainer,
+            animationDuration:
+                reduced ? Duration.zero : const Duration(milliseconds: 160),
+            borderRadius: BorderRadius.circular(22),
+            clipBehavior: Clip.antiAlias,
+            child: RadioListTile<String>(
+                key: Key('profile-$name'),
+                value: name,
+                selected: active,
+                activeColor: ink,
+                fillColor: WidgetStatePropertyAll(
+                    active ? ink : colors.onSurfaceVariant),
+                controlAffinity: ListTileControlAffinity.trailing,
+                contentPadding:
+                    const EdgeInsetsDirectional.fromSTEB(18, 0, 10, 0),
+                minLeadingWidth: 24,
+                horizontalTitleGap: 16,
+                secondary: Icon(entry.$2, color: ink, size: 23),
+                title: Text(entry.$1,
+                    style: TextStyle(
+                        color: ink,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w400,
+                        letterSpacing: 0)))));
   }
 
   @override
@@ -253,7 +292,8 @@ class _PowerPickerState extends State<_PowerPicker> {
     final theme = _settingsTheme(context);
     final colors = theme.colorScheme;
     final note = _policyText(widget.info);
-    final reduced = MediaQuery.disableAnimationsOf(context);
+    final reduced =
+        MediaQuery.disableAnimationsOf(context) || conservePower(widget.info);
     return Theme(
         data: theme,
         child: Material(
@@ -272,7 +312,11 @@ class _PowerPickerState extends State<_PowerPicker> {
                           child: Row(children: [
                             Expanded(
                                 child: Text('性能模式',
-                                    style: theme.textTheme.headlineSmall)),
+                                    style: theme.textTheme.headlineSmall
+                                        ?.copyWith(
+                                            fontSize: 23,
+                                            fontWeight: FontWeight.w500,
+                                            color: colors.onSurface))),
                             IconButton(
                                 tooltip: '关闭',
                                 onPressed: () => Navigator.pop(context),
@@ -302,27 +346,15 @@ class _PowerPickerState extends State<_PowerPicker> {
                                     setState(() => selected = value);
                                 },
                                 child: Column(children: [
-                                  for (final entry in _profiles.entries)
-                                    RadioListTile<String>(
-                                        key: Key('profile-${entry.key}'),
-                                        value: entry.key,
-                                        selected: selected == entry.key,
-                                        controlAffinity:
-                                            ListTileControlAffinity.trailing,
-                                        contentPadding:
-                                            const EdgeInsetsDirectional
-                                                .fromSTEB(24, 0, 12, 0),
-                                        minLeadingWidth: 24,
-                                        horizontalTitleGap: 22,
-                                        secondary: Icon(entry.value.$2),
-                                        title: Text(entry.value.$1))
+                                  for (final name in _profiles.keys)
+                                    _choice(name, colors, reduced),
                                 ])),
                             Padding(
                                 padding:
                                     const EdgeInsets.fromLTRB(24, 12, 24, 8),
                                 child: ConstrainedBox(
                                     constraints:
-                                        const BoxConstraints(minHeight: 72),
+                                        const BoxConstraints(minHeight: 52),
                                     child: Semantics(
                                         liveRegion: true,
                                         child: AnimatedSwitcher(
@@ -348,7 +380,7 @@ class _PowerPickerState extends State<_PowerPicker> {
                                                             .onSurfaceVariant)))))),
                           ]))),
                       Padding(
-                          padding: const EdgeInsets.fromLTRB(24, 8, 24, 16),
+                          padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
                           child: SizedBox(
                               width: double.infinity,
                               height: 52,
@@ -361,7 +393,7 @@ class _PowerPickerState extends State<_PowerPicker> {
                                       child: Text(
                                           selected == 'boost'
                                               ? '启用 Boost'
-                                              : '应用${_profiles[selected]?.$1 ?? ''}模式',
+                                              : '应用',
                                           style: const TextStyle(
                                               fontSize: 16,
                                               fontWeight: FontWeight.w500)))))),

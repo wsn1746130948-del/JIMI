@@ -55,7 +55,7 @@ public final class DesktopActivity extends GuardPage {
         ScrollView page = new ScrollView(this);
         page.setVerticalScrollBarEnabled(false);
         LinearLayout body = box(true);
-        body.setPaddingRelative(dp(18), 0, dp(18), dp(24));
+        body.setPaddingRelative(dp(16), 0, dp(16), dp(24));
         page.addView(body, MATCH_PARENT, WRAP_CONTENT);
         root.addView(page, new LinearLayout.LayoutParams(MATCH_PARENT, 0, 1));
         cards = box(true);
@@ -114,7 +114,7 @@ public final class DesktopActivity extends GuardPage {
         LinearLayout detail = box(true);
         detail.setPadding(dp(14), 0, 0, 0);
         add(detail, text(home.title, 18, ink, false), 0);
-        if (home == current) add(detail, text("当前桌面", 14, accent, false), 5);
+        if (home == current) add(detail, text("当前桌面", 14, chosen ? ink : accent, false), 5);
         tile.addView(detail, new LinearLayout.LayoutParams(0, WRAP_CONTENT, 1));
         RadioButton radio = new RadioButton(this);
         radio.setButtonTintList(ColorStateList.valueOf(chosen ? accent : muted));
@@ -123,7 +123,7 @@ public final class DesktopActivity extends GuardPage {
         radio.setFocusable(false);
         radio.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         tile.addView(radio);
-        GradientDrawable background = shape(chosen ? selectedFill : container, 22);
+        GradientDrawable background = shape(chosen ? selectedFill : container, 24);
         if (chosen) background.setStroke(dp(2), accent);
         action(tile, background, v -> {
             if (!foreground() || current == null || busy) return;
@@ -143,7 +143,7 @@ public final class DesktopActivity extends GuardPage {
         message.setVisibility(current == null || failed || switching ? View.VISIBLE : View.GONE);
         message.setText(current == null ? "无法确认两个桌面及当前默认应用，请在系统设置中选择。"
                 : failed ? "未能确认切换结果，可在系统设置中选择桌面。"
-                : switching ? "切换默认桌面时，Magisk 可能会请求授权「JIMI OS 守护」。"
+                : switching ? "切换默认桌面时，Magisk 可能会请求授权「Jimi 守护」。"
                 : "");
         apply.setVisibility(current == null ? View.GONE : View.VISIBLE);
         apply.setEnabled(!busy);
@@ -233,7 +233,7 @@ public final class DesktopActivity extends GuardPage {
 
 /** Closed set of launchers. Never use caller data, labels or resolved package text in a command. */
 enum DesktopHome {
-    CHARACTER("角色桌面", "dev.wired.jimirig", "dev.wired.ultra.RigHomeActivity"),
+    CHARACTER("Jimi 桌面", "dev.wired.jimirig", "dev.wired.ultra.RigHomeActivity"),
     CLASSIC("经典桌面", "com.android.launcher3", "com.android.launcher3.uioverrides.QuickstepLauncher");
 
     final String title, pkg, component;

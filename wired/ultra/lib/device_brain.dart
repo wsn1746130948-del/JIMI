@@ -284,7 +284,7 @@ class DeviceBrain extends ChangeNotifier {
         final ok = route == 'weather'
             ? await host.route('life')
             : await (onRoute ?? host.route)(route);
-        _set(turn, ok ? 'idle' : 'error', ok ? '已请求打开。' : '请检查 JIMI OS 的登录状态。');
+        _set(turn, ok ? 'idle' : 'error', ok ? '已请求打开。' : '请检查 Jimi 的登录状态。');
         return;
       }
       final action = deviceAction(key);
@@ -310,15 +310,14 @@ class DeviceBrain extends ChangeNotifier {
             ok
                 ? deviceActionReply(action)
                 : global
-                    ? '请先在无障碍设置中启用 JIMI OS 全局侧栏。'
+                    ? '请先在无障碍设置中启用 Jimi 全局侧栏。'
                     : '当前系统无法打开这个入口。');
         return;
       }
       if (const {'打开jimi', '打开jimios', '打开jimirig', '打开小基米', '打开基米', '打开鸡米'}
           .contains(key.toLowerCase())) {
         final ok = await host.jimi(const Rect.fromLTWH(0, 0, 1, 1));
-        _set(turn, ok ? 'idle' : 'error',
-            ok ? '已打开 JIMI OS。' : 'JIMI OS 暂时无法打开。');
+        _set(turn, ok ? 'idle' : 'error', ok ? '已打开 Jimi。' : 'Jimi 暂时无法打开。');
         return;
       }
       if (key.startsWith('打开') &&
@@ -421,10 +420,10 @@ class DeviceBrain extends ChangeNotifier {
 
   static const _errors = {
     'start': '本机账号服务启动失败，请稍后重试。',
-    'login': '请先登录 JIMI OS，再回到桌面提问。',
+    'login': '请先登录 Jimi，再回到桌面提问。',
     'disabled': '当前账号的 AI 助手未启用。',
-    'policy': '账号暂不可用或有待确认的协议，请在 JIMI OS 查看。',
-    'model': '请先在 JIMI OS 选择一个可用的 AI 模型。',
+    'policy': '账号暂不可用或有待确认的协议，请在 Jimi 查看。',
+    'model': '请先在 Jimi 选择一个可用的 AI 模型。',
     'unavailable': '本机账号服务暂时不可用，请稍后再试。',
     'busy': '上一个问题仍在处理，请稍后再试。',
     'invalid': '请输入 1 至 2048 个字。',
@@ -473,7 +472,7 @@ class DeviceBrain extends ChangeNotifier {
       _menu = ScreenMenu.read(result);
       if (_menu == null) {
         final message = switch (result?['error']) {
-          'disabled' => '请在无障碍设置开启「JIMI OS 屏幕操作」。',
+          'disabled' => '请在无障碍设置开启「Jimi 屏幕操作」。',
           'locked' => '解锁后再试。',
           'unsupported' => '请在系统设置或时钟中使用。',
           'empty' => '未找到可点击的菜单，滑动页面后再试。',
@@ -728,7 +727,7 @@ class DeviceBrain extends ChangeNotifier {
       _cancelCloud();
       _set(turn, 'error', _errors['timeout']!);
     } catch (_) {
-      _set(turn, 'error', '暂时无法连接 JIMI OS 的 AI 服务，请稍后重试。');
+      _set(turn, 'error', '暂时无法连接 Jimi 的 AI 服务，请稍后重试。');
     } finally {
       if (_current(turn)) _asking = false;
     }

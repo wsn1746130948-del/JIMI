@@ -75,6 +75,10 @@ final class RigModes implements ServiceConnection {
     static boolean select(Activity source, String name) {
         int index = java.util.Arrays.asList(LEVELS).indexOf(name);
         if (source != owner || index < 0) return false;
+        // An acknowledged lease already owns the requested limits. Keep it
+        // alive instead of launching su again. Local-only modes can retry.
+        if (index > 0 && link != null && link.requested == index
+                && name.equals(mode) && "running".equals(status)) return true;
         if (link == null && index == 0 && !"restore".equals(status)) {
             display(source, "normal", "idle");
             return true;

@@ -33,14 +33,15 @@ abstract class GuardPage extends Activity {
         super.onCreate(state);
         dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
-        surface = dark ? 0xff10141b : 0xffeff5fd;
-        container = dark ? 0xff1a222f : 0xffe9eff8;
-        selectedFill = dark ? 0xff264b71 : 0xffcce5ff;
-        ink = dark ? 0xffe6eaf1 : 0xff1a1c20;
-        muted = dark ? 0xffc3c7cf : 0xff42474e;
-        accent = dark ? 0xffa6cdff : 0xff215f97;
-        onAccent = dark ? 0xff062f50 : Color.WHITE;
-        ripple = dark ? 0x33ffffff : 0x20215f97;
+        surface = dark ? 0xff10141b : 0xffdceaf9;
+        container = dark ? 0xff1a222f : 0xfff9f9fc;
+        ink = dark ? 0xffe6eaf1 : 0xff101b2c;
+        muted = dark ? 0xffc3c7cf : 0xff414c5b;
+        // Match Android's Quick Settings accent, including user palette changes.
+        accent = getColor(dark ? android.R.color.system_accent1_200 : android.R.color.system_accent1_600);
+        selectedFill = getColor(dark ? android.R.color.system_accent1_700 : android.R.color.system_accent1_100);
+        onAccent = dark ? getColor(android.R.color.system_accent1_800) : Color.WHITE;
+        ripple = (accent & 0x00ffffff) | (dark ? 0x33000000 : 0x20000000);
         getWindow().setDecorFitsSystemWindows(false);
         applyBars(getWindow());
     }
@@ -164,7 +165,7 @@ abstract class GuardPage extends Activity {
         root.addView(bar, MATCH_PARENT, WRAP_CONTENT);
         if (!compact) {
             int top = getResources().getConfiguration().screenHeightDp < 630 ? 12 : 26;
-            title.setPaddingRelative(dp(16), dp(top), dp(16), dp(18));
+            title.setPaddingRelative(dp(20), dp(top), dp(20), dp(18));
             root.addView(title, MATCH_PARENT, WRAP_CONTENT);
         }
         return title;

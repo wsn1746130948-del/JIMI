@@ -27,7 +27,7 @@ import android.view.animation.DecelerateInterpolator;
 import android.widget.Toast;
 
 /**
- * Optional, user-enabled JIMI OS edge actions. Two small independent surfaces avoid
+ * Optional, user-enabled Jimi edge actions. Two small independent surfaces avoid
  * placing a full-screen input layer over other apps. No accessibility events requested.
  */
 public final class RigGlobalService extends AccessibilityService {
@@ -169,7 +169,7 @@ public final class RigGlobalService extends AccessibilityService {
         updateBounds();
         right = placement.getBoolean("right", true);
         fraction = placement.getFloat("position", 0.49f);
-        gripParams = layout(dp(23), dp(74), "JIMI OS Edge");
+        gripParams = layout(dp(23), dp(74), "Jimi Edge");
         gripParams.x = sideX();
         gripParams.y = safe.top + Math.round(fraction * travel());
         grip = RigEdgePanel.handle(this);
@@ -211,7 +211,7 @@ public final class RigGlobalService extends AccessibilityService {
         if (grip == null || panel != null || !unlocked()) return;
         int width = Math.min(dp(306), safe.width());
         int height = Math.min(dp(207), safe.height());
-        WindowManager.LayoutParams p = layout(width, height, "JIMI OS Actions");
+        WindowManager.LayoutParams p = layout(width, height, "Jimi Actions");
         p.flags |= WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
         p.x = right ? safe.right - width : safe.left;
         p.y = Math.max(safe.top, Math.min(safe.bottom - height,
@@ -262,7 +262,7 @@ public final class RigGlobalService extends AccessibilityService {
                 ok = RigHomeEntry.open(this);
             } else if ("quickSettings".equals(command)) {
                 boolean system = "android".equals(getSharedPreferences("wired.ultra.home", MODE_PRIVATE)
-                        .getString("controlCenter", "jimi"));
+                        .getString("controlCenter", "android"));
                 ok = (system && perform(command)) || RigHomeEntry.controls(this);
             } else if ("recents".equals(command)) {
                 ok = perform(command) || openTaskCards(this);

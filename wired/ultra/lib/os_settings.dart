@@ -85,18 +85,29 @@ extension _SystemPanel on _SurfaceState {
   }
 }
 
+// Match the quick settings surfaces and accent of the MIX 2 overlay.
+const _lightSurface = Color(0xffdceaf9);
+const _darkSurface = Color(0xff10141b);
+const _lightCard = Color(0xfff9f9fc);
+const _darkCard = Color(0xff1a222f);
+const _lightAccent = Color(0xff19578c);
+const _darkAccent = Color(0xffa7c8ff);
+const _lightInk = Color(0xff101b2c);
+
 ThemeData _settingsTheme(BuildContext context) {
   final brightness = MediaQuery.platformBrightnessOf(context);
   final dark = brightness == Brightness.dark;
   final colors = ColorScheme.fromSeed(
-    seedColor: const Color(0xff38618e),
+    seedColor: _lightAccent,
     brightness: brightness,
     contrastLevel: MediaQuery.highContrastOf(context) ? 1 : 0,
   ).copyWith(
-    surface: dark ? const Color(0xff10141b) : const Color(0xffeff5fd),
-    surfaceContainer: dark ? const Color(0xff1a222f) : const Color(0xffe9eff8),
-    primary: dark ? const Color(0xffa6cdff) : const Color(0xff215f97),
-    primaryContainer: dark ? const Color(0xff264b71) : const Color(0xffcce5ff),
+    surface: dark ? _darkSurface : _lightSurface,
+    surfaceContainer: dark ? _darkCard : _lightCard,
+    onSurface: dark ? const Color(0xffe6eaf1) : _lightInk,
+    primary: dark ? _darkAccent : _lightAccent,
+    onPrimary: dark ? const Color(0xff062f50) : Colors.white,
+    primaryContainer: dark ? const Color(0xff264b71) : const Color(0xffbbd9ff),
   );
   return ThemeData(
       useMaterial3: true,
@@ -331,9 +342,7 @@ class _OsSettingsState extends State<_OsSettings>
                           fontWeight: FontWeight.w500,
                           letterSpacing: 0)))),
         Material(
-            color: _colors.brightness == Brightness.dark
-                ? _colors.surfaceContainer
-                : const Color(0xfffcfdff),
+            color: _colors.surfaceContainer,
             borderRadius: BorderRadius.circular(24),
             clipBehavior: Clip.antiAlias,
             child: Column(children: [
@@ -470,21 +479,15 @@ class _OsSettingsState extends State<_OsSettings>
 
   Widget _centerChoice(bool android) {
     final selected = android == _android;
-    final color = selected ? _colors.primary : _colors.onSurfaceVariant;
+    final color = selected ? _colors.onPrimary : _colors.onSurfaceVariant;
     return Expanded(
         child: Semantics(
             selected: selected,
             button: true,
             child: Material(
-                color: selected
-                    ? _colors.primaryContainer
-                    : _colors.surfaceContainer,
+                color: selected ? _colors.primary : _colors.surfaceContainer,
                 animationDuration: _duration(200),
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(24),
-                    side: BorderSide(
-                        width: 2,
-                        color: selected ? color : Colors.transparent)),
+                borderRadius: BorderRadius.circular(24),
                 clipBehavior: Clip.antiAlias,
                 child: InkWell(
                     key: Key(android ? 'center-android' : 'center-jimi'),
@@ -493,7 +496,12 @@ class _OsSettingsState extends State<_OsSettings>
                         padding: const EdgeInsets.symmetric(
                             vertical: 18, horizontal: 8),
                         child: Column(children: [
-                          ExcludeSemantics(child: _miniature(android, color)),
+                          ExcludeSemantics(
+                              child: _miniature(
+                                  android,
+                                  selected
+                                      ? _colors.primary
+                                      : _colors.onSurfaceVariant)),
                           const SizedBox(height: 14),
                           Row(
                               mainAxisAlignment: MainAxisAlignment.center,
@@ -506,7 +514,7 @@ class _OsSettingsState extends State<_OsSettings>
                                     color: color),
                                 const SizedBox(width: 7),
                                 Flexible(
-                                    child: Text(android ? '系统原生' : 'JIMI OS',
+                                    child: Text(android ? '系统原生' : 'Jimi',
                                         style: _theme.textTheme.labelLarge
                                             ?.copyWith(color: color))),
                               ])
@@ -641,9 +649,9 @@ class _OsSettingsState extends State<_OsSettings>
             Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 18),
                 child: Row(children: [
-                  _centerChoice(false),
+                  _centerChoice(true),
                   const SizedBox(width: 12),
-                  _centerChoice(true)
+                  _centerChoice(false)
                 ])),
             const SizedBox(height: 22),
             _group([

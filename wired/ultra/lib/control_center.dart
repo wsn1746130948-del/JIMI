@@ -108,8 +108,8 @@ class _ControlCenterState extends State<_ControlCenter>
   Widget _more() {
     final d = widget.info;
     final items = [
-      ('默认助手', 'assistantSettings', d['assistant'] == true ? 'JIMI OS' : ''),
-      ('默认桌面', 'homeSettings', d['home'] == true ? 'JIMI OS' : ''),
+      ('默认助手', 'assistantSettings', d['assistant'] == true ? 'Jimi' : ''),
+      ('默认桌面', 'homeSettings', d['home'] == true ? 'Jimi' : ''),
       ('应用权限', 'permissions', ''),
       ('修改系统设置', 'writeSettings', d['writeSettings'] == true ? '已允许' : ''),
       ('自动校时', 'dateSettings', d['autoTime'] == true ? '已开启' : ''),
