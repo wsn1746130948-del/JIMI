@@ -406,6 +406,7 @@ class _ConversationState extends State<_Conversation>
   late final DeviceBrain _brain;
   StreamSubscription<String>? _assistEvents;
   final _text = TextEditingController();
+  bool _autoFilled = false;
   String _transcript = '';
   String _notice = '', _access = '';
   final _history = <({String question, String response})>[];
@@ -442,13 +443,18 @@ class _ConversationState extends State<_Conversation>
 
   void _characterChanged() => setState(() {});
 
+  // A failed request can leave its transcript in the field. Only a real
+  // draft blocks a new power press, including edits while waiting for focus.
+  bool _canListen() =>
+      mounted &&
+      ModalRoute.of(context)?.isCurrent == true &&
+      !_planMode &&
+      (_text.text.isEmpty || _autoFilled) &&
+      !widget.reading.value;
+
   void _beginInvocation() {
-    if (mounted &&
-        ModalRoute.of(context)?.isCurrent == true &&
-        !_planMode &&
-        _text.text.isEmpty &&
-        !widget.reading.value) {
-      unawaited(_brain.listenOnAssist());
+    if (_canListen()) {
+      unawaited(_brain.listenOnAssist(stillReady: _canListen));
     }
   }
 
@@ -466,6 +472,7 @@ class _ConversationState extends State<_Conversation>
 
   void _update() {
     if (!mounted) return;
+    if (_brain.state == 'listening' && _autoFilled) _text.clear();
     if (_brain.state == 'screenRequest') {
       _planMode = true;
       _fill(_brain.transcript);
@@ -492,6 +499,7 @@ class _ConversationState extends State<_Conversation>
   }
 
   void _fill(String text) {
+    _autoFilled = true;
     _text.value = TextEditingValue(
         text: text, selection: TextSelection.collapsed(offset: text.length));
   }
@@ -988,6 +996,7 @@ class _ConversationState extends State<_Conversation>
                       controller: _text,
                       enableIMEPersonalizedLearning: false,
                       readOnly: busy,
+                      onChanged: (_) => _autoFilled = false,
                       textInputAction: TextInputAction.send,
                       onSubmitted: busy ? null : _ask,
                       decoration: InputDecoration(

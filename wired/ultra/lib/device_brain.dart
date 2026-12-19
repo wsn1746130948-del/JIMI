@@ -67,12 +67,14 @@ class DeviceBrain extends ChangeNotifier {
 
   // Only the native assistant can consume a fresh power-button invocation.
   // A delayed focus grant must not replace an interaction already in progress.
-  Future<void> listenOnAssist() async {
+  Future<void> listenOnAssist({bool Function()? stillReady}) async {
     if (_closed) return;
     final turn = _turn;
     try {
       final ready = await _channel.invokeMethod<bool>('consumeAssist');
-      if (ready == true && _current(turn)) await startListening();
+      if (ready == true && _current(turn) && (stillReady?.call() ?? true)) {
+        await startListening();
+      }
     } on PlatformException {
       // An unavailable system gesture leaves manual input available.
     } on MissingPluginException {
@@ -122,9 +124,7 @@ class DeviceBrain extends ChangeNotifier {
       if (speech) {
         await stopListening();
       } else {
-        _timeout?.cancel();
-        _voiceActive = false;
-        _set(turn, 'idle', '');
+        _speechError(turn, 'voice_silent');
       }
     } on PlatformException catch (e) {
       if (_current(turn) && state == 'listening') _speechError(turn, e.code);
@@ -148,7 +148,7 @@ class DeviceBrain extends ChangeNotifier {
       if (!_current(turn)) return;
       _voiceActive = false;
       if (text.isEmpty) {
-        _set(turn, 'idle', '没听清，请再说一次。');
+        _speechError(turn, 'voice_silent');
       } else if (_planning) {
         await plan(text);
       } else {
@@ -167,7 +167,7 @@ class DeviceBrain extends ChangeNotifier {
     _timeout?.cancel();
     _voiceActive = false;
     if (code == 'voice_silent' || code == 'voice_cancelled') {
-      _set(turn, 'idle', '');
+      _set(turn, 'idle', code == 'voice_silent' ? '没听清，点麦克风再试。' : '');
       return;
     }
     _set(
@@ -175,6 +175,8 @@ class DeviceBrain extends ChangeNotifier {
         'error',
         switch (code) {
           'microphone_permission' => '允许麦克风权限后，请再点一次麦克风。',
+          'voice_no_signal' => '麦克风没有拾到声音。',
+          'voice_muted' => '麦克风已静音或被占用。',
           'voice_short' => '录音太短，请再说一次。',
           'voice_busy' => '上次识别还在结束，请稍后再试。',
           'voice_timeout' => '语音识别超时，请再说一次或打字。',

@@ -24,7 +24,7 @@ FLUTTER = WORK / 'flutter'
 SDK = Path(os.environ.get('ANDROID_HOME', Path.home() / 'AppData/Local/Android/Sdk'))
 ID = 'dev.wired.jimirig'
 KEYS = ROOT / '.local'
-OUTPUT = ROOT / 'build/Jimi-0.4.13-arm64.apk'
+OUTPUT = ROOT / 'build/Jimi-0.4.14-arm64.apk'
 # Exact full mobile snapshot used by the signed 0.4 hands-free device build.
 MOBILE_30123 = 'a1d3cb09fb719bbb4a9ad62ad94f6cb0806b47010e27ad87ad39bdde85569427'
 A = '{http://schemas.android.com/apk/res/android}'

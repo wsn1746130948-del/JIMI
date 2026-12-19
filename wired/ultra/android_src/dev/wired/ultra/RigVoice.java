@@ -5,11 +5,15 @@ import android.app.Activity;
 import android.app.KeyguardManager;
 import android.content.pm.PackageManager;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioRecord;
+import android.media.AudioRecordingConfiguration;
 import android.media.MediaRecorder;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.util.Log;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -31,6 +35,11 @@ import io.flutter.plugin.common.MethodChannel;
 final class RigVoice {
     private static final int RATE = 16000, TIME_LIMIT = 10000;
     private static final int CAPACITY = RATE * 2 * TIME_LIMIT / 1000;
+    // On chiron, VOICE_RECOGNITION uses a different calibration from MIC.
+    // Never switch sources mid-utterance or implicitly start a second recording.
+    private static final boolean CHIRON = "chiron".equals(Build.DEVICE);
+    private static volatile int input = CHIRON ? MediaRecorder.AudioSource.MIC
+            : MediaRecorder.AudioSource.VOICE_RECOGNITION;
     private static final String ASSETS = "flutter_assets/packages/jimi_update_native/assets/voice_models/";
     private final Activity activity;
     private final MethodChannel channel;
@@ -46,10 +55,11 @@ final class RigVoice {
     }
 
     private static final class Session {
+        final int sourceId = input;
         final byte[] audio = new byte[CAPACITY];
         final RigSpeechGate gate = new RigSpeechGate();
         MethodChannel.Result starting, stopping, endpoint;
-        boolean ended, endpointDelivered;
+        boolean ended, endpointDelivered, silenced;
         volatile boolean stop, cancelled;
         int used;
         AudioRecord recorder;
@@ -73,6 +83,20 @@ final class RigVoice {
         }
     }
 
+    private boolean muted() {
+        AudioManager audio = activity.getSystemService(AudioManager.class);
+        return audio != null && audio.isMicrophoneMute();
+    }
+
+    private boolean blocked(AudioRecord source) {
+        if (muted()) return true;
+        if (Build.VERSION.SDK_INT >= 29) {
+            AudioRecordingConfiguration config = source.getActiveRecordingConfiguration();
+            return config != null && config.isClientSilenced();
+        }
+        return false;
+    }
+
     void start(MethodChannel.Result reply) {
         KeyguardManager guard = activity.getSystemService(KeyguardManager.class);
         if (closed || activity.isFinishing() || activity.isDestroyed() || !activity.hasWindowFocus()
@@ -90,6 +114,10 @@ final class RigVoice {
             reply.error("microphone_permission", "允许麦克风后请再试一次", null);
             return;
         }
+        if (muted()) {
+            reply.error("voice_muted", "麦克风已关闭", null);
+            return;
+        }
         Session s = current = new Session(reply);
         deadlines.postDelayed(() -> {
             if (current == s && s.starting != null) fail(s, "voice_timeout", "录音启动超时");
@@ -103,7 +131,7 @@ final class RigVoice {
             int min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT);
             if (min < 1) throw new IllegalStateException();
-            source = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE,
+            source = new AudioRecord(s.sourceId, RATE,
                     AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, Math.max(6400, min * 2));
             if (!s.begin(source)) return;
             long deadline = SystemClock.elapsedRealtime() + TIME_LIMIT;
@@ -116,12 +144,20 @@ final class RigVoice {
                     if (current == s && s.stopping == null) cancel();
                 }, TIME_LIMIT + 5000);
             });
+            int checkAt = RATE; // 500 ms of PCM16. Avoid querying AudioService per frame.
             while (!s.stop && s.used < CAPACITY && SystemClock.elapsedRealtime() < deadline) {
                 int count = source.read(s.audio, s.used, Math.min(3200, CAPACITY - s.used),
                         AudioRecord.READ_NON_BLOCKING);
                 if (count > 0) {
                     int offset = s.used;
                     s.used += count;
+                    if (!s.stop && s.used >= checkAt) {
+                        if (blocked(source)) {
+                            s.silenced = true;
+                            break;
+                        }
+                        checkAt += RATE;
+                    }
                     if (s.gate.accept(s.audio, offset, count)) break;
                 } else if (count == 0) SystemClock.sleep(15);
                 else if (!s.stop) throw new IllegalStateException();
@@ -152,20 +188,38 @@ final class RigVoice {
         if (s.ended) resolveEndpoint(s);
     }
 
+    // Only a coarse outcome goes to logcat, never PCM, transcript or file paths.
+    private String inputError(Session s) {
+        if (s.silenced || muted()) return "voice_muted";
+        if (s.used < RATE / 4) return "voice_short";
+        if (s.gate.heardSpeech()) return null;
+        if (s.gate.hasSignal()) return "voice_silent";
+        if (CHIRON && s.used >= 2 * RATE) {
+            input = s.sourceId == MediaRecorder.AudioSource.MIC
+                    ? MediaRecorder.AudioSource.VOICE_RECOGNITION : MediaRecorder.AudioSource.MIC;
+        }
+        return "voice_no_signal";
+    }
+
     private void resolveEndpoint(Session s) {
         MethodChannel.Result reply = s.endpoint;
         s.endpoint = null;
         if (reply == null) return;
         if (s.stopping != null) {
             reply.success(null);
-        } else if (s.gate.heardSpeech()) {
-            s.endpointDelivered = true;
-            reply.success(true);
         } else {
-            current = null;
-            deadlines.removeCallbacksAndMessages(null);
-            Arrays.fill(s.audio, (byte) 0);
-            reply.success(false);
+            String error = inputError(s);
+            if (error == null) {
+                s.endpointDelivered = true;
+                reply.success(true);
+            } else {
+                current = null;
+                deadlines.removeCallbacksAndMessages(null);
+                Arrays.fill(s.audio, (byte) 0);
+                Log.i("JimiVoice", "input=" + s.sourceId + " result=" + error);
+                if ("voice_silent".equals(error)) reply.success(false);
+                else reply.error(error, "语音输入未完成", null);
+            }
         }
     }
 
@@ -183,8 +237,9 @@ final class RigVoice {
         worker.execute(() -> {
             try {
                 if (s.cancelled) return;
-                if (!s.gate.heardSpeech()) {
-                    main.post(() -> fail(s, "voice_silent", "没有检测到说话声"));
+                String error = inputError(s);
+                if (error != null) {
+                    if (!s.cancelled) main.post(() -> fail(s, error, "语音输入未完成"));
                     return;
                 }
                 File dir = new File(activity.getCacheDir(), "rig_voice_ctc");
@@ -195,6 +250,7 @@ final class RigVoice {
                         "6fed8c6c248516f38e7faa19404b57413e8ce259f1cbc1fa4aebc86eac32fdfd");
                 if (s.cancelled) return;
                 byte[] pcm = Arrays.copyOf(s.audio, s.used & ~1);
+                normalize(pcm, s.gate.peak());
                 main.post(() -> recognize(s, pcm, dir));
             } catch (Exception unavailable) {
                 main.post(() -> fail(s, "voice_model", "离线模型不可用"));
@@ -202,6 +258,19 @@ final class RigVoice {
                 Arrays.fill(s.audio, (byte) 0);
             }
         });
+    }
+
+    // Lift quiet speech only after endpoint detection. The peak bounds gain
+    // across the entire utterance; never amplify a rejected noise-only clip.
+    static void normalize(byte[] pcm, int peak) {
+        if (peak <= 0 || peak >= 4096) return;
+        int gain = Math.min(24, 8192 / peak);
+        for (int i = 0; i + 1 < pcm.length; i += 2) {
+            int value = ((pcm[i] & 255) | (pcm[i + 1] << 8)) * gain;
+            value = Math.max(-32768, Math.min(32767, value));
+            pcm[i] = (byte) value;
+            pcm[i + 1] = (byte) (value >> 8);
+        }
     }
 
     private void recognize(Session s, byte[] pcm, File dir) {
@@ -219,6 +288,8 @@ final class RigVoice {
                     }
                     current = null;
                     deadlines.removeCallbacksAndMessages(null);
+                    Log.i("JimiVoice", "input=" + s.sourceId +
+                            (((String) text).trim().isEmpty() ? " result=empty" : " result=recognized"));
                     s.stopping.success(text);
                 }
                 @Override public void error(String code, String message, Object details) {
@@ -237,6 +308,7 @@ final class RigVoice {
 
     private void fail(Session s, String code, String message) {
         if (current != s) return;
+        if (!"voice_cancelled".equals(code)) Log.i("JimiVoice", "input=" + s.sourceId + " result=" + code);
         current = null;
         deadlines.removeCallbacksAndMessages(null);
         s.cancelled = true;

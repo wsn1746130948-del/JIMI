@@ -82,6 +82,8 @@ class _Device {
   Completer<Map<String, dynamic>>? pendingSnapshot;
   String spoken = '设备状态';
   bool powerPress = false;
+  Completer<bool>? assistGrant;
+  String? listenStartFailure, listenStopFailure;
   String profile = 'normal', policy = 'idle';
   Completer<bool>? endpoint;
   Map<String, Object> controlReply = {'ok': true, 'message': '系统已确认操作。'};
@@ -256,10 +258,14 @@ class _Device {
       case 'consumeAssist':
         final grant = powerPress;
         powerPress = false;
+        if (assistGrant != null) return assistGrant!.future;
         return grant;
       case 'listenEndpoint':
         return endpoint?.future;
       case 'listenStart':
+        if (listenStartFailure case final String code) {
+          throw PlatformException(code: code);
+        }
         return canLaunch;
       case 'aiStatus':
         return status;
@@ -270,6 +276,9 @@ class _Device {
       case 'aiCancel':
         return null;
       case 'listenStop':
+        if (listenStopFailure case final String code) {
+          throw PlatformException(code: code);
+        }
         return spoken;
       case 'listenCancel':
         return null;
@@ -3087,19 +3096,120 @@ void main() {
     expect(device.args('aiAsk'), isEmpty);
   });
 
-  Future<void> openAssist(WidgetTester t) async {
+  Future<void> openAssist(WidgetTester t, {bool legacy = false}) async {
     await configureViewport(t, const Size(360, 720));
-    await startRigHome(arguments: const [
+    await startRigHome(arguments: [
       'rig-assist-v1',
-      'rig-appearance-v1',
+      legacy ? 'rig-appearance-v1' : 'rig-appearance-v4',
       'life',
       'anime',
       'off',
-      ''
+      '',
+      if (!legacy) ...['normal', 'home', 'android', '0'],
     ]);
     await _frames(t);
     await _frames(t);
+    expect(find.byKey(const Key('guide-page-0')), findsNothing);
   }
+
+  for (final system in [false, true]) {
+    _homeTest(
+        'Voice feedback on ${system ? "power" : "desktop"} entry preserves history without retrying',
+        (t) async {
+      device.endpoint = Completer<bool>();
+      if (system) {
+        device.powerPress = true;
+        await openAssist(t);
+      } else {
+        await mount(t);
+        await _tab(t, 'companion');
+        expect(device.args('listenStart'), isEmpty);
+        await _tab(t, 'rig-mic');
+      }
+      expect(find.text('正在聆听'), findsOneWidget);
+      device.endpoint!.complete(false);
+      await _frames(t);
+      expect(find.text('没听清，点麦克风再试。'), findsOneWidget);
+      await t.pump(const Duration(seconds: 12));
+      expect(device.args('listenStart'), hasLength(1));
+      expect(device.args('listenStop'), isEmpty);
+
+      await _tab(t, 'rig-control-0');
+      final previous = find.text('系统已确认操作。');
+      expect(previous, findsOneWidget);
+      device.endpoint = Completer<bool>();
+      await _tab(t, 'rig-mic');
+      device.endpoint!
+          .completeError(PlatformException(code: 'voice_no_signal'));
+      await _frames(t);
+      expect(find.text('麦克风没有拾到声音。'), findsOneWidget);
+      expect(previous, findsOneWidget);
+
+      device.listenStartFailure = 'voice_muted';
+      await _tab(t, 'rig-mic');
+      expect(find.text('麦克风已静音或被占用。'), findsOneWidget);
+      expect(previous, findsOneWidget);
+      device.listenStartFailure = null;
+      device.listenStopFailure = 'voice_silent';
+      device.endpoint = Completer<bool>();
+      await _tab(t, 'rig-mic');
+      await _tab(t, 'rig-mic');
+      expect(find.text('没听清，点麦克风再试。'), findsOneWidget);
+      expect(previous, findsOneWidget);
+      await t.pump(const Duration(seconds: 12));
+      expect(device.args('listenStart'), hasLength(4));
+      expect(device.args('listenStop'), hasLength(1));
+      expect(device.args('aiAsk'), isEmpty);
+    });
+  }
+
+  _homeTest('Fresh power press respects edits to a failed voice transcript',
+      (t) async {
+    device.powerPress = true;
+    device.spoken = '为什么会有潮汐？';
+    device.aiError = 'unavailable';
+    device.endpoint = Completer<bool>();
+    await openAssist(t);
+    device.endpoint!.complete(true);
+    await _frames(t);
+    final input = find.byKey(const Key('rig-text'));
+    String draft() => t.widget<TextField>(input).controller!.text;
+    expect(draft(), device.spoken);
+    expect(device.args('listenStart'), hasLength(1));
+
+    device.endpoint = Completer<bool>();
+    device.powerPress = true;
+    await device.emit('assist');
+    await _frames(t);
+    expect(find.text('正在聆听'), findsOneWidget);
+    expect(draft(), isEmpty);
+    device.endpoint!.complete(true);
+    await _frames(t);
+    expect(draft(), device.spoken);
+    // Even editing back to the same wording is an intentional draft.
+    await t.enterText(input, '草稿');
+    await t.enterText(input, device.spoken);
+    device.powerPress = true;
+    await device.emit('assist');
+    await _frames(t);
+    expect(device.args('listenStart'), hasLength(2));
+    expect(device.args('aiAsk'), hasLength(2));
+    expect(draft(), device.spoken);
+  });
+
+  _homeTest('A late power grant cannot overwrite a new keyboard draft',
+      (t) async {
+    final grant = device.assistGrant = Completer<bool>();
+    await openAssist(t);
+    expect(device.args('consumeAssist'), hasLength(1));
+    final input = find.byKey(const Key('rig-text'));
+    await t.enterText(input, '手动输入');
+    grant.complete(true);
+    await _frames(t);
+    expect(t.widget<TextField>(input).controller!.text, '手动输入');
+    expect(device.args('listenStart'), isEmpty);
+    expect(device.args('aiAsk'), isEmpty);
+  });
 
   _homeTest(
       'A power invocation listens once and dispatches one local utterance',
@@ -3190,7 +3300,7 @@ void main() {
   _homeTest(
       'ASSIST opens only a conversation, dismisses back to the previous app',
       (t) async {
-    await openAssist(t);
+    await openAssist(t, legacy: true);
     expect(find.text('设备助手'), findsOneWidget);
     expect(find.byKey(const Key('desktop')), findsNothing);
     expect(device.args('apps'), isEmpty);

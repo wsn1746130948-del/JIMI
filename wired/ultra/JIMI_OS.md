@@ -10,6 +10,16 @@
 - 经典桌面可以从 Jimi 桌面图标临时打开角色界面，已开启全局侧栏的用户也可点「控制中心」。侧栏仅在本进程内留下最多四秒的一次性打开请求，不允许外部 Intent 注入操作。控制中心内的「快捷设置」仍打开 Android 原面板。
 - 主屏幕进程使用 `rig-appearance-v4`。保留 v2 的左侧入口、角色、锁屏偏好、共享构图、性能模式和初始页，以及 v3 的 `controlCenter`（`jimi` 或 `android`，默认使用系统原生面板）。v4 追加引导进度。兼容 v1 至 v3。完整客户端保持同一签名、账号、主题与登录状态。
 
+## 0.4.14 的语音输入与验收
+
+MIX 2（chiron）首先使用 Android 标准麦克风输入。已获授权的一次录音若持续至少一秒却几乎全为零，下一次由用户明确开启时换用另一条输入配置（MIC 与 VOICE_RECOGNITION 之间切换）。选择只保留在桌面进程内。麦克风静音、录音被系统阻止或窗口失焦时结束本次操作，不会切换通道继续录制。其他设备保留原输入配置。
+
+每 20 毫秒按音量、环境噪声、周期性与短时连续性判断人声。约 4.5 秒没有人声即停止，说话后约 0.9 秒安静收尾，单次最多 10 秒。仅对已检测到人声的弱输入做有上限的增益，再由本机 Sherpa 模型转写。语音处理不写录音文件。JimiVoice 日志仅记录输入源编号和结果代码，不记录音频或识别文字。原有本机指令、联网问答和朗读流程不变。
+
+1. 用 `python -B -m unittest discover -s tools -p 'test_rig_speech_gate.py'` 和 `python -B -m unittest discover -s tools -p 'test_rig_voice_session.py'` 检查轻声、噪声、静音、低电平增益、取消与麦克风释放。
+2. 在已解锁的手机上点桌面伙伴再点麦克风，说「现在电量是多少」。另从设置页长按实体电源键约一秒，等显示「正在聆听」后说同一句。两个入口都应显示文字、回答电量并结束收音。此项可以使用本机指令离线验证。
+3. 无声时检查有提示且不自动重新开麦。手动编辑的草稿不应被再次长按覆盖。从后台返回也不应自行录音。合成语音测试和麦克风占用记录均不能替代这两次实机转写。
+
 ## 0.4.13 的首次使用与验收
 
 引导在系统初始化完成、首次进入 Jimi 桌面时运行。原有 LineageOS 初始化、系统认证和开机动画保持不变。仅当桌面私有偏好为空，且安装时间与最后更新时间一致时默认开启。升级、旧宿主或状态无效时不自动打开。不会重置系统的设备初始化标记。
@@ -211,7 +221,7 @@ flutter --no-version-check test --no-pub
 python -B -m unittest discover -s tools -p "test_*.py"
 ```
 
-安装顺序为同签名的 `build/JimiGuard-0.4.5.apk`、`build/Jimi-0.4.13-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
+安装顺序为同签名的 `build/JimiGuard-0.4.5.apk`、`build/Jimi-0.4.14-arm64.apk`。主包只覆盖同签名的 dev.wired.jimirig，不清除数据。独立 Magisk 模块 `build/JIMI-OS-boot.zip` 接管 `/product/media` 的开机动画，需分别检查普通和深色入口。中心为 JIMI，下方为 power by Wired Ultra。18 帧，每秒 8 帧，循环 2.25 秒，裁切后 RGBA 纹理约 27 MiB。按 [AOSP 开机动画格式](https://android.googlesource.com/platform/frameworks/base/+/master/cmds/bootanimation/FORMAT.md) 生成。不会替换更早的厂商标志或启动警告。要恢复原动画，在 Magisk 停用或移除 JIMI OS Boot 并重启。
 
 验收时分别核对两套 HOME 的系统解析结果、按 Home 和返回手势、默认助手、五档频率读数与正常退出、两档节能拒绝授权的行为、无卡或锁屏时的安全边界。隐私测试使用专用测试应用。未经用户选择不可修改现有应用。用假模型验证操作建议拒绝任意命令、过期、失焦和重复点击。真实账号、云端返回和长期温升需单独验证。
 
