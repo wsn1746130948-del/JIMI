@@ -1,6 +1,9 @@
 """Account-scoped cloud narration for Oxygen. The phone only plays signed-in requests."""
+from __future__ import annotations
+
 import asyncio
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 import http.client
 import json
 import os
@@ -8,14 +11,41 @@ from pathlib import Path
 import re
 import tempfile
 import time
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol, TypedDict
 from urllib.parse import urlsplit
 
 from jimi_server_connection import DIRECT_SERVER_URL, LEGACY_SERVER_URL
 
 import jimi_assistant_voice_prefs as prefs
 
+if TYPE_CHECKING:
+    from jimitalk_phone import MobileUI
 
-def _spoken_text(text):
+
+class SpeechClip(NamedTuple):
+    """保留原来的三元组解包方式，给网络响应的每个位置标明含义。"""
+
+    suffix: str
+    content: bytes
+    revision: str
+
+
+class AudioStatus(TypedDict, total=False):
+    available: bool
+    completed: bool  # 旧原生播放器没有这个字段，按时长和进度判断。
+    playing: bool
+    duration: int
+    position: int
+
+
+class AudioService(Protocol):
+    async def assistant_audio(self, path: str, action: str) -> AudioStatus: ...
+
+
+PlaybackState = Literal["idle", "loading", "playing", "paused"]
+
+
+def _spoken_text(text: str) -> str:
     text = re.sub(r"(?ms)^\s*([~\x60]{3,})[^\n]*\n.*?(?:^\s*\1[ \t]*(?=\n|$)|\Z)", " ", text)
     text = re.sub(r"!?\[([^\]\n]*)\]\([^\s)]*\)", r"\1", text)
     text = re.sub(r"https?://[^\s<>\u3000-\u303f\uff00-\uffef]+", "", text)
@@ -44,7 +74,7 @@ _ERRORS = {
 }
 
 
-def _request_clip(base_url, phone, token, voice, part, revision):
+def _request_clip(base_url: str, phone: str, token: str, voice: str, part: str, revision: str) -> SpeechClip:
     # 手机只向 JIMI 申请当前片段。服务端持有厂商密钥，首段返回的配置版本
     # 会随下一段发回，避免管理员中途切换模型后在同一条回答里混用两套配置。
     # A paid request may already have succeeded even when we lose the response.
@@ -79,19 +109,19 @@ def _request_clip(base_url, phone, token, voice, part, revision):
         content = response.read(maximum + 1)
         if not 44 < len(content) <= maximum:
             raise SpeechError("返回的音频无效，请重试")
-        return suffix, content, stamp
+        return SpeechClip(suffix, content, stamp)
     finally:
         conn.close()
 
 
-async def _fetch_clip(base_url, phone, token, voice, part, revision):
+async def _fetch_clip(base_url: str, phone: str, token: str, voice: str, part: str, revision: str) -> SpeechClip:
     try:
         return await asyncio.to_thread(_request_clip, base_url, phone, token, voice, part, revision)
     except (OSError, http.client.HTTPException) as exc:
         raise SpeechError("云端朗读连接失败，请检查网络或 HTTPS 服务") from exc
 
 
-def speech_chunks(text):
+def speech_chunks(text: str) -> Iterator[str]:
     """Short answers stay together. Longer ones get a brief lead and one clip ahead."""
     text = _spoken_text(text)
     offset, first = 0, True
@@ -116,7 +146,7 @@ def speech_chunks(text):
             yield piece.strip()
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class _Reading:
     key: str
     session: dict
@@ -125,32 +155,32 @@ class _Reading:
     server: str
     phone: str
     revision: str = ""
-    pending: object = None
+    pending: asyncio.Task[Path | None] | None = None
     paused: bool = False
-    state: str = "loading"
-    loop: object = None
-    event: object = None
+    state: PlaybackState = "loading"
+    loop: asyncio.AbstractEventLoop | None = None
+    event: asyncio.Event = field(default_factory=asyncio.Event)
 
-    def notify(self):
-        if self.event is not None and not self.loop.is_closed():
+    def notify(self) -> None:
+        if self.loop is not None and not self.loop.is_closed():
             self.loop.call_soon_threadsafe(self.event.set)
 
 
 class AssistantSpeech:
-    def __init__(self, ui, on_change):
+    def __init__(self, ui: MobileUI, on_change: Callable[[], None]) -> None:
         self.ui = ui
         self.changed = on_change
-        self.current = None
+        self.current: _Reading | None = None
 
     @property
-    def auto_enabled(self):
+    def auto_enabled(self) -> bool:
         return prefs.auto_enabled(self.ui) and bool(prefs.voice_options(self.ui))
 
-    def state_for(self, key):
+    def state_for(self, key: str) -> PlaybackState:
         reading = self.current
         return reading.state if reading and reading.key == key else "idle"
 
-    def toggle_auto(self):
+    def toggle_auto(self) -> None:
         enabled = not self.auto_enabled
         if enabled and not prefs.voice_options(self.ui):
             self.ui.show_snack("暂无可用的云端语音模型，请在搜索偏好中查看", True)
@@ -163,7 +193,7 @@ class AssistantSpeech:
         else:
             self.changed()
 
-    def toggle(self, key, text):
+    def toggle(self, key: str, text: str) -> None:
         # 标题按钮 toggle_auto 管的是以后完成的回答。这里管用户点中的具体一条，
         # 同一条暂停/继续，换一条就结束旧任务，不能在每次暂停后重新请求付费合成。
         reading = self.current
@@ -175,24 +205,24 @@ class AssistantSpeech:
         else:
             self._start(key, text)
 
-    def finished(self, key, text):
+    def finished(self, key: str, text: str) -> None:
         if self.auto_enabled and not (self.current and self.current.key == key):
             self._start(key, text)
 
-    def reset(self):
+    def reset(self) -> None:
         reading, self.current = self.current, None
         if reading is not None:
             self._cancel(reading)
             self.changed()
 
-    def _cancel(self, reading):
+    def _cancel(self, reading: _Reading) -> None:
         reading.notify()
         pending = reading.pending
-        if pending is not None and not reading.loop.is_closed():
+        if pending is not None and reading.loop is not None and not reading.loop.is_closed():
             # The network thread can finish, but it cannot create a file or play late audio.
             reading.loop.call_soon_threadsafe(pending.cancel)
 
-    def _start(self, key, text):
+    def _start(self, key: str, text: str) -> None:
         if not text or not self.ui.phone:
             return
         if not prefs.voice_options(self.ui):
@@ -207,14 +237,14 @@ class AssistantSpeech:
         self.changed()
         self.ui.page.run_task(self._run, reading, text)
 
-    def _valid(self, reading):
+    def _valid(self, reading: _Reading) -> bool:
         # 当前播放任务和当前登录会话都要相同。即使是同一个手机号，重新登录后
         # 旧请求也不应写入新作用域，更不能让旧播放器的结束通知覆盖新状态。
         return (self.current is reading and self.ui.session is reading.session
                 and self.ui.phone == reading.phone and self.ui.api.base_url == reading.server
                 and self.ui._cache_scope() == reading.scope and not getattr(self.ui, "_stopped", False))
 
-    async def _ready(self, reading):
+    async def _ready(self, reading: _Reading) -> bool:
         while self._valid(reading) and reading.paused:
             try:
                 await asyncio.wait_for(reading.event.wait(), 1)
@@ -225,24 +255,25 @@ class AssistantSpeech:
                 continue
         return self._valid(reading)
 
-    def _state(self, reading, next_state):
+    def _state(self, reading: _Reading, next_state: PlaybackState) -> None:
         if self._valid(reading) and reading.state != next_state:
             reading.state = next_state
             self.changed()
 
-    async def _play(self, reading, filename, service):
+    async def _play(self, reading: _Reading, filename: Path, service: AudioService) -> None:
         path = str(filename)
+        loop = asyncio.get_running_loop()
         try:
             result = await service.assistant_audio(path, "open")
             paused = False
-            ready_at = reading.loop.time() + 10
+            ready_at = loop.time() + 10
             while self._valid(reading):
                 if not result.get("available"):
                     raise SpeechError("音频暂时无法播放，请确认已更新 JIMI 客户端")
                 if reading.paused != paused:
                     paused = reading.paused
                     result = await service.assistant_audio(path, "pause" if paused else "play")
-                    ready_at = reading.loop.time() + 10
+                    ready_at = loop.time() + 10
                     continue
                 if paused:
                     if not await self._ready(reading):
@@ -257,8 +288,8 @@ class AssistantSpeech:
                     return
                 if result.get("playing"):
                     self._state(reading, "playing")
-                    ready_at = reading.loop.time() + 10
-                elif reading.loop.time() >= ready_at:
+                    ready_at = loop.time() + 10
+                elif loop.time() >= ready_at:
                     raise SpeechError("音频未能开始或继续播放，请重试")
                 try:
                     await asyncio.wait_for(reading.event.wait(), .2)
@@ -272,7 +303,7 @@ class AssistantSpeech:
             # cannot stop a new response or a regular voice message.
             await service.assistant_audio(path, "stop")
 
-    async def _synthesize(self, reading, token, folder, part, staged):
+    async def _synthesize(self, reading: _Reading, token: str, folder: Path, part: str, staged: set[Path]) -> Path | None:
         if not await self._ready(reading):
             return None
         suffix, content, reading.revision = await _fetch_clip(
@@ -286,12 +317,11 @@ class AssistantSpeech:
             output.write(content)
         return path
 
-    async def _run(self, reading, text):
+    async def _run(self, reading: _Reading, text: str) -> None:
         # 一次朗读维护一个正在播的文件和至多一次预取。staged 从创建文件开始跟踪，
         # 正常播完逐个移除；异常、取消或切会话由收尾路径处理还没播到的文件。
         reading.loop = asyncio.get_running_loop()
-        reading.event = asyncio.Event()
-        staged = set()
+        staged: set[Path] = set()
         try:
             if not self._valid(reading):
                 return

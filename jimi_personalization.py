@@ -10,7 +10,7 @@ import re
 import secrets
 import sqlite3
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 import jimi_local_questions as local_questions
 
 from jimi_interest_catalog import (
@@ -20,6 +20,13 @@ from jimi_interest_catalog import (
 
 if TYPE_CHECKING:
     from jimi_assistant_intents import IntentSignal
+    from jimi_reco_mobile import Session
+    from jimitalk_phone import MobileUI
+
+
+_Area = Literal["assistant", "search"]
+_Interest = tuple[str, str, float]  # category, public topic, strength
+_Pool = dict[str, tuple[float, str, str, str]]  # text -> weight, topic, intent, category
 
 
 _SETTING = "enhanced_personalization"
@@ -30,6 +37,8 @@ _ASSISTANT_COOLDOWN = 30 * 60
 _ASSISTANT_TASK_LIFE = 12 * 3600
 _ASSISTANT_FEEDBACK_LIFE = 24 * 3600
 _MAX_LOCAL_TITLES = 48
+_MAX_DETAIL_TOPICS = 24
+_MAX_SEMANTIC_PROMPTS = 48
 _SOURCES = {"chat", "weather"}
 _WEIGHTS = {"search": 2, "assistant": 2, "message": 1, "publish": 4,
             "like": 3, "favorite": 5, "share": 5, "watch": 4, "feature": 2}
@@ -103,7 +112,7 @@ class _Profile:
     pending: list = field(default_factory=list)
     loaded: bool = False
     installed: dict = field(default_factory=dict)
-    recommender: object | None = field(default=None, repr=False)
+    recommender: Session | None = field(default=None, repr=False)
     reco_recent: dict = field(default_factory=dict, repr=False)
     reco_since: int = 0
     installed_task: asyncio.Task | None = None
@@ -1441,7 +1450,7 @@ def basic_public_labels(ui):
     return tuple(ranked[:3])
 
 
-def recommendation_interests(ui):
+def recommendation_interests(ui: MobileUI) -> tuple[_Interest, ...]:
     """Merge observed details with a bounded model contribution for eligible content."""
     profile = getattr(ui, "_personal_interest", None)
     worker = getattr(profile, "recommender", None)
@@ -1518,7 +1527,7 @@ _ACTIVITY_QUESTIONS = {
 }
 
 
-def _detail_questions(parent, name, genre):
+def _detail_questions(parent: str, name: str, genre: bool) -> tuple[tuple[str, str, str], ...]:
     """A work, a genre and an app used to discover works suggest different questions."""
     if prompts := _ACTIVITY_QUESTIONS.get((parent, name)):
         return prompts
@@ -1564,107 +1573,147 @@ def _detail_questions(parent, name, genre):
             ("music", f"《{name}》里有哪些值得听的配乐？", f"{name} 动画原声"))
 
 
-def _candidates(ui, profile, area):
-    from jimi_interest_catalog import GENRE_LABELS
+def _detail_topics(interests: tuple[_Interest, ...], recent: str, anime: bool) -> list[_Interest]:
+    """先给每个领域预留一席，再按原始排名补满。候选和临时去重表都限制在预算内。"""
+    representatives: dict[str, _Interest] = {}
+    strongest: dict[_Interest, None] = {}
+    for row in interests:
+        parent, name, _ = row
+        if name in (recent, BASE_LABELS.get(parent)) or (parent == "anime" and not anime):
+            continue
+        representatives.setdefault(parent, row)
+        if len(representatives) == _MAX_DETAIL_TOPICS:
+            break
+        if len(strongest) < _MAX_DETAIL_TOPICS:
+            strongest[row] = None
+    selected = dict.fromkeys(representatives.values())
+    selected.update(strongest)
+    return [(parent, name, 4 + math.log1p(score)) for parent, name, score in list(selected)[:_MAX_DETAIL_TOPICS]]
 
-    # Only eligible public labels and subject titles enter the local ranker.
-    recent = _recent_title(profile) if ui.feature_enabled("oxygen_anime") else ""
+
+@dataclass(slots=True)
+class _Topics:
+    details: list[_Interest]
+    broad: dict[str, float]
+    conversation_parents: set[str]
+    recent_broad: dict[str, float] = field(default_factory=dict)
+
+
+def _candidate_topics(ui: MobileUI, profile: _Profile, anime: bool, now: float) -> _Topics:
+    recent = _recent_title(profile) if anime else ""
     interests = recommendation_interests(ui)
-    details = [(parent, name, score) for parent, name, score in interests
-               if name != recent and name != BASE_LABELS.get(parent)
-               and (parent != "anime" or ui.feature_enabled("oxygen_anime"))]
-    # Reserve a place for every observed domain before filling from the strongest
-    # details. A frequently played game must not exclude a less frequently used
-    # reading or music app from every future visit.
-    seen_parents, representatives = set(), []
-    for row in details:
-        if row[0] not in seen_parents:
-            representatives.append(row)
-            seen_parents.add(row[0])
-    selected = list(dict.fromkeys([*representatives, *details]))[:24]
-    topics = [(parent, name, 4 + math.log1p(score)) for parent, name, score in selected]
-    # A freshly used app may not yet have two days of usage evidence. Let it
-    # influence this visit immediately, even when a model decode is unavailable.
-    now = time.time()
-    conversation_topics = [(DETAIL_PARENTS[key], DETAIL_LABELS[key], 6 + 2 * (1 - (now - stamp) / 86400))
-                           for key, stamp in local_questions.recent_conversation_details(ui, profile, now)
-                           if DETAIL_PARENTS[key] != "anime" or ui.feature_enabled("oxygen_anime")]
-    topics = conversation_topics + topics
-    recent_broad = {}
+    conversation = [(DETAIL_PARENTS[key], DETAIL_LABELS[key], 6 + 2 * (1 - (now - stamp) / 86400))
+                    for key, stamp in local_questions.recent_conversation_details(ui, profile, now)
+                    if DETAIL_PARENTS[key] != "anime" or anime]
+    topics = _Topics(
+        details=conversation + _detail_topics(interests, recent, anime),
+        broad={parent: score for parent, name, score in interests if name == BASE_LABELS.get(parent)},
+        conversation_parents={parent for parent, _, _ in conversation},
+    )
+    # 近期使用可以影响本次排序，不在这里把它晋升为长期画像。
     for stamp, name in local_questions.recent_app_context(ui, profile, now):
-        parent = _APP_LABEL_PARENTS.get(name)
-        if parent:
+        if parent := _APP_LABEL_PARENTS.get(name):
             strength = 5 + 3 * (1 - (now - stamp) / 1800)
             if name == BASE_LABELS[parent]:
-                recent_broad[parent] = strength
+                topics.recent_broad[parent] = strength
             else:
-                topics.append((parent, name, strength))
+                topics.details.append((parent, name, strength))
     if recent:
-        topics.insert(0, ("anime", recent, 9.5))
-    context = []
-    pool = {}
-    instant = time.monotonic()
+        topics.details.insert(0, ("anime", recent, 9.5))
+    return topics
 
-    def add(text, weight, topic, intent, category):
-        if area == "assistant":
-            hits, feedback_at = profile.assistant_feedback.get(intent, (0, instant))
-            weight += .75 * hits * max(0, 1 - (instant - feedback_at) / _ASSISTANT_FEEDBACK_LIFE)
-        if text not in pool or pool[text][0] < weight:
-            pool[text] = (weight, topic, intent, category)
 
-    if area == "assistant":
-        from jimi_assistant_intents import intent_candidates
-
-        events = [event for event in profile.assistant_recent if event.expires_at > instant]
-        profile.assistant_recent = events
-        for depth, event in enumerate(reversed(events[-5:])):
-            if event.source == "chat" and not source_consent(ui, "chat"):
-                continue
-            remaining = (event.expires_at - instant) / (event.expires_at - event.started_at)
-            for index, (question, topic, intent, category) in enumerate(intent_candidates(event.signal)):
-                if category == "anime" and not ui.feature_enabled("oxygen_anime"):
-                    continue
-                add(question, 7 + event.weight * remaining - .55 * index - .75 * depth,
-                    topic, intent, category)
-                if topic not in context:
-                    context.append(topic)
-
-    detailed_parents = {parent for parent, _, _ in topics}
-    for parent, name, score in topics:
-        context.append(name)
-        for index, (intent, question, query) in enumerate(_detail_questions(parent, name, name in GENRE_LABELS)):
-            add(query if area == "search" else question, score - index * .18, name, intent, parent)
-    categories = []
+def _category_scores(ui: MobileUI, profile: _Profile, topics: _Topics,
+                     now: float, instant: float) -> list[tuple[str, float]]:
     installed, usage = _authorized_app_scores(ui, profile)
-    broad = {parent: score for parent, name, score in interests if name == BASE_LABELS.get(parent)}
     conversation = profile.conversation_hints if source_consent(ui, "chat") else {}
-    specific_conversation_parents = {parent for parent, _, _ in conversation_topics}
+    # 聊天已提供具体题材时，不再用同一条线索额外抬高所属大类。
+    detail_parents = {parent for parent, _, _ in topics.details} - topics.conversation_parents
+    categories = []
     for category in _PROMPTS:
         value = profile.entries.get(category)
         score = 0 if value is None else _decayed(value[0], value[1], now)
         if synced := profile.shared.get(category):
             score = max(score, _decayed(*synced, now))
-        if category not in specific_conversation_parents and (pending := conversation.get(category)):
+        if category not in topics.conversation_parents and (pending := conversation.get(category)):
             score = max(score, _decayed(*pending, now))
-        score += 2 if profile.short.get(category, 0) > time.monotonic() else 0
+        score += 2 if profile.short.get(category, 0) > instant else 0
         score += installed.get(category, 0) + usage.get(category, 0) * 2
-        score += broad.get(category, 0)
-        if score or category in recent_broad or (category in detailed_parents and category not in specific_conversation_parents):
+        score += topics.broad.get(category, 0)
+        if score or category in topics.recent_broad or category in detail_parents:
             categories.append((category, score))
-    for category, score in sorted(categories, key=lambda row: -row[1]):
-        context.append(_WORDS[category][0])
-        for index, prompts in enumerate((_PROMPTS[category], _MORE_PROMPTS[category])):
-            weight = max(1.5 + math.log1p(score), recent_broad.get(category, 0)) - index * .25
-            add(prompts[area == "search"], weight, category, ("discover", "starter")[index], category)
-    for index, prompt in enumerate(_DEFAULT[area]):
-        add(prompt, 0, prompt, f"general{index}", prompt)
-    # Sparse profiles can run out of personal cards while the decoder is still
-    # working. Public discovery is last in line and never becomes profile evidence.
-    for catalogue in (_PROMPTS, _MORE_PROMPTS):
-        for category, pair in catalogue.items():
-            if category != "anime" or ui.feature_enabled("oxygen_anime"):
-                add(pair[area == "search"], -.25, category, "explore", category)
-    return "，".join(dict.fromkeys(context))[:240], pool
+    return sorted(categories, key=lambda row: -row[1])
+
+
+@dataclass(slots=True)
+class _CandidatePool:
+    """仅在本次回退排序期间持有。相同文字保留最高分，平分时沿用先出现的来源。"""
+    area: _Area
+    anime: bool
+    profile: _Profile
+    instant: float
+    rows: _Pool = field(default_factory=dict)
+    context: dict[str, None] = field(default_factory=dict)
+
+    def add(self, text: str, weight: float, topic: str, intent: str, category: str) -> None:
+        if self.area == "assistant":
+            hits, feedback_at = self.profile.assistant_feedback.get(intent, (0, self.instant))
+            weight += .75 * hits * max(0, 1 - (self.instant - feedback_at) / _ASSISTANT_FEEDBACK_LIFE)
+        existing = self.rows.get(text)
+        if existing is None or existing[0] < weight:
+            self.rows[text] = (weight, topic, intent, category)
+
+    def add_intents(self, ui: MobileUI) -> None:
+        from jimi_assistant_intents import intent_candidates
+
+        events = [event for event in self.profile.assistant_recent if event.expires_at > self.instant]
+        self.profile.assistant_recent = events
+        for depth, event in enumerate(reversed(events[-5:])):
+            if event.source == "chat" and not source_consent(ui, "chat"):
+                continue
+            remaining = (event.expires_at - self.instant) / (event.expires_at - event.started_at)
+            for index, (question, topic, intent, category) in enumerate(intent_candidates(event.signal)):
+                if category == "anime" and not self.anime:
+                    continue
+                self.add(question, 7 + event.weight * remaining - .55 * index - .75 * depth,
+                         topic, intent, category)
+                self.context[topic] = None
+
+    def add_details(self, details: list[_Interest]) -> None:
+        for parent, name, score in details:
+            self.context[name] = None
+            choices = _detail_questions(parent, name, name in GENRE_LABELS)
+            for index, (intent, question, query) in enumerate(choices):
+                self.add(query if self.area == "search" else question, score - index * .18, name, intent, parent)
+
+    def add_category(self, category: str, score: float, recent: float) -> None:
+        self.context[_WORDS[category][0]] = None
+        weight = max(1.5 + math.log1p(score), recent)
+        self.add(_PROMPTS[category][self.area == "search"], weight, category, "discover", category)
+        self.add(_MORE_PROMPTS[category][self.area == "search"], weight - .25, category, "starter", category)
+
+    def add_defaults(self) -> None:
+        # 公开文案最后才补位，不进入模型上下文或画像。
+        for index, prompt in enumerate(_DEFAULT[self.area]):
+            self.add(prompt, 0, prompt, f"general{index}", prompt)
+        for catalogue in (_PROMPTS, _MORE_PROMPTS):
+            for category, pair in catalogue.items():
+                if category != "anime" or self.anime:
+                    self.add(pair[self.area == "search"], -.25, category, "explore", category)
+
+
+def _candidates(ui: MobileUI, profile: _Profile, area: _Area) -> tuple[str, _Pool]:
+    anime = ui.feature_enabled("oxygen_anime")
+    now = time.time()
+    topics = _candidate_topics(ui, profile, anime, now)
+    pool = _CandidatePool(area, anime, profile, time.monotonic())
+    if area == "assistant":
+        pool.add_intents(ui)
+    pool.add_details(topics.details)
+    for category, score in _category_scores(ui, profile, topics, now, pool.instant):
+        pool.add_category(category, score, topics.recent_broad.get(category, 0))
+    pool.add_defaults()
+    return "，".join(pool.context)[:240], pool.rows
 
 
 def _fingerprint(text):
@@ -1684,7 +1733,7 @@ def _restore_shown(profile, saved):
         profile.shown[area] = list(dict.fromkeys([*profile.shown.get(area, ()), *previous]))[:48]
 
 
-def begin_suggestion_visit(ui, area):
+def begin_suggestion_visit(ui: MobileUI, area: _Area) -> None:
     # “重新进入一次”与“当前页重绘一次”不同。只在前者推进访问轮次，
     # 否则键盘弹出、主题重绘和异步数据返回都可能让用户刚要点的词换掉。
     if area not in _DEFAULT:
@@ -1715,7 +1764,7 @@ def begin_suggestion_visit(ui, area):
             profile.assistant_excluded = frozenset(profile.assistant_impressions)
 
 
-def advance_search_slate(ui):
+def advance_search_slate(ui: MobileUI) -> None:
     """Rank the next three placeholders without starting another decode per slide."""
     profile = _profile(ui)
     if profile is None:
@@ -1727,7 +1776,7 @@ def advance_search_slate(ui):
         profile.visit_seen["search"] = set()
 
 
-def remember_suggestions(ui, area, texts):
+def remember_suggestions(ui: MobileUI, area: _Area, texts: tuple[str, ...] | list[str]) -> None:
     profile = getattr(ui, "_personal_interest", None)
     if profile is None or not _attached(ui, profile):
         basic = getattr(ui, "_basic_suggestion_visits", None)
@@ -1765,7 +1814,7 @@ def remember_suggestions(ui, area, texts):
         _save_projection(ui, profile)
 
 
-def _rank(pool, model_scores, previous):
+def _rank(pool: _Pool, model_scores: dict[str, float], previous: tuple[str, ...]) -> tuple[str, ...]:
     # Only impressions from a completed visit/rotation affect this slate.
     # Rebuilding the widget or finishing inference cannot consume a suggestion.
     age = {key: index for index, key in enumerate(previous)}
@@ -1812,42 +1861,99 @@ def _rank(pool, model_scores, previous):
     return tuple(selected)
 
 
-def suggestions(ui, area) -> tuple[str, ...]:
-    # 调试推荐先认清分支。无增强画像时看基础收藏和默认文案；有存活的手机
-    # Session 时直接读它的排序批次；未接入该会话的宿主才会继续走 _candidates
-    # 和下方的本地问题生成路径。仅改 _DEFAULT 无法修改已完成排序的推荐。
+def _basic_suggestions(ui: MobileUI, area: _Area) -> tuple[str, ...]:
+    # Basic suggestions reuse the public catalogue's wording; this path opens
+    # neither the profile journal nor the local model or Android permission APIs.
+    anime = ui.feature_enabled("oxygen_anime")
+    pool: _Pool = {}
+    for parent, name, score in recommendation_interests(ui):
+        if parent == "anime" and not anime:
+            continue
+        if name == BASE_LABELS.get(parent):
+            choices = (("discover", *_PROMPTS[parent]), ("starter", *_MORE_PROMPTS[parent]))
+        else:
+            choices = _detail_questions(parent, name, name in GENRE_LABELS)
+        for index, (intent, question, query) in enumerate(choices):
+            pool[query if area == "search" else question] = (
+                score + (2 if name != BASE_LABELS.get(parent) else 0) - .1 * index, name, intent, parent)
+    for text in _DEFAULT[area]:
+        pool.setdefault(text, (0, text, text, text))
+    state = getattr(ui, "_basic_suggestion_visits", None)
+    if state and state[0] == (_settings_scope(ui), id(ui.session)) and area in state[1]:
+        # Basic mode uses only a public catalogue and a volatile visit counter.
+        public = [pair[area == "search"] for catalog in (_PROMPTS, _MORE_PROMPTS)
+                  for category, pair in catalog.items() if category != "anime" or anime]
+        visit, previous, _ = state[1][area]
+        for index in range(3):
+            text = public[(visit * 3 + index) % len(public)]
+            pool.setdefault(text, (.3 - index * .05, text, text, text))
+        return _rank(pool, {}, previous)
+    return _rank(pool, {}, ())
+
+
+def _semantic_candidates(pool: _Pool) -> tuple[str, ...]:
+    """Model2Vec 每批最多 48 句，先保证不同主题都有机会，再用同主题的变体补齐。"""
+    representatives: dict[str, str] = {}
+    for text, (_, topic, _, _) in pool.items():
+        representatives.setdefault(topic, text)
+        if len(representatives) == _MAX_SEMANTIC_PROMPTS:
+            return tuple(representatives.values())
+    chosen = dict.fromkeys(representatives.values())
+    for text in pool:
+        chosen[text] = None
+        if len(chosen) == _MAX_SEMANTIC_PROMPTS:
+            break
+    return tuple(chosen)
+
+
+def _decoder_topics(profile: _Profile, area: _Area, context: str, pool: _Pool,
+                    selected: tuple[str, ...]) -> tuple[str, ...]:
+    # 在新一轮访问中优先尝试本轮选中的兴趣。同次访问的异步重绘复用顺序，避免反复解码。
+    interests = tuple(filter(None, context.split("，")))
+    selection = (profile.questions.visits.get(area, 0), interests)
+    cached = profile.questions.topic_selection.get(area)
+    if cached is None or cached[0] != selection:
+        selected_topics = (pool[text][1] for text in selected if pool[text][1] in interests)
+        cached = selection, tuple(dict.fromkeys((*selected_topics, *interests)))
+        profile.questions.topic_selection[area] = cached
+    return cached[1]
+
+
+def _fallback_suggestions(ui: MobileUI, profile: _Profile, area: _Area) -> tuple[str, ...]:
+    context, pool = _candidates(ui, profile, area)
+    if excluded := local_questions.excluded_categories(profile):
+        pool = {text: row for text, row in pool.items() if row[3] not in excluded}
+    if area == "assistant" and profile.assistant_excluded:
+        pool = {text: row for text, row in pool.items() if _fingerprint(text) not in profile.assistant_excluded}
+    _schedule_usage_read(ui, profile)
+    _schedule_model(ui, profile, area, context, _semantic_candidates(pool))
+    selected = _rank(pool, profile.model_scores.get(area, {}), profile.visit_history.get(area, ()))
+    topics = _decoder_topics(profile, area, context, pool, selected)
+    generated = local_questions.recommendation(
+        ui, profile, area, topics, _refresh_suggestion_views, ranked=selected, count=3 if area == "assistant" else 1)
+    if area == "assistant":
+        profile.assistant_styles = {text: pool[text][2] for text in selected}
+    if not generated:
+        return selected
+    replies = profile.questions.slates.get(area)
+    ready = profile.questions.results.get(area)
+    matched = ready and replies and replies[0] == ready[0] and generated == ready[1]
+    generated_rows = replies[1] if matched else (generated,)
+    if area == "search":
+        previous = profile.visit_history.get(area, ())
+        generated_rows = tuple(text for text in generated_rows if _fingerprint(text) not in previous)
+    if area == "assistant":
+        profile.assistant_styles.update(dict.fromkeys(generated_rows, "local_followup"))
+    return tuple(dict.fromkeys((*generated_rows, *selected)))[:3]
+
+
+def suggestions(ui: MobileUI, area: _Area) -> tuple[str, ...]:
+    """手机端只读已完成的排序批次。基础模式和未挂接 Session 的宿主走各自的独立路径。"""
     if area not in _DEFAULT or not getattr(ui, "oxygen_active", False):
         return ()
     profile = _profile(ui)
     if profile is None:
-        if not basic_enabled(ui):
-            return ()
-        # Basic suggestions reuse the public catalogue's wording; this path opens
-        # neither the profile journal nor the local model or Android permission APIs.
-        pool = {}
-        for parent, name, score in recommendation_interests(ui):
-            if parent == "anime" and not ui.feature_enabled("oxygen_anime"):
-                continue
-            if name == BASE_LABELS.get(parent):
-                choices = (("discover", *_PROMPTS[parent]), ("starter", *_MORE_PROMPTS[parent]))
-            else:
-                choices = _detail_questions(parent, name, name in GENRE_LABELS)
-            for index, (intent, question, query) in enumerate(choices):
-                pool[query if area == "search" else question] = (
-                    score + (2 if name != BASE_LABELS.get(parent) else 0) - .1 * index, name, intent, parent)
-        for text in _DEFAULT[area]:
-            pool.setdefault(text, (0, text, text, text))
-        state = getattr(ui, "_basic_suggestion_visits", None)
-        if state and state[0] == (_settings_scope(ui), id(ui.session)) and area in state[1]:
-            # Basic mode uses only a public catalogue and a volatile visit counter.
-            public = [pair[area == "search"] for catalog in (_PROMPTS, _MORE_PROMPTS)
-                      for category, pair in catalog.items() if category != "anime" or ui.feature_enabled("oxygen_anime")]
-            visit, previous, _ = state[1][area]
-            for index in range(3):
-                text = public[(visit * 3 + index) % len(public)]
-                pool.setdefault(text, (.3 - index * .05, text, text, text))
-            return _rank(pool, {}, previous)
-        return _rank(pool, {}, ())
+        return _basic_suggestions(ui, area) if basic_enabled(ui) else ()
     if (worker := profile.recommender) is not None and worker.alive():
         _schedule_usage_read(ui, profile)
         slate = worker.slates.get(area)
@@ -1857,47 +1963,10 @@ def suggestions(ui, area) -> tuple[str, ...]:
             return slate.texts
         # A cold engine is warming on the worker. Don't start another model
         # on the UI thread and don't flash another account's results.
-        return tuple(q for q in _DEFAULT[area] if ui.feature_enabled("oxygen_anime") or "番剧" not in q)
-    context, pool = _candidates(ui, profile, area)
-    if excluded := local_questions.excluded_categories(profile):
-        pool = {text: row for text, row in pool.items() if row[3] not in excluded}
-    if area == "assistant" and profile.assistant_excluded:
-        pool = {text: row for text, row in pool.items() if _fingerprint(text) not in profile.assistant_excluded}
-    _schedule_usage_read(ui, profile)
-    # Model2Vec scores up to 48 texts. Give each eligible subject one entry
-    # before spending the remaining budget on alternative questions about it.
-    representatives = {}
-    for text, (_, topic, _, _) in pool.items():
-        representatives.setdefault(topic, text)
-    semantic_candidates = tuple(dict.fromkeys((*representatives.values(), *pool)))[:48]
-    _schedule_model(ui, profile, area, context, semantic_candidates)
-    selected = _rank(pool, profile.model_scores.get(area, {}), profile.visit_history.get(area, ()))
-    # Let the decoder work on the newly selected interests too. Passing the
-    # first four lifetime favourites here produces the same topics every visit
-    # even when the ranker has already found fresh evidence.
-    interests = tuple(filter(None, context.split("，")))
-    selection = (profile.questions.visits.get(area, 0), interests)
-    cached = profile.questions.topic_selection.get(area)
-    if cached is None or cached[0] != selection:
-        selected_topics = (pool[text][1] for text in selected if pool[text][1] in interests)
-        cached = selection, tuple(dict.fromkeys((*selected_topics, *interests)))
-        profile.questions.topic_selection[area] = cached
-    topics = cached[1]
-    generated = local_questions.recommendation(ui, profile, area, topics,
-                                               _refresh_suggestion_views, ranked=selected, count=3 if area == "assistant" else 1)
-    if area == "assistant":
-        profile.assistant_styles = {text: pool[text][2] for text in selected}
-    if generated:
-        replies = profile.questions.slates.get(area)
-        ready = profile.questions.results.get(area)
-        generated_rows = replies[1] if ready and replies and replies[0] == ready[0] and generated == ready[1] else (generated,)
-        if area == "search":
-            previous = profile.visit_history.get(area, ())
-            generated_rows = tuple(text for text in generated_rows if _fingerprint(text) not in previous)
-        if area == "assistant":
-            profile.assistant_styles.update(dict.fromkeys(generated_rows, "local_followup"))
-        selected = tuple(dict.fromkeys((*generated_rows, *selected)))[:3]
-    return selected
+        if ui.feature_enabled("oxygen_anime"):
+            return _DEFAULT[area]
+        return tuple(q for q in _DEFAULT[area] if "番剧" not in q)
+    return _fallback_suggestions(ui, profile, area)
 
 
 def _app_category_scores(values, *, usage=False):
@@ -2260,7 +2329,7 @@ def _invalidate_model(profile):
     profile.portrait_due = 0
 
 
-def _refresh_suggestion_views(ui, area=None):
+def _refresh_suggestion_views(ui: MobileUI, area: _Area | None = None) -> None:
     if area is None:
         if (profile := getattr(ui, "_personal_interest", None)) is not None:
             _schedule_portrait(ui, profile)
@@ -2270,7 +2339,8 @@ def _refresh_suggestion_views(ui, area=None):
         assistant.refresh_welcome()
 
 
-def _schedule_model(ui, profile, area, context, candidates):
+def _schedule_model(ui: MobileUI, profile: _Profile, area: _Area,
+                    context: str, candidates: tuple[str, ...]) -> None:
     if not model_enabled(ui):
         return
     from jimi_personalization_model import model_ready

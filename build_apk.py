@@ -61,6 +61,8 @@ REQUIRED_APP_FILES = (
     "jimi_feature_flags.py", "jimi_feature_flags_ui.py",
     "jimi_chat_composer.py", "jimi_chat_media.py",
     "jimi_oxygen.py", "jimi_oxygen_feed.py", "jimi_oxygen_search.py",
+    "jimi_feed_search.py", "jimi_feed_search_ui.py",
+    "jimi_chat_bubbles.py", "jimi_contact_requests.py",
     "jimi_personalization.py", "jimi_personalization_model.py", "jimi_personalization_sync.py",
     "jimi_reco_mobile.py",
     *(f"jimi_reco/{part}.py" for part in (

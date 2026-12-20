@@ -30,6 +30,22 @@ class LocalPersonalizationTests(unittest.TestCase):
         profile.set_installed_decision(self.ui, True)
         self.assertTrue(asyncio.run(profile.read_installed_apps(self.ui, self.ui.session)))
 
+    def test_domain_reservation_survives_more_than_24_stronger_topics(self):
+        games = tuple(("games", f"游戏 {i}", 99 - i) for i in range(30))
+        other = (("anime", "昨日追番", 6), ("anime", "新番", 5), ("music", "吉他", 4))
+        for anime in (False, True):
+            details = profile._detail_topics((*games, *other), "昨日追番", anime)
+            names = [row[1] for row in details]
+            expected = ["游戏 0", *(["新番"] if anime else []), "吉他"]
+            self.assertEqual(names, expected + [f"游戏 {i}" for i in range(1, 25 - len(expected))])
+
+    def test_semantic_budget_prefers_one_per_topic_before_variants(self):
+        for count in (0, 1, 24, 35, 48, 51):
+            pool = {f"{topic}-{index}": (1., str(topic), "starter", "games")
+                    for topic in range(count) for index in range(2)}
+            expected = tuple(f"{topic}-{index}" for index in range(2) for topic in range(count))[:48]
+            self.assertEqual(profile._semantic_candidates(pool), expected)
+
     def test_dwell_is_short_only_and_video_exposure_is_inert(self):
         profile.set_consent(self.ui, True)
         local = self.ui._personal_interest

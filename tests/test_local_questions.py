@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import jimi_local_questions as q
 import jimi_personalization as p
@@ -26,6 +26,29 @@ def account():
 
 
 class LocalQuestionTests(unittest.TestCase):
+    def test_turn_respects_recent_break_and_uses_other_topics_for_secondary_cards(self):
+        source = ("assistant", 5, (("本人发言", "我想换换脑子"),), ("王者荣耀", "吉他"))
+        self.assertEqual(q._turn_snapshot(source, 1, 1), source)
+        active = ("assistant", 5, (("本人发言", "游戏怎么玩"),), ("王者荣耀", "吉他"))
+        self.assertEqual(q._turn_snapshot(active, 0, 1), active)
+        self.assertEqual(q._turn_snapshot(active, 1, 1), ("assistant", 5, (), ("吉他",)))
+
+    def test_empty_decodes_stop_after_two_calls_and_do_not_restart_on_repaint(self):
+        async def run():
+            ui, profile = account()
+            bridge = SimpleNamespace(generate_local_question=AsyncMock(return_value=""))
+            ui._app_icon_service = lambda: bridge
+            redraw = Mock()
+            ui.page.run_task.reset_mock()
+            self.assertEqual(q.recommendation(ui, profile, "assistant", (), redraw, count=3), "")
+            await ui.page.run_task.call_args.args[0]()
+            self.assertEqual(bridge.generate_local_question.await_count, 2)
+            self.assertFalse(profile.questions.working)
+            self.assertEqual(q.recommendation(ui, profile, "assistant", (), redraw, count=3), "")
+            self.assertEqual(ui.page.run_task.call_count, 1)
+            redraw.assert_called_once_with(ui, "assistant")
+        asyncio.run(run())
+
     def test_acknowledged_chat_refreshes_only_visible_suggestions_once_after_history_scan(self):
         from jimi_personalization_sync import Journal, chat_candidates
 
@@ -362,8 +385,9 @@ class LocalQuestionTests(unittest.TestCase):
             await f(*args)
             self.assertEqual(get(), choices[2])
             self.assertEqual(bridge.rank_local_question.await_args.args[2], list(choices))
-            self.assertEqual(q.recommendation(ui, profile, "search", ("咖啡",), redraw,
-                                              ranked=choices[::-1]), choices[2])
+            with patch.object(q, "_fresh_choices", side_effect=AssertionError("重复筛选已生成的候选")):
+                self.assertEqual(q.recommendation(ui, profile, "search", ("咖啡",), redraw,
+                                                  ranked=choices[::-1]), choices[2])
             self.assertFalse(queue)
             p.begin_suggestion_visit(ui, "search")
             self.assertEqual(get(), "")

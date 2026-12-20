@@ -45,6 +45,7 @@ import secrets
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -91,6 +92,7 @@ from jimi_feedback_ui import Feedback
 from jimi_chat_composer import ChatComposer, ai_composer, search_composer
 from jimi_search_suggestions import SearchSuggestions
 from jimi_chat_media import ChatMedia
+from jimi_chat_bubbles import AI_THINKING_TEXT as AI_THINKING_TEXT, ChatSender, build_message_row, message_snapshot
 from jimi_floating_ball import FloatingShortcuts
 
 
@@ -101,7 +103,6 @@ UPDATE_CHANNEL = "mobile"
 
 AI_NAME = "小基米"
 AI_ID = "__jimi_ai__"
-AI_THINKING_TEXT = "正在哈气中…"
 FOLLOWUP_USER_LABEL = "用户"
 GROUP_AI_PROMPT = (
     "你是一只可爱的猫娘，群主是你的主人，群友是你的好朋友，"
@@ -454,6 +455,20 @@ def _atomic_json_write(path: Path, value: Any) -> None:
 
 class LocalSettingsError(Exception):
     """启动前无法安全读取包含当前登录期标识的本机设置。"""
+
+
+_cache_revision_lock = threading.Lock()
+_last_cache_revision = 0
+
+
+def _next_cache_revision() -> int:
+    """在快照入队时分配严格递增的版本，保持已有 SQLite 纳秒时间戳格式。"""
+    # 系统时钟在连续两次调用中可能相同，甚至回拨。旧任务即使最后落盘，
+    # 也不能用同一版本覆盖后来的确认。锁只保护一个整数，不覆盖编码或磁盘操作。
+    global _last_cache_revision
+    with _cache_revision_lock:
+        _last_cache_revision = max(time.time_ns(), _last_cache_revision + 1)
+        return _last_cache_revision
 
 
 class LocalStore:
@@ -2160,7 +2175,7 @@ class MobileUI:
         if token is not None:
             self._performance.remember_chat(scope, name, value)
         try:
-            self.page.run_task(self._write_local_cache, scope, name, payload, time.time_ns(), token,
+            self.page.run_task(self._write_local_cache, scope, name, payload, _next_cache_revision(), token,
                                self._outgoing_cache_snapshot(scope, name))
         except Exception:
             self._performance.finish_cache_write(token)
@@ -7452,269 +7467,9 @@ class MobileUI:
 
     @feature_action("add_friend")
     def open_add_friend_dialog(self, _: Any = None) -> None:
-        # 好友申请与入群查询由表单状态驱动；异步结果须回填发起它的表单。
-        scope = self._cache_scope()
-        field = self.input_field(
-            "好友手机号", prefix_icon=ft.Icons.PERSON_SEARCH_ROUNDED
-        )
-        status = ft.Text("", size=12, color=self.palette.danger)
-        sending_indicator = ft.ProgressRing(width=18, height=18, stroke_width=2, visible=False,
-                                            color=self.palette.accent)
-        group_preview = ft.Container(visible=False, padding=12, border_radius=16, bgcolor=self.palette.input)
-        mode = "friend"
-        submitting = False
-        group_requesting = False
-        sent_targets: set[str] = set()
-        sent_groups: set[str] = set()
-        pending_list = self._dialog_member_list([])
-        pending_list.spacing = 8
-
-        def request_key(record: dict[str, Any]) -> tuple[str, str]:
-            return str(record.get("kind") or "friend"), str(record.get("id") or "")
-
-        def render_requests() -> None:
-            if scope != self._cache_scope():
-                return
-            pending_list.controls = []
-            for item in self.pending_friend_requests():
-                key = request_key(item)
-                waiting = row_busy.get(key)
-                visuals = {"spinner": ft.ProgressRing(width=18, height=18, stroke_width=2,
-                                                       color=self.palette.accent, visible=bool(waiting))}
-                async def respond(event: Any, record=dict(item), controls=visuals) -> None:
-                    key = request_key(record)
-                    is_group_request = record.get("kind") == "group"
-                    if (row_busy.get(key) or scope != self._cache_scope()
-                            or not any(request_key(r) == key for r in self.pending_friend_requests())):
-                        return
-                    decision = event.control.data
-                    row_busy[key] = decision
-                    for button in controls['buttons']:
-                        button.disabled = True
-                    controls['spinner'].visible = True
-                    status.value = ("正在同意入群…" if is_group_request else "正在添加好友…") if decision == "accept" else "正在处理申请…"
-                    status.color = self.palette.subtext
-                    self.page.update()
-                    try:
-                        endpoint = "/api/respond_group_request" if is_group_request else "/api/respond_friend_request"
-                        result = await self.call_api(self.api.post, endpoint,
-                            {"phone": self.phone, "request_id": record['id'], "decision": decision})
-                        if scope != self._cache_scope():
-                            return
-                        state = result.get('state') or ('accepted' if decision == 'accept' else 'rejected')
-                        if state == 'accepted':
-                            if is_group_request:
-                                group = result.get("group")
-                                if isinstance(group, dict) and group.get("id"):
-                                    self.groups = [dict(group) if str(g.get("id")) == str(group["id"]) else g for g in self.groups]
-                                    if not any(str(g.get("id")) == str(group["id"]) for g in self.groups):
-                                        self.groups.append(dict(group))
-                                    self._queue_cache("contacts", {"friends": self.friends, "groups": self.groups})
-                            else:
-                                profile = result.get('friend')
-                                profile = dict(profile) if isinstance(profile, dict) else {
-                                    key: record.get(key) for key in ('phone', 'nickname', 'avatar', 'uid')}
-                                if profile.get('phone') and not any(str(f.get('phone')) == str(profile['phone']) for f in self.friends):
-                                    self.friends.append(profile)
-                                    self._queue_cache("contacts", {"friends": self.friends, "groups": self.groups})
-                            if self.active_tab == "chat" and self.active_chat is None:
-                                self.render_contact_list(update=False)
-                        self._friend_requests = [r for r in self.pending_friend_requests() if request_key(r) != key]
-                        self._contacts_local_revision[scope] = self._contacts_local_revision.get(scope, 0) + 1
-                        self._queue_cache("friend_requests", {"items": self._friend_requests})
-                        self._update_friend_request_badge()
-                        status.value = str(result.get("msg") or "已处理")
-                        status.color = self.palette.accent
-                        self.page.update()
-                        self.page.run_task(self.refresh_contacts, True)
-                    except ApiError as exc:
-                        status.value = str(exc)
-                        status.color = self.palette.danger
-                    finally:
-                        row_busy.pop(key, None)
-                        if scope == self._cache_scope():
-                            if getattr(self, "_refresh_friend_requests_dialog", None) is render_requests:
-                                render_requests()
-                            self.page.update()
-                visuals['buttons'] = [ft.TextButton("同意", data="accept", on_click=respond, disabled=bool(waiting)),
-                                      ft.TextButton("拒绝", data="reject", on_click=respond, disabled=bool(waiting))]
-                description = (
-                    f"{self._chat_display_name(item)} 申请加入 {item.get('group_name') or '群聊'}（{item.get('group_number') or ''}）"
-                    if item.get("kind") == "group" else
-                    f"{item.get('nickname') or item.get('phone')} · {item.get('phone')}"
-                )
-                pending_list.controls.append(ft.Column(tight=True, spacing=2, controls=[
-                    ft.Text(description, size=13, color=self.palette.text),
-                    ft.Row(controls=[*visuals['buttons'], visuals['spinner']])]))
-            pending_list.height = 192 if pending_list.controls else 28
-            if not pending_list.controls:
-                pending_list.controls = [ft.Text("暂无待处理的好友或入群申请", size=13, color=self.palette.subtext)]
-        row_busy = {}
-        self._refresh_friend_requests_dialog = render_requests
-        render_requests()
-
-        def current_dialog() -> bool:
-            return scope == self._cache_scope() and getattr(self, "_refresh_friend_requests_dialog", None) is render_requests
-
-        def search_changed(_: Any = None) -> None:
-            if (current_dialog() and mode == "group"
-                    and (group_preview.visible or group_preview.content is not None)):
-                group_preview.visible = False
-                group_preview.content = None
-                group_preview.update()
-
-        field.on_change = search_changed
-
-        def show_group_preview(group: dict[str, Any]) -> None:
-            number = str(group.get("group_number") or "")
-            member = bool(group.get("is_member"))
-            already_sent = number in sent_groups
-
-            async def apply(event: Any) -> None:
-                nonlocal group_requesting
-                if (submitting or group_requesting or not current_dialog() or mode != "group"
-                        or not group_preview.visible or group_preview.content is not preview_content):
-                    return
-                button = event.control
-                if button.disabled or member or number in sent_groups:
-                    return
-                group_requesting = True
-                button.disabled = True
-                button.content = "发送中…"
-                sending_indicator.visible = True
-                status.value = "正在发送入群申请…"
-                status.color = self.palette.subtext
-                self.page.update()
-                try:
-                    result = await self.call_api(self.api.request_group_join, self.phone, number)
-                    if not current_dialog():
-                        return
-                    sent_groups.add(number)
-                    button.content = "已在群内" if result.get("state") == "member" else "已申请"
-                    status.value = str(result.get("msg") or "入群申请已发送，等待群主处理")
-                    status.color = self.palette.accent
-                    self.page.update()
-                    self.page.run_task(self.refresh_contacts, True)
-                except ApiError as exc:
-                    if current_dialog():
-                        status.value = str(exc)
-                        status.color = self.palette.danger
-                        button.disabled = False
-                        button.content = "申请入群"
-                finally:
-                    group_requesting = False
-                    sending_indicator.visible = False
-                    if current_dialog():
-                        self.page.update()
-
-            join_button = ft.TextButton("已在群内" if member else "已申请" if already_sent else "申请入群",
-                                        disabled=member or already_sent, on_click=apply)
-            preview_content = ft.Row(spacing=10, controls=[
-                self.avatar(str(group.get("name") or "群聊"), str(group.get("avatar") or ""), radius=23, is_group=True),
-                ft.Container(expand=True, content=ft.Column(tight=True, spacing=4, controls=[
-                    ft.Text(str(group.get("name") or "群聊"), size=14, color=self.palette.text,
-                            weight=ft.FontWeight.W_600, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
-                    ft.Text(f"群号 {number} · {group.get('member_count', 0)}人", size=11, color=self.palette.subtext),
-                ])), join_button,
-            ])
-            group_preview.content = preview_content
-            group_preview.visible = True
-
-        def switch_mode(event: Any) -> None:
-            nonlocal mode
-            if submitting or group_requesting or not current_dialog():
-                return
-            mode = str(event.control.data)
-            field.hint_text = "群号" if mode == "group" else "好友手机号"
-            field.value = ""
-            status.value = ""
-            group_preview.visible = False
-            group_preview.content = None
-            add_button.content = "搜索" if mode == "group" else "添加"
-            for button in mode_row.controls:
-                button.style = ft.ButtonStyle(
-                    color=self.palette.accent if button.data == mode else self.palette.subtext,
-                    overlay_color="#00000000" if self.liquid_ui else None)
-            self.page.update()
-
-        mode_row = ft.Row(spacing=8, controls=[
-            ft.TextButton("添加好友", data="friend", on_click=switch_mode, style=ft.ButtonStyle(color=self.palette.accent)),
-            ft.TextButton("搜索群聊", data="group", on_click=switch_mode, style=ft.ButtonStyle(color=self.palette.subtext)),
-        ])
-
-        async def confirm(_: Any = None) -> None:
-            nonlocal submitting
-            if submitting or group_requesting or not current_dialog():
-                return
-            target = str(field.value or "").strip()
-            if not target:
-                status.value = "请输入群号" if mode == "group" else "请输入手机号"
-                self.page.update()
-                return
-            if mode == "group" and not re.fullmatch(r"[1-9][0-9]{6}", target):
-                status.value = "请输入7位数字群号"
-                status.color = self.palette.danger
-                self.page.update()
-                return
-            if mode == "friend" and target in sent_targets:
-                status.value = "好友申请已发送，等待对方同意"
-                status.color = self.palette.accent
-                self.page.update()
-                return
-            try:
-                submitting = True
-                add_button.disabled = True
-                add_button.content = "搜索中…" if mode == "group" else "发送中…"
-                sending_indicator.visible = True
-                status.value = "正在搜索群聊…" if mode == "group" else "正在发送好友申请…"
-                status.color = self.palette.subtext
-                group_preview.visible = False
-                self.page.update()
-                if mode == "group":
-                    result = await self.call_api(self.api.search_group, self.phone, target)
-                    if not current_dialog() or str(field.value or "").strip() != target:
-                        return
-                    group = result.get("group")
-                    if not isinstance(group, dict) or not group.get("group_number"):
-                        raise ApiError("未找到该群聊")
-                    show_group_preview(group)
-                    status.value = "你已在该群聊中" if group.get("is_member") else "找到群聊，点击申请入群"
-                    status.color = self.palette.accent
-                    self.page.update()
-                    return
-                result = await self.call_api(self.api.add_friend, self.phone, target)
-                if scope != self._cache_scope():
-                    return
-                sent_targets.add(target)
-                status.value = str(result.get("msg") or "好友申请已发送，等待对方同意")
-                status.color = self.palette.accent
-                self.page.update()
-                self.page.run_task(self.refresh_contacts, True)
-            except ApiError as exc:
-                if current_dialog() and (mode != "group" or str(field.value or "").strip() == target):
-                    status.value = str(exc)
-                    status.color = self.palette.danger
-            finally:
-                submitting = False
-                add_button.disabled = False
-                add_button.content = "搜索" if mode == "group" else "添加"
-                sending_indicator.visible = False
-                if scope == self._cache_scope():
-                    self.page.update()
-
-        add_button = ft.TextButton("添加", on_click=confirm)
-        self.show_dialog(
-            "添加好友与群聊",
-            ft.Column(tight=True, spacing=10, controls=[mode_row, field, status, group_preview,
-                ft.Text("好友申请 / 入群申请", weight=ft.FontWeight.W_700), pending_list, sending_indicator]),
-            [
-                ft.TextButton("取消", on_click=lambda _: self.close_dialog()),
-                add_button,
-            ],
-            scrollable=True,
-            floating_actions=True,
-        )
-        self.page.run_task(self.refresh_contacts, True)
+        # 弹窗状态与控件同寿命，避免上一次申请或群号搜索覆盖新表单。
+        from jimi_contact_requests import AddContactDialog
+        AddContactDialog(self, ApiError).show()
 
     @feature_action("create_group")
     def open_create_group_dialog(self, _: Any = None) -> None:
@@ -8425,7 +8180,7 @@ class MobileUI:
                 self._chat_cache_pending[(scope, name)] = loading
                 self.page.run_task(self._write_local_cache, scope, name,
                                    payload,
-                                   time.time_ns(), None, self._outgoing_cache_snapshot(scope, name))
+                                   _next_cache_revision(), None, self._outgoing_cache_snapshot(scope, name))
             if self._chat_cache_loading is loading and loading["epoch"] == epoch:
                 self._chat_cache_loading = None
             return False
@@ -8646,7 +8401,7 @@ class MobileUI:
                     profile = self._message_sender_profile(message, profiles)
                 # 锚点回答“它在列表的哪个位置”，签名回答“内容还和上次一样吗”。头像、昵称和群助手名
                 # 可独立于消息变化。气泡若新增其他外部展示字段，也要将对应值纳入签名或显式使缓存失效。
-                signature = (json.dumps(message, ensure_ascii=False, sort_keys=True), theme,
+                signature = (message_snapshot(message), theme,
                              profile.get("nickname") if profile is not None else None,
                              profile.get("avatar") if profile is not None else None,
                              self._group_assistant_name() if sender == AI_ID else None)
@@ -8826,7 +8581,8 @@ class MobileUI:
             records = self._cached_records(cached.get("messages"))
             records = self._merge_outgoing_records(records, registry.values())
             self.page.run_task(self._write_local_cache, scope, name,
-                               json.dumps({"messages": records, "next_index": cached.get("next_index", 0)}, ensure_ascii=False), time.time_ns(),
+                               json.dumps({"messages": records, "next_index": cached.get("next_index", 0)}, ensure_ascii=False),
+                               _next_cache_revision(),
                                None, self._outgoing_cache_snapshot(scope, name))
         return registry.get(client_id)
 
@@ -8959,7 +8715,9 @@ class MobileUI:
                 profiles.setdefault(str(raw.get("phone") or ""), raw)
         return profiles
 
-    def _message_sender_profile(self, message: dict[str, Any], profiles=None) -> dict[str, Any]:
+    def _message_sender_profile(
+        self, message: dict[str, Any], profiles: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         sender = str(message.get("sender") or "")
         sender_name = str(message.get("sender_name") or sender)
         if sender == self.phone:
@@ -8986,8 +8744,6 @@ class MobileUI:
     ) -> ft.Control:
         # 根据消息类型选择文本、分享、图片或附件展示；撤回与失败状态的操作仍由共享业务入口控制。
         message_type = str(message.get("type") or "text")
-        voice_message = (message_type == "audio" and isinstance(message.get("attachment"), dict)
-                         and bool(message["attachment"].get("voice")))
         if message_type == "system":
             return ft.Container(
                 alignment=ft.Alignment.CENTER, padding=ft.Padding(16, 8, 16, 8),
@@ -9006,265 +8762,9 @@ class MobileUI:
                 content=ft.Text(f"{'你' if own else sender_name}撤回了一条消息",
                                 size=11.5, color=self.palette.subtext, text_align=ft.TextAlign.CENTER),
             )
-        max_bubble_width = max(188, min(274, int((self.page.width or 390) - 106)))
-        text_color = self.palette.on_accent if own else self.palette.text
-        bubble_color = (
-            self.palette.accent
-            if own
-            else _with_opacity(0.13, self.palette.accent)
-            if ai
-            else self.palette.card
-        )
-        if message_type == "ai_typing":
-            bubble_width = min(max_bubble_width, 152)
-            body: ft.Control = ft.Row(
-                tight=True,
-                spacing=8,
-                controls=[
-                    ft.ProgressRing(
-                        width=18,
-                        height=18,
-                        stroke_width=2.2,
-                        color=self.palette.accent,
-                    ),
-                    ft.Text(
-                        AI_THINKING_TEXT,
-                        size=13,
-                        italic=True,
-                        color=self.palette.accent,
-                    ),
-                ],
-            )
-        elif message_type == "image" and (message.get("media_url") or message.get("_local_image")):
-            bubble_width = max_bubble_width
-            image_url = str(message.get("_local_image") or "") or self.api.absolute_media_url(str(message.get("media_url")))
-            body = ft.Container(
-                width=bubble_width - 18,
-                height=180,
-                border_radius=13,
-                clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                on_click=lambda _, item=dict(message): self.open_chat_image_viewer(item),
-                content=ft.Image(
-                    src=self._media_source(image_url),
-                    width=bubble_width - 18,
-                    height=180,
-                    fit=ft.BoxFit.COVER,
-                    # Decode this small scrolling preview below the original
-                    # photo size. Flet's two-axis resize forces an exact ratio;
-                    # leave height unset so portraits keep their proportions.
-                    # The fullscreen viewer still uses the unchanged source.
-                    cache_width=768,
-                    gapless_playback=True,
-                ),
-            )
-            body = self._photo_thumbnail_source(body)
-        elif message_type in {"file", "audio", "video"}:
-            bubble_width = max_bubble_width
-            body = self._chat_media.render(message, own)
-            if voice_message:
-                bubble_width = min(max_bubble_width, int(body.width) + 14)
-        elif message_type == "share" and isinstance(message.get("share_data"), dict):
-            bubble_width = max_bubble_width
-            shared = message["share_data"]
-            function_id = str(shared.get("function_id") or "")
-            is_function = shared.get("kind") == "function" and bool(re.fullmatch(r"[a-z][a-z0-9-]{0,47}", function_id))
-            post_id = str(shared.get("post_id") or "")
-            is_post = shared.get("kind") == "oxygen_post" and bool(re.fullmatch(r"[1-9][0-9]{0,18}", post_id))
-            is_anime = shared.get("kind") == "anime_subject"
-            handler = None
-            if is_function:
-                handler = lambda _, identifier=function_id: self._functions.open_shared(identifier)
-            elif is_post:
-                from jimi_oxygen_feed import open_shared
-                handler = lambda _, identifier=post_id: open_shared(self, identifier)
-            elif is_anime:
-                from jimi_oxygen_feed import open_shared_anime
-                handler = lambda _, card=shared: open_shared_anime(self, card)
-            body = ft.Container(
-                url=None if handler else str(shared.get("url") or ""),
-                on_click=handler,
-                padding=10,
-                border_radius=12,
-                bgcolor=_with_opacity(0.10, "#FFFFFF")
-                if own
-                else self.palette.input,
-                content=ft.Column(
-                    tight=True,
-                    spacing=5,
-                    controls=[
-                        ft.Row(
-                            controls=[
-                                ft.Icon(
-                                    ft.Icons.LIVE_TV_ROUNDED if is_anime else ft.Icons.EXTENSION_ROUNDED if is_function else ft.Icons.LINK_ROUNDED,
-                                    size=18,
-                                    color=text_color,
-                                ),
-                                ft.Text(
-                                    "番剧" if is_anime else "JIMI 小功能" if is_function else "Oxygen 帖子" if is_post else "分享记录",
-                                    size=11,
-                                    weight=ft.FontWeight.W_700,
-                                    color=text_color,
-                                ),
-                            ],
-                            spacing=6,
-                        ),
-                        ft.Text(
-                            str(shared.get("title") or shared.get("query") or "搜索结果"),
-                            size=14,
-                            weight=ft.FontWeight.W_600,
-                            color=text_color,
-                            max_lines=2,
-                            overflow=ft.TextOverflow.ELLIPSIS,
-                        ),
-                        ft.Text(
-                            "点击观看" if is_anime else "点击打开或下载" if is_function else "点击查看帖子" if is_post else str(shared.get("url") or ""),
-                            size=10.5,
-                            color=_with_opacity(0.78, text_color),
-                            max_lines=1,
-                            overflow=ft.TextOverflow.ELLIPSIS,
-                        ),
-                    ],
-                ),
-            )
-        else:
-            raw_text = str(message.get("msg") or "")
-            # Let Flutter measure the actual font (including system text scaling).
-            # The bounded side column still makes long messages wrap; guessing
-            # character widths here can squeeze even three Chinese characters.
-            bubble_width = None
-            body = ft.Text(
-                raw_text,
-                size=14,
-                color=text_color,
-                selectable=False,
-                no_wrap=False,
-            )
-        bubble = ft.Container(
-            data="chat-message-bubble",
-            width=bubble_width,
-            padding=(ft.Padding(6, 4, 8, 4) if voice_message
-                     else 6 if message_type == "image" else 10),
-            border_radius=ft.BorderRadius(
-                top_left=17 if own else 7,
-                top_right=7 if own else 17,
-                bottom_left=17,
-                bottom_right=17,
-            ),
-            bgcolor=bubble_color,
-            border=None
-            if own
-            else ft.Border.all(
-                1,
-                _with_opacity(0.28, self.palette.accent)
-                if ai
-                else self.palette.border,
-            ),
-            content=ft.Column(
-                tight=True,
-                intrinsic_width=bubble_width is None,
-                spacing=6,
-                horizontal_alignment=ft.CrossAxisAlignment.END if own else ft.CrossAxisAlignment.START,
-                controls=[
-                    body,
-                    *([ft.Text(
-                        str(message.get("time") or ""),
-                        size=9.5,
-                        # The timestamp must contribute its full single-line
-                        # width to the bubble, even for a one-character message.
-                        no_wrap=True,
-                        color=_with_opacity(0.70, text_color),
-                    )] if message_type == "text" else []),
-                ],
-            ),
-        )
-        if message_type != "ai_typing" and message.get("_send_state") != "sending":
-            chat_snapshot = dict(self.active_chat or {})
-            async def long_press(_: Any) -> None:
-                await self.open_message_actions(dict(message), chat_snapshot)
-            bubble = ft.GestureDetector(content=bubble, on_long_press=long_press)
-        avatar = ft.Container(
-            width=36,
-            height=36,
-            border_radius=18,
-            on_click=(
-                None
-                if ai or not sender
-                else lambda _, profile=dict(sender_profile): self.open_user_profile(
-                    profile
-                )
-            ),
-            content=self.avatar(
-                sender_name,
-                str(sender_profile.get("avatar") or ""),
-                radius=18,
-                is_group=False,
-            ),
-        )
-        if avatar.on_click:
-            avatar = self._press_feedback(avatar, avatar.on_click)
-        if sender and not own and (self.active_chat or {}).get("type") == "group":
-            mention_epoch, mention_scope = self.chat_epoch, self._cache_scope()
-            mention_input = self.chat_input
-
-            def same_group_input() -> bool:
-                return (
-                    mention_epoch == self.chat_epoch
-                    and mention_scope == self._cache_scope()
-                    and mention_input is self.chat_input
-                    and (self.active_chat or {}).get("type") == "group"
-                    and bool(self._secondary_stack)
-                    and self._secondary_stack[-1]["kind"] == "chat"
-                )
-
-            async def mention_sender(_: Any) -> None:
-                if not same_group_input():
-                    return
-                await self._avatar_press_feedback()
-                # A delayed haptic response must not write into a different chat.
-                if same_group_input():
-                    await self._insert_group_mention(dict(sender_profile))
-
-            if isinstance(avatar.content, ft.GestureDetector):
-                avatar.content.on_long_press = mention_sender
-            else:
-                avatar = ft.GestureDetector(content=avatar, on_long_press=mention_sender)
-        send_state = message.get("_send_state") if own else None
-        if send_state:
-            if send_state == "sending":
-                indicator = ft.Container(width=18, height=18, content=ft.ProgressRing(
-                    width=18, height=18, stroke_width=2, color=self.palette.subtext))
-            else:
-                async def retry(_: Any, saved=dict(message), chat=dict(self.active_chat or {})) -> None:
-                    await self.retry_outgoing(saved, chat)
-                indicator = ft.Container(
-                    width=18, height=24, alignment=ft.Alignment.CENTER,
-                    tooltip="发送失败，点击重试", on_click=retry,
-                    content=ft.Icon(ft.Icons.ERROR_OUTLINE_ROUNDED, color=self.palette.danger, size=18))
-            bubble.expand = True
-            bubble.expand_loose = True
-            bubble = ft.Row(tight=True, spacing=6, alignment=ft.MainAxisAlignment.END,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER, controls=[indicator, bubble])
-        side = ft.Column(
-            width=max_bubble_width + (24 if send_state else 0),
-            tight=True,
-            spacing=3,
-            horizontal_alignment=ft.CrossAxisAlignment.END if own else ft.CrossAxisAlignment.START,
-            controls=[
-                ft.Text(
-                    "我" if own else sender_name,
-                    size=10.5,
-                    color=self.palette.subtext,
-                ),
-                bubble,
-            ],
-        )
-        controls = [side, avatar] if own else [avatar, side]
-        message_row = ft.Row(
-            controls=controls,
-            spacing=7,
-            alignment=ft.MainAxisAlignment.END if own else ft.MainAxisAlignment.START,
-            vertical_alignment=ft.CrossAxisAlignment.START,
-        )
+        # 主题只在需要时归一化。首次批量挂载由父级处理，避免逐条重复遍历。
+        author = ChatSender(sender_profile, sender_name, own, ai)
+        message_row = build_message_row(self, message, message_type, author)
         if not normalize:
             return message_row
         if self.liquid_ui:
@@ -9400,7 +8900,8 @@ class MobileUI:
                             or any(not isinstance(record, dict) for record in records)):
                         raise ValueError("Invalid local chat history")
                     cached["messages"] = [dict(recalled) if str(m.get("id")) == message_id else m for m in records]
-                    return self.store.write_cache(scope, cache_key, json.dumps(cached, ensure_ascii=False), time.time_ns())
+                    return self.store.write_cache(scope, cache_key, json.dumps(cached, ensure_ascii=False),
+                                                  _next_cache_revision())
 
                 preview, cache_token = None, self._performance.begin_cache_write(scope, cache_key)
                 try:

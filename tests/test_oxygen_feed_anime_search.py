@@ -341,6 +341,77 @@ class OxygenAnimeSearchTests(unittest.TestCase):
             self.assertEqual(image.cache_width, 480)
             fetch.assert_not_awaited()
 
+    def test_covered_search_defers_both_responses_until_return(self):
+        async def posts(*args, **kwargs):
+            self.ui._secondary_stack.append({"kind": "details"})
+            return {"items": [{"id": "92", "title": "迟到的帖子"}]}
+
+        with patch.object(self.feed, "api", side_effect=posts), \
+                patch("jimi_animeko.search_subjects", return_value=[dict(subject_id=7, title="迟到的番剧")]):
+            view, field = self.open_search()
+            asyncio.run(field.on_submit(None))
+            with patch.object(self.feed, "update") as redraw:
+                self.load_catalog()
+                redraw.assert_not_called()
+            self.assertFalse(self.result_rows(view))
+            self.assertTrue(any(isinstance(c, ft.ProgressRing) for c in fixtures.walk(view)))
+            self.ui._secondary_stack.pop()
+            self.feed.resume_inline()
+            titles = [c.title.value for c in fixtures.walk(view) if isinstance(c, ft.ListTile)]
+            self.assertEqual(titles, ["迟到的帖子", "迟到的番剧"])
+            self.assertFalse(any(isinstance(c, ft.ProgressRing) for c in fixtures.walk(view)))
+
+    def test_cancelled_cover_does_not_restart_itself(self):
+        with patch.object(self.feed, "api", AsyncMock(return_value={"items": []})), \
+                patch("jimi_animeko.search_subjects", return_value=[dict(subject_id=7900, title="test")]), \
+                patch.object(self.feed, "_read_thumbnail", side_effect=asyncio.CancelledError):
+            _, field = self.open_search()
+            asyncio.run(field.on_submit(None))
+            self.load_catalog()
+            task, args, kwargs = self.ui.page.scheduled.pop()
+            self.assertEqual(task.__name__, "load_image")
+            with self.assertRaises(asyncio.CancelledError):
+                asyncio.run(task(*args, **kwargs))
+            self.assertFalse(any(job[0].__name__ == "load_image" for job in self.ui.page.scheduled))
+
+    def test_completing_one_cover_does_not_rescan_unchanged_window(self):
+        items = [dict(subject_id=9000 + i, title=str(i)) for i in range(10)]
+        with patch("jimi_animeko.search_subjects", return_value=items), \
+                patch.object(self.feed, "api", AsyncMock(return_value={"items": []})), \
+                patch("jimi_animeko.cached_cover", return_value=None) as lookup, \
+                patch("jimi_animeko.cached_thumbnail", return_value=None), \
+                patch.object(self.feed, "_read_thumbnail", AsyncMock(return_value=b"cover")):
+            view, field = self.open_search()
+            asyncio.run(field.on_submit(None))
+            self.load_catalog()
+            jobs = [job for job in self.ui.page.scheduled if job[0].__name__ == "load_image"]
+            self.assertEqual(len(jobs), 3)
+            lookup.reset_mock()
+            for task, args, kwargs in jobs:
+                asyncio.run(task(*args, **kwargs))
+            lookup.assert_not_called()
+            self.assertEqual(sum(j[0].__name__ == "load_image" for j in self.ui.page.scheduled), 6)
+            self.assertEqual(self.result_rows(view)[2].controls[0].content.src, b"cover")
+
+    def test_new_query_can_reuse_subject_while_old_image_is_pending(self):
+        with patch("jimi_animeko.search_subjects", return_value=[dict(subject_id=7707, title="same")]), \
+                patch.object(self.feed, "api", AsyncMock(return_value={"items": []})), \
+                patch.object(self.feed, "_read_thumbnail", AsyncMock(return_value=b"new")) as read:
+            view, field = self.open_search()
+            asyncio.run(field.on_submit(None))
+            self.load_catalog()
+            old, args, kwargs = self.ui.page.scheduled[-1]
+            self.ui.page.scheduled.clear()
+            field.value = "different"
+            asyncio.run(field.on_submit(None))
+            self.load_catalog()
+            asyncio.run(old(*args, **kwargs))
+            read.assert_not_awaited()
+            current, args, kwargs = self.ui.page.scheduled[-1]
+            self.assertEqual(current.__name__, "load_image")
+            asyncio.run(current(*args, **kwargs))
+            self.assertEqual(self.result_rows(view)[0].controls[0].content.src, b"new")
+
     def test_search_prioritises_scrolled_window_and_drops_old_query(self):
         from types import SimpleNamespace
         items = [dict(subject_id=1000 + i, title=str(i)) for i in range(20)]

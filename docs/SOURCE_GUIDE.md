@@ -38,7 +38,9 @@
 
 **例子**　新增一条同题材、不同意图的建议，先从 `library` 中找同类条目，确认主题键已登记。新增任务键后用同一组合成兴趣分别请求 `search` 和 `assistant`，检查短语和完整问题都能入选。只模拟展示时验证冷却，模拟明确选择才验证学习。若还要同步新的兴趣类别，另外检查服务端允许的标签与旧版本兼容，不能将新文案直接作为标签上传。
 
-回归用例在 [test_jimi_reco_mobile](../tests/test_jimi_reco_mobile.py)、[test_reco_suggestion_ui](../tests/test_reco_suggestion_ui.py)、[test_personalization](../tests/test_personalization.py)。正式引擎位于根目录 [jimi_reco](../jimi_reco)，演示目录也有同名包，按[测试说明](BUILD_TEST.md)确认模块路径。
+回归用例在 [test_jimi_reco_mobile](../tests/test_jimi_reco_mobile.py)、[test_reco_suggestion_ui](../tests/test_reco_suggestion_ui.py)、[test_personalization](../tests/test_personalization.py)。手机与演示共用根目录的 [jimi_reco](../jimi_reco)。运行演示用例时按[测试说明](BUILD_TEST.md)确认导入路径。
+
+排查推荐刷新时，先看 [Session._drain_jobs 和 _refresh_prompts](../jimi_reco_mobile.py) 如何按顺序消费事件、刷新候选。小基米同屏完整展示一组推荐时批量记一次曝光，每条仍有自己的标识。搜索轮播、只显示部分选项和点击旧按钮时按实际可见条目处理。排查本地生成的问题时，区分 [suggestions](../jimi_personalization.py) 的候选选择和 [recommendation](../jimi_local_questions.py) 的异步生成。
 
 ### 排查同一条聊天被重复计分、清空后旧标签回来
 
@@ -61,9 +63,17 @@
 
 回归用例在 [test_oxygen_feed_patches](../tests/test_oxygen_feed_patches.py)、[test_oxygen_shell](../tests/test_oxygen_shell.py)、[test_liquid_page_retention](../tests/test_liquid_page_retention.py)。
 
+### 首页搜索、番剧推荐和聊天列表
+
+- [Feed.search](../jimi_oxygen_feed.py) 管入口和播放器暂停。[SearchState](../jimi_feed_search.py) 管查询版本、游标、两路结果合并与临时展示权限，可用 [纯数据测试](../tests/test_feed_search_state.py) 单独验证。目录返回空数组时应当保留这个结果。只有原生目录不可用时才回退到公开目录。
+- [FeedSearch](../jimi_feed_search_ui.py) 的 `alive` 允许被详情页暂时覆盖的搜索页接收结果，`attached` 要求页面处于栈顶才能刷新。返回时由 `resume_anime_covers` 回调补绘。封面任务最多同时运行三个，换词、换图、返回和取消的例子见 [搜索界面测试](../tests/test_oxygen_feed_anime_search.py)。
+- [jimi_chat_bubbles](../jimi_chat_bubbles.py) 管普通聊天的头像、气泡、分享和重试。纯文字行使用浅拷贝快照，带嵌套数据的消息继续独立序列化。缓存仍由 `MobileUI.render_chat_messages` 持有。添加好友和入群申请弹窗的生命周期在 [jimi_contact_requests](../jimi_contact_requests.py)。
+
+聊天缓存写入在快照排队时调用 `_next_cache_revision()` 分配版本。系统时间在短时间内可能不变，同一个进程的后续版本仍须严格递增。不要在后台写盘时重新取时间，否则执行顺序会取代消息确认顺序。见 [同一时钟刻度与乱序写入测试](../tests/test_chat_history_budget.py)。
+
 ### 小基米能回答，但没有声音
 
-1. 查 [OxygenSearch.send](../jimi_oxygen_search.py)。自动朗读会检查提问时、回答完成时的开关及页面是否仍可见。手动播放直接看 [AssistantSpeech.toggle](../jimi_assistant_speech.py)。音色选择在 [voice_prefs](../jimi_assistant_voice_prefs.py)。
+1. 查 [OxygenSearch.send](../jimi_oxygen_search.py)。`_Turn` 保留提问时的账号会话和对话序号。换账号丢弃迟到的回答，同一账号新建对话后旧回答只能回原历史。`_accept_answer` 在自动朗读前检查提问时、回答完成时的开关及页面是否仍可见。手动播放直接看 [AssistantSpeech.toggle](../jimi_assistant_speech.py)。音色选择在 [voice_prefs](../jimi_assistant_voice_prefs.py)。
 2. 看 `speech_chunks`、`_synthesize`、`_play`，区分还没合成、收到无效音频、原生播放器未就绪和切页取消。只提前生成下一段，旧任务不能覆盖新回答的播放状态。
 3. 服务端 [SpeechServices](../jimi_assistant_speech_server.py) 保存供应商配置，`install_assistant_speech` 注册路由。远控 [RemoteActions](../jimi_remote_actions.py) 的 `speech.save` 保存配置，`speech.select` 切换启用项。新增配置后还要确认当前启用项。模拟失败时不要重放真实付费请求。
 

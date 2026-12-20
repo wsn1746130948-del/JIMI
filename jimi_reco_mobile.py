@@ -7,14 +7,20 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 import sqlite3
 import time
+from typing import TYPE_CHECKING
 import uuid
 
 import jimi_personalization as personal
-from jimi_reco import Access, Engine, anime_prompts
+from jimi_reco import Access, Engine, Prompt, Recommendation, Slate, anime_prompts
 from jimi_reco.bridge import _date
+from jimi_reco.engine import InterestScores
+
+if TYPE_CHECKING:
+    from jimitalk_phone import MobileUI
 
 # 从界面追一次推荐：jimi_personalization 挂接 activate → _load 恢复账号状态 →
 # Session.put 收事件 → _apply 写入引擎 → _rank 排序 → _refresh_suggestion_views 换词。
@@ -32,7 +38,7 @@ def _key(ui):
     return "recommendations_v1:" + personal._owner(ui)
 
 
-def _active(ui):
+def _active(ui: MobileUI) -> Session | None:
     profile = getattr(ui, "_personal_interest", None)
     worker = getattr(profile, "recommender", None)
     return worker if worker is not None and worker.alive() else None
@@ -98,29 +104,29 @@ def _cache(engine, grants):
 @dataclass(frozen=True, slots=True)
 class FeedTicket:
     token: object
-    rows: tuple
-    slate: object
+    rows: tuple[dict, ...]
+    slate: Slate
 
 
 class Session:
     """One serialized, bounded queue. Detached workers cannot repaint or save."""
-    def __init__(self, ui, profile):
+    def __init__(self, ui: MobileUI, profile: personal._Profile) -> None:
         self.ui, self.profile = ui, profile
         self.owner, self.actor = personal._owner(ui), str(ui.phone)
         self.grants = _grants(ui, profile)
         self.token = object()
-        self.slates = {}
-        self.prior = {area: deque(maxlen=2) for area in _AREAS}
-        self.exposed = {}
+        self.slates: dict[str, Slate] = {}
+        self.prior: dict[str, deque[Slate]] = {area: deque(maxlen=2) for area in _AREAS}
+        self.exposed: dict[tuple[str, str], tuple[Slate, str]] = {}
         self.jobs = deque()
         self.running = self.ready = False
         self.engine = self.snapshot = None
         self.want = set(_AREAS)
-        self.offers = ()
-        self.interests = ()
+        self.offers: tuple[Prompt, ...] = ()
+        self.interests: InterestScores = ()
         self.errors = 0
 
-    def alive(self):
+    def alive(self) -> bool:
         return (self.profile.recommender is self and personal._attached(self.ui, self.profile)
                 and personal.model_enabled(self.ui))
 
@@ -188,7 +194,7 @@ class Session:
         self.put("apps", at=_now(), installed=dict(self.profile.installed),
                  usage=usage, recent_only=recent_only, since_ms=since)
 
-    def refresh(self, area):
+    def refresh(self, area: str) -> None:
         if area in _AREAS:
             slate = self.slates.get(area)
             if (slate and self.engine.current(slate)
@@ -217,12 +223,26 @@ class Session:
         self.put(op, *args, reply=reply, **kwargs)
         return await reply
 
-    def visible(self, area, texts, action=None):
+    def _bind_exposure(self, area: str, slate: Slate, item: Recommendation) -> bool:
+        previous = self.exposed.get((area, item.text))
+        if previous and previous[0] is slate:
+            return False
+        self.exposed[area, item.text] = (slate, item.key)
+        return True
+
+    def visible(self, area: str, texts: Iterable[str], action: str | None = None) -> None:
+        # 小基米整批展示时，三行按原顺序传给一次 shown。单词轮播、局部展示、
+        # 换词中的旧按钮及点击事件仍逐项匹配，预取但未展示的词不能计入曝光。
+        current = self.slates.get(area)
+        if not action and current and len(current.items) > 1 and texts == current.texts:
+            keys = tuple(item.key for item in current.items if self._bind_exposure(area, current, item))
+            if keys:
+                self.put("shown", current, keys)
+            return
         # 滑动换词时，屏幕上可点的仍可能是上一批。先找真实曝光时绑定的 slate 与 key，
         # 再查最近几批；用“当前第几个”会把用户的点击反馈记给刚换上来的另一句话。
         for text in texts:
-            previous = self.exposed.get((area, text))
-            if action and previous:
+            if action and (previous := self.exposed.get((area, text))):
                 self.put("feedback", *previous, action)
                 continue
             for slate in (self.slates.get(area), *self.prior[area]):
@@ -230,8 +250,7 @@ class Session:
                     continue
                 item = next((r for r in slate.items if r.text == text), None)
                 if item:
-                    if not previous or previous[0] is not slate:
-                        self.exposed[area, text] = (slate, item.key)
+                    if self._bind_exposure(area, slate, item):
                         self.put("shown", slate, item.key)
                     if action:
                         self.put("feedback", slate, item.key, action)
@@ -269,72 +288,85 @@ class Session:
                                                version=version, history_floor=floor)
         return getattr(port, op)(*args, **kwargs)
 
-    def _rank(self, areas, offers, anime):
+    def _rank(self, areas: tuple[str, ...], offers: tuple[Prompt, ...],
+              anime: bool) -> tuple[dict[str, Slate], InterestScores]:
         return self.engine.prompt_batch(areas, offers=offers, anime=anime)
 
-    async def _run(self):
-        # jobs 保存有顺序的行为，want 是待刷新的页面集合。先消费行为再合并排序请求，
-        # 这样同一波历史回放只触发一次排名，同时不丢“先收藏再取消”的先后关系。
-        # 每次 await 后账号、授权或历史代次都可能变化，回写 UI 和落盘必须各自检查。
+    async def _drain_jobs(self) -> bool:
+        """同一队列严格保留事件顺序。返回本轮是否需要写缓存，退出后释放最后一批原始输入。"""
+        persist = False
+        while self.jobs and self.alive():
+            token, op, args, kwargs, reply = self.jobs.popleft()
+            result = None
+            try:
+                if token is not self.token and op not in ("reset", "access"):
+                    continue
+                value = await asyncio.to_thread(self._apply, op, args, kwargs)
+                if token is not self.token or not self.alive():
+                    continue
+                if op == "rank":
+                    slate, offers = value
+                    if offers:
+                        self.offers = offers
+                    result = FeedTicket(token, tuple(args[0][item.position] for item in slate.items), slate)
+                else:
+                    result = value
+                    # Feed impressions are intentionally memory-only. Serializing
+                    # every interest and learned weight on each swipe was a no-op.
+                    if op != "shown" or args[0].surface != "feed":
+                        persist |= bool(value) or op in ("chat", "ai", "history")
+                    if value and op != "shown":
+                        self.want.update(_AREAS)
+            except _ERRORS:
+                self.errors += 1
+            finally:
+                _resolve(reply, result)
+                del args, kwargs
+        return persist
+
+    def _publish_slate(self, area: str, slate: Slate) -> None:
+        if old := self.slates.get(area):
+            self.prior[area].appendleft(old)
+        self.slates[area] = slate
+        active = (slate, *self.prior[area])
+        self.exposed = {k: v for k, v in self.exposed.items()
+                        if k[0] != area or any(v[0] is s for s in active)}
+        personal._refresh_suggestion_views(self.ui, area)
+
+    async def _refresh_prompts(self, token: object) -> None:
+        # 等待同一轮权限回调、历史分片与页面事件。新任务到达时保留 want，先回去处理。
+        await asyncio.sleep(.06)
+        if self.jobs or token is not self.token or not self.alive():
+            return
+        areas = tuple(sorted(self.want))
+        self.want.clear()
+        anime = self.ui.feature_enabled("oxygen_anime")
+        try:
+            slates, interests = await asyncio.to_thread(self._rank, areas, self.offers, anime)
+        except _ERRORS:
+            self.errors += 1
+            return
+        if not slates or token is not self.token or not self.alive():
+            return
+        self.interests = interests
+        for area, slate in slates.items():
+            # 上一个区域的同步回调也可能已经使本次会话失效。
+            if token is not self.token or not self.alive():
+                return
+            self._publish_slate(area, slate)
+
+    async def _run(self) -> None:
+        # jobs 保存有顺序的行为，want 是待刷新的页面集合。每次 await 后账号、
+        # 授权或历史代次都可能变化，回写 UI 和落盘必须各自检查。
         persist = False
         try:
             while self.alive():
-                while self.jobs and self.alive():
-                    token, op, args, kwargs, reply = self.jobs.popleft()
-                    result = None
-                    try:
-                        if token is not self.token and op not in ("reset", "access"):
-                            continue
-                        value = await asyncio.to_thread(self._apply, op, args, kwargs)
-                        if token is not self.token or not self.alive():
-                            continue
-                        if op == "rank":
-                            slate, offers = value
-                            if offers:
-                                self.offers = offers
-                            result = FeedTicket(token, tuple(args[0][item.position] for item in slate.items), slate)
-                        else:
-                            result = value
-                            # Feed impressions are intentionally memory-only. Serializing
-                            # every interest and learned weight on each swipe was a no-op.
-                            if op != "shown" or args[0].surface != "feed":
-                                persist |= bool(value) or op in ("chat", "ai", "history")
-                            if value and op != "shown":
-                                self.want.update(_AREAS)
-                    except _ERRORS:
-                        self.errors += 1
-                    finally:
-                        _resolve(reply, result)
-                        del args, kwargs
+                persist |= await self._drain_jobs()
                 if not self.alive():
                     break
                 token = self.token
                 if self.want:
-                    # Coalesce native reads, archive pages and UI events into one refresh.
-                    await asyncio.sleep(.06)
-                    if self.jobs:
-                        continue
-                    if not self.alive():
-                        break
-                    areas = tuple(sorted(self.want))
-                    self.want.clear()
-                    anime = self.ui.feature_enabled("oxygen_anime")
-                    try:
-                        slates, interests = await asyncio.to_thread(
-                            self._rank, areas, self.offers, anime)
-                    except _ERRORS:
-                        self.errors += 1
-                        slates = {}
-                    if self.alive() and token is self.token and slates:
-                        self.interests = interests
-                        for area, slate in slates.items():
-                            if old := self.slates.get(area):
-                                self.prior[area].appendleft(old)
-                            self.slates[area] = slate
-                            active = (slate, *self.prior[area])
-                            self.exposed = {k: v for k, v in self.exposed.items()
-                                            if k[0] != area or any(v[0] is s for s in active)}
-                            personal._refresh_suggestion_views(self.ui, area)
+                    await self._refresh_prompts(token)
                 if persist and self.alive() and token is self.token and not self.jobs:
                     try:
                         saved = await asyncio.to_thread(_cache, self.engine, self.grants)
@@ -436,7 +468,7 @@ def weather(ui, city):
         session.put("weather", city, at=_now(), from_device=True)
 
 
-async def rank_feed(ui, rows):
+async def rank_feed(ui: MobileUI, rows: list[dict] | tuple[dict, ...]) -> FeedTicket | None:
     # None 表示本轮沿用宿主的排序。空列表则表示这一批没有可展示内容，
     # 调用端若把前者转换成后者，会在冷启动或撤权时误清空正常的信息流。
     if not rows or len(rows) > 128 or not (session := _active(ui)) or not session.ready:

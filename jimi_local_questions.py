@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -9,10 +10,19 @@ import hashlib
 import re
 import secrets
 import time
+from typing import TYPE_CHECKING
 
 from jimi_interest_catalog import (
     BASE_LABELS, DETAIL_LABELS, DETAIL_PARENTS, GENRE_LABELS, LOCAL_APP_NAMES, LOCAL_APP_TOPICS, text_details,
 )
+
+if TYPE_CHECKING:
+    from jimi_personalization import _Area, _Profile
+    from jimi_update_native import UpdateNative
+    from jimitalk_phone import MobileUI
+
+    _Redraw = Callable[[MobileUI, _Area], None]
+    _Snapshot = tuple[_Area, int, tuple[tuple[str, str], ...], tuple[str, ...]]
 
 WEIGHTS = "models/minimind2/Q4-MiniMind2.gguf"
 WEIGHT_BYTES = 63656672
@@ -46,11 +56,11 @@ class Questions:
     recent_apps: tuple = ()
     app_topics: dict = field(default_factory=dict)
     visits: dict = field(default_factory=dict)
-    results: dict = field(default_factory=dict)
-    slates: dict = field(default_factory=dict)
+    results: dict[_Area, tuple[_Snapshot, str]] = field(default_factory=dict)
+    slates: dict[_Area, tuple[_Snapshot, tuple[str, ...]]] = field(default_factory=dict)
     topic_selection: dict = field(default_factory=dict)
-    attempted: dict = field(default_factory=dict)
-    previous: dict = field(default_factory=dict)
+    attempted: dict[_Area, _Snapshot] = field(default_factory=dict)
+    previous: dict[_Area, tuple[str, ...]] = field(default_factory=dict)
     working: bool = False
     wanted: str = ""
     wanted_snapshot: tuple = ()
@@ -187,7 +197,7 @@ def forget(profile, sources=None):
     state.visits.clear()
 
 
-def _visible(ui, area):
+def _visible(ui: MobileUI, area: _Area) -> bool:
     if (getattr(ui, "active_tab", "") != "search" or getattr(ui, "_secondary_stack", ())
             or not getattr(ui, "oxygen_active", False) or not getattr(getattr(ui, "_background_messages", None), "visible", True)):
         return False
@@ -200,7 +210,7 @@ def _visible(ui, area):
     return bool(view and getattr(getattr(ui, "_oxygen_search", None), "pane", 2) == 2 and view._eligible())
 
 
-def _snapshot(ui, profile, area, topics):
+def _snapshot(ui: MobileUI, profile: _Profile, area: _Area, topics: tuple[str, ...]) -> _Snapshot:
     from jimi_personalization import source_consent
     now = time.time()
     state = profile.questions
@@ -495,119 +505,168 @@ def _rephrased(question, previous):
     return False
 
 
-def recommendation(ui, profile, area, topics, redraw, *, ranked=(), count=1):
-    # 入口来自 jimi_personalization.suggestions 的候选生成分支。
-    # 手机版已有活跃的 jimi_reco_mobile.Session 时通常会在更早的位置返回，
-    # 此时问句应去 jimi_reco/ideas.py 和 offers.py 查，改这里不会覆盖它们。
-    from jimi_personalization import _attached, _fingerprint, model_enabled
+def _fresh_choices(snapshot: _Snapshot, ranked: tuple[str, ...], backups: tuple[str, ...],
+                   shown: tuple[str, ...]) -> tuple[str, ...]:
+    """只用进入页面时冻结的曝光记录。新问题刚显示时，不能立即被自己的曝光淘汰。"""
+    from jimi_personalization import _fingerprint
+
+    choices = backups or tuple(text for text in ranked if 2 <= len(text) <= 70
+                               and _grounded(text, snapshot[2], snapshot[3]))
+    fresh = tuple(text for text in choices if _fingerprint(text) not in shown)
+    if fresh:
+        return fresh[:3]
+    if backups:
+        return ()  # 同场景的预备问题都展示过了，仍然可以生成新问题。
+    if len(choices) > 1:
+        choices = tuple(sorted(choices, key=lambda text: shown.index(_fingerprint(text)), reverse=True)[:-1])
+    return choices[:3]
+
+
+def _turn_snapshot(snapshot: _Snapshot, slot: int, seed: int) -> _Snapshot:
+    area, visit, clues, topics = snapshot
+    if not clues and not topics:
+        # 冷启动的公开探索话题只用于本轮提示，不能记到用户画像。
+        subject = _DISCOVERY_SUBJECTS[seed % len(_DISCOVERY_SUBJECTS)]
+        return area, visit, (), (subject,)
+    if slot and len(topics) > 1 and _direction(snapshot) != "break":
+        # 第一行优先最近行为。其余行让给其他题材，用户想休息时则不引回旧话题。
+        return area, visit, (), (topics[slot % len(topics)],)
+    return snapshot
+
+
+@dataclass(slots=True, repr=False)
+class _Generation:
+    """一次本机推理。快照包括短期私人上下文，不能写日志、持久化或跨账号复用。"""
+    ui: MobileUI
+    profile: _Profile
+    state: Questions
+    snapshot: _Snapshot
+    topics: tuple[str, ...]
+    choices: tuple[str, ...]
+    redraw: _Redraw
+    count: int
+    seed: int
+
+    def current(self) -> bool:
+        from jimi_personalization import _attached, model_enabled
+
+        area = self.snapshot[0]
+        return (_attached(self.ui, self.profile) and self.profile.questions is self.state
+                and model_enabled(self.ui) and _visible(self.ui, area)
+                and self.state.wanted_snapshot == self.snapshot and self.state.attempted.get(area) == self.snapshot
+                and _snapshot(self.ui, self.profile, area, self.topics) == self.snapshot)
+
+    async def _request(self, bridge: UpdateNative, turn: _Snapshot, slot: int,
+                       seed: int, previous: tuple[str, ...]) -> tuple[object, str] | None:
+        """None 表示整次任务失效；空文本仍允许继续下一次解码。"""
+        prompt = prompt_for(turn, previous) + "\n提问角度：" + _ANGLES[seed % len(_ANGLES)]
+        prefix = prefix_for(turn, seed)
+        if not (self.choices and slot == 0 and turn[0] == "search"):
+            text = await bridge.generate_local_question(WEIGHTS, prompt, seed, prefix)
+            return text, ""
+        finalists = await asyncio.to_thread(_focus_choices, self.ui.store.root, self.snapshot, self.choices)
+        if not self.current():
+            return None
+        reply = await bridge.rank_local_question(WEIGHTS, prompt, list(finalists), seed, prefix)
+        if not isinstance(reply, dict):
+            return None
+        index = reply.get("choice")
+        chosen = finalists[index] if type(index) is int and 0 <= index < len(finalists) else finalists[0]
+        return reply.get("text"), chosen
+
+    async def _decode(self, bridge: UpdateNative) -> None:
+        from jimi_personalization import _fingerprint
+
+        area = self.snapshot[0]
+        previous = self.state.previous.get(area, ())
+        accepted: list[str] = []
+        chosen = ""
+        empty_decodes = 0
+        for slot in range(max(1, min(self.count, 3))):
+            if not self.current():
+                return
+            seed = (self.seed + slot) % 2147483647
+            turn = _turn_snapshot(self.snapshot, slot, seed)
+            history = (*previous, *accepted)
+            response = await self._request(bridge, turn, slot, seed, history)
+            if response is None or not self.current():
+                return
+            text, fallback = response
+            chosen = fallback or chosen
+            if not text and not chosen:
+                empty_decodes += 1
+                if empty_decodes >= 2:
+                    break
+                continue
+            answer = _acceptable(text, turn)
+            if answer and chosen:
+                keep = await asyncio.to_thread(_keeps_detail, self.ui.store.root, turn, answer, chosen)
+                if not self.current():
+                    return
+                if not keep:
+                    continue
+            if not answer or _fingerprint(answer) in self.profile.shown.get(area, ()) or _rephrased(answer, history):
+                continue
+            accepted.append(answer)
+            self.state.slates[area] = (self.snapshot, tuple(accepted))
+            self.state.results[area] = (self.snapshot, accepted[0])
+            if slot == 0 and self.count > 1:
+                self.redraw(self.ui, area)
+        if not accepted and chosen:
+            self.state.results[area] = (self.snapshot, chosen)
+
+    async def generate(self) -> None:
+        from jimi_personalization import _attached
+
+        area = self.snapshot[0]
+        try:
+            await asyncio.sleep(.20)  # 快速划过页面时不启动模型。
+            if self.current():
+                await self._decode(self.ui._app_icon_service())
+        except (AttributeError, OSError, ValueError, RuntimeError, TimeoutError):
+            pass  # 缺少桥接能力或内存紧张时，继续使用已排好的候选项。
+        finally:
+            self.state.working = False
+            if self.state.wanted_snapshot != self.snapshot and self.state.attempted.get(area) == self.snapshot:
+                self.state.attempted.pop(area, None)
+            if (_attached(self.ui, self.profile) and self.profile.questions is self.state
+                    and _visible(self.ui, self.state.wanted)):
+                self.redraw(self.ui, self.state.wanted)
+
+
+def recommendation(ui: MobileUI, profile: _Profile, area: _Area, topics: tuple[str, ...],
+                   redraw: _Redraw, *, ranked: tuple[str, ...] = (), count: int = 1) -> str:
+    # 仅用于 jimi_personalization 的回退生成路径。手机上已有 Session 时，
+    # 推荐来自 jimi_reco/ideas.py 和 offers.py，不会同时启动这里的本地模型。
+    from jimi_personalization import model_enabled
+
     if not model_enabled(ui) or not _visible(ui, area) or not getattr(ui.store, "root", None):
         return ""
     state = profile.questions
     snapshot = _snapshot(ui, profile, area, topics)
     state.wanted = area
     state.wanted_snapshot = snapshot
-    backups = _BACKUPS.get(_direction(snapshot), ())
-    choices = backups or tuple(text for text in ranked if 2 <= len(text) <= 70 and _grounded(text, snapshot[2], snapshot[3]))
-    # Freeze the exposure history at entry. Using the live history here would
-    # invalidate a result the instant it was painted and restart inference.
-    shown = profile.visit_history.get(area, ())
-    fresh = tuple(text for text in choices if _fingerprint(text) not in shown)
-    if fresh:
-        choices = fresh
-    elif backups:
-        choices = ()  # Keep decoding; the canned contextual questions were already shown.
-    elif len(choices) > 1:
-        choices = tuple(sorted(choices, key=lambda text: shown.index(_fingerprint(text)), reverse=True)[:-1])
-    choices = choices[:3]
-    # Semantic ranking finishes asynchronously. A different selection/order of
-    # provisional rows is not a new user action and must not discard a decoded slate.
-    attempt = snapshot
+    # 异步语义打分改变了暂定词序，不等于用户开始了新的操作。已有结果直接复用。
     ready = state.results.get(area)
-    if ready and ready[0] != attempt:
+    start = state.attempted.get(area) != snapshot and not state.working
+    if ready and ready[0] != snapshot:
         state.results.pop(area, None)
         state.slates.pop(area, None)
-    if state.attempted.get(area) != attempt and not state.working:
-        state.working = True
-        state.attempted[area] = attempt
-        seed = secrets.randbelow(2147483647)
-
-        async def generate():
-            def current():
-                return (_attached(ui, profile) and profile.questions is state and model_enabled(ui)
-                        and _visible(ui, area) and state.wanted_snapshot == snapshot and state.attempted.get(area) == attempt
-                        and _snapshot(ui, profile, area, topics) == snapshot)
-            try:
-                await asyncio.sleep(.20)  # A quick swipe across a pane does not deserve a model load.
-                if not current():
-                    return
-                previous = state.previous.get(area, ())
-                bridge = ui._app_icon_service()
-                accepted = []
-                chosen = ""
-                empty_decodes = 0
-                for slot in range(max(1, min(count, 3))):
-                    if not current():
-                        return
-                    turn_seed = (seed + slot) % 2147483647
-                    turn = snapshot
-                    if not snapshot[2] and not snapshot[3]:
-                        # A new account has no personal evidence. Use a public
-                        # starting subject, never claim the user is interested in it.
-                        subject = _DISCOVERY_SUBJECTS[turn_seed % len(_DISCOVERY_SUBJECTS)]
-                        turn = (*snapshot[:3], (subject,))
-                    elif slot and _direction(snapshot) != "break" and len(snapshot[3]) > 1:
-                        # Give the other visible rows a different topic when one
-                        # exists. The first row still prioritizes the newest action.
-                        subject = snapshot[3][slot % len(snapshot[3])]
-                        turn = (area, snapshot[1], (), (subject,))
-                    prompt = prompt_for(turn, (*previous, *accepted))
-                    prompt += "\n提问角度：" + _ANGLES[turn_seed % len(_ANGLES)]
-                    prefix = prefix_for(turn, turn_seed)
-                    if choices and slot == 0 and area == "search":
-                        finalists = await asyncio.to_thread(_focus_choices, ui.store.root, snapshot, choices)
-                        if not current():
-                            return
-                        reply = await bridge.rank_local_question(WEIGHTS, prompt, list(finalists), turn_seed, prefix)
-                        if not isinstance(reply, dict):
-                            return
-                        index = reply.get("choice")
-                        chosen = finalists[index] if type(index) is int and 0 <= index < len(finalists) else finalists[0]
-                        text = reply.get("text")
-                    else:
-                        text = await bridge.generate_local_question(WEIGHTS, prompt, turn_seed, prefix)
-                    if not current():
-                        return
-                    if not text and not chosen:
-                        empty_decodes += 1
-                        if empty_decodes >= 2:
-                            break  # A second empty decode stops this visit, including on older shells.
-                        continue
-                    answer = _acceptable(text, turn)
-                    if answer and chosen and not await asyncio.to_thread(_keeps_detail, ui.store.root, turn, answer, chosen):
-                        answer = ""
-                    if not current():
-                        return
-                    if (answer and _fingerprint(answer) not in profile.shown.get(area, ())
-                            and not _rephrased(answer, (*previous, *accepted))):
-                        accepted.append(answer)
-                        state.slates[area] = (attempt, tuple(accepted))
-                        state.results[area] = (attempt, accepted[0])
-                        if slot == 0 and count > 1:
-                            redraw(ui, area)
-                if not accepted and chosen:
-                    state.results[area] = (attempt, chosen)
-            except (AttributeError, OSError, ValueError, RuntimeError, TimeoutError):
-                pass  # The ranked slate remains usable on older shells and after memory pressure.
-            finally:
-                state.working = False
-                if state.wanted_snapshot != attempt and state.attempted.get(area) == attempt:
-                    state.attempted.pop(area, None)
-                if _attached(ui, profile) and profile.questions is state and _visible(ui, state.wanted):
-                    redraw(ui, state.wanted)
-        ui.page.run_task(generate)
-    ready = state.results.get(area)
-    if ready and ready[0] == attempt:
+    elif ready and not start:
         return ready[1]
+    backups = _BACKUPS.get(_direction(snapshot), ())
+    if not start and not backups:
+        return ""
+    choices = _fresh_choices(snapshot, ranked, backups, profile.visit_history.get(area, ()))
+    if start:
+        state.working = True
+        state.attempted[area] = snapshot
+        job = _Generation(ui, profile, state, snapshot, topics, choices, redraw, count, secrets.randbelow(2147483647))
+        ui.page.run_task(job.generate)
+        # 已发出第一句就切页，中断后重返同页时，先保留用户已经看到的句子。
+        ready = state.results.get(area)
+        if ready and ready[0] == snapshot:
+            return ready[1]
     if backups and choices:
         return choices[snapshot[1] % len(choices)]
     return ""

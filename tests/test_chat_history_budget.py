@@ -10,7 +10,6 @@ import json
 import sqlite3
 import threading
 import time
-import threading
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -358,6 +357,15 @@ class ChatHistoryBudgetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ui.store.history, owned_history)
 
     async def test_logout_between_two_confirmations_preserves_both_with_out_of_order_writes(self):
+        await self._check_confirmation_writes()
+
+    async def test_same_clock_tick_cannot_restore_pending_after_confirmation(self):
+        # Several writes in one Windows clock tick used to receive the same
+        # revision. Then whichever worker finished last could replace history.
+        with patch.object(support.app.time, "time_ns", return_value=time.time_ns()):
+            await self._check_confirmation_writes()
+
+    async def _check_confirmation_writes(self):
         for reverse_writes in (False, True):
             with self.subTest(reverse_writes=reverse_writes):
                 ui = self.chat_ui()

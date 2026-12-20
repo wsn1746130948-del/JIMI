@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import tempfile
+from typing import TypedDict
 import urllib.error
 import urllib.request
 
@@ -101,6 +102,42 @@ def _shared_photo(url, directory):
     except (OSError, http.client.HTTPException):
         raise ValueError("暂时无法读取原帖图片，请稍后重试。") from None
     return describe_attachment(destination)
+
+
+class _Answer(TypedDict, total=False):
+    answer: str
+    search_status: str
+    sources: list
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Turn:
+    """一次提问的快照。账号决定能否保存，对话序号决定能否更新当前界面。"""
+
+    ticket: int
+    record: str
+    session: dict
+    scope: str
+    history: list[dict[str, str]]
+    question: str
+    row: dict[str, str]
+    shared: tuple[str, str] | None
+    web: bool
+    auto_read: bool
+    suggested: bool
+    intent: str | None
+    profile_context: tuple[object, int] | None
+    can_learn: bool
+
+    @property
+    def photo(self) -> str:
+        return self.shared[1] if self.shared else ""
+
+    def context(self, limit: int) -> list[dict[str, str]]:
+        # 转发帖保留首轮引用，截断仅针对模型上下文，不能影响本机历史。
+        if self.shared and len(self.history) > limit:
+            return self.history[:2] + self.history[-(limit - 2):]
+        return self.history
 
 
 class OxygenSearch:
@@ -612,141 +649,158 @@ class OxygenSearch:
         except (RuntimeError, TimeoutError, ValueError):
             pass  # The native list can detach between the check and the command.
 
-    async def send(self, *, suggestion_token=None, from_suggestion=False):
-        if not self.can_type():
-            return
-        from jimitalk_phone import AI_HISTORY_MESSAGE_LIMIT, JIMI_SYSTEM_PROMPT
-        from jimi_personalization import (
-            ai_preference_context, assistant_context, assistant_intent, record_ai, record_assistant_question,
-            remember_assistant_choice, source_consent,
-        )
+    def _prepare_turn(self, attachments: list[dict], suggested: bool) -> _Turn | None:
+        from jimi_personalization import assistant_context, assistant_intent, source_consent
 
         ui = self.ui
         question = str(self.field.value or "").strip()
-        attachments = list(self.composer.attachments)
         if not question and not attachments:
-            return
+            return None
         question = question or "请分析这些附件。"
-        profile_context = assistant_context(ui)
-        intent = assistant_intent(ui, question) if from_suggestion else None
-        can_learn_question = source_consent(ui, "chat")
         shared = self.shared
         if shared and not self._forward_enabled():
             ui.show_snack("帖子转发给小基米的功能已关闭", neutral=True)
-            return
+            return None
         photo = shared[1] if shared else ""
         if (attachments or photo) and not self.composer.attachment_allowed():
-            return
-        # 转发图片和手选附件共用上传上限。原帖说明只在首轮拼进问题，图片则按需重新读取；
-        # 本地对话记录只保存照片编号，不能把临时下载路径当作下一次追问的附件。
+            return None
         if photo and len(attachments) >= MAX_ATTACHMENTS:
             ui.show_snack(f"原帖图片占用 1 个附件位置，还可添加 {MAX_ATTACHMENTS - 1} 个附件", neutral=True)
-            return
+            return None
         prompt = f"{shared[0]}\n\n{question}" if shared and not self.messages else question
-        # 返回时先检查账号会话，允许同一账号下已发出的旧对话保存回答。随后再校验 ticket，
-        # 只有仍显示这轮对话才能改输入框和正文。两道检查合并会丢历史，或让旧回答覆盖新对话。
-        scope, session = ui._cache_scope(), ui.session
-        web = self.web_mode
-        auto_at_send = self.speech.auto_enabled
-        def current():
-            return not ui._stopped and session is ui.session and scope == ui._cache_scope()
-        self.ticket += 1
-        ticket = self.ticket
-        history = list(self.messages)
-        # Reserve the first exchange for the quoted post within the provider's limit.
-        context = history
-        if shared and len(history) > AI_HISTORY_MESSAGE_LIMIT:
-            context = history[:2] + history[-(AI_HISTORY_MESSAGE_LIMIT - 2):]
-        record = self.record or secrets.token_hex(8)
-        self._pending_records.add(record)
-        question_row = {"role": "user", "content": prompt}
-        self.pending_question = question_row
-        self._suggestion_destination = (question_row, suggestion_token) if suggestion_token else None
+        return _Turn(
+            ticket=self.ticket + 1, record=self.record or secrets.token_hex(8),
+            scope=ui._cache_scope(), session=ui.session, history=list(self.messages),
+            question=question, row={"role": "user", "content": prompt}, shared=shared,
+            web=self.web_mode, auto_read=self.speech.auto_enabled, suggested=suggested,
+            profile_context=assistant_context(ui), can_learn=source_consent(ui, "chat"),
+            intent=assistant_intent(ui, question) if suggested else None,
+        )
+
+    def _same_session(self, turn: _Turn) -> bool:
+        ui = self.ui
+        return not ui._stopped and turn.session is ui.session and turn.scope == ui._cache_scope()
+
+    def _show_question(self, turn: _Turn, suggestion_token: str | None) -> None:
+        self.ticket = turn.ticket
+        self._pending_records.add(turn.record)
+        self.pending_question = turn.row
+        self._suggestion_destination = (turn.row, suggestion_token) if suggestion_token else None
         self.busy, self.status = True, "小基米正在思考…"
         self.field.disabled = True
         ChatComposer._update(self.field)
         self.composer.set_active(False)
         self._paint(refresh_history=False)
         viewport = self.body.content
-        if history and viewport.parent is not None:
-            ui.page.run_task(self._reveal_question, viewport, ticket)
+        if turn.history and viewport.parent is not None:
+            self.ui.page.run_task(self._reveal_question, viewport, turn.ticket)
+
+    async def _request_answer(self, turn: _Turn, attachments: list[dict]) -> _Answer | None:
+        from jimitalk_phone import AI_HISTORY_MESSAGE_LIMIT, JIMI_SYSTEM_PROMPT
+        from jimi_personalization import ai_preference_context
+
+        ui = self.ui
+        # 原图按需重新读取，临时路径只在本次请求期间存在。
+        with (tempfile.TemporaryDirectory() if turn.photo else nullcontext()) as directory:
+            if turn.photo:
+                url = ui.api.absolute_media_url(turn.photo)
+                attachments.append(await asyncio.to_thread(_shared_photo, url, directory))
+            if not self._same_session(turn) or not self._enabled():
+                return None
+            if turn.shared and not self._forward_enabled():
+                raise ValueError("帖子转发给小基米的功能已关闭")
+            # 等待附件时用户可能撤回授权，必须在实际请求前读取偏好。
+            preferences = ai_preference_context(ui)
+            system_prompt = JIMI_SYSTEM_PROMPT + "\n\n" + preferences if preferences else JIMI_SYSTEM_PROMPT
+            return await ui.call_api(ui._run_ai, turn.row["content"], turn.context(AI_HISTORY_MESSAGE_LIMIT),
+                                     system_prompt, attachments or None, None, turn.web)
+
+    def _save_answer(self, turn: _Turn, answer: str) -> list[dict[str, str]]:
+        from jimi_personalization import record_ai
+
+        store = self.ui.store
+        completed = turn.history + [turn.row, {"role": "assistant", "content": answer}]
+        prior = next((row for row in store.history if row.get("id") == turn.record), None)
+        if prior:
+            prior["messages"] = completed
+            store.history.remove(prior)
+            store.history.insert(0, prior)
+            store.save_history()
+            record_ai(self.ui, prior)
+        else:
+            saved = {"id": turn.record, "type": "ai", "query": turn.shared[0] if turn.shared else turn.question,
+                     "messages": completed, "oxygen_web": turn.web}
+            if turn.suggested:
+                saved["profile_suggested_first"] = True
+            if turn.shared and not turn.history:
+                saved["profile_shared_first"] = True
+            if turn.photo:
+                saved["oxygen_photo_id"] = turn.photo.rsplit("/", 1)[-1]
+            store.add_history(saved)
+            record_ai(self.ui, saved)
+        return completed
+
+    def _record_feedback(self, turn: _Turn) -> None:
+        from jimi_personalization import assistant_context, record_assistant_question, remember_assistant_choice
+
+        if turn.profile_context is None or turn.profile_context != assistant_context(self.ui):
+            return
+        if turn.suggested:
+            remember_assistant_choice(self.ui, turn.question, turn.intent)
+        elif turn.can_learn:
+            record_assistant_question(self.ui, turn.question)
+
+    def _accept_answer(self, turn: _Turn, result: _Answer) -> None:
+        answer = str(result.get("answer") or "").strip()
+        if not answer:
+            raise ValueError("小基米没有返回有效回答")
+        completed = self._save_answer(turn, answer)
+        self._record_feedback(turn)
+        if turn.ticket != self.ticket:
+            self._paint_history()
+            return
+        self.record, self.messages = turn.record, completed
+        self.draft = ""
+        self.status = {"empty": "联网检索未找到可用资料", "unavailable": "本次联网检索未成功"}.get(
+            result.get("search_status", ""), "")
+        if self.web_mode and not self.status and not result.get("sources"):
+            self.status = "本次回答未附可核实的联网来源"
+        if self.field:
+            self.field.value = ""
+            self.composer.clear_attachments()
+        if turn.auto_read and self.speech.auto_enabled and self._assistant_visible():
+            self.speech.finished(f"{turn.record}:{len(completed) - 1}", answer)
+
+    def _finish_turn(self, turn: _Turn) -> None:
+        self._pending_records.discard(turn.record)
+        if not self._same_session(turn) or turn.ticket != self.ticket:
+            return
+        self.pending_question = None
+        self._suggestion_destination = None
+        self.busy = False
+        if self.field is not None:
+            self.field.disabled = False
+            ChatComposer._update(self.field)
+            self.composer.set_active(self.can_type())
+        self._paint()
+
+    async def send(self, *, suggestion_token: str | None = None, from_suggestion: bool = False) -> None:
+        if not self.can_type():
+            return
+        attachments = list(self.composer.attachments)
+        turn = self._prepare_turn(attachments, from_suggestion)
+        if turn is None:
+            return
         try:
-            with (tempfile.TemporaryDirectory() if photo else nullcontext()) as directory:
-                if photo:
-                    url = ui.api.absolute_media_url(photo)
-                    attachments.append(await asyncio.to_thread(_shared_photo, url, directory))
-                if not current() or not self._enabled():
-                    return
-                if shared and not self._forward_enabled():
-                    raise ValueError("帖子转发给小基米的功能已关闭")
-                # Generate this optional summary immediately before dispatch, so a
-                # consent change during attachment preparation takes effect here.
-                preferences = ai_preference_context(ui)
-                system_prompt = JIMI_SYSTEM_PROMPT + "\n\n" + preferences if preferences else JIMI_SYSTEM_PROMPT
-                result = await ui.call_api(ui._run_ai, prompt, context, system_prompt, attachments or None,
-                                           None, web)
-            if not current():
-                return
-            answer = str(result.get("answer") or "").strip()
-            if not answer:
-                raise ValueError("小基米没有返回有效回答")
-            # The provider receives a bounded context. Keep older exchanges
-            # locally so a new turn does not truncate the history drawer.
-            completed = history + [question_row, {"role": "assistant", "content": answer}]
-            prior = next((r for r in ui.store.history if r.get("id") == record), None)
-            if prior:
-                prior["messages"] = completed
-                ui.store.history.remove(prior)
-                ui.store.history.insert(0, prior)
-                ui.store.save_history()
-                record_ai(ui, prior)
-            else:
-                saved = {"id": record, "type": "ai", "query": shared[0] if shared else question,
-                         "messages": completed, "oxygen_web": web}
-                if from_suggestion:
-                    saved["profile_suggested_first"] = True
-                if shared and not history:
-                    saved["profile_shared_first"] = True
-                if photo:
-                    saved["oxygen_photo_id"] = photo.rsplit("/", 1)[-1]
-                ui.store.add_history(saved)
-                record_ai(ui, saved)
-            # 排队中用户可能已撤回推荐授权。发送前使用的上下文仍与当前值一致，才记录相应的
-            # 反馈；点击推荐和本人主动输入的证据强度不同，分开走两条记录路径。
-            if profile_context is not None and profile_context == assistant_context(ui):
-                if from_suggestion:
-                    remember_assistant_choice(ui, question, intent)
-                elif can_learn_question:
-                    record_assistant_question(ui, question)
-            if ticket != self.ticket:
-                self._paint_history()
-                return
-            self.record, self.messages = record, completed
-            self.draft = ""
-            self.status = {"empty": "联网检索未找到可用资料", "unavailable": "本次联网检索未成功"}.get(result.get("search_status"), "")
-            if self.web_mode and not self.status and not result.get("sources"):
-                self.status = "本次回答未附可核实的联网来源"
-            if self.field:
-                self.field.value = ""
-                self.composer.clear_attachments()
-            # 自动播放要在提问时和回答到达时都开启，且小基米页仍可见，
-            # 这样用户中途关闭或刚开启朗读时都不会突然播放上一轮回答。
-            if auto_at_send and self.speech.auto_enabled and self._assistant_visible():
-                self.speech.finished(f"{record}:{len(completed) - 1}", answer)
+            self._show_question(turn, suggestion_token)
+            result = await self._request_answer(turn, attachments)
+            if result is not None and self._same_session(turn):
+                self._accept_answer(turn, result)
         except Exception as error:
-            if current() and ticket == self.ticket:
+            if self._same_session(turn) and turn.ticket == self.ticket:
                 self.status = str(error)
                 if self.field is not None and self.pane == 1 and getattr(error, "code", "") in {
                         "PLUS_LIMIT_REACHED", "PLUS_STATUS_UNAVAILABLE", "PLUS_COUNTER_UNAVAILABLE"}:
-                    ui._show_plus_quota_hint()
+                    self.ui._show_plus_quota_hint()
         finally:
-            self._pending_records.discard(record)
-            if current() and ticket == self.ticket:
-                self.pending_question = None
-                self._suggestion_destination = None
-                self.busy = False
-                if self.field is not None:
-                    self.field.disabled = False
-                    ChatComposer._update(self.field)
-                    self.composer.set_active(self.can_type())
-                self._paint()
+            self._finish_turn(turn)

@@ -127,6 +127,25 @@ class OxygenSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(owner.messages[-1]["content"], "第一段对话的回复")
         speech.finished.assert_called_once()
 
+    async def test_relogin_same_phone_drops_late_reply_and_playback(self):
+        ui, owner, _ = self.open()
+        owner._select(1)
+        owner.field.value = "切换账号前的问题"
+        owner.speech = Mock(auto_enabled=True)
+        owner.speech.state_for.return_value = "idle"
+        history = list(ui.store.history)
+
+        async def relogin(*args):
+            ui.session = dict(ui.session)
+            return {"answer": "过期的回复"}
+
+        ui.call_api = AsyncMock(side_effect=relogin)
+        await owner.send()
+        ui.call_api.assert_awaited_once()
+        self.assertEqual(ui.store.history, history)
+        self.assertFalse(owner.messages or owner._pending_records)
+        owner.speech.finished.assert_not_called()
+
     async def test_preference_summary_only_attaches_to_current_system_prompt(self):
         import time
         import jimi_personalization as profile

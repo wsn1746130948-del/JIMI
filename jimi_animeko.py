@@ -18,6 +18,7 @@ from functools import lru_cache
 from http.client import HTTPException
 from pathlib import Path
 from threading import BoundedSemaphore, RLock
+from typing import TypeAlias, TypedDict
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -43,6 +44,40 @@ _cover_download_slots = BoundedSemaphore(2)
 _COVER_PATH = re.compile(r"/(?:r/[0-9]{1,4}/)?pic/cover/[lcmsg]/[a-zA-Z0-9_/.-]+\.(?:jpe?g|png|webp)\Z", re.IGNORECASE)
 _FIELD = re.compile(r"\.([\w-]+)|\[\*\]")
 _VARIABLE = re.compile(r"\{([a-zA-Z][a-zA-Z0-9]*)\}")
+
+
+CoverSource: TypeAlias = bytes | str  # 解码器接受图片字节或原生组件返回的本地路径。
+
+
+class CatalogStats(TypedDict, total=False):
+    air_date: str
+    score: float
+    collection_count: int
+
+
+class AnimeItem(CatalogStats, total=False):
+    """公开目录快照。无效收藏返回空字典，非空快照一定带作品编号和标题。"""
+
+    subject_id: int
+    title: str
+    text: str
+    cover_url: str
+    genres: list[str]
+    recommendation_source: str
+    nsfw: bool
+    requires_reveal: bool  # 只对本次原生搜索有效，不能写回收藏。
+    id: str
+    kind: str
+    episode_id: int | None
+
+
+class Episode(TypedDict, total=False):
+    id: int
+    subject_id: int
+    sort: float | None
+    ep: float | None
+    name: str
+    type: int
 
 
 class SourceError(ValueError):
@@ -96,7 +131,7 @@ def _read(url, *, body=None, headers=None, timeout=7):
         raise SourceError("暂时无法读取片源接口，请重试") from None
 
 
-def episodes(subject_id, offset=0):
+def episodes(subject_id: int, offset: int = 0) -> tuple[list[Episode], int | None]:
     """Fetch one page of the work's main episodes, keeping the actual Bangumi IDs."""
     subject_id, offset = int(subject_id), max(0, int(offset))
     if subject_id <= 0:
@@ -105,7 +140,7 @@ def episodes(subject_id, offset=0):
     data = _read(_BANGUMI + "episodes?" + query)
     if not isinstance(data, dict) or not isinstance(data.get("data"), list):
         raise SourceError("番剧目录暂时无法读取")
-    rows = []
+    rows: list[Episode] = []
     for row in data["data"][:_PAGE]:
         if not isinstance(row, dict) or not isinstance(row.get("id"), int) or row["id"] < 1:
             continue
@@ -118,19 +153,19 @@ def episodes(subject_id, offset=0):
 
 
 @lru_cache(maxsize=40)
-def _names(subject_id, hour):
+def _names(subject_id: int, hour: int) -> tuple[str, ...]:
     data = _read(_BANGUMI + f"subjects/{subject_id}")
     if not isinstance(data, dict):
         return ()
     return tuple(dict.fromkeys(s.strip() for s in (data.get("name_cn"), data.get("name")) if isinstance(s, str) and s.strip()))
 
 
-def subject_names(subject_id):
+def subject_names(subject_id: int) -> tuple[str, ...]:
     """Canonical display and original titles for a recommendation with a custom name."""
     return _names(int(subject_id), int(time.monotonic() // 3600))
 
 
-def cover_url(value):
+def cover_url(value: object) -> str:
     """Allow only HTTPS catalogue covers hosted on Bangumi's own image CDN."""
     if not isinstance(value, str) or len(value) > 1024 or not value.startswith("https://lain.bgm.tv/"):
         return ""
@@ -140,7 +175,7 @@ def cover_url(value):
     return ""
 
 
-def _cover_address(value, width=800):
+def _cover_address(value: str, width: int = 800) -> str:
     address = cover_url(value)
     if not address:
         raise SourceError("封面地址无效")
@@ -149,12 +184,12 @@ def _cover_address(value, width=800):
     return f"https://lain.bgm.tv/r/{width}" + path
 
 
-def _static_medium_cover(address):
+def _static_medium_cover(address: str) -> str:
     path = urlsplit(address).path
     return "https://lain.bgm.tv" + re.sub(r"^(?:/r/[0-9]{1,4})?/pic/cover/[lcmsg]/", "/pic/cover/m/", path)
 
 
-def _cover_key(value):
+def _cover_key(value: int | str) -> int | str | None:
     if type(value) is int and value > 0:
         return value
     return _cover_address(value) if cover_url(value) else None
@@ -171,19 +206,19 @@ def _cached_poster(cache, key):
         return data
 
 
-def cached_cover(url_or_subject):
+def cached_cover(url_or_subject: int | str) -> CoverSource | None:
     """Return an available local poster without initiating a request."""
     return _cached_poster(_cover_cache, _cover_key(url_or_subject))
 
 
-def invalidate_cover(url_or_subject):
+def invalidate_cover(url_or_subject: int | str) -> None:
     """Discard a cover rejected by the device decoder so retry downloads it."""
     address = _cover_key(url_or_subject)
     with _cover_cache_lock:
         _cover_cache.pop(address, None)
 
 
-def _remember_cover(key, data):
+def _remember_cover(key: int | str, data: CoverSource) -> None:
     # 同时限制条目数与字节总量。只控张数时几张大图就能挤占大量内存；
     # 插入、刷新最近使用顺序和淘汰必须在同一把锁里完成，搜索与首页会并发访问。
     with _cover_cache_lock:
@@ -193,7 +228,7 @@ def _remember_cover(key, data):
             _cover_cache.popitem(last=False)
 
 
-def is_native_poster(data, limit):
+def is_native_poster(data: object, limit: int) -> bool:
     if isinstance(data, str):
         return Path(data).is_absolute() and Path(data).is_file()
     if not isinstance(data, bytes) or not 4 < len(data) <= limit:
@@ -204,18 +239,18 @@ def is_native_poster(data, limit):
             and int.from_bytes(data[4:8], "little") + 8 == len(data))
 
 
-def remember_animeko_cover(subject, data):
+def remember_animeko_cover(subject: int, data: CoverSource) -> CoverSource | None:
     if type(subject) is not int or subject <= 0 or not is_native_poster(data, 180 * 1024):
         return None
     _remember_cover(subject, data)
     return data
 
 
-def cached_thumbnail(subject):
+def cached_thumbnail(subject: int) -> CoverSource | None:
     return _cached_poster(_thumbnail_cache, subject)
 
 
-def remember_thumbnail(subject, data):
+def remember_thumbnail(subject: int, data: CoverSource) -> CoverSource:
     with _cover_cache_lock:
         _thumbnail_cache[subject] = data
         _thumbnail_cache.move_to_end(subject)
@@ -224,7 +259,7 @@ def remember_thumbnail(subject, data):
     return data
 
 
-def invalidate_thumbnail(subject):
+def invalidate_thumbnail(subject: int) -> None:
     with _cover_cache_lock:
         _thumbnail_cache.pop(subject, None)
 
@@ -237,7 +272,7 @@ class _CoverRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def load_thumbnail(subject, url):
+def load_thumbnail(subject: int, url: str) -> CoverSource:
     """Fetch the small catalogue variant on this device, including for older saved items without a URL."""
     if type(subject) is not int or not 0 < subject <= 2147483647:
         raise SourceError("番剧编号无效")
@@ -262,7 +297,7 @@ def load_thumbnail(subject, url):
     raise failure
 
 
-def load_subject_cover(subject):
+def load_subject_cover(subject: int) -> tuple[bytes, str]:
     """Resolve a full feed poster by ID in one public image request, without reading the synopsis."""
     if type(subject) is not int or not 0 < subject <= 2147483647:
         raise SourceError("番剧编号无效")
@@ -276,7 +311,7 @@ def load_subject_cover(subject):
     return data, url
 
 
-def load_cover(url):
+def load_cover(url: str) -> CoverSource:
     """Read a bounded image from Bangumi's own CDN, without account headers."""
     address = _cover_address(url)
     hit = cached_cover(address)
@@ -286,7 +321,7 @@ def load_cover(url):
         return _download_cover(address)
 
 
-def _download_cover(address):
+def _download_cover(address: str) -> CoverSource:
     hit = cached_cover(address)
     if hit is not None:
         return hit
@@ -358,9 +393,9 @@ def _read_cover(address, deadline, *, limit=_MAX_COVER, include_url=False):
     return (data, final_url) if include_url else data
 
 
-def catalog_stats(air_date=None, score=None, collection_count=None):
+def catalog_stats(air_date: object = None, score: object = None, collection_count: object = None) -> CatalogStats:
     """Only carry real catalogue metrics. Older records simply omit them."""
-    stats = {}
+    stats: CatalogStats = {}
     if isinstance(air_date, str) and (date := re.fullmatch(r"([1-9]\d{3})-(\d{1,2})(?:-\d{1,2})?", air_date)):
         month = int(date[2])
         if 1 <= month <= 12:
@@ -376,7 +411,32 @@ def catalog_stats(air_date=None, score=None, collection_count=None):
     return stats
 
 
-def _catalog_item(row):
+# 收藏的是作品入口，跨页面依靠 subject_id 定位。分享、搜索和推荐流可能给同一作品
+# 不同的标题或帖子编号，不能拿这些可变字段做收藏去重键。
+def favorite_payload(post: object) -> AnimeItem:
+    """Keep the public title snapshot independently of post IDs and player accounts."""
+    from jimi_interest_catalog import catalog_genres
+
+    if not isinstance(post, dict):
+        return {}
+    subject = post.get("subject_id")
+    if type(subject) is not int or not 0 < subject <= 2147483647:
+        return {}
+    title, text = post.get("title"), post.get("text")
+    genres = catalog_genres(post.get("genres") or post.get("tags"))
+    return {
+        "subject_id": subject,
+        "title": (title.strip() if isinstance(title, str) else "")[:200] or "番剧",
+        "text": text.strip()[:700] if isinstance(text, str) else "",
+        **({"nsfw": True} if post.get("nsfw") is True else {}),
+        **({"genres": list(genres)} if genres else {}),
+        "cover_url": cover_url(post.get("cover_url")),
+        **catalog_stats(post.get("air_date"), post.get("score"), post.get("collection_count")),
+        **({"recommendation_source": "shared_card"} if post.get("recommendation_source") == "shared_card" else {}),
+    }
+
+
+def _catalog_item(row: object) -> AnimeItem | None:
     if not isinstance(row, dict) or type(row.get("id")) is not int or not 0 < row["id"] <= 2147483647:
         return None
     if row.get("type") != 2 or row.get("nsfw") is True:
@@ -402,7 +462,7 @@ def _catalog_item(row):
             **catalog_stats(row.get("date"), rating.get("score") if isinstance(rating, dict) else None, count)}
 
 
-def _catalog_subject(subject_id, hour):
+def _catalog_subject(subject_id: int, hour: int) -> AnimeItem | None:
     key = subject_id, hour
     with _cover_cache_lock:
         item = _subject_cache.get(key)
@@ -420,7 +480,7 @@ def _catalog_subject(subject_id, hour):
     return item
 
 
-def subject_metadata(subject_id):
+def subject_metadata(subject_id: int) -> AnimeItem:
     """Cover and synopsis for one public anime, cached as a small record."""
     if type(subject_id) is not int or not 0 < subject_id <= 2147483647:
         return {}
@@ -428,7 +488,7 @@ def subject_metadata(subject_id):
     return dict(item) if item and item["subject_id"] == subject_id else {}
 
 
-def search_subjects(keyword):
+def search_subjects(keyword: str) -> list[AnimeItem]:
     """Search public Bangumi anime and return safe, launchable subject IDs."""
     # 这里只按给定关键词查询公共目录。若点“第二季”实际提交成了第一季，
     # 先比对搜索框 accept 的值，再查这里的入参。结果按条目 ID 去重，不能按片名折叠。
@@ -480,7 +540,7 @@ def _recommendation_page(source, offset, today, _cache_window):
     return tuple(items.values()), end if more else None
 
 
-def browse_recommended_anime(source, offset=0):
+def browse_recommended_anime(source: str, offset: int = 0) -> tuple[list[AnimeItem], int | None]:
     """Return one local discovery page of recently aired or highly rated Animeko entries."""
     # recent 和 ranked 各自分页。日期和半小时窗口都参与缓存键，翻页应沿用返回的
     # next_offset；下方复制每条记录，避免首页增添收藏状态时污染缓存里的公共目录。
@@ -498,7 +558,7 @@ def _manifest(url, period):
     return data
 
 
-def subscription_document(url=DEFAULT_SUBSCRIPTION):
+def subscription_document(url: str = DEFAULT_SUBSCRIPTION) -> dict:
     """Read-only cached catalogue shared by JSON and HTML source adapters."""
     return _manifest(_https(url), int(time.monotonic() // 900))
 
@@ -710,7 +770,8 @@ def _streams(name, config, calls, selected, episode):
     return list(output.values())
 
 
-def discover(title, episode, subscription_url=DEFAULT_SUBSCRIPTION, *, aliases=()):
+def discover(title: str, episode: Episode, subscription_url: str = DEFAULT_SUBSCRIPTION, *,
+             aliases: tuple[str, ...] = ()) -> list[dict[str, str]]:
     """Resolve fresh streams when an episode is chosen; never return a different season."""
     titles = tuple(dict.fromkeys(s.strip()[:180] for s in (title, *aliases) if isinstance(s, str) and _title(s)))[:3]
     if not titles or not isinstance(episode, dict) or episode.get("type", 0) != 0:

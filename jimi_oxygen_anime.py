@@ -6,32 +6,8 @@ from urllib.parse import urlsplit
 import flet as ft
 
 import jimi_animeko as animeko
+from jimi_animeko import favorite_payload as favorite_payload  # 保留旧模块的公共导入路径。
 from jimi_browser import safe_web_url
-
-
-# 收藏的是作品入口，跨页面依靠 subject_id 定位。分享、搜索和推荐流可能给同一作品
-# 不同的标题或帖子编号，不能拿这些可变字段做收藏去重键。
-def favorite_payload(post):
-    """Keep the public title snapshot independently of post IDs and player accounts."""
-    from jimi_interest_catalog import catalog_genres
-
-    if not isinstance(post, dict):
-        return {}
-    subject = post.get("subject_id")
-    if type(subject) is not int or not 0 < subject <= 2147483647:
-        return {}
-    title, text = post.get("title"), post.get("text")
-    genres = catalog_genres(post.get("genres") or post.get("tags"))
-    return {
-        "subject_id": subject,
-        "title": (title.strip() if isinstance(title, str) else "")[:200] or "番剧",
-        "text": text.strip()[:700] if isinstance(text, str) else "",
-        **({"nsfw": True} if post.get("nsfw") is True else {}),
-        **({"genres": list(genres)} if genres else {}),
-        "cover_url": animeko.cover_url(post.get("cover_url")),
-        **animeko.catalog_stats(post.get("air_date"), post.get("score"), post.get("collection_count")),
-        **({"recommendation_source": "shared_card"} if post.get("recommendation_source") == "shared_card" else {}),
-    }
 
 
 def _episode_label(episode):

@@ -74,6 +74,44 @@ class MobileRankerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(questions[0], json.dumps(self.cache, ensure_ascii=False))
         self.assertEqual(self.worker.errors, 0)
 
+    async def test_visible_assistant_batch_keeps_order_and_repaint_is_free(self):
+        engine = await self.start()
+        slate = self.worker.slates["assistant"]
+        keys = tuple(item.key for item in slate.items)
+        self.assertEqual(len(keys), 3)
+        with patch.object(engine, "shown", wraps=engine.shown) as shown:
+            self.worker.visible("assistant", slate.texts)
+            self.worker.visible("assistant", slate.texts)
+            await self.drain()
+            shown.assert_called_once_with(slate, keys)
+        self.assertEqual(tuple(engine._ranker.shown), tuple(("assistant", key) for key in keys))
+
+    async def test_partial_exposure_does_not_count_prefetch_or_duplicate_an_earlier_row(self):
+        engine = await self.start()
+        slate = self.worker.slates["assistant"]
+        keys = tuple(item.key for item in slate.items)
+        self.worker.visible("assistant", (slate.texts[-1],))
+        await self.drain()
+        self.assertEqual(tuple(engine._ranker.shown), (("assistant", keys[-1]),))
+        with patch.object(engine, "shown", wraps=engine.shown) as shown:
+            self.worker.visible("assistant", slate.texts)
+            await self.drain()
+            shown.assert_called_once_with(slate, keys[:-1])
+        self.assertEqual(len(engine._ranker.shown), len(keys))
+        mobile.selected(self.ui, "assistant", slate.texts[0])
+        await self.drain()
+        self.assertTrue(engine._ranker.model.weights)
+
+    async def test_detach_in_first_view_cannot_publish_second_view(self):
+        await self.start()
+        self.worker.want.update(("assistant", "search"))
+        with patch.object(profile, "_refresh_suggestion_views", side_effect=lambda ui, _: mobile.detach(ui)) as refresh:
+            self.worker._start()
+            await self.drain()
+        refresh.assert_called_once_with(self.ui, "assistant")
+        self.assertFalse(self.worker.slates)
+        self.assertFalse(self.worker.interests)
+
     async def test_batch_reuses_one_view_without_changing_rank_or_anime_exclusion(self):
         from jimi_reco import Engine
 

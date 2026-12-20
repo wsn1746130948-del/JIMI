@@ -442,9 +442,13 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         self.assertRegex(main, r"0\.08\s*\*\s*u_press")
         self.assertRegex(main, r"0\.15\s*\*\s*u_press\s*\*\s*glow")
         self.assertRegex(main, r"fragColor\s*=\s*vec4\(alpha\)")
-        configure = function_body(self.surface, "_configureHighlight")
-        self.assertRegex(configure, r"math\.min\(size\.width,\s*size\.height\)\s*\*\s*1\.5")
         surface = function_body(self.surface, "_paintSurfaceAndInteractive")
+        # The edge stroke and pointer glow use separate shader instances. Check
+        # both the radius and the value actually sent to the interactive shader.
+        self.assertRegex(surface, r"radius\s*=\s*math\.min\(size\.width,\s*size\.height\)\s*\*\s*1\.5")
+        self.assertRegex(surface, r"_interactiveShader\.setFloat\(14,\s*radius\)")
+        self.assertRegex(surface, r"_interactiveShader\.setFloat\(15,\s*progress\)")
+        self.assertRegex(surface, r"_interactiveShader\.setFloat\(16,\s*1\)")
         self.assertLess(surface.index("surfaceColor"), surface.index("surfaceOverlayColor"))
         self.assertLess(surface.index("surfaceOverlayColor"), surface.index("_interactiveShader"))
         paint = function_body(self.surface, "paint")

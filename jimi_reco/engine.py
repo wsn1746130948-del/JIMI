@@ -6,6 +6,7 @@ must use the Port captured *before* the read, not ask the engine for a new one.
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterable
 import asyncio
 from dataclasses import dataclass, field
 from datetime import tzinfo
@@ -14,12 +15,14 @@ import time
 from jimi_interest_catalog import public_interest_summary
 
 from .learning import Context, fingerprint
+from .offers import Prompt
 from .policy import Access, Policy, SURFACES, timestamp
-from .profile import Profile, SOURCES
+from .profile import Interest, Profile, SOURCES
 from .ranking import Ranker, Slate, bundled_semantic
 from .topics import BASE_LABELS, PUBLIC
 
 _INPUTS = (*SOURCES, "weather", "shared", "usage", "installed", "basic")
+InterestScores = tuple[tuple[str, str, float], ...]  # category, public topic, score
 
 
 def _clock():
@@ -221,15 +224,17 @@ class Engine:
         from .portrait import describe
         return describe(self._profile.view(self._now()))
 
-    def recommendation_interests(self):
+    def recommendation_interests(self) -> InterestScores:
         """Drop-in return shape for JIMI's existing local feed scorer."""
         return self._feed_scores(self.profile())
 
     @staticmethod
-    def _feed_scores(ordered):
+    def _feed_scores(ordered: Iterable[Interest]) -> InterestScores:
         return tuple((i.category, i.name, min(100., round(i.score * 6, 2))) for i in ordered)
 
-    def prompt_batch(self, areas, *, offers=(), anime=True):
+    def prompt_batch(self, areas: list[str] | tuple[str, ...], *,
+                     offers: list[Prompt] | tuple[Prompt, ...] = (),
+                     anime: bool = True) -> tuple[dict[str, Slate], InterestScores]:
         """Rank the phone's two prompt surfaces from one consistent, short-lived view."""
         # 两处提示共用同一时刻的兴趣和时段，避免在一轮刷新里重复衰减、查表、排序。
         # 先取首页分数再过滤提示词，禁止把这个可变 view 缓存到下一轮或其他账号。
@@ -364,7 +369,7 @@ class Engine:
     def current(self, slate):
         return self._presentation(slate) is not None
 
-    def shown(self, slate: Slate, keys=None):
+    def shown(self, slate: Slate, keys: str | Iterable[str] | None = None) -> int:
         """A UI calls this after painting. A prefetch is never a training signal."""
         active = self._presentation(slate)
         if not active:

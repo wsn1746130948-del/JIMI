@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from functools import lru_cache
 import hashlib
 import http.client
@@ -14,15 +15,34 @@ import random
 import re
 import tempfile
 import time
+from typing import TYPE_CHECKING, Any
 from urllib import error, parse, request
 import uuid
 
 import flet as ft
 
 from jimi_anime_card import anime_card
+from jimi_animeko import AnimeItem, CoverSource, favorite_payload
+from jimi_feed_search import POST_ID as _ID
 from jimi_server_connection import GATEWAY_ERRORS
 from jimi_storage_cleanup import CACHE_GUARD, protect_cache_path
 from jimi_ui_components import favorite_list_view
+
+if TYPE_CHECKING:
+    from jimitalk_phone import MobileUI
+
+
+class FeedPost(AnimeItem, total=False):
+    """列表已规范化的行。请求返回的原始记录须先经 _read_posts 等入口校验。"""
+    author_name: str
+    media_url: str
+    preview_url: str
+    playback_url: str
+    liked: bool
+    favorited: bool
+    like_count: int
+    favorite_count: int
+
 
 _LIMIT = 12
 _PREFETCH_REMAINING = 6
@@ -40,12 +60,11 @@ _PICTURE_CACHE_BYTES = 32 * 1024 * 1024
 _CARD_RADIUS = 2
 _VIDEO_START_DELAY = .32
 _POST_DWELL_DELAY = 1.8
-_ID = re.compile(r"[1-9][0-9]{0,18}\Z")
 LOGIN_REQUIRED = "当前登录凭据不可用，请重新登录 JIMI 后再试。"
 _LOG = logging.getLogger(__name__)
 
 
-def _local_anime(post):
+def _local_anime(post: AnimeItem) -> bool:
     return post.get("kind") == "anime" and str(post.get("id", "")).startswith("anime:")
 
 
@@ -65,7 +84,7 @@ _APP_POST_PURPOSES = (
 
 # 这里只为本次取回的帖子做局部调整，范围限定在每五条中的前四条。下游 _rank_unread
 # 还可以根据推荐引擎返回的新顺序重排，所以排查最终次序要看这两步以及 load 的混排。
-def _interest_order(ui, rows):
+def _interest_order(ui: MobileUI, rows: list[FeedPost]) -> list[FeedPost]:
     """Gently reorder an unread batch only; keep discovery slots and pagination stable."""
     from jimi_interest_catalog import (BASE_LABELS, DETAIL_LABELS, DETAIL_PARENTS, LOCAL_APP_TOPICS,
                                        anime_details, interest_text, text_details)
@@ -115,9 +134,7 @@ def _interest_order(ui, rows):
     return ordered
 
 
-def _anime_metadata(rows):
-    from jimi_oxygen_anime import favorite_payload
-
+def _anime_metadata(rows: object) -> dict[int, AnimeItem]:
     if not isinstance(rows, list):
         return {}
     items = {}
@@ -364,10 +381,10 @@ def _http(base, phone, token, route, query, payload, file, progress=None):
 
 
 class Feed:
-    def __init__(self, ui):
+    def __init__(self, ui: MobileUI) -> None:
         self.ui = ui
         self.scope = ui._cache_scope()
-        self.items = []
+        self.items: list[FeedPost] = []
         self.cursor = None
         self.index = 0
         self.loaded = self.loading = False
@@ -409,23 +426,24 @@ class Feed:
         self._picture_retry = {}
         self._video_prefetch = ()
 
-    def current(self, flag="oxygen_feed"):
+    def current(self, flag: str = "oxygen_feed") -> bool:
         ui = self.ui
         return (getattr(ui, "_oxygen_feed", None) is self and self.scope == ui._cache_scope()
                 and ui.oxygen_active and not ui._stopped and not ui._full_account_ban
                 and not ui._policy_pending() and ui.feature_enabled(flag))
 
-    def _recommendations_missing(self):
+    def _recommendations_missing(self) -> bool:
         return (self.current("oxygen_anime")
                 and not any(_local_anime(post) for post in self.items[self.index:])
                 and any(time.monotonic() >= self._anime_retry_at.get(source, 0)
                         for source in self._anime_pool))
 
-    def destination(self):
+    def destination(self) -> tuple[str, int | None]:
         stack = self.ui._secondary_stack
         return self.ui.active_tab, id(stack[-1]) if stack else None
 
-    async def api(self, route, query=None, payload=None, file=None, progress=None):
+    async def api(self, route: str, query: dict | None = None, payload: dict | None = None,
+                  file: Path | None = None, progress: Callable[[int, int], None] | None = None) -> dict[str, Any]:
         ui = self.ui
         if not self.current():
             raise asyncio.CancelledError
@@ -447,11 +465,11 @@ class Feed:
             raise asyncio.CancelledError
         return result
 
-    def failed(self, exc):
+    def failed(self, exc: Exception) -> None:
         if self.current():
             self.ui.show_snack(str(exc), True)
 
-    def media(self, post):
+    def media(self, post: FeedPost) -> str:
         value = post.get("media_url") or ""
         if not isinstance(value, str):
             return ""
@@ -461,18 +479,18 @@ class Feed:
             return ""
         return source
 
-    def media_variant(self, post, field, parameter):
+    def media_variant(self, post: FeedPost, field: str, parameter: str) -> str:
         media = self.media(post)
         if not media:
             return ""
         expected = media + "?" + parameter
         return expected if self.ui.api.absolute_media_url(post.get(field)) == expected else ""
 
-    def update(self):
+    def update(self) -> None:
         if self.current():
             self.ui.page.update()
 
-    def remember_feed(self, *, force=False):
+    def remember_feed(self, *, force: bool = False) -> None:
         if not self.current() or not self._snapshot_time:
             return
         now = time.monotonic()
@@ -484,7 +502,7 @@ class Feed:
 
     # 冷启动可以先展示本账号的快照。快照里的分页游标只负责向下取新数据，
     # 页面的当前位置和播放状态仍由 Feed 管理，不能序列化原生播放器或 Flet 控件。
-    async def _restore_or_load(self):
+    async def _restore_or_load(self) -> None:
         if self.loaded or self.loading or not self.current():
             return
         self.loading = True
@@ -533,7 +551,7 @@ class Feed:
         if self.panel is not None and self.current():
             await self.load()
 
-    def build(self):
+    def build(self) -> ft.Stack:
         self._cancel_video_start()
         self._cancel_dwell()
         self.inline_id = None
@@ -562,7 +580,7 @@ class Feed:
                                   bgcolor=self.ui.palette.card, visible=self.ui.feature_enabled("oxygen_publish")),
                           ])]))])
 
-    def release_cards(self):
+    def release_cards(self) -> None:
         self.cards.clear()
         self.video_slots.clear()
         self.image_slots.clear()
@@ -578,10 +596,10 @@ class Feed:
         self.cover_slots.pop(pid, None)
         self.reaction_views.pop(pid, None)
 
-    def _window(self, index):
+    def _window(self, index: int) -> list[FeedPost]:
         return self.items[max(0, index - _CARD_RADIUS):index + _CARD_RADIUS + 1]
 
-    def paint(self):
+    def paint(self) -> None:
         if self.panel is None:
             return
         if not self.items:
@@ -686,7 +704,7 @@ class Feed:
                 self.cursor or self.current("oxygen_anime") or time.monotonic() >= self._post_recheck_at):
             await self.load()
 
-    async def _read_posts(self, refresh):
+    async def _read_posts(self, refresh: bool) -> list[FeedPost]:
         if not refresh and time.monotonic() < self._post_recheck_at:
             return []
         query = {"phone": self.ui.phone, "limit": _LIMIT, "ranked": 1, "anime_mode": "local"}
@@ -718,7 +736,7 @@ class Feed:
             new.append({**post, "id": pid})
         return _interest_order(self.ui, new)
 
-    async def _rank_unread(self, rows):
+    async def _rank_unread(self, rows: list[FeedPost]) -> list[FeedPost]:
         """Order a new, already filtered batch. Never move mounted cards or the cache cursor."""
         if not rows or not self.current():
             return rows
@@ -740,13 +758,13 @@ class Feed:
         self._feed_tickets.update((id(row), ticket) for row in rows)
         return ranked
 
-    def _prune_tickets(self):
+    def _prune_tickets(self) -> None:
         live = {id(row) for row in self.items}
         self._feed_tickets = {key: ticket for key, ticket in self._feed_tickets.items() if key in live}
         if self._visible_ticket_row not in live:
             self._visible_ticket_row = None
 
-    def _note_visible(self):
+    def _note_visible(self) -> None:
         # PageView also mounts neighbors for instant swipes. Only the selected
         # foreground card can enter the local recommendation cooldown.
         if (not self._feed_tickets or not self.items or not self._foreground_home()
@@ -794,7 +812,6 @@ class Feed:
                 if not rows and next_offset is None:
                     self._anime_primary_retry_at[source] = time.monotonic() + _ANIME_RECHECK_SECONDS
         if not rows and self.current("oxygen_anime") and self.ui.page.platform == ft.PagePlatform.ANDROID:
-            from jimi_oxygen_anime import favorite_payload
 
             try:
                 result = await self.ui._motion_service().recommended_full_animeko(source, self._anime_native_pages[source])
@@ -887,7 +904,7 @@ class Feed:
             selected.extend(_interest_order(self.ui, available)[:count - len(selected)])
         return self._anime_cards(_interest_order(self.ui, selected)[:count])
 
-    def _anime_cards(self, rows):
+    def _anime_cards(self, rows: list[AnimeItem]) -> list[FeedPost]:
         cards = []
         for row in rows:
             self._anime_serial += 1
@@ -1184,14 +1201,14 @@ class Feed:
                 dirty[pid] = slot
         return dirty
 
-    def _picture_path(self, url):
+    def _picture_path(self, url: str) -> Path:
         # Scope ties the public post to the current account and server. Both
         # configured routes to the same server share the relative media URL.
         address = parse.urlsplit(url)
         name = hashlib.sha256((address.path + "?" + address.query).encode()).hexdigest()
         return self.ui.store.root / "oxygen_media" / self.scope / (name + ".img")
 
-    def _cached_feed_picture(self, url):
+    def _cached_feed_picture(self, url: str) -> str:
         if url:
             path = self._picture_path(url)
             if path.is_file():
@@ -1199,7 +1216,7 @@ class Feed:
                 return str(path)
         return ""
 
-    def _schedule_media_prefetch(self):
+    def _schedule_media_prefetch(self) -> None:
         ui = self.ui
         if (not self.current() or self.panel is None or ui.active_tab != "home"
                 or not ui._background_messages.visible or ui._secondary_stack):
@@ -1259,11 +1276,11 @@ class Feed:
         except (AttributeError, RuntimeError, TimeoutError, ValueError):
             pass
 
-    def _covers_visible(self):
+    def _covers_visible(self) -> bool:
         return (self.current("oxygen_anime") and self.panel is not None and self.ui.active_tab == "home"
                 and self.ui._background_messages.visible and not self.ui._secondary_stack)
 
-    def _schedule_covers(self):
+    def _schedule_covers(self) -> None:
         from jimi_animeko import cached_cover, cached_thumbnail, cover_url
         if not self._covers_visible():
             return
@@ -1302,7 +1319,7 @@ class Feed:
 
     # 首页大背景与搜索列表缩略图分别走 _read_cover、_read_thumbnail。
     # 排查清晰度时先确认对应调用路径和缓存命中，避免为列表每一行都下载首页大图。
-    async def _read_cover(self, sid, art):
+    async def _read_cover(self, sid: int, art: str) -> tuple[CoverSource, str]:
         from jimi_animeko import cached_cover, load_cover, load_subject_cover, remember_animeko_cover
         cached = cached_cover(sid) or (cached_cover(art) if art else None)
         if cached:
@@ -1319,7 +1336,7 @@ class Feed:
             return await asyncio.to_thread(load_subject_cover, sid)
         return await asyncio.to_thread(load_cover, art), art
 
-    async def _read_thumbnail(self, sid, art):
+    async def _read_thumbnail(self, sid: int, art: str) -> CoverSource:
         from jimi_animeko import cached_cover, cached_thumbnail, is_native_poster, load_thumbnail, remember_thumbnail
         data = cached_cover(sid) or cached_cover(art) or cached_thumbnail(sid)
         if data is not None:
@@ -1463,7 +1480,7 @@ class Feed:
         else:
             ui.page.run_task(read)
 
-    def stop_inline(self):
+    def stop_inline(self) -> None:
         self._cancel_dwell()
         self._cancel_video_start()
         if self.inline_id is not None:
@@ -1473,7 +1490,7 @@ class Feed:
                 for slot in changed.values():
                     self.ui._update_transition_layer(slot)
 
-    def resume_inline(self):
+    def resume_inline(self) -> None:
         if self.current():
             if self.ui._secondary_stack:
                 resume = self.ui._secondary_stack[-1].get("resume_anime_covers")
@@ -1514,7 +1531,7 @@ class Feed:
                 controls=[ft.Icon(icon, size=38, color="#B6C6DD")]
                          + ([ft.Text(text, color="#E7EFFC", size=13)] if text else [])))
 
-    def card(self, post, *, inline=False):
+    def card(self, post: FeedPost, *, inline: bool = False) -> ft.Container:
         from jimi_animeko import cover_url
         ui, kind = self.ui, post["kind"]
         media = self.media(post)
@@ -1614,7 +1631,7 @@ class Feed:
             self._mount_detail_cover(post, surface, root)
         return root
 
-    def text_detail(self, post):
+    def text_detail(self, post: FeedPost) -> None:
         if self.current():
             self.stop_inline()
             self.ui.show_secondary(ft.Column(expand=True, controls=[self.ui.page_header("帖子", back=self.ui.go_back),
@@ -1622,420 +1639,19 @@ class Feed:
             if post.get("kind") in ("text", "image"):
                 self._post_signal(post, "open", user_initiated=True)
 
-    def search(self, *, anime_only=False, initial_query=""):
-        view_flag = "oxygen_anime" if anime_only else "oxygen_feed_search"
-        if not self.current(view_flag):
+    def search(self, *, anime_only: bool = False, initial_query: str = "") -> None:
+        flag = "oxygen_anime" if anime_only else "oxygen_feed_search"
+        if not self.current(flag):
             return
-        from jimi_animeko import cached_cover, cached_thumbnail, cover_url, invalidate_cover, invalidate_thumbnail, search_subjects
-        from jimi_oxygen_anime import favorite_payload, show_library
+        from jimi_feed_search_ui import FeedSearch
 
         self.stop_inline()
-        ui = self.ui
-        query = ""
-        cursor = None
-        version = 0
-        busy = catalog_running = catalog_failed = False
-        typing_revision = 0
-        last_edit_at = 0.0
-        auto_search_running = False
-        post_error = ""
-        posts, catalog, anime_posts = {}, {}, {}
-        listing = ft.ListView(expand=True, spacing=8, scroll_interval=100)
-        cards, slots = {}, {}
-        pending, failed, displayed = set(), set(), set()
-        revealed = set()
-        first_row = 0
-        cover_width = max(96, min(154, round(((ui.page.width or 390) - 32) * .36)))
-        cover_height = round(cover_width * 9 / 16)
-        visible_rows = max(4, int((ui.page.height or 800) / (cover_height + 8)) + 1)
+        FeedSearch(self, anime_only=anime_only, view_flag=flag, page_size=_LIMIT).open(initial_query)
 
-        # 用请求序号排除同一页的上次查询，destination 和栈顶检查排除已离开的页面。
-        # 慢查询、封面下载和重试回调都应在回填前确认 attached，防止旧关键词覆盖新结果。
-        def attached(serial):
-            entries = ui._secondary_stack
-            return (serial == version and self.current(view_flag) and self.destination() == origin
-                    and entries and entries[-1].get("kind") == view_flag and not entries[-1].get("closing"))
-
-        def retry_button(sid, serial):
-            def retry(_):
-                if attached(serial) and sid in slots and sid in visible_subjects():
-                    invalidate_cover(sid)
-                    invalidate_cover(slots[sid].data)
-                    invalidate_thumbnail(sid)
-                    failed.discard(sid)
-                    displayed.discard(sid)
-                    schedule_thumbnails()
-            return ft.IconButton(icon=ft.Icons.REFRESH, tooltip="重新加载封面", on_click=retry)
-
-        def show_thumbnail(sid, data):
-            slots[sid].content = ft.Image(src=data, width=cover_width, height=cover_height, fit=ft.BoxFit.COVER,
-                cache_width=480, filter_quality=ft.FilterQuality.MEDIUM,
-                gapless_playback=True, error_content=retry_button(sid, version))
-            displayed.add(sid)
-            ui._update_transition_layer(slots[sid])
-
-        async def load_image(sid, serial):
-            src = None
-            try:
-                if attached(serial) and sid in slots and sid in visible_subjects():
-                    src = slots[sid].data
-                    data = await self._read_thumbnail(sid, src)
-                    if attached(serial) and sid in slots and sid in visible_subjects():
-                        show_thumbnail(sid, data)
-            except (ValueError, OSError, RuntimeError):
-                if attached(serial) and sid in slots and sid in visible_subjects() and src == slots[sid].data:
-                    failed.add(sid)
-                    slots[sid].content = retry_button(sid, serial)
-                    ui._update_transition_layer(slots[sid])
-            finally:
-                pending.discard(sid)
-                schedule_thumbnails()
-
-        def visible_subjects():
-            # Include a few following rows so a short swipe already has artwork.
-            window = listing.controls[max(0, first_row - 2):first_row + visible_rows + 4]
-            return [row.data["subject_id"] for row in window if isinstance(row, ft.Row)
-                    and isinstance(row.data, dict) and "subject_id" in row.data]
-
-        def schedule_thumbnails():
-            if not attached(version) or not self.current("oxygen_anime"):
-                return
-            subjects = visible_subjects()
-            for sid in displayed.difference(subjects):
-                slots[sid].content = None
-                displayed.remove(sid)
-                ui._update_transition_layer(slots[sid])
-            for sid in subjects:
-                if sid in failed or sid in pending:
-                    continue
-                original = cached_cover(sid) or cached_cover(slots[sid].data)
-                if sid in displayed:
-                    if original is not None and slots[sid].content.src != original:
-                        show_thumbnail(sid, original)
-                    continue
-                hit = original or cached_thumbnail(sid)
-                if hit is not None:
-                    show_thumbnail(sid, hit)
-                elif len(pending) < 3:
-                    pending.add(sid)
-                    ui.page.run_task(load_image, sid, version)
-
-        def scrolled(event):
-            nonlocal first_row, visible_rows
-            visible_rows = max(1, int(event.viewport_dimension / (cover_height + 8)) + 1)
-            fraction = max(0, min(1, event.pixels / event.max_scroll_extent)) if event.max_scroll_extent > 0 else 0
-            first_row = round(max(0, len(listing.controls) - visible_rows) * fraction)
-            schedule_thumbnails()
-
-        listing.on_scroll = scrolled
-
-        def open_post(post, serial):
-            if not attached(serial):
-                return
-            if post.get("kind") == "anime":
-                self.subject(post)
-            else:
-                ui.page.run_task(self.shared, post["id"])
-
-        def open_subject(item, serial):
-            if attached(serial) and self.current("oxygen_anime"):
-                self.subject({**item, "kind": "anime"})
-
-        def library(_):
-            if attached(version) and self.current("oxygen_anime"):
-                show_library(self)
-
-        def favorite(post, *, refresh_saved=False):
-            payload = favorite_payload(post)
-            if payload and ui.feature_enabled("oxygen_favorites") and ui.feature_enabled("favorites"):
-                button = ui.favorite_button("anime", payload)
-                if refresh_saved:
-                    toggle = button.on_click
-                    def changed(event):
-                        toggle(event)
-                        if attached(version):
-                            render()
-                    button.on_click = changed
-                return button
-            return None
-
-        def anime_row(item, *, saved=False):
-            sid = item["subject_id"]
-            if item.get("nsfw") is True and catalog.get(sid, {}).get("requires_reveal") is not False and sid not in revealed:
-                def reveal(_, ticket=version):
-                    if attached(ticket) and self.current("oxygen_anime"):
-                        revealed.add(sid)
-                        render()
-                return ft.ListTile(leading=ft.Icon(ft.Icons.VISIBILITY_OFF_OUTLINED),
-                    title=ft.Text("此内容不适合展示"), subtitle=ft.Text("点击临时展示"), on_click=reveal)
-            entry = cards.get(sid)
-            if entry is not None and entry.data == item:
-                return entry
-            src = cover_url(item.get("cover_url"))
-            if entry is None:
-                slot = slots[sid] = ft.Container(width=cover_width, height=cover_height, border_radius=10,
-                    bgcolor=ui.palette.card, alignment=ft.Alignment.CENTER, clip_behavior=ft.ClipBehavior.ANTI_ALIAS)
-                detail = ft.ListTile(expand=True, content_padding=0, horizontal_spacing=4)
-                entry = cards[sid] = ft.Row(controls=[slot, detail], spacing=10)
-            else:
-                slot, detail = entry.controls
-                if src and src != slot.data:
-                    failed.discard(sid)
-            slot.data = src
-            entry.data = item
-            stats = []
-            if date := item.get("air_date"):
-                year, month = date.split("-")
-                stats.append(f"{year} 年 {int(month)} 月")
-            details = []
-            if count := item.get("collection_count"):
-                number = f"{count / 10000:.1f}".removesuffix(".0") + " 万" if count >= 10000 else str(count)
-                details.append(f"{number} 收藏")
-            if score := item.get("score"):
-                details.append(f"{score:.1f} 分")
-            if details:
-                stats.append(" · ".join(details))
-            subtitle = "\n".join(stats) or item.get("text")
-            detail.title = ft.Text(item["title"], max_lines=2, weight=ft.FontWeight.W_600,
-                                   overflow=ft.TextOverflow.ELLIPSIS)
-            detail.subtitle = (ft.Text(subtitle, size=12, color=ui.palette.subtext,
-                                       max_lines=2, overflow=ft.TextOverflow.ELLIPSIS) if subtitle else None)
-            detail.trailing = favorite(item, refresh_saved=saved)
-            detail.on_click = slot.on_click = lambda _, ticket=version: open_subject(item, ticket)
-            return entry
-
-        def render():
-            anime_enabled = self.current("oxygen_anime")
-            has_anime_post = False
-            controls = []
-            for post in posts.values():
-                if isinstance(post, ft.ListTile):
-                    controls.append(post)
-                elif anime_enabled and not catalog_running:
-                    match = catalog.get(post["subject_id"], {})
-                    # Only the host catalogue can grant temporary display of a marked post.
-                    if post.get("nsfw") is True and not match:
-                        continue
-                    item = {**match, **post, "cover_url": post["cover_url"] or match.get("cover_url", ""),
-                            "text": post["text"] or match.get("text", "")}
-                    if match.get("nsfw") is True:
-                        item["nsfw"] = True
-                    controls.append(anime_row(item))
-                    has_anime_post = True
-            if busy:
-                controls.append(ft.ProgressRing(width=24, height=24))
-            if post_error:
-                controls.extend([ft.Text(post_error), ft.TextButton("重试搜索帖子",
-                    on_click=lambda _, serial=version: ui.page.run_task(fetch, serial))])
-            elif cursor and not busy:
-                controls.append(ft.TextButton("加载更多帖子", on_click=lambda _, serial=version: ui.page.run_task(fetch, serial)))
-            if anime_enabled:
-                matches = [anime_row(item) for subject, item in catalog.items() if subject not in anime_posts]
-                if matches:
-                    if not anime_only:
-                        controls.append(ft.Text("番剧", weight=ft.FontWeight.W_600, color=ui.palette.text))
-                    controls.extend(matches)
-                if catalog_running and query:
-                    controls.append(ft.Text("正在搜索番剧…", color=ui.palette.subtext))
-                if catalog_failed:
-                    controls.append(ft.Text("番剧搜索暂不可用，请稍后重试。", color=ui.palette.subtext))
-                    controls.append(ft.TextButton("重试搜索番剧", on_click=retry_catalog))
-                elif query and not catalog_running and not catalog and not has_anime_post:
-                    controls.append(ft.Text("没有找到匹配的番剧", color=ui.palette.subtext))
-            if query and not controls:
-                controls.append(ft.Text("没有找到相关帖子或番剧" if anime_enabled else "没有找到相关帖子"))
-            if anime_enabled and not anime_only:
-                controls.append(ft.TextButton("浏览番剧", icon=ft.Icons.MOVIE_OUTLINED, on_click=library))
-            if anime_only and not query:
-                saved = [favorite_payload(record.get("payload")) for record in
-                         ui.store.favorite_records(ui._cache_scope()) if record.get("kind") == "anime"]
-                saved = [item for item in saved if item]
-                if saved and ui.feature_enabled("oxygen_favorites") and ui.feature_enabled("favorites"):
-                    controls.append(ft.Text("已收藏", weight=ft.FontWeight.W_600, color=ui.palette.text))
-                    controls.extend(anime_row(item, saved=True) for item in saved)
-                else:
-                    controls.append(ft.Text("输入名称搜索番剧", color=ui.palette.subtext))
-            listing.controls = controls
-            if anime_only and not query:
-                kept = {row.data["subject_id"] for row in controls if isinstance(row, ft.Row)}
-                for sid in cards.keys() - kept:
-                    cards.pop(sid)
-                    slots.pop(sid)
-                    displayed.discard(sid)
-                    failed.discard(sid)
-            self.update()
-            schedule_thumbnails()
-
-        # 搜索框驱动两个独立数据源：这里分页查服务端帖子，fetch_catalog 在手机查番剧目录。
-        # 它们经 render 合并展示，任一方超时都不应清空另一方已经显示的结果。
-        async def fetch(serial):
-            nonlocal busy, cursor, post_error
-            if busy or not query or not attached(serial):
-                return
-            busy = True
-            post_error = ""
-            render()
-            try:
-                data = await self.api("feed", query={"phone": ui.phone, "q": query, "cursor": cursor or "", "limit": _LIMIT})
-                if not attached(serial):
-                    return
-                for post in data["items"]:
-                    pid = str(post.get("id") or "")
-                    if not _ID.fullmatch(pid) or pid in posts:
-                        continue
-                    anime = post.get("kind") == "anime"
-                    subject = post.get("subject_id")
-                    if anime and subject and subject in anime_posts:
-                        continue
-                    if anime and (item := favorite_payload(post)):
-                        anime_posts[subject] = pid
-                        posts[pid] = {**item, "id": pid, "kind": "anime", "episode_id": post.get("episode_id")}
-                        continue
-                    if anime and not self.current("oxygen_anime"):
-                        continue
-                    posts[pid] = ft.ListTile(title=ft.Text(post.get("title") or post.get("text") or "帖子",
-                        max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
-                        subtitle=ft.Text("番剧" if anime else post.get("author_name") or ""),
-                        on_click=lambda _, p={**post, "id": pid}: open_post(p, serial))
-                cursor = data.get("next_cursor")
-            except (KeyError, RuntimeError, ValueError, OSError) as exc:
-                if attached(serial):
-                    post_error = str(exc)
-            finally:
-                if serial == version:
-                    busy = False
-                    if attached(serial):
-                        render()
-
-        async def fetch_catalog():
-            nonlocal catalog_running, catalog_failed
-            serial = version
-            try:
-                # A blocked external lookup cannot delay regular post results.
-                # Coalesce rapid submissions into one active catalogue worker.
-                while attached(version) and query and self.current("oxygen_anime"):
-                    serial = version
-                    try:
-                        matches = None
-                        if ui.page.platform == ft.PagePlatform.ANDROID:
-                            try:
-                                native = await ui._motion_service().search_full_animeko(query)
-                            except Exception:
-                                native = None
-                            if isinstance(native, list):
-                                matches = []
-                                for row in native[:20]:
-                                    if item := favorite_payload(row):
-                                        # Display is the host's current search preference, never a saved permission.
-                                        if item.get("nsfw") and row.get("requires_reveal") is False:
-                                            item["requires_reveal"] = False
-                                        matches.append(item)
-                        if serial != version:
-                            continue
-                        if matches is None and attached(serial) and self.current("oxygen_anime"):
-                            matches = await asyncio.to_thread(search_subjects, query)
-                        if matches is None:
-                            break
-                    except (RuntimeError, ValueError, OSError):
-                        if serial != version:
-                            continue
-                        catalog_failed = True
-                        break
-                    if serial != version:
-                        continue
-                    if attached(serial) and self.current("oxygen_anime"):
-                        for item in matches:
-                            sid = item["subject_id"]
-                            if sid not in catalog or (item.get("nsfw") and
-                                    (not catalog[sid].get("nsfw") or item.get("requires_reveal") is not False)):
-                                catalog[sid] = item
-                    break
-            finally:
-                catalog_running = False
-                if attached(version):
-                    render()
-
-        async def submit(_=None, *, automatic=False):
-            nonlocal query, cursor, busy, version, catalog_running, catalog_failed, post_error, first_row
-            keyword = (field.value or "").strip()
-            # IME submission and the input debounce may complete together.
-            if keyword == query and (automatic or busy or catalog_running):
-                return
-            version += 1
-            query, cursor, busy = keyword, None, False
-            posts.clear()
-            catalog.clear()
-            anime_posts.clear()
-            cards.clear()
-            slots.clear()
-            failed.clear()
-            displayed.clear()
-            revealed.clear()
-            first_row = 0
-            catalog_failed, post_error = False, ""
-            serial = version
-            if not attached(serial):
-                return
-            if query and self.current("oxygen_anime") and not catalog_running:
-                catalog_running = True
-                ui.page.run_task(fetch_catalog)
-            if query and not anime_only:
-                await fetch(serial)
-            else:
-                render()
-
-        def retry_catalog(_):
-            nonlocal catalog_running, catalog_failed
-            if attached(version) and query and self.current("oxygen_anime") and not catalog_running:
-                catalog_running, catalog_failed = True, False
-                render()
-                ui.page.run_task(fetch_catalog)
-
-        async def auto_search():
-            nonlocal auto_search_running
-            try:
-                while attached(version):
-                    serial = typing_revision
-                    await asyncio.sleep(max(0.0, last_edit_at + 0.45 - time.monotonic()))
-                    if not attached(version):
-                        return
-                    if serial == typing_revision:
-                        # Submit runs independently so a slow post request
-                        # cannot postpone the user's next completed keyword.
-                        ui.page.run_task(submit, automatic=True)
-                        return
-            finally:
-                auto_search_running = False
-
-        def edited(_):
-            nonlocal typing_revision, last_edit_at, auto_search_running
-            typing_revision += 1
-            last_edit_at = time.monotonic()
-            if attached(version) and not auto_search_running:
-                auto_search_running = True
-                ui.page.run_task(auto_search)
-
-        field = ui.input_field("搜索番剧" if anime_only else "搜索帖子、番剧或作者", on_submit=submit)
-        if anime_only and isinstance(initial_query, str):
-            field.value = initial_query.strip()[:100]
-        field.on_change = edited
-        field.max_length = 100
-        field.expand = True
-        search_bar = ft.Row(controls=[field, ui.round_icon_button(ft.Icons.SEARCH, submit, tooltip="搜索")])
-        ui.show_secondary(ft.Column(expand=True, controls=[ui.page_header("番剧" if anime_only else "搜索首页", back=ui.go_back),
-            ft.Container(expand=True, padding=16, content=ft.Column(controls=[search_bar, listing]))]),
-            kind=view_flag)
-        origin = self.destination()
-        if attached(version):
-            ui._secondary_stack[-1]["resume_anime_covers"] = schedule_thumbnails
-            render()
-            if field.value:
-                ui.page.run_task(submit)
-
-    def subject(self, post):
+    def subject(self, post: AnimeItem) -> None:
         if not self.current("oxygen_anime"):
             return
-        from jimi_oxygen_anime import AnimePage, favorite_payload, watch
+        from jimi_oxygen_anime import AnimePage, watch
         if _local_anime(post):
             # Local cards have a UI key but use the catalogue path even if native launch fails.
             post = {key: value for key, value in post.items() if key != "id"}
@@ -2139,7 +1755,7 @@ class Feed:
             return False
         return True
 
-    def share(self, post):
+    def share(self, post: FeedPost) -> None:
         if not self.can_share(post):
             return
         self.stop_inline()
@@ -2226,7 +1842,7 @@ class Feed:
         finally:
             self.pending.discard(key)
 
-    async def shared(self, identifier):
+    async def shared(self, identifier: str) -> None:
         if not self.current() or not _ID.fullmatch(identifier):
             return
         source = self.destination()
@@ -2243,7 +1859,7 @@ class Feed:
             if source == self.destination():
                 self.failed(exc)
 
-    def compose(self):
+    def compose(self) -> None:
         if not self.current("oxygen_publish"):
             return
         self.stop_inline()
@@ -2409,14 +2025,14 @@ class Feed:
         return listing
 
 
-def _feed(ui):
+def _feed(ui: MobileUI) -> Feed:
     feed = getattr(ui,"_oxygen_feed",None)
     if feed is None or feed.scope != ui._cache_scope():
         feed = ui._oxygen_feed = Feed(ui)
     return feed
 
 
-def build(ui):
+def build(ui: MobileUI) -> ft.Control:
     return _feed(ui).build() if ui.feature_enabled("oxygen_feed") else ft.Container(expand=True)
 
 

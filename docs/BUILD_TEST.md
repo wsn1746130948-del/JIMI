@@ -124,7 +124,7 @@ $RemoteBuildNumber = '<本次确认的正整数>'
 手机端侧推荐共用仓库根目录下的 `jimi_reco/`，运行时适配器是 `jimi_reco_mobile.py`。独立试用目录中的样例、网页和测试不打入 APK。首次引入该子包要构建完整的集成 APK，旧客户端单靠根目录 Python 热更新拿不到子包。沿用下方 Python 环境，在仓库根目录做专项验证。
 
 ```powershell
-# 先导入根目录正式包，防止 discover 优先拾取演示目录的同名实现。
+# 检查演示用例和手机端导入的都是仓库根目录的正式推荐引擎。
 python -B -c "import pathlib, unittest, jimi_reco as r, sys; assert pathlib.Path(r.__file__).resolve().parent == pathlib.Path('jimi_reco').resolve(); suite = unittest.defaultTestLoader.discover('previews/jimi_recommender'); sys.exit(not unittest.TextTestRunner(verbosity=0).run(suite).wasSuccessful())"
 python -B -m unittest discover -s tests -p "test_*reco*.py" -q
 ```
