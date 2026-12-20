@@ -530,7 +530,7 @@ class HybridServerTests(unittest.TestCase):
             with self.assertRaises(server.UpdatePublicationError):
                 env["perform_update_publication"]("mobile", "new", "", "", str(next_apk), True)
             with self.assertRaises(OSError):
-                env["perform_update_publication"]("mobile", "external", "", "https://example.invalid/phone.apk", "", True)
+                env["perform_update_publication"]("mobile", "external", "", "https://example.invalid/phone.apk", "", False)
         self.assertEqual(self.publisher.latest_manifest(), original)
         self.assertEqual(entries, saved_entries)
 
@@ -693,10 +693,39 @@ class HybridServerTests(unittest.TestCase):
         self.assertTrue(client.get("/api/check_update?channel=mobile").json["hybrid_available"])
         self.assertEqual(client.get("/api/download_update?channel=mobile").data, apk.read_bytes())
         self.assertEqual(client.get("/api/download_update?channel=mobile&release_id=stale").status_code, 409)
-        env["perform_update_publication"]("mobile", "外链版", "", "https://example.invalid/phone.apk", "", True)
+        env["perform_update_publication"]("mobile", "外链版", "", "https://example.invalid/phone.apk", "", False)
         self.assertFalse(self.publisher.latest_manifest()["payload"]["enabled"])
         self.assertIs(self.publisher.latest_manifest()["payload"]["legacy_fallback"], True)
         self.assertEqual(client.get("/api/download_update?channel=mobile").status_code, 302)
+
+    def test_automatic_url_publication_uses_uploaded_apk_pipeline_and_cleans_source(self):
+        self.publish()
+        entries = {"mobile": {}, "desktop": {}, "server": {}}
+        app = Flask("automatic-url-publication")
+        env = load_legacy_functions(app, self.publisher, self.update_dir, entries)
+        target = self.make_apk("download-target.apk", native=b"new native")
+        source = io.BytesIO(target.read_bytes())
+        source.status, source.headers = 200, {"Content-Length": str(target.stat().st_size)}
+        source.geturl = lambda: "https://example.invalid/release.apk"
+        with patch.object(server.urllib.request, "urlopen", return_value=source):
+            env["perform_update_publication"]("mobile", "2.0", "", source.geturl(), "", True)
+        payload = self.publisher.latest_manifest()["payload"]
+        self.assertTrue(payload["enabled"])
+        self.assertTrue(payload["deltas"])
+        self.assertTrue(entries["mobile"]["hybrid_release_id"])
+        self.assertEqual(list(self.publisher.directory.glob(".remote-apk-*")), [])
+
+    def test_incomplete_url_download_preserves_the_current_release(self):
+        original = self.publish()
+        source = io.BytesIO(b"partial")
+        source.status, source.headers = 200, {"Content-Length": "1000"}
+        source.geturl = lambda: "https://example.invalid/release.apk"
+        with patch.object(server.urllib.request, "urlopen", return_value=source):
+            with self.assertRaises(server.UpdatePublicationError):
+                with self.publisher.download_apk(source.geturl()):
+                    self.fail("Incomplete URL must not enter publication")
+        self.assertEqual(self.publisher.latest_manifest(), original)
+        self.assertEqual(list(self.publisher.directory.glob(".remote-apk-*")), [])
 
 
 if __name__ == "__main__":

@@ -18,11 +18,11 @@ import build_apk
 
 def browser_manifest(*, include=True, enabled=None, application_enabled=None,
                      exported=False, theme=0x7F010001, parent="application",
-                     component="activity", relative=False):
+                     component="activity", relative=False, package="com.jimi.liquidglass"):
     """Small compiled AXML fixture with real typed values/resource identities."""
     strings = ["manifest", "application", "activity", "activity-alias", "queries",
                "name", "enabled", "exported", "theme", "package", "android",
-               "http://schemas.android.com/apk/res/android", "com.jimi.liquidglass",
+               "http://schemas.android.com/apk/res/android", package,
                ".NativeBrowserActivity", "com.jimi.liquidglass.NativeBrowserActivity"]
     indexes = {value: index for index, value in enumerate(strings)}
     absent = 0xFFFFFFFF
@@ -60,7 +60,7 @@ def browser_manifest(*, include=True, enabled=None, application_enabled=None,
 
     namespace = struct.pack("<4I", 1, absent, indexes["android"], uri)
     nodes = [chunk(0x100, namespace, 16),
-             start("manifest", [attr("package", 3, "com.jimi.liquidglass", absent)])]
+             start("manifest", [attr("package", 3, package, absent)])]
     parent_attrs = [] if application_enabled is None else [attr("enabled", 0x12, int(application_enabled))]
     nodes.append(start(parent, parent_attrs))
     if include:
@@ -82,12 +82,13 @@ class PackagingTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        (self.root / "assets").mkdir()
         for name in build_apk.REQUIRED_APP_FILES:
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             (self.root / name).write_text("test", encoding="utf-8")
         (self.root / "pyproject.toml").write_text(
-            '[tool.flet.app]\nexclude = [".git", "tests"]\n', encoding="utf-8"
+            '[tool.flet.app]\nexclude = [".git", "tests", "windows_module_*.py"]\n', encoding="utf-8"
         )
-        (self.root / "assets").mkdir()
         # 模型本体不进仓库；夹具只验证“打包前必须存在”，内容不参与此处检查。
         for name in build_apk.VOICE_MODEL_FILES:
             model = self.root / build_apk.VOICE_MODEL_DIR / name
@@ -106,10 +107,11 @@ class PackagingTests(unittest.TestCase):
     def test_expands_patterns_and_keeps_plugin_sources_out_of_app_zip(self):
         for name in ("extensions", "previews"):
             (self.root / name).mkdir(exist_ok=True)
-        for name in ("jimitalk(refresh).before-test.py", "signing.pem", "serve plus.spec", ".env.local"):
+        for name in ("jimitalk(refresh).before-test.py", "signing.pem", "serve plus.spec", ".env.local",
+                     "windows_module_demo.py"):
             (self.root / name).touch()
         excluded = build_apk.packaging_exclusions(self.root)
-        for name in ("extensions", "previews", "signing.pem", ".env.local", "serve plus.spec",
+        for name in ("extensions", "previews", "signing.pem", ".env.local", "serve plus.spec", "windows_module_demo.py",
                      "jimitalk(refresh).before-test.py", ".git", "tests", "jimi_server_runtime.py", "logs"):
             self.assertIn(name, excluded)
         self.assertNotIn("jimi_update_trust.json", excluded)
@@ -239,6 +241,7 @@ class PackagingTests(unittest.TestCase):
         config = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text("utf-8"))
         self.assertEqual(set(config["project"]["dependencies"]), {
             "flet==0.86.5", "jimi-liquid-glass==0.1.0", "jimi-update-native==0.1.0",
+            "beautifulsoup4==4.14.3", "soupsieve==2.8.3",
         })
 
     def test_target_override_preserves_old_device_and_universal_choices(self):
@@ -418,6 +421,10 @@ class PackagingTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "declaration"):
                 build_apk.verify_native_browser_manifest(browser_manifest(**options))
 
+    def test_an_apk_with_an_alternate_package_cannot_replace_jimi(self):
+        with self.assertRaisesRegex(ValueError, "com.flet.jimi"):
+            build_apk.verify_native_browser_manifest(browser_manifest(package="fixture.other"), expected_package="com.flet.jimi")
+
     def test_disabled_exported_or_unthemed_browser_is_rejected(self):
         for options in ({"enabled": False}, {"application_enabled": False},
                         {"exported": True}, {"exported": None},
@@ -434,12 +441,18 @@ class PackagingTests(unittest.TestCase):
         inner = io.BytesIO()
         with zipfile.ZipFile(inner, "w") as app:
             for name in build_apk.REQUIRED_APP_FILES:
-                app.writestr(name, b"test")
+                if name.startswith(f"assets/{build_apk.MODEL_ASSET_DIR}/"):
+                    app.write(build_apk.ROOT / name, name)
+                else:
+                    app.writestr(name, b"test")
         archive = self.root / "manifest-fixture.zip"
         for include in (False, True):
             with zipfile.ZipFile(archive, "w") as outer:
                 outer.writestr("assets/app.zip", inner.getvalue())
-                outer.writestr("AndroidManifest.xml", browser_manifest(include=include))
+                outer.writestr("AndroidManifest.xml", browser_manifest(include=include, package="com.flet.jimi"))
+                if include:
+                    source = build_apk.ROOT / "extensions/jimi-update-native/src/flutter/jimi_update_native/android/src/main/assets"
+                    outer.write(source / build_apk.QUESTION_WEIGHTS, f"assets/{build_apk.QUESTION_WEIGHTS}")
             with mock.patch.object(build_apk, "apk_inventory", return_value={"files": {"main.py": {}}}) as inventory:
                 if include:
                     self.assertTrue(build_apk.verify_apk(archive)["files"])
@@ -448,6 +461,23 @@ class PackagingTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "NativeBrowserActivity"):
                         build_apk.verify_apk(archive)
                     inventory.assert_not_called()
+
+    def test_retired_read_aloud_files_are_rejected_even_after_incremental_builds(self):
+        archive = self.root / "stale-speech.zip"
+        for name in ("assets/models/qwen3-tts/voice-q4.gguf.0", "lib/arm64-v8a/libjimi_qwen_tts.so",
+                     "lib/armeabi-v7a/libjimi_qwen_tts.so", "assets/Qwen3-TTS-0.6B.gguf"):
+            with self.subTest(name=name):
+                with zipfile.ZipFile(archive, "w") as outer:
+                    outer.writestr(name, b"fixture")
+                with self.assertRaisesRegex(ValueError, "Retired offline narration"):
+                    build_apk.verify_apk(archive)
+        inner = io.BytesIO()
+        with zipfile.ZipFile(inner, "w") as app:
+            app.writestr("models/qwen3-tts/voice-q4.gguf.1", b"fixture")
+        with zipfile.ZipFile(archive, "w") as outer:
+            outer.writestr("assets/app.zip", inner.getvalue())
+        with self.assertRaisesRegex(ValueError, "Retired offline narration"):
+            build_apk.verify_apk(archive)
 
 
 if __name__ == "__main__":

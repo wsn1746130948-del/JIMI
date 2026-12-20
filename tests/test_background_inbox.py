@@ -7,11 +7,12 @@
 import copy
 import ast
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from flask import Flask, jsonify, request
 
@@ -103,6 +104,36 @@ class BackgroundInboxTests(unittest.TestCase):
         self.state["chats"]["group:g"][0]["type"] = "recalled"
         self.inbox.database_saved("chats", self.state["chats"])
         self.assertEqual(self.poll()["events"], [])
+
+    def test_repair_cannot_restore_membership_revoked_after_the_snapshot(self):
+        self.add(message("before-removal"), room="group:g")
+        first = True
+        def snapshot():
+            nonlocal first
+            saved = copy.deepcopy(self.state)
+            if first:
+                first = False
+                self.state["groups"]["g"]["members"].remove("b")
+                self.inbox.database_saved("groups", self.state["groups"])
+            return saved
+        with patch.object(self.inbox, "_snapshot", side_effect=snapshot) as snapshots:
+            self.inbox.refresh()
+        self.assertEqual(snapshots.call_count, 2)
+        self.assertEqual(self.poll()["events"], [])
+
+    def test_failed_repair_rolls_back_and_preserves_pending_notifications(self):
+        self.state["chats"]["a_b"].append(message("new-after-failure"))
+        index = self.inbox._index
+        def fail_after_inserts(*args, **kwargs):
+            index(*args, **kwargs)
+            raise sqlite3.OperationalError("simulated journal failure")
+        with patch.object(self.inbox, "_index", side_effect=fail_after_inserts):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.inbox.refresh()
+        self.assertFalse(self.inbox._db.in_transaction)
+        self.assertEqual(self.inbox._db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
+        self.add(message("next"))
+        self.assertEqual(len(self.poll()["events"]), 2)
 
     def test_new_group_member_does_not_receive_prejoin_events(self):
         new_member = self.inbox.register("c", "cpw")

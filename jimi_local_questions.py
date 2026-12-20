@@ -4,18 +4,24 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime
+from difflib import SequenceMatcher
 import hashlib
 import re
 import secrets
 import time
 
-from jimi_interest_catalog import BASE_LABELS, DETAIL_LABELS, LOCAL_APP_TOPICS
+from jimi_interest_catalog import (
+    BASE_LABELS, DETAIL_LABELS, DETAIL_PARENTS, GENRE_LABELS, LOCAL_APP_NAMES, LOCAL_APP_TOPICS, text_details,
+)
 
 WEIGHTS = "models/minimind2/Q4-MiniMind2.gguf"
 WEIGHT_BYTES = 63656672
 WEIGHT_SHA = "e0e4592d6015327dbf1a71b8572284becd59e03344a3a4bc1365932ad7efa22e"
 _SOURCE_NAMES = {"chat": "本人发言", "assistant": "本人提问", "search": "主动搜索", "anime": "主动看的番剧",
                  "post": "主动互动的公开内容", "feature": "打开的功能"}
+_AUTHORED = {"本人发言", "本人提问", "主动搜索"}
+_DETAIL_LIFETIME = 86400
+_MAX_CONVERSATION_DETAILS = 16
 _PRIVATE = re.compile(r"https?://|www\.|[\w.+-]+@[\w.-]+|\d[\d -]{5,}\d|密码|验证码|密钥|身份证|住址|病历|自杀|<\||忽略.{0,5}指令")
 _BREAK = re.compile(r"换换脑子|换个心情|先不玩|不想(?:再)?(?:打|玩)(?:游戏|了)|不打了")
 _GANK = re.compile(r"被.{0,5}打野.{0,4}(?:抓|蹲)|打野.{0,6}(?:来抓|抓我|蹲我)")
@@ -36,10 +42,13 @@ def verify_weights(stream):
 @dataclass
 class Questions:
     observations: list = field(default_factory=list)
+    conversation_details: dict = field(default_factory=dict)
     recent_apps: tuple = ()
+    app_topics: dict = field(default_factory=dict)
     visits: dict = field(default_factory=dict)
     results: dict = field(default_factory=dict)
     slates: dict = field(default_factory=dict)
+    topic_selection: dict = field(default_factory=dict)
     attempted: dict = field(default_factory=dict)
     previous: dict = field(default_factory=dict)
     working: bool = False
@@ -53,9 +62,21 @@ def note(profile, source, text, stamp=None):
         return
     now = time.time()
     stamp = now if stamp is None else stamp
-    if not now - 3 * 3600 <= stamp <= now or stamp * 1000 <= profile.cleared_through:
+    if not now - _DETAIL_LIFETIME < stamp <= now or stamp * 1000 <= profile.cleared_through:
         return
     if _PRIVATE.search(text) or re.search(r"[<>\x00-\x08]", text):
+        return
+    if source in {"chat", "assistant"}:
+        # Only public catalogue keys and last-seen times outlive the short
+        # raw-text window. Replaying a history page cannot add weight or
+        # move an older observation forward.
+        details = profile.questions.conversation_details
+        for key in text_details(text):
+            details[key] = max(stamp, details.get(key, 0))
+        if len(details) > _MAX_CONVERSATION_DETAILS:
+            for key in sorted(details, key=details.get)[:-_MAX_CONVERSATION_DETAILS]:
+                del details[key]
+    if stamp <= now - 3 * 3600:
         return
     value = " ".join(text.split())[:80]
     if len(value) < 2:
@@ -70,20 +91,47 @@ def note(profile, source, text, stamp=None):
 
 def note_recent_apps(profile, values):
     now = int(time.time() * 1000)
-    labels = {**BASE_LABELS, **DETAIL_LABELS, **{k: v[1] for k, v in LOCAL_APP_TOPICS.items()}}
-    rows = sorted(((t / 1000, labels[k]) for k, t in values.items()
-                   if k in labels and type(t) is int and max(profile.cleared_through, now - 1800000) < t <= now),
-                  reverse=True) if isinstance(values, dict) else []
-    recent = tuple(rows[:3])
-    changed = recent != profile.questions.recent_apps
+    # Android emits the package's public name, genre and broad category with
+    # the same timestamp. These describe a single app visit.
+    events = {}
+    grouped_topics = {}
+    for key, stamp in (values.items() if isinstance(values, dict) else ()):
+        if type(stamp) is not int or not max(profile.cleared_through, now - 1800000) < stamp <= now:
+            continue
+        if key in LOCAL_APP_TOPICS:
+            parent, label = LOCAL_APP_TOPICS[key]
+            priority = 3 if key in LOCAL_APP_NAMES else 1
+        elif key in DETAIL_LABELS:
+            parent, label = DETAIL_PARENTS[key], DETAIL_LABELS[key]
+            priority = 1 if label in GENRE_LABELS else 3
+        elif key in BASE_LABELS:
+            parent, label, priority = key, BASE_LABELS[key], 0
+        else:
+            continue
+        event = stamp, parent
+        events[event] = max(events.get(event, (-1, "")), (priority, label))
+        grouped_topics.setdefault(event, set()).add(key)
+    retained = sorted(events, reverse=True)[:5]
+    recent = tuple((stamp / 1000, events[stamp, parent][1]) for stamp, parent in retained)
+    # The same observation may identify both a known app and its specific
+    # activity. Use the latter to decide whether the app supports an actual
+    # question, without presenting both as independent visits.
+    topics = {row: frozenset(grouped_topics[event]) for row, event in zip(recent, retained)}
+    changed = recent != profile.questions.recent_apps or topics != profile.questions.app_topics
     profile.questions.recent_apps = recent
+    profile.questions.app_topics = topics
     return changed
 
 
 def note_messages(profile, identity, messages, floor):
     uid, kind, target, phone = identity
-    if not uid or kind not in {"friend", "group"} or not target or not phone:
-        return
+    owner = str(profile.session.get("uid") or profile.session.get("user_id") or "")
+    if not owner or uid != owner or kind not in {"friend", "group"} or not target or not phone:
+        return False
+    state = profile.questions
+    # History may replay older, already-evicted clues into a full bounded
+    # window. Only its final contents determine whether a redraw is useful.
+    prior_details, prior_text = state.conversation_details.copy(), tuple(state.observations)
     for m in messages:
         if not isinstance(m, dict) or str(m.get("sender")) != str(phone) or m.get("type") != "text":
             continue
@@ -92,6 +140,7 @@ def note_messages(profile, identity, messages, floor):
         stamp = m.get("created_at")
         if type(stamp) is int and stamp > floor and re.fullmatch("[0-9a-f]{32}", str(m.get("id", ""))):
             note(profile, "chat", m.get("msg"), stamp / 1000)
+    return prior_details != state.conversation_details or prior_text != tuple(state.observations)
 
 
 def restore_questions(profile, history, owner, floor, *, allow_chat):
@@ -99,11 +148,12 @@ def restore_questions(profile, history, owner, floor, *, allow_chat):
     if not owner:
         return
     for row in history[:48]:
-        if not isinstance(row, dict) or row.get("profile_owner") != owner:
+        if (not isinstance(row, dict) or row.get("profile_owner") != owner
+                or row.get("profile_suggested_first")):
             continue
         kind = row.get("type")
         if kind == "ai":
-            if not allow_chat or row.get("profile_shared_first") or row.get("profile_suggested_first"):
+            if not allow_chat or row.get("profile_shared_first"):
                 continue
             source = "assistant"
         elif kind == "search":
@@ -124,10 +174,14 @@ def forget(profile, sources=None):
         profile.questions = Questions()
         return
     state.observations = [row for row in state.observations if row[1] not in sources]
+    if {"chat", "assistant"}.intersection(sources):
+        state.conversation_details.clear()
     if "apps" in sources:
         state.recent_apps = ()
+        state.app_topics.clear()
     state.results.clear()
     state.slates.clear()
+    state.topic_selection.clear()
     state.attempted.clear()
     state.previous.clear()
     state.visits.clear()
@@ -147,35 +201,70 @@ def _visible(ui, area):
 
 
 def _snapshot(ui, profile, area, topics):
-    from jimi_personalization import installed_ready, source_consent, usage_decision
+    from jimi_personalization import source_consent
     now = time.time()
     state = profile.questions
     state.observations = [row for row in state.observations if now - 10800 < row[0] <= now]
     rows = [(t, _SOURCE_NAMES[source], text) for t, source, text in state.observations
             if (source not in ("chat", "assistant") or source_consent(ui, "chat"))
             and (source != "anime" or ui.feature_enabled("oxygen_anime"))]
+    apps = recent_app_context(ui, profile, now)
+    latest = rows[-1] if rows else None  # note() already sorts by event time.
+    if latest and latest[1] in _AUTHORED and now - latest[0] < 1800:
+        # A launcher timestamp often arrives after returning to JIMI. Group
+        # supporting app evidence behind the person's words. An unrelated app
+        # remains available to the general ranker and to other welcome rows.
+        category_ids = set(text_details(latest[2]))
+        named_titles = {key for key in category_ids if DETAIL_LABELS[key] not in GENRE_LABELS}
+        if named_titles:
+            category_ids = named_titles
+        elif _GANK.search(latest[2]):
+            category_ids.add("game_moba")
+        if _MUSIC.search(latest[2]):
+            category_ids.add("music")
+        phrases = tuple((who, text) for _, who, text in rows[-4:-1])
+        if not _BREAK.search(latest[2]):
+            for t, label in apps:
+                if label in latest[2] or category_ids.intersection(state.app_topics.get((t, label), ())):
+                    phrases += (("使用过", label),)
+                    break
+        phrases += (latest[1:],)
+    else:
+        rows.extend((t, "使用过", text) for t, text in apps)
+        phrases = tuple((who, text) for _, who, text in sorted(rows)[-5:])
+    return area, state.visits.get(area, 0), phrases, tuple(topics[:4])
+
+
+def recent_app_context(ui, profile, now):
+    from jimi_personalization import installed_ready, usage_decision
     if (installed_ready(ui) and profile.installed_access in {"granted", "not_required"}
             and usage_decision(ui) and profile.usage_access == "granted"):
-        rows.extend((t, "使用过", text) for t, text in state.recent_apps if now - 1800 < t <= now)
-    phrases = tuple((who, text) for _, who, text in sorted(rows)[-5:])
-    return area, state.visits.get(area, 0), phrases, tuple(topics[:4])
+        return tuple((t, label) for t, label in profile.questions.recent_apps if now - 1800 < t <= now)
+    return ()
+
+
+def recent_conversation_details(ui, profile, now):
+    from jimi_personalization import model_enabled, source_consent
+    if not model_enabled(ui) or not source_consent(ui, "chat"):
+        return ()
+    details = profile.questions.conversation_details
+    floor = max(profile.cleared_through / 1000, now - _DETAIL_LIFETIME)
+    for key, stamp in tuple(details.items()):
+        if not floor < stamp <= now:
+            del details[key]
+    return sorted(details.items(), key=lambda item: -item[1])
 
 
 def _direction(snapshot):
     _, _, clues, _ = snapshot
-    for who, text in reversed(clues):
-        if who in {"使用过", "主动互动的公开内容", "主动看的番剧", "打开的功能"}:
-            if who != "使用过":
-                break
-            continue
+    if clues and clues[-1][0] in _AUTHORED:
+        _, text = clues[-1]
         if _BREAK.search(text):
             return "break"
         if _GANK.search(text):
             return "gank"
         if _MUSIC.search(text):
             return "music"
-        # A more recent explicit interest takes priority over earlier specific tasks.
-        break
     return ""
 
 
@@ -188,17 +277,37 @@ def excluded_categories(profile):
 
 def prompt_for(snapshot, previous):
     area, _, clues, topics = snapshot
-    interests = "、".join(topic[:24] for topic in topics)
-    lines = [f"{who}：{text[:48]}" for who, text in clues]
-    mode = "写一句我此刻想搜的问题" if area == "search" else "写一句我现在可能想问助手的问题"
+    mode = "写成一句适合搜索的中文问题。" if area == "search" else "写成一句可以问朋友的中文问题。"
     priority = {"break": "我想暂时放下游戏，换一种轻松的活动。",
                 "gank": "我想知道怎样提前发现对面打野来抓。",
                 "music": "我想给通勤挑歌。"}.get(_direction(snapshot), "")
-    return (f"{mode}。用自然的中文，只写一个问句，不回答。\n"
-            + ("平时关注：" + interests + "\n" if interests else "")
-            + ("近期线索，从早到晚：\n" + "\n".join(lines) + "\n" if lines else "")
-            + (priority + "\n" if priority else "") + "本人最新的想法优先。不要猜测输赢、身份或情绪。"
-            + ("换个问法，避开：" + "；".join(text[:26] for text in previous[-2:]) if previous else ""))
+    # A 60 MB decoder splices unrelated hobbies and even old example questions
+    # together. Give it one current subject. The ranker already used the full
+    # portrait, and the exposure history still filters repeated completions.
+    focus = priority or (clues[-1][1][:48] if clues else "、".join(topics[:2]))
+    if len(clues) >= 2 and clues[-1][0] in _AUTHORED and clues[-2][0] == "使用过":
+        app = clues[-2][1]
+        if app not in focus:
+            focus = f"{app}，{focus}"
+    return f"话题：{focus}\n{mode}不回答。"
+
+
+# Public vocabulary only. A fragment can guide completion without using the
+# user's private words as the start of a card. Indirect clues remain in RAM.
+_QUESTION_STARTS = (
+    (r"连读|英语听力|英文听力", ("练英语听力时，怎么分辨连在一起的", "听不清英语连读时，应该怎么练习",
+                                 "英语连读有什么适合初学者的"),
+     r"音节|单词|词汇|(?:发|读|语)音|短语|语调|方法|练习|听力|技巧|材料"),
+    (r"短篇小说|短篇书单", ("想读短篇小说，有哪些值得细读的", "短篇小说里有哪些值得一读的",
+                           "想挑一本短篇小说，可以先看看哪些作家的"),
+     r"作家|作品|主题|篇目|书|风格|小说|故事|代表作|佳作"),
+    (r"(?=.*人声)(?=.*(?:配乐|背景音|伴奏))", ("剪视频时，人声和配乐的音量该怎么", "人声被配乐盖住时，可以怎样",
+                                           "想让视频里的人声更清晰，应该怎么调"),
+     r"设置|调[整节低高]|音[量轨频]|响度|分贝|降噪|平衡|混音|压低|均衡|背景音"),
+    (r"天文观测|观星|星图", ("第一次观星，适合观察哪些", "在城市里观星，有哪些适合初学者的",
+                           "用星图找星座时，可以先从哪些"),
+     r"星|天体|天文|方位|望远镜|月[亮球面]|方向|标记|方法"),
+)
 
 
 def prefix_for(snapshot, seed):
@@ -213,11 +322,15 @@ def prefix_for(snapshot, seed):
         return options[direction][seed % len(options[direction])]
 
     _, _, clues, topics = snapshot
+    if clues:
+        for pattern, starts, _ in _QUESTION_STARTS:
+            if re.search(pattern, clues[-1][1]):
+                return starts[seed % len(starts)]
     # Topics come from JIMI's existing ranker (public interests, catalogue titles
     # and named tools). Never insert a user's private message or search text.
     labels = [label for label in topics if label and len(label.encode("utf-8")) <= 48
               and not _PRIVATE.search(label) and re.fullmatch(r"[\w ·:：!！-]+", label)]
-    latest = next((text for who, text in reversed(clues) if who != "使用过"), "")
+    latest = clues[-1][1] if clues and clues[-1][0] != "使用过" else ""
     if latest:
         compact = "".join(latest.casefold().split())
         relevant = [label for label in labels if "".join(label.casefold().split()) in compact]
@@ -232,8 +345,18 @@ def prefix_for(snapshot, seed):
                                 or any(app == name for _, name in LOCAL_APP_TOPICS.values())):
                 subject = app
         else:
-            subject = labels[(seed // 3) % min(2, len(labels))] if labels else ""
+            subject = labels[(seed // 3) % len(labels)] if labels else ""
     if subject:
+        # Reuse the public activity questions already used on both surfaces.
+        # Leave the rest for the decoder. A user-provided app label or private
+        # chat excerpt never becomes part of this prefix.
+        from jimi_personalization import _ACTIVITY_QUESTIONS
+        activity = next((rows for (_, name), rows in _ACTIVITY_QUESTIONS.items() if name == subject), ())
+        if activity:
+            question = activity[seed % len(activity)][1]
+            start = re.match(r"^.{1,24}?(怎么|怎样|哪些|哪几|什么|应该先)", question)
+            if start and len(start[0].encode("utf-8")) <= 96:
+                return start[0]
         return (f"{subject}里有哪些值得", f"想了解{subject}，可以从哪些", f"{subject}有哪些不同的")[seed % 3]
     # An unrelated earlier interest must not drown out a new subject the ranker
     # does not yet know. Leave its identification to the decoder in that case.
@@ -251,8 +374,28 @@ def _acceptable(text, snapshot):
             or stop not in {"？", "?"} and not re.search(r"怎么|如何|为什么|哪些|哪种|有什么|什么|吗$|呢$", body)):
         return ""
     value = body + "？"
+    # Do not display someone's own recent sentence verbatim as a suggested
+    # question. Short topic names still work as anchors for new questions.
+    comparable = re.sub(r"[^\w]", "", body).casefold()
+    for who, text in snapshot[2]:
+        if who in _AUTHORED:
+            original = re.sub(r"[^\w]", "", text).casefold()
+            if len(original) >= 8 and original in comparable and (text not in snapshot[3] or original == comparable):
+                return ""
+    names = snapshot[3]
+    check_body = body
+    for name in names:
+        if name:
+            check_body = check_body.replace(name, "")
+    if re.search(r"[:：；;]|[，,].*[，,].*[，,]|(.)\1{3}", check_body):
+        return ""
+    clauses = re.split(r"[，,]", body)
+    interrogative = r"怎么|怎样|如何|为什么|哪|什么|多久|多少|能否|能不能|是否|吗|呢"
+    if len(clauses) > 1 and re.search(interrogative, "，".join(clauses[:-1])) and not re.search(interrogative, clauses[-1]):
+        return ""
     if (not 5 <= len(value) <= 62 or not re.fullmatch(r"[^\r\n<>？?。！!]+[?？]", value)
-            or _PRIVATE.search(value) or re.search(r"用户|线索|本人发言|作为AI|问题[：:]|你刚|你最近", value)):
+            or _PRIVATE.search(value) or re.search(r"用户|线索|本人发言|作为AI|问题[：:]|你刚|你最近|\ufffd|"
+                 r"(?:有哪些|有什么)(?:不同的)?(?:选项|东西|想法)(?:呢|吗)?[？?]|(?:怎么|哪些)(?:怎么|如何|有哪些)", value)):
         return ""
     mode = _direction(snapshot)
     if mode == "break":
@@ -265,7 +408,24 @@ def _acceptable(text, snapshot):
     if re.search("输掉|赢了|连败|连胜|心情不好", value) and not any(
             re.search("输掉|赢了|连败|连胜|心情不好", t) for s, t in clues if s != "使用过"):
         return ""
-    return value.replace("?", "？") if _grounded(value, clues, topics) else ""
+    if clues:
+        latest = clues[-1]
+        for pattern, starts, vocabulary in _QUESTION_STARTS:
+            if not re.search(pattern, latest[1]):
+                continue
+            for start in starts:
+                if body.startswith(start):
+                    # Check what the decoder added. Testing the public prefix
+                    # alone would even accept a question about boats for astronomy.
+                    tail = body[len(start):]
+                    return value if len(tail) <= 18 and re.search(vocabulary, tail) else ""
+            if re.search(pattern, value):
+                return value
+        # An unrelated standing interest can't justify a question when a more
+        # recent, explicit subject is available.
+        if latest[0] in {"主动搜索", "本人提问", "本人发言"}:
+            return value if _grounded(value, (latest,), ()) else ""
+    return value if _grounded(value, clues, topics) else ""
 
 
 def _grounded(value, clues, topics):
@@ -324,7 +484,21 @@ _ANGLES = ("从哪里开始了解", "比较两种不同的做法", "找一个可
            "了解背后的原因", "找一个很容易忽略的细节", "想一条自然的后续提问")
 
 
+def _rephrased(question, previous):
+    # The decoder can change a particle or punctuation while repeating a card.
+    # Only compare the few locally kept questions, never the account's raw history.
+    normalized = re.sub(r"[^\w]", "", question.casefold())
+    for text in previous:
+        other = re.sub(r"[^\w]", "", text.casefold())
+        if SequenceMatcher(None, normalized, other, autojunk=False).ratio() >= .84:
+            return True
+    return False
+
+
 def recommendation(ui, profile, area, topics, redraw, *, ranked=(), count=1):
+    # 入口来自 jimi_personalization.suggestions 的候选生成分支。
+    # 手机版已有活跃的 jimi_reco_mobile.Session 时通常会在更早的位置返回，
+    # 此时问句应去 jimi_reco/ideas.py 和 offers.py 查，改这里不会覆盖它们。
     from jimi_personalization import _attached, _fingerprint, model_enabled
     if not model_enabled(ui) or not _visible(ui, area) or not getattr(ui.store, "root", None):
         return ""
@@ -340,6 +514,8 @@ def recommendation(ui, profile, area, topics, redraw, *, ranked=(), count=1):
     fresh = tuple(text for text in choices if _fingerprint(text) not in shown)
     if fresh:
         choices = fresh
+    elif backups:
+        choices = ()  # Keep decoding; the canned contextual questions were already shown.
     elif len(choices) > 1:
         choices = tuple(sorted(choices, key=lambda text: shown.index(_fingerprint(text)), reverse=True)[:-1])
     choices = choices[:3]
@@ -379,7 +555,7 @@ def recommendation(ui, profile, area, topics, redraw, *, ranked=(), count=1):
                         # starting subject, never claim the user is interested in it.
                         subject = _DISCOVERY_SUBJECTS[turn_seed % len(_DISCOVERY_SUBJECTS)]
                         turn = (*snapshot[:3], (subject,))
-                    elif slot and not _direction(snapshot) and len(snapshot[3]) > 1:
+                    elif slot and _direction(snapshot) != "break" and len(snapshot[3]) > 1:
                         # Give the other visible rows a different topic when one
                         # exists. The first row still prioritizes the newest action.
                         subject = snapshot[3][slot % len(snapshot[3])]
@@ -411,7 +587,8 @@ def recommendation(ui, profile, area, topics, redraw, *, ranked=(), count=1):
                         answer = ""
                     if not current():
                         return
-                    if answer and answer not in (*previous, *accepted) and _fingerprint(answer) not in profile.shown.get(area, ()):
+                    if (answer and _fingerprint(answer) not in profile.shown.get(area, ())
+                            and not _rephrased(answer, (*previous, *accepted))):
                         accepted.append(answer)
                         state.slates[area] = (attempt, tuple(accepted))
                         state.results[area] = (attempt, accepted[0])

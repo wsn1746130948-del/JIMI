@@ -41,6 +41,8 @@ def card(
         on_click=on_click,
         animate_scale=ft.Animation(180, ft.AnimationCurve.EASE_OUT_CUBIC),
     )
+    # 外层反馈会改变返回控件的层级，jimi_ui_components._build 需要穿过包装层找到真实表面。
+    # 调整按压动效结构时同步检查图标按钮和主按钮，以及无回调的纯展示卡片。
     return ui._press_feedback(surface, on_click) if on_click else surface
 
 
@@ -120,6 +122,8 @@ def header(
     title_control: ft.Text | None = None,
 ) -> ft.Container:
     # 有返回入口时居中标题，无返回入口时按主页面排版；传入 title_control 可保留实时标题引用。
+    # 没有右侧操作时仍留出与左侧返回按钮相同的宽度。若一侧放多个按钮，
+    # 标题在剩余空间内居中，长标题还需要保留下面的单行省略策略。
     right_controls = actions or [ft.Container(width=44)]
     title_column = ft.Column(
         controls=[

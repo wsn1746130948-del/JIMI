@@ -9,6 +9,7 @@ from collections import OrderedDict
 import base64
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -24,20 +25,29 @@ from flask import g, jsonify, request
 from jimi_functions_protocol import MAX_PACKAGE_SIZE
 from jimi_functions_server import MAX_COVER_SIZE
 from jimi_feature_flags import FEATURE_SPECS
+from jimi_policy_documents import MAX_INPUT as MAX_POLICY_WORD, PolicyImportError, document_id, draft_values
 
 
 # HTTP 层与本模块共同校验权限：这里只允许显式登记动作，不接受任意函数名或服务端文件路径。
 # 表单由服务端生成，revision 防止覆盖陈旧快照，request_id 防止短期重传重复执行。
 MAX_UPLOAD = 1024 * 1024 * 1024
 CHUNK_SIZE = 4 * 1024 * 1024
+UPLOAD_TTL = 3600
+_PREVIEW_LIMIT = 2 * 1024 * 1024
 _ID = re.compile(r"[0-9a-f]{32}\Z")
+# 新增写操作可对照 user.rename 从这里顺着读。操作名映射到分区，_forms 按目标
+# 提供表单，_snapshot 决定哪些并发修改需要拦截，execute 在提交时重建表单再校验。
+# 普通处理函数用 _do_user_rename 这种名称。耗时的文件发布另走 _start_publication。
+# 增加字段类型时同时检查手机端 choose_form、collect_form_values 和这里的 _validate。
 _SECTIONS = {
     "user.rename": "users", "user.password": "users", "user.ban": "users",
     "user.unban": "users", "user.plus": "users", "user.delete": "users",
     "message.delete": "rooms", "room.clear": "rooms", "group.rename": "groups",
     "group.disband": "groups", "group.kick": "groups", "group.assistant": "groups",
     "announcement.save": "announcements", "policy.draft": "policies", "policy.publish": "policies",
+    "policy.import_word": "policies",
     "ai.save": "ai", "ai.delete": "ai", "ai.publish": "ai",
+    "speech.save": "ai", "speech.select": "ai", "speech.delete": "ai",
     "plus.policy": "plus", "plus.price": "plus", "plus.code": "plus", "plus.code_delete": "plus",
     "moderation.words": "moderation", "moderation.save": "moderation", "moderation.history_delete": "moderation",
     "moderation.history_clear": "moderation", "video.save": "videos", "video.delete": "videos",
@@ -47,6 +57,7 @@ _SECTIONS = {
     "appeal.approve": "appeals", "appeal.reject": "appeals",
     "function.publish": "functions", "function.unpublish": "functions",
     "feature_flags.save": "feature_flags",
+    "oxygen.hide": "oxygen_posts", "oxygen.publish_anime": "oxygen_posts", "oxygen.edit_anime": "oxygen_posts",
 }
 _UNITS = [("小时", "小时"), ("天", "天"), ("星期", "星期"), ("月", "月")]
 _MODES = [("chat", "聊天封禁"), ("full", "完全封禁")]
@@ -88,6 +99,7 @@ class RemoteActions:
         self._uploads = {}
         self._jobs = OrderedDict()
         self._publishing = False
+        self._preview_slots = threading.BoundedSemaphore(2)
         self.upload_dir = Path(self.backend["BASE_DIR"]).resolve() / "updates" / "remote-upload"
 
     def _read(self, name):
@@ -119,7 +131,7 @@ class RemoteActions:
             return store.snapshot()
         if section == "functions":
             return self._function_publisher().catalog()["payload"]["items"]
-        if section in ("feedback", "appeals"):
+        if section in ("feedback", "appeals", "oxygen_posts"):
             if not target:
                 return {}
             try:
@@ -144,7 +156,14 @@ class RemoteActions:
                  "moderation": "MODERATION_CONFIG", "videos": "VIDEO_DB", "updates": "VERSION_FILE"}
         if section not in names:
             raise ActionError("未找到该管理功能。", 404, "NOT_FOUND")
+        if section == "ai" and target.startswith("speech:"):
+            return self.service.speech_catalog()
         value = self._read(names[section])
+        if section == "ai" and not target:
+            return {"chat": value, "speech": self.service.speech_catalog()}
+        if section == "policies":
+            # Readers accepting a published policy do not change the editor's draft.
+            return {"draft": value.get("draft"), "version": (value.get("published") or {}).get("version")}
         if section == "moderation":
             return {"rules": value, "bans": self._read("BAN_DB")}
         return value
@@ -159,9 +178,89 @@ class RemoteActions:
             forms = self._forms(section, target)
             return {"status": "success", "forms": forms, "revision": self._revision(section, target)}
 
+    def draft_preview(self, kind, identifier, page):
+        # This is a read through the paired administrator channel. Keep its body
+        # out of action receipts/audits, and never expose a public draft image URL.
+        if not self._preview_slots.acquire(blocking=False):
+            raise ActionError("正在生成预览，请稍后再试。", 429, "PREVIEW_BUSY")
+        try:
+            opened = self.backend["policy_documents"].open_draft_page(kind, identifier, page)
+            if opened is None:
+                raise ActionError("当前草稿或页码已变更，请刷新编辑页。", 404, "DRAFT_NOT_FOUND")
+            source, total = opened
+            with source:
+                if os.fstat(source.fileno()).st_size <= _PREVIEW_LIMIT:
+                    raw = source.read(_PREVIEW_LIMIT + 1)
+                else:
+                    from PIL import Image
+                    with Image.open(source) as image, io.BytesIO() as output:
+                        image.thumbnail((1440, 1440), Image.Resampling.LANCZOS)
+                        with image.convert("RGB") as rgb:
+                            rgb.save(output, format="JPEG", quality=82)
+                        raw = output.getvalue()
+            if not raw or len(raw) > _PREVIEW_LIMIT:
+                raise ActionError("这页预览无法读取，请在服务端检查文档。")
+            return {"status": "success", "pages": total, "image": base64.b64encode(raw).decode("ascii")}
+        finally:
+            self._preview_slots.release()
+
+    def _speech_forms(self, target):
+        # 语音和对话模型共用 AI 管理页，但分别读写各自的配置。speech: 前缀只用来
+        # 路由管理目标。发送给语音提供商的 model 要从对应配置中取，不能用这个标识。
+        store = self.service.speech_catalog()
+        profiles = store["profiles"]
+        identifier = target.removeprefix("speech:")
+        current = next((p for p in profiles if p["id"] == identifier), {})
+        if target and not current:
+            raise ActionError("语音模型已被删除，请刷新后再试。", 404, "TARGET_NOT_FOUND")
+        forms = []
+        if profiles:
+            # 停用也必须显式选择，缺字段不能误关朗读。冒号不属于合法模型 ID。
+            options = [(":off", "停用云端朗读")]
+            options.extend((p["id"], f'{p["name"]} · {p["model"]}') for p in profiles)
+            forms.append(_form("speech.select", "选择或停用小基米语音模型", [
+                _field("active_id", "当前朗读模型", "choice", store["active_id"] or ":off", options=options)
+            ], destructive=True))
+        fields = [
+            _field("name", "语音模型展示名称", value=current.get("name", ""), maximum=80),
+            _field("base_url", "HTTPS 接口地址", value=current.get("base_url", ""), maximum=2048,
+                   placeholder="OpenAI 兼容根地址（含 /v1）或阿里百炼完整语音接口地址"),
+            _field("model", "语音合成模型 ID", value=current.get("model", ""), maximum=160),
+            _field("voice", "音色 ID（多个用英文逗号分隔，首个为默认）", value=current.get("voice", ""),
+                   placeholder="百炼示例 Cherry,Vivian,Ono Anna", maximum=512),
+            _field("api_key", "API Key（留空保留，改地址须重填）" if target else "API Key",
+                   "password", required=not target, maximum=8192),
+        ]
+        active = bool(target and identifier == store["active_id"])
+        title = "修改语音模型" if target else "新增语音模型"
+        if active:
+            title = "修改当前语音模型并生效"
+        forms.append(_form("speech.save", title, fields, destructive=active))
+        if target:
+            forms.append(_form("speech.delete", "删除模型并停用朗读" if active else "删除语音模型",
+                               destructive=True))
+        return forms
+
     def _forms(self, section, target):
         # 表单是允许操作的声明，不授予权限；提交时仍重新生成并校验，密码/API key 不填回客户端。
         f = _field
+        if section == "oxygen_posts":
+            from jimi_oxygen_server import MAX_SOURCE_TEXT, SOURCE_HINT, source_lines
+            post = self._snapshot(section, target) if target else {}
+            if post.get("hidden"):
+                return []
+            forms = [_form("oxygen.hide", "下架帖子", destructive=True)] if target else []
+            if target and post["kind"] != "anime":
+                return forms
+            fields = [
+                f("subject_id", "Bangumi 条目 ID（subject/ 后的数字）", value=str(post.get("subject_id") or ""), maximum=10),
+                f("title", "片名", value=post.get("title", ""), maximum=120),
+                f("description", "简介", "textarea", post.get("text", ""), maximum=2000),
+                f("sources", "补充片源（可选）", "textarea", source_lines(post.get("anime_sources", [])),
+                  required=False, maximum=MAX_SOURCE_TEXT, placeholder=SOURCE_HINT)]
+            if target:
+                return [_form("oxygen.edit_anime", "编辑番剧和片源", fields), *forms]
+            return [_form("oxygen.publish_anime", "发布番剧卡", fields)]
         if section == "feature_flags":
             flags = self._snapshot(section, target)["flags"]
             return [_form("feature_flags.save", "手机功能开关", [
@@ -226,11 +325,33 @@ class RemoteActions:
                           self._snapshot(section, target), required=False, maximum=200000)], True)]
         if section == "policies":
             store = self._read("POLICY_DB")
-            draft = store.get("draft") or store.get("published") or {}
-            fields = [f("agreement", "用户协议", "textarea", draft.get("agreement", ""), maximum=200000),
-                      f("privacy", "隐私政策", "textarea", draft.get("privacy", ""), maximum=200000)]
-            return [_form("policy.draft", "保存协议草稿", fields), _form("policy.publish", "发布新版协议", fields, True)]
+            draft = draft_values(store)
+            kinds = [("agreement", "用户协议"), ("privacy", "隐私政策")]
+            fields = []
+            word_label = self.backend.get("policy_word_label")
+            for key, title in kinds:
+                body = draft.get(key, "")
+                preview_id = document_id(body)
+                try:
+                    label = word_label(body) if word_label else ""
+                except PolicyImportError:
+                    label = "原 Word 排版文件不完整，请重新导入或填写正文"
+                    preview_id = None
+                if label:
+                    fields.append(f(key, f"{title} · {label}", "textarea", "", required=False,
+                                    maximum=200000, preview_id=preview_id,
+                                    placeholder="留空保留 Word 排版，也可以输入文字替换文档"))
+                else:
+                    fields.append(f(key, title, "textarea", body, maximum=200000))
+            return [_form("policy.import_word", "上传 Word 到协议草稿", [
+                        f("kind", "导入到", "choice", target if target in dict(kinds) else "agreement", options=kinds),
+                        f("upload_id", "Word 文档（.docx 或 .doc，最多 16 MB）", "file",
+                          maximum=MAX_POLICY_WORD, max_bytes=MAX_POLICY_WORD, transport="chunks",
+                          upload=True, purpose="policy_word")]),
+                    _form("policy.draft", "保存协议草稿", fields), _form("policy.publish", "发布新版协议", fields, True)]
         if section == "ai":
+            if target.startswith("speech:"):
+                return self._speech_forms(target)
             profiles = self._read("AI_SERVICES_DB").get("profiles", [])
             profile = next((p for p in profiles if p.get("id") == target), {})
             if target and not profile:
@@ -253,6 +374,8 @@ class RemoteActions:
             forms.append(_form("ai.publish", "发布启用的 AI 服务", [
                 f("profile_ids", "启用的服务编号（每行一个；留空全部停用）", "textarea", "\n".join(identifiers), required=False, maximum=3000),
                 f("default_id", "默认服务编号", value=published.get("default_id", identifiers[0] if identifiers else ""), required=False, maximum=80)], True))
+            if not target and callable(self.backend.get("load_speech_service_store")):
+                forms.extend(self._speech_forms(target))
             return forms
         if section == "plus":
             store = self._read("PLUS_DB")
@@ -287,7 +410,7 @@ class RemoteActions:
             common = [f("channel", "发布渠道", "choice", channel, options=_CHANNELS),
                       f("version", "展示版本", value=current.get("display_version") or current.get("version", ""), maximum=120),
                       f("notes", "更新说明", "textarea", current.get("notes", ""), required=False, maximum=20000),
-                      f("allow_hot", "生成可用的热更新与差分（手机 APK）", "boolean", True)]
+                      f("allow_hot", "自动生成热更新、差分与压缩下载（手机 APK）", "boolean", True)]
             return [_form("update.publish", "上传文件并发布更新", [*common,
                         f("upload_id", "更新文件", "file", maximum=MAX_UPLOAD, max_bytes=MAX_UPLOAD, transport="chunks", upload=True)], True),
                     _form("update.publish_url", "通过下载地址发布更新", [*common,
@@ -377,6 +500,8 @@ class RemoteActions:
         with self._lock:
             self._clean_receipts()
             if receipt_key in self._receipts:
+                # 成功写入会改变 revision，所以回执查询必须在检查当前版本之前。
+                # 例如发布已受理但手机没收到响应，原样重试应取回同一个任务号。
                 previous = self._receipts[receipt_key]
                 if previous[1] != signature:
                     raise ActionError("操作编号已用于其他内容，请重新提交。", 409, "REQUEST_CONFLICT")
@@ -390,6 +515,8 @@ class RemoteActions:
                 if body.get("revision") != current:
                     raise ActionError("内容已被其他操作更改，请刷新后重新提交。", 409, "REVISION_CONFLICT")
                 form = next((form for form in self._forms(section, target) if form["id"] == action), None)
+                # _SECTIONS 仅说明动作属于哪个分区。当前目标和状态还要允许该动作，
+                # 例如某条待处理记录已被另一位管理员解决，不能照旧按钮再次执行。
                 if form is None:
                     raise ActionError("请先选择对应的用户、会话或群聊。")
                 if form["destructive"] and body.get("confirmed") is not True:
@@ -398,11 +525,12 @@ class RemoteActions:
                 audit_target = self._operation_target(action, target, values)
                 # Keep a readable snapshot before deleting or renaming the object.
                 target_label = ""
-                if action in {"user.delete", "user.rename", "group.disband", "group.rename", "ai.delete", "video.delete", "function.unpublish"}:
+                if action in {"user.delete", "user.rename", "group.disband", "group.rename", "ai.delete",
+                              "speech.delete", "speech.select", "video.delete", "function.unpublish"}:
                     target_label = self.service.audit_target_resolver()(action, audit_target)
                 audit = (action, audit_target, identifier, self._audit_actor(), target_label)
                 asynchronous = action in {"update.publish", "update.publish_url", "update.withdraw",
-                                          "function.publish", "function.unpublish"}
+                                          "function.publish", "function.unpublish", "policy.import_word"}
                 try:
                     if asynchronous:
                         result = self._start_publication(action, values, audit)
@@ -418,6 +546,8 @@ class RemoteActions:
                 except Exception as exc:
                     if isinstance(exc, ActionError):
                         failure = (str(exc), exc.status, exc.code)
+                    elif isinstance(exc, PolicyImportError):
+                        failure = (str(exc), 400, "POLICY_IMPORT_ERROR")
                     elif isinstance(exc, (ValueError, TypeError, KeyError)):
                         failure = ("参数或现有配置无效，请刷新后检查表单。", 400, "INVALID_VALUES")
                     else:
@@ -444,14 +574,21 @@ class RemoteActions:
 
     @staticmethod
     def _operation_target(action, target, values):
+        # 审计需要能定位对象，但 values 还可能含密码、密钥、用户正文等私密内容。
+        # 新动作在这里提取最小必要标识，再由 RemoteAdminService.audit_target_resolver
+        # 转成可读名称。不要将整张表单或上传内容作为管理记录的描述。
         # Explicit identifiers only. Never serialize values, exception text,
         # URLs, entered passwords, API keys, message bodies or policy contents.
         if action.startswith("update."):
             target = values["channel"]
         elif action == "feature_flags.save":
             target = "手机功能开关"
+        elif action == "oxygen.publish_anime":
+            target = "Bangumi 条目 " + values["subject_id"]
         elif action == "function.publish":
             target = "功能库"
+        elif action == "policy.import_word":
+            target = values["kind"]
         elif action == "moderation.words":
             verb = "添加" if values["operation"] == "add" else "移除"
             target = verb + _WORD_LEVELS[values["level"]] + "违禁词"
@@ -467,6 +604,8 @@ class RemoteActions:
             target += " / " + values["member"]
         elif action == "ai.save":
             target = target or values["id"] or "新建服务"
+        elif action == "speech.select":
+            target = "" if values["active_id"] == ":off" else "speech:" + values["active_id"]
         return "".join(c for c in target if not unicodedata.category(c).startswith("C"))[:200]
 
     def _record_operation(self, audit, success):
@@ -480,12 +619,24 @@ class RemoteActions:
             return False
 
     def _clean_receipts(self):
+        # 时间窗限制旧响应保留时间，数量上限限制短时间高频请求的内存占用。
+        # 即使未到超时时间也可能因容量被淘汰，客户端断线后仍需先查操作结果。
         now = time.monotonic()
         for key in list(self._receipts):
             if now - self._receipts[key][0] > 600:
                 del self._receipts[key]
         while len(self._receipts) >= 256:
             self._receipts.popitem(last=False)
+
+    def _do_oxygen_hide(self, target, v):
+        self.backend["oxygen_feed"].unpublish(target)
+
+    def _do_oxygen_publish_anime(self, target, v):
+        self.backend["oxygen_feed"].publish_anime(v["subject_id"], v["title"], v["description"], v["sources"])
+
+    def _do_oxygen_edit_anime(self, target, v):
+        self.backend["oxygen_feed"].publish_anime(v["subject_id"], v["title"], v["description"], v["sources"],
+                                                  post_id=target)
 
     def _do_feedback_accept(self, target, v):
         self.backend["feedback_service"].accept(target)
@@ -537,29 +688,9 @@ class RemoteActions:
                 states.pop(room_id, None)
 
     def _do_user_delete(self, target, v):
-        # 多个 JSON 文件先在内存准备再依次保存，并非跨文件事务；中途故障必须由调用方提示核对。
         users = self._read("USER_DB")
         self._target(target, users)
-        # Prepare every affected file before the first write. UID allocation is
-        # intentionally retained, matching the account-deletion contract.
-        profiles, avatars = self._read("PROFILE_DB"), self._read("AVATAR_DB")
-        friends, groups = self._read("FRIEND_DB"), self._read("GROUP_DB")
-        chats, read = self._read("CHAT_DB"), self._read("READ_DB")
-        users.pop(target)
-        profiles.pop(target, None)
-        avatars.pop(target, None)
-        friends.pop(target, None)
-        for key, people in friends.items():
-            if isinstance(people, list):
-                friends[key] = [p for p in people if p != target]
-        for group_id, group in list(groups.items()):
-            group["members"] = [p for p in group.get("members", []) if p != target]
-            if group.get("owner") == target or not group["members"]:
-                self._remove_group(group_id, groups, chats, read)
-        read.pop(target, None)
-        for name, value in [("USER_DB", users), ("PROFILE_DB", profiles), ("AVATAR_DB", avatars),
-                            ("FRIEND_DB", friends), ("GROUP_DB", groups), ("CHAT_DB", chats), ("READ_DB", read)]:
-            self._save(name, value)
+        self._call("delete_account_data", target, users)
         self.backend.get("online_users_map", {}).pop(target, None)
 
     def _do_message_delete(self, target, v):
@@ -645,11 +776,33 @@ class RemoteActions:
             if os.path.exists(temp):
                 os.remove(temp)
 
+    def _policy_values(self, values):
+        # An empty editor for a Word draft keeps the server-owned reference.
+        # The request revision and DB lock protect it across save and publish.
+        store = self._read("POLICY_DB")
+        draft = draft_values(store)
+        return [values[k] or draft.get(k, "") for k in ("agreement", "privacy")]
+
     def _do_policy_draft(self, target, v):
-        self._call("save_policy_draft", v["agreement"], v["privacy"])
+        self._call("save_policy_draft", *self._policy_values(v))
 
     def _do_policy_publish(self, target, v):
-        self._call("publish_policies", v["agreement"], v["privacy"])
+        self._call("publish_policies", *self._policy_values(v))
+
+    def _do_speech_save(self, target, v):
+        identifier = target.removeprefix("speech:") if target else secrets.token_hex(16)
+        saved = self._call("save_speech_service_profile", {**v, "id": identifier})
+        active = self.service.speech_catalog()["active_id"] == identifier
+        return {"id": "speech:" + saved["id"], "msg": "语音模型已更新。" if active else
+                "语音模型已保存，请在「选择或停用小基米语音模型」中启用。"}
+
+    def _do_speech_select(self, target, v):
+        identifier = "" if v["active_id"] == ":off" else v["active_id"]
+        self._call("select_speech_service", identifier)
+        return {"msg": "下次朗读时使用选定的语音模型。" if identifier else "云端朗读已停用。"}
+
+    def _do_speech_delete(self, target, v):
+        self._call("delete_speech_service", target.removeprefix("speech:"))
 
     def _do_ai_save(self, target, v):
         # 编辑时空密钥表示保留现有值；保存草稿与发布启用分离，不能在此顺带调用外部 AI 服务。
@@ -779,14 +932,25 @@ class RemoteActions:
     def _clean_uploads(self):
         now = time.monotonic()
         for identifier, upload in list(self._uploads.items()):
-            if now - upload["touched"] > 3600 and not upload.get("publishing"):
-                self._drop_upload(identifier)
-        if self.upload_dir.is_dir():
+            if not upload.get("publishing") and now - upload["touched"] > UPLOAD_TTL:
+                try:
+                    self._drop_upload(identifier)
+                except OSError:
+                    # Windows can keep a completed file locked. Keep its budget reserved until deletion.
+                    continue
+        tracked = {upload["path"] for upload in self._uploads.values()}
+        cutoff = time.time() - 86400
+        try:
             for path in self.upload_dir.iterdir():
-                if (path.is_file() and not path.is_symlink() and re.fullmatch(r"[0-9a-f]{32}\.(?:apk|exe|zip|msi|bin|aab|png|jpg|jpeg|webp|gif)", path.name)
-                        and time.time() - path.stat().st_mtime > 86400
-                        and not any(u["path"] == path for u in self._uploads.values())):
-                    path.unlink()
+                if path in tracked or not re.fullmatch(r"[0-9a-f]{32}\.(?:apk|exe|zip|msi|bin|aab|png|jpg|jpeg|webp|gif|docx?)", path.name):
+                    continue
+                try:
+                    if not path.is_symlink() and path.is_file() and path.stat().st_mtime < cutoff:
+                        path.unlink(missing_ok=True)
+                except OSError:
+                    continue
+        except OSError:
+            pass  # The staging directory may not have been created yet.
 
     def _drop_upload(self, identifier):
         value = self._uploads.get(identifier)
@@ -803,13 +967,15 @@ class RemoteActions:
             raise ActionError("上传信息无效。")
         name, size = body.get("filename"), body.get("size")
         purpose = body.get("purpose", "update")
-        if not isinstance(purpose, str) or purpose not in {"update", "function", "function_cover"}:
+        if not isinstance(purpose, str) or purpose not in {"update", "function", "function_cover", "policy_word"}:
             raise ActionError("上传用途无效。")
         if (not isinstance(name, str) or len(name) > 160 or name != Path(name).name
                 or "/" in name or "\\" in name or any(ord(c) < 32 for c in name)
                 or type(size) is not int or not 0 < size <= MAX_UPLOAD):
             raise ActionError("请选择不超过 1 GB 的有效更新文件。")
         suffix = Path(name).suffix.lower()
+        if purpose == "policy_word" and (suffix not in {".doc", ".docx"} or size > MAX_POLICY_WORD):
+            raise ActionError("请选择不超过 16 MB 的 DOCX 或 DOC 文档。")
         if purpose == "function" and (suffix != ".zip" or size > MAX_PACKAGE_SIZE):
             raise ActionError("功能请选择不超过 16 MB 的 ZIP 文件。")
         if purpose == "function_cover" and (suffix not in {".png", ".jpg", ".jpeg", ".webp", ".gif"}
@@ -828,14 +994,14 @@ class RemoteActions:
                 pass
             self._uploads[identifier] = {"path": path, "size": size, "offset": 0,
                 "owner": self._principal(), "touched": time.monotonic(), "publishing": False,
-                "purpose": purpose, "session": self._upload_session()}
+                "purpose": purpose, "session": self._upload_session(), "filename": name}
             return {"status": "success", "upload": self._upload_view(identifier)}
 
     def _upload(self, identifier):
-        self._clean_uploads()
         value = self._uploads.get(identifier)
         if (not value or value["owner"] != self._principal()
-                or (value.get("purpose") in {"function", "function_cover"}
+                or (not value.get("publishing") and time.monotonic() - value["touched"] > UPLOAD_TTL)
+                or (value.get("purpose") in {"function", "function_cover", "policy_word"}
                     and value.get("session") != self._upload_session())):
             raise ActionError("上传任务已过期或不存在，请重新选择文件。", 404, "UPLOAD_NOT_FOUND")
         return value
@@ -892,6 +1058,23 @@ class RemoteActions:
         # 验证完整上传与用途后交给后台任务；业务回调沿用桌面发布服务，不从手机执行任意脚本。
         if self._publishing:
             raise ActionError("已有更新正在发布，请稍后重试。", 409, "PUBLICATION_RUNNING")
+        if action == "policy.import_word":
+            upload_id, kind = values["upload_id"], values["kind"]
+            upload = self._upload(upload_id)
+            if (upload["purpose"] != "policy_word" or upload["offset"] != upload["size"]
+                    or upload["path"].stat().st_size != upload["size"]):
+                raise ActionError("Word 文档尚未完整上传，请重新选择。")
+            store = self._read("POLICY_DB")
+            previous = draft_values(store)[kind]
+            # Word 转换在本次请求结束后仍可能运行。把开始时的草稿交给导入器复核，
+            # 防止转换期间的另一次编辑被覆盖。任务完成后还需单独执行发布。
+            def import_word():
+                self._call("import_policy_word", kind, upload["path"], expected_value=previous,
+                           filename=upload["filename"])
+            return self._queue_job(import_word, upload_id, audit=audit, public_error=PolicyImportError,
+                success_message="Word 已导入草稿。请在「管理操作」中选择「发布新版协议」后向用户生效。",
+                failure_message="Word 协议导入失败，请检查文档并重试。",
+                start_message="正在导入 Word 文档…")
         if action.startswith("function."):
             publisher = self._function_publisher()
             if action == "function.unpublish":
@@ -934,9 +1117,9 @@ class RemoteActions:
         if values["channel"] == "mobile" and upload and upload["path"].suffix != ".apk":
             raise ActionError("手机端更新请选择 APK 文件。")
         def publish():
-            callback(values["channel"], values["version"], values["notes"], url,
-                     str(upload["path"]) if upload else "", values["allow_hot"])
-        return self._queue_job(publish, upload_id, audit=audit)
+            return callback(values["channel"], values["version"], values["notes"], url,
+                            str(upload["path"]) if upload else "", values["allow_hot"])
+        return self._queue_job(publish, upload_id, audit=audit, report_result=True)
 
     def _function_publisher(self):
         publisher = self.backend.get("function_publisher")
@@ -951,10 +1134,12 @@ class RemoteActions:
 
     def _queue_job(self, callback, upload_id=None, *, audit, extra_upload_ids=(), success_message="更新已发布。",
                    failure_message="更新发布失败，请检查 APK、签名配置或下载地址后重试。",
-                   start_message="正在后台发布更新…"):
+                   start_message="正在后台发布更新…", report_result=False, public_error=()):
         # 工作线程只带已复制的审计身份，不能访问请求上下文；运行期间锁定临时上传，完成后清理。
         # 任务与回执不持久化，服务重启后客户端需核对实际发布状态，不能把消失的任务直接重试。
         upload_ids = list(dict.fromkeys(([upload_id] if upload_id else []) + list(extra_upload_ids)))
+        # 一个任务可同时占用多个上传，例如功能包及封面。统一登记才能在成功、
+        # 转换失败及线程无法启动三条路径上同步释放或交还这些文件。
         uploads = [(key, self._upload(key)) for key in upload_ids]
         identifier, owner = secrets.token_hex(16), self._principal()
         while len(self._jobs) >= 32:
@@ -969,8 +1154,11 @@ class RemoteActions:
 
         def work():
             try:
-                callback()
-                state, message = "done", success_message
+                result = callback()
+                message = result[:4000] if report_result and isinstance(result, str) and result else success_message
+                state = "done"
+            except public_error as exc:
+                state, message = "error", str(exc)[:500]
             except Exception:
                 state, message = "error", failure_message
             finally:
@@ -987,7 +1175,7 @@ class RemoteActions:
                         except OSError:
                             # Retry normal cleanup later if antivirus briefly
                             # holds the completed file; never lose ownership.
-                            upload["touched"] = time.monotonic() - 3601
+                            upload["touched"] = time.monotonic() - UPLOAD_TTL - 1
 
         try:
             threading.Thread(target=work, name="jimi-remote-publication", daemon=True).start()
@@ -1025,6 +1213,7 @@ def install_remote_actions(blueprint, service):
 
     routes = [
         ("/manage/<section>", "manage", lambda section: manager.manage(section, request.args.get("target_id", "")), ["GET"]),
+        ("/manage/policies/draft/<kind>/<identifier>/<int:page>", "draft_preview", manager.draft_preview, ["GET"]),
         ("/actions/<action>", "action", lambda action: manager.execute(action, request.get_json(silent=True)), ["POST"]),
         ("/uploads/begin", "begin", lambda: manager.begin_upload(request.get_json(silent=True)), ["POST"]),
         ("/uploads/<identifier>", "upload_status", manager.upload_status, ["GET"]),

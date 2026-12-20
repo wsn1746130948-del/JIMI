@@ -24,6 +24,11 @@ from jimi_ui_skins import SkinRuntime
 from jimi_ui_tokens import _with_opacity
 
 
+def favorite_list_view(controls: list[ft.Control]) -> ft.ListView:
+    return ft.ListView(expand=True, padding=ft.Padding(16, 8, 16, 20), spacing=12,
+                       controls=controls)
+
+
 @dataclass(frozen=True)
 class SkinAdapter:
     name: str
@@ -73,6 +78,8 @@ class UIComponents:
         host = self.host
         adapter = SKINS[host.ui_version]
         control = adapter.build(role, host, *args, **kwargs)
+        # _press_feedback 的包装只出现在以下三类交互上。若主题适配器为禁用态或纯展示卡
+        # 增加了容器，必须同步检查这里使用的层级，不要意外把颜色写到业务内容上。
         wrapped = (role == "icon_button"
                    or (role == "card" and bool(kwargs.get("on_click")))
                    or (role == "primary_button" and not kwargs.get("disabled")))
@@ -99,6 +106,8 @@ class UIComponents:
         desired = override.get("components", {}).get(surface._jimi_function_role, {})
         previous = getattr(surface, "_jimi_function_properties", {})
         current = {}
+        # 同时遍历旧键与新键是为了处理撤销。例如小功能仅保留圆角配置时，上一次指定的背景色
+        # 仍需被恢复。只迭代新键会让旧颜色一直残留到重新构建页面。
         for name in set(previous) | set(desired):
             value = getattr(surface, name, None)
             baseline, applied = previous.get(name, (value, value))

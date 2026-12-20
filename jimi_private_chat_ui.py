@@ -114,6 +114,8 @@ class PrivateChat:
         self._inviting = True
         cancelled = False
         handed_off = False
+        # 交给原生窗口之前，邀请页负责等待与取消。交接后由原生会话管理退出。
+        # 排查“对方仍在等待”要同时核对 PrivateChatHost 和服务端中继的离开路径。
         dialog = None
         scope = self.ui._cache_scope()
 

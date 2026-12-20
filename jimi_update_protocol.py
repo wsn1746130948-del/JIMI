@@ -193,6 +193,9 @@ def safe_relative_path(path) -> str:
 
 
 def is_hot_path(path) -> bool:
+    # 输入为 app.zip 中相对手机入口的路径。顶层 jimi_reco_mobile.py 可热替换，
+    # 它导入的 jimi_reco/engine.py 却属于子包，变化会影响 native_id。
+    # 排查“明明只改了 Python 为什么还要安装”时，检查变更涉及的每个文件。
     # 热替换边界只允许入口、非更新核心 jimi 模块和非可执行 assets；原生代码/依赖/信任根留在 APK。
     try:
         safe_relative_path(path)
@@ -209,7 +212,7 @@ def is_hot_path(path) -> bool:
     return False
 
 
-def _zip_infos(archive, *, app=False):
+def _zip_infos(archive, *, app=False, apk=False):
     # 外层 APK 不解包，可保留合法大小写差异；会落盘的 app 快照按 casefold 去重避免跨平台覆盖。
     # 逐项检查压缩方式、文件类型与展开比例，再累加总量，阻止归档炸弹或链接成员进入更新目录。
     infos = archive.infolist()
@@ -218,7 +221,15 @@ def _zip_infos(archive, *, app=False):
     seen, total = set(), 0
     maximum = MAX_FILE_SIZE if app else MAX_BUNDLE_SIZE
     for info in infos:
-        name = safe_relative_path(info.filename[:-1] if info.is_dir() else info.filename)
+        name = info.filename[:-1] if info.is_dir() else info.filename
+        # Kotlin's Android module names may contain a group/artifact colon.
+        # These exact outer APK entries stay inside the APK and are never
+        # extracted as Windows paths. App/runtime/patch ZIPs remain strict.
+        if (apk and not info.is_dir()
+                and re.fullmatch(r"META-INF/[A-Za-z0-9][A-Za-z0-9_.-]*:[A-Za-z0-9][A-Za-z0-9_.-]*\.kotlin_module", name)):
+            safe_relative_path(name.replace(":", "-"))
+        else:
+            safe_relative_path(name)
         # Android resource names can legitimately differ only by case. Outer
         # APK members are never extracted; app snapshots reject such collisions.
         collision = name.casefold() if app else name
@@ -574,7 +585,7 @@ def apk_inventory(path) -> dict:
     native, app_members, candidates = {}, {}, []
     try:
         with zipfile.ZipFile(source) as apk:
-            infos = _zip_infos(apk)
+            infos = _zip_infos(apk, apk=True)
             for info in infos:
                 if info.is_dir():
                     continue
@@ -616,13 +627,16 @@ def apk_inventory(path) -> dict:
                              in ("jimitalk_phone.py", "jimitalk_phone.pyc")}
                     if len(roots) == 1:
                         root = roots.pop()
+                        relative_names = set()
                         for member in app_infos:
                             if member.is_dir():
                                 continue
                             name = member.filename[len(root):] if member.filename.startswith(root) else member.filename
                             safe_relative_path(name)
-                            if name.casefold() in {p.casefold() for p in app_members}:
+                            folded = name.casefold()
+                            if folded in relative_names:
                                 raise ValueError("Ambiguous application root")
+                            relative_names.add(folded)
                             app_members[name] = _read_member(app, member)
                     else:
                         native["apk/" + info.filename] = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
@@ -635,6 +649,9 @@ def apk_inventory(path) -> dict:
                     native["apk/" + info.filename] = {"sha256": digest, "size": actual}
     except (zipfile.BadZipFile, RuntimeError, NotImplementedError, EOFError, OSError) as exc:
         raise ValueError("Invalid APK archive") from exc
+    # 到这里已完成 APK 外层扫描，现在将 app.zip 的内容分流。完整 APK 的 sha256
+    # 用作差分基准，native_id 判断手机可否直接运行目标快照，bundle_fingerprint
+    # 比较目标快照内容。这三者回答的问题不同，不能只用其中一个判断是否需要更新。
     hot = {}
     for name, data in app_members.items():
         if is_hot_path(name):
@@ -647,6 +664,8 @@ def apk_inventory(path) -> dict:
                 data = data[:4] + b"\0" * 12 + data[16:]
             hot[name] = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "data": data}
         elif _app_fingerprint_member(name):
+            # 运行依赖按实际打包的字节参与计算。_normalized_code 对普通 .py 原样返回，
+            # 所以这里的文件即便只改注释，也可能改变后续发行包的兼容指纹。
             normalized = _dependency_bytes(data) if PurePosixPath(name).name == "pyproject.toml" else _normalized_code(name, data)
             native["app/" + name] = {"sha256": hashlib.sha256(normalized).hexdigest(), "size": len(normalized)}
     has_core = all(any(core + ext in app_members for ext in (".py", ".pyc")) for core in _CORE)
@@ -685,7 +704,7 @@ def _raw_spans(path):
     spans = []
     try:
         with zipfile.ZipFile(path) as archive, open(path, "rb") as stream:
-            infos = _zip_infos(archive)
+            infos = _zip_infos(archive, apk=True)
             for info in infos:
                 if info.header_offset < 0:
                     raise ValueError("Invalid ZIP header offset")
@@ -813,6 +832,9 @@ def _xor_bytes(left, right):
 
 
 def create_apk_delta(old_path, new_path, output_path, *, residual=False) -> dict:
+    # 目标是还原构建机产出的已签名 APK，连 ZIP 目录、偏移与签名区都要一致。
+    # 因此以原始字节区间寻找重复内容。不能把相同文件解压再压回去替代复制，
+    # 即使解压后的内容相同，压缩字节变化也会导致 apply_apk_delta 的整包校验失败。
     # schema 1 复制/直写兼容旧端，schema 2 可对相近字节做 XOR 残差；不能覆盖任何输入文件。
     # 补丁写临时文件且再次核对输入哈希后才改名；发布器只保留值得节省流量的差分。
     _different_paths(output_path, old_path, new_path)

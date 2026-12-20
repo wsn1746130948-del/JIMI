@@ -130,6 +130,40 @@ class UpdateClientTests(unittest.TestCase):
         self.assertEqual(entry.read_bytes(), b"MARKER='new'\n" * 50)
         self.assertTrue(self.f.engine.is_current(envelope["payload"]))
 
+    def test_first_apk_download_uses_compressed_transport_and_restores_original_bytes(self):
+        old = self.f.make_apk("installed.apk")
+        self.f.engine.set_runtime(old)
+        target = self.f.make_apk("target.apk", native=b"compressible native payload" * 20000)
+        envelope = self.f.publisher.publish(target, "compressed")
+        self.f.engine.fetch_manifest()
+        self.f.calls.clear()
+        payload = envelope["payload"]
+        wire = payload["apk_gzip"]
+        plan = self.f.engine.apk_download_plan(payload)
+        self.assertEqual(plan, {"kind": "full", "download_size": wire["size"], "apk_size": target.stat().st_size})
+        result = self.f.engine.prepare_apk(envelope)
+        self.assertEqual(result.read_bytes(), target.read_bytes())
+        self.assertEqual([url for url, _ in self.f.calls], ["https://fixture.invalid" + wire["url"]])
+
+    def test_compressed_apk_rejects_wrong_output_and_removes_partial_file(self):
+        self.f.engine.set_runtime(self.f.make_apk("installed.apk"))
+        target = self.f.make_apk("target.apk", native=b"compressible data" * 30000)
+        envelope = self.f.publisher.publish(target, "compressed")
+        self.f.engine.fetch_manifest()
+        for raw in (b"too short", b"x" * (target.stat().st_size + 1)):
+            with self.subTest(size=len(raw)):
+                payload = copy.deepcopy(envelope["payload"])
+                wire = payload["apk_gzip"]
+                artifact = self.f.publisher.artifact_path(payload["release_id"], "install.apk.gz")
+                artifact.write_bytes(gzip.compress(raw))
+                wire["sha256"], wire["size"] = sha256_file(artifact), artifact.stat().st_size
+                signed = self.f.sign(payload)
+                # Only the signed descriptor changes; the APK hash is still the original target.
+                with self.assertRaises(UpdateError):
+                    self.f.engine.prepare_apk(signed)
+                self.assertEqual(list((self.f.engine.root / "apk").glob("*.apk")), [])
+                self.assertEqual(list((self.f.engine.root / "apk").glob(".jimi-update-*.tmp")), [])
+
     def test_identical_installed_apk_is_current_even_after_app_data_clear(self):
         _, new, envelope = self.f.setup()
         fresh = HybridUpdateClient(Path(self.temp.name) / "fresh", "https://fixture.invalid", self.f.public)
@@ -480,6 +514,35 @@ class UpdateClientTests(unittest.TestCase):
         envelope = self.f.engine.fetch_manifest()
         record = self.f.engine.stage_hot(envelope)
         self.assertTrue(self.f.engine.verify_slot(record))
+
+    def test_empty_download_repairs_stale_cache_without_network(self):
+        target = self.f.engine.root / "cached-empty"
+        target.write_bytes(b"stale")
+        descriptor = {"size": 0, "sha256": hashlib.sha256(b"").hexdigest(),
+                      "url": "/api/mobile_update/artifact/" + "a" * 32 + "/empty"}
+        self.assertEqual(self.f.engine._download(descriptor, target).read_bytes(), b"")
+        self.assertEqual(self.f.calls, [])
+
+    def test_manifest_and_range_retry_close_http_error_bodies(self):
+        body = io.BytesIO(b"not published")
+        url = "https://fixture.invalid/api/mobile_update/manifest"
+        with patch.object(self.f.engine, "opener", side_effect=urllib.error.HTTPError(url, 404, "", {}, body)):
+            self.assertIsNone(self.f.engine.fetch_manifest())
+        self.assertTrue(body.closed)
+
+        _, apk, envelope = self.f.setup(native=b"new native")
+        descriptor = envelope["payload"]["apk"]
+        part = self.f.engine.root / (descriptor["sha256"] + ".part")
+        part.write_bytes(apk.read_bytes()[:4])
+        body = io.BytesIO(b"range unavailable")
+        def open_artifact(request, timeout):
+            if request.has_header("Range"):
+                raise urllib.error.HTTPError(request.full_url, 416, "", {}, body)
+            self.assertTrue(body.closed)
+            return self.f.open(request, timeout)
+        with patch.object(self.f.engine, "opener", side_effect=open_artifact):
+            target = self.f.engine._download(descriptor, self.f.engine.root / "repaired.apk")
+        self.assertEqual(target.read_bytes(), apk.read_bytes())
 
     def test_extra_importable_file_and_tampered_file_invalidate_slot(self):
         _, _, envelope = self.f.setup()

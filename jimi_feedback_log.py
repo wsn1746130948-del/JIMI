@@ -79,6 +79,8 @@ class FeedbackLog:
         self._append("page_error " + kind)
 
     def snapshot(self):
+        # 界面提交成功之前不能删除日志。这里先按时间倒序截取有限条数，
+        # 再按发生顺序拼成诊断文本，方便从第一次异常开始追踪后续连锁错误。
         # 导出最近摘要及最大 ID；提交期间出现的新日志应由 acknowledge 的游标边界保留。
         if not self.path.is_file():
             return 0, ""
@@ -110,9 +112,24 @@ class _FletErrorLog(logging.Handler):
             ui._feedback_log.error("flet_callback", record.exc_info[1])
 
 
+def _flet_debug_summary(record):
+    """Flet's unformatted records can contain the full invoke, response, or UI patch."""
+    if record.levelno != logging.DEBUG:
+        return True
+    if record.name == "flet_object_patch":
+        # Per-field diffs include typed text. Keep counts, drop field-by-field dumps.
+        return record.msg in ("\npatch removed_controls (%s):", "\npatch added_controls: (%s)")
+    if record.name == "flet_transport":
+        direction = "incoming" if record.msg == "_on_message: %s %s" else "outgoing"
+        record.msg, record.args = "Flet %s frame [payload omitted]", (direction,)
+    return True
+
+
 def capture_flet_errors(ui):
     # 替换同类旧日志处理器，弱引用当前 UI，避免重建页面后重复记录并长期持有旧对象。
     logger = logging.getLogger("flet")
+    for name in ("flet_transport", "flet_object_patch"):
+        logging.getLogger(name).addFilter(_flet_debug_summary)
     for handler in tuple(logger.handlers):
         if isinstance(handler, _FletErrorLog):
             logger.removeHandler(handler)

@@ -163,6 +163,19 @@ class NavigationMotionTests(unittest.TestCase):
         self.assert_settling_preview(ui)
         self.assert_offline(ui.page)
 
+    def test_legacy_press_tints_the_same_rounded_selector(self):
+        ui = self.make_ui("legacy")
+        pill = ui._nav_recoil
+        idle = pill.bgcolor
+        bounds = pill.width, pill.height, pill.border_radius
+        ui._nav_gestures.on_tap_down(self.event_at(ui, 1.0))
+        self.assertIs(ui._nav_selector.content, pill)
+        self.assertEqual((pill.width, pill.height, pill.border_radius), bounds)
+        self.assertIsNone(pill.shadow)
+        self.assertNotEqual(pill.bgcolor, idle)
+        ui._cancel_navigation_gesture()
+        self.assertEqual(pill.bgcolor, idle)
+
     def test_resize_recalculates_bounds_without_reintroducing_drag_tweens(self):
         ui = self.make_ui("new")
         self.start_drag(ui)

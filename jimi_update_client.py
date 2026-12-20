@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from jimi_update_protocol import (CURRENT_CHALLENGE_HEADER, apk_inventory, apply_apk_delta,
+from jimi_update_protocol import (CURRENT_CHALLENGE_HEADER, MAX_APK_SIZE, apk_inventory, apply_apk_delta,
                                   canonical_json, current_proof_payload, is_hot_path,
                                   sha256_file, verify_envelope)
 
@@ -30,7 +30,7 @@ from jimi_update_protocol import (CURRENT_CHALLENGE_HEADER, apk_inventory, apply
 MAX_MANIFEST = 2 * 1024 * 1024
 MAX_FILE = 32 * 1024 * 1024
 MAX_BUNDLE = 256 * 1024 * 1024
-MAX_APK = 512 * 1024 * 1024
+MAX_APK = MAX_APK_SIZE
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _RELEASE = re.compile(r"[0-9a-f]{32}\Z")
 _ARTIFACT = re.compile(r"/api/mobile_update/artifact/[0-9a-f]{32}/[A-Za-z0-9][A-Za-z0-9._-]{0,159}\Z")
@@ -131,6 +131,14 @@ def validate_payload(payload: dict) -> dict:
     _hash(payload.get("native_id"))
     _file_descriptor(payload.get("apk"))
     _hash(payload["apk"].get("bundle_fingerprint"))
+    compressed = payload.get("apk_gzip")
+    if compressed is not None:
+        _file_descriptor(compressed)
+        _number(compressed.get("output_size"), MAX_APK, minimum=1)
+        if (compressed.get("output_sha256") != payload["apk"]["sha256"]
+                or compressed.get("output_size") != payload["apk"]["size"]
+                or compressed["size"] >= payload["apk"]["size"]):
+            raise UpdateError("压缩安装包与目标 APK 不匹配")
     hot = payload.get("hot")
     if hot is not None:
         if not isinstance(hot, dict):
@@ -187,6 +195,10 @@ def hot_release_failed(state, release_id, hot_id):
 
 
 class HybridUpdateClient:
+    # 从 MobileUI._check_hybrid_mobile_update 跟一次更新。set_runtime 识别本机实际
+    # 安装包，fetch_manifest 取当前发布，is_current 判断用户正在运行的内容。
+    # 兼容时 stage_hot 准备下一次启动使用的快照。否则走 apk_download_plan 和
+    # prepare_apk，交给系统安装还需原生桥配合。下载完成时当前进程仍运行旧代码。
     # 相同私有目录共享状态锁/检查锁/缓存租约；这些仅跨实例线程共享，不是跨进程文件锁。
     def __init__(self, storage_root, server_url, public_key, *, opener=None):
         self.root = Path(storage_root).resolve() / "jimi_updates"
@@ -255,7 +267,12 @@ class HybridUpdateClient:
         return self.server_url + relative
 
     def _open(self, request):
-        response = self.opener(request, timeout=12)
+        try:
+            response = self.opener(request, timeout=12)
+        except urllib.error.HTTPError as exc:
+            # Both manifest and artifact callers only use the status code.
+            exc.close()
+            raise
         # An unsigned redirect must not send requests to another origin.
         final = getattr(response, "url", None) or getattr(response, "geturl", lambda: None)()
         if final:
@@ -320,6 +337,8 @@ class HybridUpdateClient:
         return envelope
 
     def _observe_release(self, release, hot_id=None):
+        # release 是一次发布的标识，hot_id 表示快照内容。撤回再发布相同文件时
+        # 可以有相同的 hot_id。旧发布的失败记录只阻止那一次启动，新的发布可重试。
         with self.lock:
             state = self.state()
             if (state.get("current_release_id") != release or "highest_sequence" in state or
@@ -401,6 +420,8 @@ class HybridUpdateClient:
         return runtime
 
     def is_current(self, payload):
+        # 已装同一个 APK 的两部手机也可能显示不同界面，因为其中一部正在用热快照。
+        # 若存在属于本机基准且能通过校验的活动槽，优先比较该槽实际运行的内容。
         state = self.state()
         runtime = state.get("runtime", {})
         active = state.get("active") or {}
@@ -504,7 +525,8 @@ class HybridUpdateClient:
         if expected_size == 0:
             if expected_hash != hashlib.sha256(b"").hexdigest():
                 raise UpdateError("空文件校验失败")
-            destination.touch()
+            # Open with truncation: touch() leaves stale nonempty cached bytes intact.
+            destination.write_bytes(b"")
             return destination
         headers = {"Accept-Encoding": "identity"}
         if offset:
@@ -586,6 +608,8 @@ class HybridUpdateClient:
         releases.mkdir(exist_ok=True)
         temporary = Path(tempfile.mkdtemp(prefix=".stage-", dir=releases))
         try:
+            # 清单描述完整目标。每个文件先尝试复用已验证的活动槽，再查 APK 内的副本，
+            # 最后才走网络。按清单新建目录也让本次已删除的文件自然消失，避免旧模块残留。
             active = self.state().get("active") or {}
             source_folder = (releases / active["slot"] if self.verify_slot(active) else None)
             downloads = self.root / "downloads"
@@ -646,11 +670,14 @@ class HybridUpdateClient:
                 shutil.rmtree(temporary)
 
     def _matching_apk_deltas(self, payload, runtime=None):
+        # 比较的是用户实际需要下载的字节数，整包也可能已用 gzip 压缩。即使服务端
+        # 提供了差分，只要基准不匹配或节省不了流量，下载计划仍会显示整包。
         runtime = self.state().get("runtime", {}) if runtime is None else runtime
+        full_size = (payload.get("apk_gzip") or payload["apk"])["size"]
         # Match the physically installed APK, never the last hot snapshot.
         return sorted((delta for delta in payload.get("deltas", []) + payload.get("deltas_v2", [])
                        if delta["from_sha256"] == runtime.get("sha256")
-                       and delta["size"] < payload["apk"]["size"]),
+                       and delta["size"] < full_size),
                       key=lambda descriptor: descriptor["size"])
 
     def apk_download_plan(self, payload):
@@ -659,8 +686,9 @@ class HybridUpdateClient:
         if not payload["enabled"]:
             raise UpdateError("更新已经撤下")
         candidates = self._matching_apk_deltas(payload)
+        full = payload.get("apk_gzip") or payload["apk"]
         return {"kind": "delta" if candidates else "full",
-                "download_size": candidates[0]["size"] if candidates else payload["apk"]["size"],
+                "download_size": candidates[0]["size"] if candidates else full["size"],
                 "apk_size": payload["apk"]["size"]}
 
     def prepare_apk(self, envelope, progress=None, *, allow_full_fallback=False):
@@ -714,7 +742,33 @@ class HybridUpdateClient:
         self._check_cancel()
         self._require_current_release(self.state(), payload["release_id"])
         if candidates and allow_full_fallback is not True:
-            raise FullApkFallbackRequired(payload["apk"]["size"])
+            raise FullApkFallbackRequired((payload.get("apk_gzip") or payload["apk"])["size"])
+        compressed = payload.get("apk_gzip")
+        if compressed:
+            archive = self._download(compressed, self.root / "downloads" / (compressed["sha256"] + ".wire"), progress)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix=".jimi-update-", suffix=".tmp", dir=output.parent)
+            temporary = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as destination, gzip.open(archive, "rb") as source:
+                    count, digest = 0, hashlib.sha256()
+                    while chunk := source.read(128 * 1024):
+                        self._check_cancel()
+                        count += len(chunk)
+                        if count > payload["apk"]["size"]:
+                            raise UpdateError("压缩安装包解压超过声明大小")
+                        digest.update(chunk)
+                        destination.write(chunk)
+                if count != payload["apk"]["size"] or digest.hexdigest() != payload["apk"]["sha256"]:
+                    raise UpdateError("压缩安装包还原校验失败")
+                self._check_cancel()
+                self._require_current_release(self.state(), payload["release_id"])
+                os.replace(temporary, output)
+                return output
+            except (OSError, EOFError) as error:
+                raise UpdateError("压缩安装包读取或解压失败，请重试") from error
+            finally:
+                temporary.unlink(missing_ok=True)
         return self._download(payload["apk"], output, progress)
 
     def record_install_request(self, expected_hash, release_id=None):

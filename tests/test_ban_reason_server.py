@@ -36,7 +36,7 @@ def isolated_server():
         "release_account_ban", "account_ban_reason", "account_ban_details",
         "account_ban_status", "public_account_ban", "default_moderation_rules",
         "normalize_moderation_text", "moderate_chat_message", "enforce_account_ban",
-        "login", "heartbeat",
+        "password_bytes", "account_password_matches", "login", "heartbeat",
     }
     tree = ast.parse((REPOSITORY / "123.py").read_text(encoding="utf-8"))
     selected = [node for node in tree.body if
@@ -46,8 +46,8 @@ def isolated_server():
                     for target in node.targets))]
     assert {node.name for node in selected if isinstance(node, ast.FunctionDef)} == names
 
-    def load(name):
-        return copy.deepcopy(databases[name])
+    def load(name, default=None):
+        return copy.deepcopy(databases.get(name, default))
 
     def save(name, value):
         databases[name] = copy.deepcopy(value)

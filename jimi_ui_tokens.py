@@ -51,6 +51,8 @@ class ThemePalette:
 
     def __post_init__(self) -> None:
         # 特殊风格自行填齐色板后立即返回；经典风格根据深浅模式和强调色派生状态颜色。
+        # 四套主题共享同一个字段集合。增加颜色时要在经典的明暗分支和三个 apply_palette
+        # 中一起给出初值，因为其余主题在此提前返回，不会使用下面的经典默认值。
         if self.liquid:
             liquid_design.apply_palette(self)
             return
@@ -97,6 +99,8 @@ ACCENT_CHOICES = {
 }
 
 
+# 这是主界面与独立功能窗口间的视觉约定。调整弹窗圆角或内距时一起检查 Android 的
+# FunctionChrome.kt；旧版 APK 可能只认识已有字段，调用侧需保留对应的默认表现。
 def dialog_tokens(palette: ThemePalette) -> dict:
     """主程序与独立原生窗口共用的弹窗外观；不含账号或权限状态。"""
     return {"bgcolor": palette.card, "text": palette.text, "subtext": palette.subtext,

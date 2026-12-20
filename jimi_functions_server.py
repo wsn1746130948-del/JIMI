@@ -130,6 +130,7 @@ class FunctionPublisher:
         self.catalog_file = self.root / "catalog.json"
         self.signer = signer
         self.lock = threading.RLock()
+        self._legacy_catalog = None
 
     # 只在显式使用发布器时准备目录；关键目录与清单不得是符号链接。
     def _prepare(self):
@@ -166,6 +167,23 @@ class FunctionPublisher:
             self._prepare()
             return self._read() or self._save([])
 
+    # 这个参数表示客户端能否识别新的权限声明，不表示用户已经同意授权。旧端只收到兼容子集，
+    # 过滤后必须重新签名。缓存与原目录签名绑定，避免每次旧端打开列表都重新签一次。
+    def catalog_for_client(self, *, personalization):
+        """An old client rejects the entire signed catalogue on one unknown permission."""
+        with self.lock:
+            envelope = self.catalog()
+            if personalization:
+                return envelope
+            payload = envelope["payload"]
+            compatible = [row for row in payload["items"] if "personalization.read" not in row["permissions"]]
+            if len(compatible) == len(payload["items"]):
+                return envelope
+            if self._legacy_catalog is None or self._legacy_catalog[0] != envelope["signature"]:
+                signed = self.signer._sign(dict(payload, items=compatible), self.signer._signing_key())
+                self._legacy_catalog = envelope["signature"], signed
+            return self._legacy_catalog[1]
+
     # 复制为私有临时包后校验、处理封面并签名；先保存产物再切换目录引用。
     # 失败仅清理本次未被旧目录引用的产物，成功后才回收被替代的旧包。
     def publish(self, archive, cover=None):
@@ -191,6 +209,8 @@ class FunctionPublisher:
                     os.fsync(output.fileno())
                 info = inspect_package(temporary)
                 cover_data = _cover_bytes(cover) if cover is not None else None
+                # 外部封面会改写包里的资源，因此之前算出的大小和摘要均已失效。这里重新检查最终 ZIP
+                # 并按最终字节计量，确保下发清单中的 sha256 与手机实际下载内容一致。
                 if cover_data is not None:
                     _embed_cover(temporary, cover_data)
                     info = inspect_package(temporary)
@@ -211,6 +231,8 @@ class FunctionPublisher:
                 sha = digest.hexdigest()
                 current = self._read()
                 items = current["payload"]["items"] if current else []
+                # 功能 ID 决定替换哪一条目录记录，摘要决定资源的下载地址。相同 ID 发布新版时，
+                # 先让新包、封面和目录可用，再按新目录的全量引用清除旧文件。
                 replacement = dict(info, sha256=sha, size=total, url=f"/api/functions/package/{sha}")
                 updated = [replacement if item["id"] == info["id"] else item for item in items]
                 if not any(item["id"] == info["id"] for item in items):
@@ -321,12 +343,13 @@ class FunctionPublisher:
 
 # 只暴露签名目录与产物下载；发布操作由本地或独立管理入口发起。
 def install_function_routes(app, publisher):
-    from flask import jsonify, send_file
+    from flask import jsonify, request, send_file
 
     @app.get("/api/functions/catalog")
     def function_catalog():
         try:
-            response = jsonify(status="success", catalog=publisher.catalog())
+            catalog = publisher.catalog_for_client(personalization=request.args.get("personalization") == "1")
+            response = jsonify(status="success", catalog=catalog)
         except (ValueError, OSError, TypeError, KeyError):
             response = jsonify(status="error", msg="功能库暂时无法读取，请稍后再试")
             response.status_code = 503

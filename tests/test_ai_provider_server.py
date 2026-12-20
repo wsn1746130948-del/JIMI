@@ -14,6 +14,7 @@ import math
 from datetime import datetime
 from pathlib import Path
 import re
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -35,7 +36,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "123.py"
 def isolated_server():
     app = Flask(__name__)
     app.testing = True
-    files, databases = {}, {"groups": {"group": {"owner": "fixture", "members": ["fixture", "friend"],
+    files, databases = {}, {"uids": {}, "avatars": {}, "groups": {"group": {"owner": "fixture", "members": ["fixture", "friend"],
                                                "ai_enabled": True}}, "chats": {}, "reads": {},
                             "users": {"fixture": "fixture-password", "friend": "friend-password"},
                             "profiles": {"fixture": "测试用户", "friend": "另一用户"}}
@@ -43,8 +44,9 @@ def isolated_server():
              "get_published_ai_profile", "run_configured_ai_chat", "get_ai_config", "mobile_ai_search",
              "mobile_group_ai_ask", "normalize_ai_history", "jimi_system_prompt", "group_jimi_system_prompt",
              "web_search_tools", "enforce_account_ban", "enforce_policy_acceptance", "build_ai_services_tab",
+             "open_speech_services_dialog",
              "load_plus_store", "save_plus_policy", "set_user_plus", "plus_status_from_store", "plus_status_for", "merge_plus_usage",
-             "plus_sync", "attach_plus_status", "build_plus_status_tab", "login", "heartbeat",
+             "plus_sync", "attach_plus_status", "build_plus_status_tab", "password_bytes", "account_password_matches", "login", "heartbeat",
              "normalize_plus_offer_price", "current_plus_offer", "save_plus_offer_price", "validate_plus_payment_code",
              "save_plus_payment_code", "delete_plus_payment_code", "plus_payment_response_headers",
              "get_plus_offer", "get_plus_payment_code", "group_assistant_name", "group_summary",
@@ -72,17 +74,19 @@ def isolated_server():
     env = {"app": app, "jsonify": jsonify, "request": request, "json": json, "uuid": uuid,
            "feature_flags": SimpleNamespace(enabled=Mock(return_value=True)),
            "DB_LOCK": threading.RLock(), "AI_SERVICES_DB": "config", "ai_runtime": jimi_ai,
+           "speech_services": SimpleNamespace(public_config=lambda: None),
            "group_ai_runtime": jimi_group_assistant, "hashlib": hashlib, "threading": threading,
            "unicodedata": unicodedata, "atexit": Mock(), "_GROUP_ASSISTANT_LOCKS": {},
            "_GROUP_AI_RESERVATION_SESSION": uuid.uuid4().hex,
            "_GROUP_ASSISTANT_ENGINE": SimpleNamespace(submit=Mock(return_value=True)),
            "PLUS_DB": "plus", "USER_DB": "users", "PROFILE_DB": "profiles", "math": math, "datetime": datetime,
+           "UID_DB": "uids", "AVATAR_DB": "avatars",
            "PLUS_PAYMENT_CODE": "payment-code", "PLUS_PAYMENT_MAX_BYTES": 2 * 1024 * 1024,
            "PLUS_PAYMENT_MAX_PIXELS": 16_000_000, "Image": Image, "io": io, "base64": base64,
            "filedialog": SimpleNamespace(askopenfilename=Mock(return_value="")),
            "os": SimpleNamespace(path=SimpleNamespace(exists=lambda path: path in files, isfile=lambda path: path in files)),
            "open": lambda path, *args, **kwargs: io.StringIO(files[path]), "save_db": save,
-           "load_db": lambda path: copy.deepcopy(databases[path]), "re": re, "time": time, "urlparse": urlparse,
+           "load_db": lambda path, default=None: copy.deepcopy(databases.get(path, default)), "re": re, "time": time, "urlparse": urlparse,
            "BAN_ACTOR_FIELDS": {"mobile_group_ai_ask": "requester", "send_msg": "sender",
                                 "set_group_ai_settings": "phone", "set_group_ai_enabled": "phone",
                                 "group_ai_begin": "requester", "group_ai_complete": "requester"},
@@ -249,7 +253,7 @@ class AIProviderServerTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/ai_config", json=profile()).status_code, 405)
         self.assertFalse(self.files)
 
-    def test_admin_form_buttons_save_then_publish_and_switch_without_live_requests(self):
+    def admin_widgets(self):
         widgets = []
 
         class Widget:
@@ -262,6 +266,11 @@ class AIProviderServerTests(unittest.TestCase):
                 widgets.append(self)
 
             def pack(self, **kwargs): pass
+            def title(self, value): pass
+            def geometry(self, value): pass
+            def minsize(self, *args): pass
+            def transient(self, parent): pass
+            def grab_set(self): pass
             def grid(self, **kwargs): pass
             def grid_columnconfigure(self, *args, **kwargs): pass
             def configure(self, **options): self.options.update(options)
@@ -272,13 +281,78 @@ class AIProviderServerTests(unittest.TestCase):
             def winfo_children(self): return [child for child in self.children if not child.destroyed]
             def destroy(self): self.destroyed = True
 
-        kinds = ("CTkScrollableFrame", "CTkLabel", "CTkFrame", "CTkOptionMenu", "CTkEntry",
+        kinds = ("CTkToplevel", "CTkScrollableFrame", "CTkLabel", "CTkFrame", "CTkOptionMenu", "CTkEntry",
                  "CTkSwitch", "CTkButton", "CTkCheckBox", "BooleanVar")
         self.server["customtkinter"] = SimpleNamespace(**{
             kind: (lambda *args, kind=kind, **kwargs: Widget(kind, *args, **kwargs)) for kind in kinds})
         self.server["messagebox"] = Mock()
         self.server["messagebox"].askyesno.return_value = True
-        self.server["build_ai_services_tab"](object())
+        self.server["build_ai_services_tab"](Mock())
+        return widgets
+
+    def test_cloud_speech_picker_switches_without_chat_publication_or_key_exposure(self):
+        from jimi_assistant_speech_server import SpeechServices
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        speech = self.server["speech_services"] = SpeechServices(
+            Path(folder.name) / "speech.json", self.server["DB_LOCK"],
+            lambda path, value: path.write_text(json.dumps(value), encoding="utf-8"))
+        widgets = self.admin_widgets()
+        open_dialog = next(w for w in widgets if w.options.get("text") == "语音模型")
+        widgets.clear()
+        open_dialog.options["command"]()
+        picker = next(w for w in widgets if w.kind == "CTkOptionMenu")
+        entries = [w for w in widgets if w.kind == "CTkEntry"]
+        name, address, model, voices, api_key = entries
+        buttons = {w.options["text"]: w.options["command"] for w in widgets if w.kind == "CTkButton"}
+        self.assertEqual(api_key.options["show"], "•")
+        self.assertIsNone(self.client.get("/api/ai_config?plus=1").json["speech"])
+        for number in (1, 2):
+            picker.set("新增语音模型")
+            picker.options["command"](picker.get())
+            name.set(f"朗读 {number}")
+            address.set("https://speech.example.test/v1")
+            model.set(f"voice-model-{number}")
+            voices.set("one, two")
+            api_key.set(f"offline-key-{number}")
+            buttons["保存模型"]()
+            self.assertEqual(api_key.get(), "")
+            if number == 1:
+                self.assertIsNone(speech.active())
+                self.assertNotIn("speech", self.client.get("/api/ai_config").json)
+            else:
+                self.assertEqual(speech.active()["name"], "朗读 1")
+            buttons["启用所选"]()
+            self.assertEqual(speech.active()["name"], f"朗读 {number}")
+            self.assertIsNone(self.server["load_ai_service_store"]()["published"])
+        self.save()
+        revision = self.publish()["revision"]
+        name.set("修改后的名称")
+        buttons["保存模型"]()
+        self.assertEqual(speech.active()["api_key"], "offline-key-2")
+        self.assertEqual(api_key.get(), "")
+        for query in ({"plus": 1}, {"plus": 1, "revision": revision}):
+            response = self.client.get("/api/ai_config", query_string=query)
+            self.assertEqual(response.json["speech"], {"name": "修改后的名称", "voices": ["one", "two"]})
+            for secret in ("offline-key-", "voice-model-", "speech.example.test"):
+                self.assertNotIn(secret, response.get_data(as_text=True))
+        buttons["停用朗读"]()
+        self.assertIsNone(speech.active())
+        buttons["启用所选"]()
+        self.server["messagebox"].showerror.assert_not_called()
+        speech.select("")  # Another administrator disabled it while this dialog was open.
+        buttons["删除模型"]()
+        self.server["messagebox"].showerror.assert_called_once()
+        self.assertEqual(len(speech.load()["profiles"]), 2)
+        buttons["启用所选"]()
+        buttons["删除模型"]()
+        self.assertIsNone(speech.active())
+        self.assertEqual(len(speech.load()["profiles"]), 1)
+        self.assertEqual(self.server["load_ai_service_store"]()["published"]["revision"], revision)
+
+    def test_admin_form_buttons_save_then_publish_and_switch_without_live_requests(self):
+        widgets = self.admin_widgets()
         entries = [widget for widget in widgets if widget.kind == "CTkEntry"]
         name, address, model, api_key = entries
         provider_picker = next(widget for widget in widgets if widget.kind == "CTkOptionMenu"
@@ -286,6 +360,7 @@ class AIProviderServerTests(unittest.TestCase):
         buttons = {widget.options["text"]: widget.options["command"] for widget in widgets
                    if widget.kind == "CTkButton"}
         self.assertEqual(api_key.options["show"], "•")
+        self.assertIn("语音模型", buttons)
         self.assertEqual(address.get(), "https://api.deepseek.com")
         self.assertEqual(model.get(), "deepseek-flash")
         name.set("手机专用AI")

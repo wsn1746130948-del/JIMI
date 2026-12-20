@@ -224,6 +224,8 @@ class PrivateRelay:
         for person, pipe in zip(room.people, room.pipes):
             self.by_user.pop(person, None)
             pipe.chunks.clear()
+        # 结束标记覆盖“发起请求已经在路上，用户却先点了退出”的时序。旧邀请晚到时通过
+        # _invite 查询该标记并拒绝重建，下一次真正的邀请应使用新的会话标识。
         self._remember_ended(room.people[0], room.devices[0], room.id)
 
     # 任意一端超过活动期限便释放整个会话，防止离线端无限占住对方。
@@ -297,6 +299,8 @@ class PrivateRelay:
         ids = self._check_pair(phone, peer)
         if (phone, device, identifier) in self.ended:
             raise RelayError("会话已结束", "PRIVATE_CHAT_ENDED", 410)
+        # 同一设备等待响应超时后，重发完全相同的邀请可以取回原状态。不同的第二个邀请
+        # 不能占用正在聊天的一方。遇到 PRIVATE_CHAT_BUSY 要同时检查双方在 by_user 的记录。
         if room and (room.id, room.people, room.devices[0], room.uids) == (identifier, (phone, peer), device, ids):
             return room.view(0)
         if room or peer in self.by_user or identifier in self.rooms or len(self.rooms) >= _MAX_ROOMS:
@@ -313,6 +317,8 @@ class PrivateRelay:
         index = data.get("index")
         if type(index) is not int or not 0 <= index < 2**53:
             raise RelayError("转发序号无效")
+        # 两条管道按写入方编号。自己往 side 写，从 1 - side 读，各方向的块序号独立推进。
+        # 诊断丢块时只查方向与序号，不要把不透明负载或临时会话凭据写入日志。
         if op == "read":
             result = room.pipes[1 - side].read(index)
         else:

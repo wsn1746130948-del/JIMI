@@ -55,6 +55,8 @@ class BanAppeals:
         scope = ui._cache_scope()
         record = self._record()
         if isinstance(record, dict) and self._sending_receipt == record.get("receipt"):
+            # 提交与前台心跳可以重叠。当前这张凭据仍由提交流程负责更新，
+            # 并发查询可能把旧裁决再次弹出，等下一次检查再读最终状态。
             return
         if not isinstance(record, dict) or not record.get("receipt"):
             if self._refresh_pending is not None:

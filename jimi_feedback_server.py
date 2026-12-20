@@ -125,6 +125,8 @@ class FeedbackService:
     def _detail(db, identifier, *, owner=None, private=False, photos=True):
         query = """SELECT id,phone,request_id,category,content,status,created_at,resolution,
                    (SELECT count(*) FROM photos WHERE feedback_id=feedback.id) AS image_count"""
+        # private 与 photos 是两个独立维度。远控详情可只取图片数量和诊断存在标记，
+        # 需要时另取单图或日志。普通用户即使查看本人反馈，也不应顺带返回诊断内容。
         if private:
             query += ",diagnostics" if photos else ",(length(diagnostics)>0) AS has_diagnostics"
         query += " FROM feedback WHERE id=?"
@@ -159,6 +161,8 @@ class FeedbackService:
         if size > 65536:
             raise FeedbackError("诊断日志过长。")
         images = _images(data.get("images", []))
+        # 重试时分类、正文、诊断和图片顺序都要与首次提交一致。客户端若重新采集诊断内容，
+        # 即使用户没改文字也会得到不同摘要，服务端会按同编号、不同内容报告冲突。
         parts = [category, content, diagnostics, [hashlib.sha256(raw).hexdigest() for raw in images]]
         digest = hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
         return request_id, digest, category, content, images, diagnostics
@@ -263,6 +267,8 @@ class FeedbackService:
             if changed != 1:
                 raise FeedbackError("反馈状态已变化，请刷新。", "FEEDBACK_STATE_CHANGED", 409)
 
+    # 状态流转由本服务统一约束，本机窗口与远控分别调 accept 和 resolve。
+    # 新增状态还要更新两端列表过滤、未处理计数和用户详情，不能只换按钮文案。
     def accept(self, identifier):
         self._transition(identifier, "new", "pending")
 

@@ -12,15 +12,19 @@ import math
 import mimetypes
 from pathlib import Path
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 
 import flet as ft
-from jimi_storage_cleanup import protect_cache_path
+from jimi_feature_flags import chat_upload_flags
+from jimi_storage_cleanup import local_outgoing_attachment, protect_cache_path
 
 
 MAX_BYTES = 32 * 1024 * 1024
+_DOWNLOAD_PUBLISH_LOCK = threading.Lock()
 KINDS = frozenset({"file", "audio", "video"})
 EXTENSIONS = {"audio": ["wav", "mp3", "m4a", "aac", "ogg", "flac"],
               "video": ["mp4", "mov", "webm", "mkv"]}
@@ -64,6 +68,12 @@ class ChatMedia:
         self._voice_busy = False
         self._voice_generation = 0
 
+    def _require_upload(self, kind, name="", mime=""):
+        labels = {"chat_images": "图片", "chat_audio": "音频", "chat_video": "视频", "chat_files": "文件"}
+        for flag in chat_upload_flags(kind, name, mime):
+            if not self.ui.feature_enabled(flag):
+                raise ValueError(f"管理员已关闭{labels[flag]}上传")
+
     async def pick(self, kind):
         # 选择器期间可能切换账号或房间；选择完成后先校验原 scope/epoch，再创建待发记录。
         ui = self.ui
@@ -72,6 +82,7 @@ class ChatMedia:
         self._picking = True
         chat, scope, epoch = dict(ui.active_chat), ui._cache_scope(), ui.chat_epoch
         try:
+            self._require_upload(kind)
             options = {"dialog_title": {"file": "选择文件", "audio": "选择音频", "video": "选择视频"}[kind],
                        "allow_multiple": False, "with_data": False}
             if kind != "file":
@@ -80,6 +91,7 @@ class ChatMedia:
             if not files or scope != ui._cache_scope() or epoch != ui.chat_epoch:
                 return
             selected = files[0]
+            self._require_upload(kind, selected.name)
             if selected.path:
                 protect_cache_path(selected.path)
             if (selected.size or 0) > MAX_BYTES:
@@ -103,6 +115,7 @@ class ChatMedia:
         try:
             if not ui.active_chat:
                 return
+            self._require_upload("audio")
             chat = dict(ui.active_chat)
             duration = float(duration)
             if not math.isfinite(duration) or not 0 < duration <= 60.25:
@@ -136,6 +149,7 @@ class ChatMedia:
         if scope != ui._cache_scope() or epoch != ui.chat_epoch:
             return
         name = Path(str(name).replace("\\", "/")).name
+        self._require_upload(kind, name)
         metadata = {"name": name, "size": len(content), "mime": mimetypes.guess_type(name)[0] or "application/octet-stream",
                     "duration": duration, "voice": voice}
         outgoing = ui._new_outgoing("", kind, attachment=metadata, _upload_filename=name)
@@ -172,9 +186,20 @@ class ChatMedia:
         ui._publish_outgoing(chat, scope, outgoing)
         ui.page.run_task(ui._scroll_outgoing_latest, epoch)
         try:
+            metadata = outgoing["attachment"]
+            kind, name, mime = outgoing["type"], metadata.get("name", ""), metadata.get("mime", "")
+            # 读文件和网络上传都可能耗时。期间管理员可能关闭某种附件上传，所以读取前、
+            # 提交文件前、提交消息前都要重新判断。即使重试已有地址，也不能绕过消息发送前的检查。
+            self._require_upload(kind, name, mime)
             if not outgoing.get("media_url"):
-                content = await asyncio.to_thread(read_bounded, outgoing["_local_attachment"])
-                metadata = outgoing["attachment"]
+                def read_outgoing():
+                    source = local_outgoing_attachment(ui.store.root, scope, outgoing.get("_local_attachment"),
+                                                       outgoing.get("client_message_id"))
+                    if source is None:
+                        raise ValueError("待发附件已失效，请重新选择文件")
+                    return read_bounded(source)
+                content = await asyncio.to_thread(read_outgoing)
+                self._require_upload(kind, name, mime)
                 uploaded = await ui.call_api(ui.api.upload_bytes, "/api/upload_chat_attachment",
                     {"sender": outgoing["sender"], "receiver": str(chat["id"]),
                      "target_type": str(chat["type"]), "kind": outgoing["type"],
@@ -182,8 +207,11 @@ class ChatMedia:
                     outgoing["_upload_filename"], content, "file")
                 if not uploaded.get("media_url") or not isinstance(uploaded.get("attachment"), dict):
                     raise ValueError("附件上传未完成，请重试")
+                # 此时文件已存在于服务器，聊天消息还没有得到确认。先更新待发记录，下次点击重试
+                # 可以跳过读文件和上传，沿用同一条消息的 ID 再请求确认。
                 outgoing.update(media_url=uploaded["media_url"], attachment=uploaded["attachment"])
                 ui._publish_outgoing(chat, scope, outgoing)
+                self._require_upload(kind, name, mime)
             result = await ui.call_api(ui.api.send_message, outgoing["sender"], str(chat["id"]),
                 str(chat["type"]), "", outgoing["type"], outgoing["media_url"], None, [],
                 outgoing["client_message_id"], outgoing["attachment"])
@@ -276,6 +304,8 @@ class ChatMedia:
         slider.on_change = scrubbing
         slider.on_change_end = seek_end
         self._voice_progress(refs, 0)
+        # 进度手势由透明滑块捕获，下面的波形只负责显示。保持两层高度不变，播放时调整条形的
+        # 缩放和明暗；如果改为动态改变父行高度，整条消息和相邻气泡都会跟着重新排版。
         waveform = ft.Stack(height=24, expand=True, controls=[
             ft.Container(height=24, alignment=ft.Alignment.CENTER,
                 content=ft.Row(height=20, spacing=0, alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
@@ -403,6 +433,8 @@ class ChatMedia:
         try:
             while self._voice is refs:
                 state = await service.chat_audio_state()
+                # 获取状态期间可能切换到另一条语音。再次核对 refs 对象而非只比消息编号，
+                # 这样同一条消息停止后立即重播，也不会被上一次轮询的结果暂停或清空。
                 if self._voice is not refs:
                     return
                 if not state.get("available"):
@@ -455,6 +487,8 @@ class ChatMedia:
             text = str(result.get("text") or "").strip()
             if not text:
                 raise ValueError("没有识别出文字，可能环境太吵")
+            # 转写内容属于本机显示附注。把它加回当前列表里仍然存在的同一条记录后再保存、重画，
+            # 不要另发一条普通文字消息，也不要直接改 await 前保存的旧控件。
             for item in ui.chat_messages:
                 if message_key(ui, item) == key:
                     item["_transcript"] = text
@@ -468,10 +502,11 @@ class ChatMedia:
     def _download(self, message, scope, account):
         # 只接受服务端附件路径；下载经临时文件及大小校验后原子替换，下载期间拒绝重定向。
         ui = self.ui
-        local = message.get("_local_attachment")
-        if local and Path(local).is_file():
+        local = local_outgoing_attachment(ui.store.root, scope, message.get("_local_attachment"),
+                                          message.get("client_message_id"))
+        if local is not None:
             protect_cache_path(local)
-            return Path(local)
+            return local
         media_url = str(message.get("media_url") or "")
         if not re.fullmatch(r"/api/chat_attachment/[0-9a-f]{48}", media_url):
             raise ValueError("附件地址无效")
@@ -485,7 +520,9 @@ class ChatMedia:
         if path.is_file():
             return path
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".partial")
+        # Playback and transcription can fetch the same message concurrently.
+        # Publish only a complete download; one worker must not unlink another's file.
+        temporary = path.with_name(f"{path.stem}-{uuid.uuid4().hex}.partial")
         protect_cache_path(temporary)
         # Only same-server attachment URLs are accepted; account headers never go to arbitrary URLs.
         class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -509,7 +546,11 @@ class ChatMedia:
                 expected = (message.get("attachment") or {}).get("size")
                 if not size or (isinstance(expected, int) and expected != size):
                     raise ValueError("附件下载不完整，请重试")
-            temporary.replace(path)
+            # The other consumer may already have opened the complete file.
+            # Keep the first verified copy so its active file handle stays valid.
+            with _DOWNLOAD_PUBLISH_LOCK:
+                if not path.is_file():
+                    temporary.replace(path)
             return path
         finally:
             temporary.unlink(missing_ok=True)

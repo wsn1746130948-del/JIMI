@@ -13,6 +13,8 @@ WELCOME_EDITION = "jimi_welcome_v1_0_0"
 
 
 async def show_startup_welcome(ui, *, replay: bool = False) -> bool:
+    # 启动排查分两层：是否允许此刻展示看这里，跳到片尾和“开始使用”交互看原生播放页。
+    # 不要把“发起播放成功”写成已完成，否则系统打断后用户将永远错过引导。
     # 先满足账号、协议和启动检查再尝试播放；资源缺失、旧 APK 或调用超时均允许正常进入主界面。
     """Cover the prepared main screen with Android's local welcome film.
 

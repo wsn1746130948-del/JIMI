@@ -107,6 +107,9 @@ class FunctionLibrary:
         return f'{self.server}/api/functions/cover/{row["sha256"]}'
 
     def _save(self, state):
+        # 此处的对象身份同时服务两层缓存。替换整个 state 使 Functions.rows 刷新，
+        # 替换 installed 字典才要求重新验收据。安装或卸载时必须构造新映射，
+        # 只调整排列时可以复用旧映射，避免拖动一次就重新核验全部功能。
         atomic_json(self.root / "state.json", state)
         if state["installed"] is not self.state["installed"]:
             self._validated_installed = None
@@ -184,6 +187,8 @@ class FunctionLibrary:
             content.mkdir()
             with zipfile.ZipFile(archive) as bundle:
                 bundle.extractall(content)
+            # 保留原包和签名目录有各自的用途。前者供 opening 逐文件核对解包结果，
+            # 后者把摘要关联到发布时获签的条目。离线启动依赖两者，清理缓存时要保留。
             shutil.move(str(archive), str(content / ".verified-package.zip"))
             atomic_json(content / ".jimi-receipt", envelope)
             with self.lock:

@@ -3,11 +3,45 @@
 // 快速返回或连续打开时以当前栈身份为准，防止旧动画收尾把已退出的内容重新挂回主界面。
 
 import 'package:flet/flet.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
 import 'scene_snapshot.dart';
+import 'primary_navigation_gate.dart';
 import 'chat_avatar_flight.dart';
+import 'oxygen_speech_motion.dart';
 import 'liquid_surface.dart' show LiquidScrollScope;
+
+/// A tab change or a route push should not project every retained Flet page
+/// again. Ordinary controls receive their own patches through Flet's
+/// ControlInheritedNotifier. Still rebuild controls that delegate notification
+/// to a parent, and propagate Flet properties resolved through the parent.
+class RetainedSceneControl extends StatefulWidget {
+  const RetainedSceneControl({super.key, required this.control});
+  final Control control;
+
+  @override
+  State<RetainedSceneControl> createState() => _RetainedSceneControlState();
+}
+
+class _RetainedSceneControlState extends State<RetainedSceneControl> {
+  ControlWidget? _view;
+  (bool, bool?, Object?)? _inputs;
+
+  @override
+  Widget build(BuildContext context) {
+    final control = widget.control;
+    final inputs = (control.disabled, control.adaptive, control.get<Object>('key'));
+    if (!identical(control, _view?.control) ||
+        inputs != _inputs ||
+        control.notifyParent ||
+        control.internals?['skip_inherited_notifier'] == true) {
+      _view = ControlWidget(control: control);
+      _inputs = inputs;
+    }
+    return _view!;
+  }
+}
 
 class SceneStackControl extends StatelessWidget {
   const SceneStackControl({super.key, required this.control});
@@ -24,7 +58,7 @@ class SceneStackControl extends StatelessWidget {
         for (final scene in scenes)
           Stack(
             fit: StackFit.expand,
-            children: [ControlWidget(control: scene)],
+            children: [RetainedSceneControl(control: scene)],
           ),
       ],
     );
@@ -32,9 +66,16 @@ class SceneStackControl extends StatelessWidget {
       control: control,
       // Keep this wrapper mounted when changing themes so retained lists and
       // native page snapshots are not recreated by a different widget ancestry.
-      child: LiquidScrollScope(
-        enabled: control.getBool('liquid_scroll', false)!,
-        child: scene,
+      child: OxygenSpeechMotion(
+        enabled: control.getBool('oxygen_speech_motion', false)!,
+        child: LiquidScrollScope(
+          enabled: control.getBool('liquid_scroll', false)!,
+          child: PrimaryNavigationGate(
+            enabled:
+                scenes.length == 1 && control.getBool('liquid_scroll', false)!,
+            child: scene,
+          ),
+        ),
       ),
     );
   }
@@ -61,6 +102,8 @@ class NativeSceneStack extends StatefulWidget {
 
 class _NativeSceneStackState extends State<NativeSceneStack> {
   final _avatars = ChatAvatarRegistry();
+  // 每个二级页面由 Python 下发的稳定 ID 区分。_coverage 记住各页上次报告的遮挡状态，
+  // _covered 只描述当前栈顶。返回时旧页面需要恢复上次状态，不能假定它还在播放入场动画。
   bool _covered = false;
   int _notification = 0;
   final Map<int, bool> _coverage = {};
@@ -124,6 +167,8 @@ class _NativeSceneStackState extends State<NativeSceneStack> {
       fit: StackFit.expand,
       clipBehavior: Clip.hardEdge,
       children: [
+        // 同一页在打开详情、返回主界面时仍使用原来的 key。若改用下标或每次分配新 key，
+        // 即便业务内容没变，也可能让列表、输入焦点及头像转场丢失原来的状态。
         for (var i = 0; i < widget.children.length; i++)
           Positioned.fill(
             key: ValueKey(widget.ids[i]),
@@ -142,10 +187,12 @@ class _NativeSceneStackState extends State<NativeSceneStack> {
                   enabled: i == widget.children.length - 1,
                   child: IgnorePointer(
                     ignoring: i != widget.children.length - 1,
-                    child: Offstage(
+                    child: _RetainedRoute(
                       offstage:
                           i < widget.children.length - 2 ||
                           (_covered && i < widget.children.length - 1),
+                      // 仅冻结紧邻栈顶的上一页。使用平台主视图时第 0 页走例外路径，
+                      // 不能假定所有主页面的内容都能从同一张 Flutter 快照恢复。
                       child: SceneSnapshot(
                         // At most one return-page texture, plus the moving page.
                         frozen:
@@ -166,4 +213,34 @@ class _NativeSceneStackState extends State<NativeSceneStack> {
       ],
     ),
   );
+}
+
+// Offstage already handles focus traversal, hit testing and semantics. Preserve
+// its geometry if only the height changes while a route is hidden, so rows in
+// the return stack don't relayout at each step of another route's keyboard.
+class _RetainedRoute extends Offstage {
+  const _RetainedRoute({required super.offstage, required super.child});
+
+  @override
+  RenderOffstage createRenderObject(BuildContext context) =>
+      _RenderRetainedRoute(offstage: offstage);
+}
+
+class _RenderRetainedRoute extends RenderOffstage {
+  _RenderRetainedRoute({required super.offstage});
+  BoxConstraints? _lastLayout;
+
+  @override
+  void performLayout() {
+    // 这条优化只适用于离屏且宽度未变的页面。键盘升降通常只改变可用高度，
+    // 旋转和分屏却可能改变换行与卡片宽度，重新显示时也必须按最新约束布局。
+    if (offstage &&
+        _lastLayout != null &&
+        _lastLayout!.maxWidth == constraints.maxWidth) {
+      child?.layout(_lastLayout!);
+      return;
+    }
+    _lastLayout = constraints;
+    super.performLayout();
+  }
 }

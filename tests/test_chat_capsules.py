@@ -5,6 +5,7 @@
 """Offline contracts for the floating chat chrome and retained conversation."""
 
 import asyncio
+from pathlib import Path
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -127,6 +128,64 @@ class ChatCapsuleTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ui.store, "read_cache", return_value={"messages": []}):
             ui.open_chat(target, group)
         return ui._secondary_stack[-1]["body"].content
+
+    async def test_attachment_switches_update_an_open_chat_without_erasing_its_draft(self):
+        for native in (False, True):
+            with self.subTest(native=native):
+                ui = self.make_ui("liquid")
+                ui._chat_composer.ready = native
+                self.open_local_chat(ui)
+                entry, input_field = ui._secondary_stack[-1], ui.chat_input
+                epoch = ui.chat_epoch
+                input_field.value = "还没发出的草稿"
+                bridge = ui._chat_composer
+                control = bridge.control
+                image_button = bridge.legacy_image_button
+                flags = {"chat_images": False, "chat_video": False}
+                await ui._feature_flags.receive({"flags": flags})
+                self.assertEqual(ui.chat_epoch, epoch)
+                self.assertIs(ui._secondary_stack[-1], entry)
+                self.assertIs(ui.chat_input, input_field)
+                self.assertEqual(input_field.value, "还没发出的草稿")
+                if native:
+                    self.assertIs(bridge.control, control)
+                    self.assertFalse(control.allow_images)
+                    self.assertFalse(control.allow_video)
+                    self.assertTrue(control.allow_audio)
+                    self.assertTrue(control.allow_files)
+                    self.assertTrue(control.allow_dictation)
+                else:
+                    self.assertFalse(image_button.visible)
+                await ui._feature_flags.receive({"flags": {}})
+                if native:
+                    self.assertTrue(control.allow_images)
+                    self.assertTrue(control.allow_video)
+                else:
+                    self.assertTrue(image_button.visible)
+
+    async def test_photo_switch_applies_when_an_upload_finishes(self):
+        ui = self.make_ui("legacy")
+        self.open_local_chat(ui)
+        chat = dict(ui.active_chat)
+        scope, epoch = ui._cache_scope(), ui.chat_epoch
+        path = ui.store.root / "fixture.png"
+        path.write_bytes(b"fixture")
+        outgoing = ui._new_outgoing("", kind="image", _local_image=str(path))
+        url = "/offline-fixture/photo.png"
+
+        async def upload(*args):
+            await ui._feature_flags.receive({"flags": {"chat_images": False}})
+            return {"media_url": url}
+
+        with patch.object(ui, "call_api", new=AsyncMock(side_effect=upload)) as request, \
+             patch.object(ui, "show_chat_error") as error:
+            await ui._send_outgoing_image(outgoing, chat, scope, epoch)
+            self.assertEqual(request.await_count, 1)
+            self.assertEqual(ui.active_chat["id"], chat["id"])
+            self.assertIn("图片", str(error.call_args.args[0]))
+            self.assertEqual(outgoing["_send_state"], "failed")
+            self.assertEqual(outgoing["media_url"], url)
+            self.assertFalse(ui._sending_ids)
 
     async def test_disabled_sending_keeps_read_only_chat_valid_and_can_be_reenabled(self):
         # FakePage bypasses Flet validation. Validate the real SafeArea contract
@@ -324,6 +383,55 @@ class ChatCapsuleTests(unittest.IsolatedAsyncioTestCase):
                 avatar.assert_any_call(group["name"], new_url, radius=20, is_group=True)
                 self.urlopen.assert_not_called()
                 self.connect.assert_not_called()
+
+    async def test_avatar_picker_and_upload_are_bound_to_the_login_that_started_them(self):
+        for target in ("account", "group"):
+            for switch_at in ("picker", "upload"):
+                with self.subTest(target=target, switch_at=switch_at):
+                    ui = self.make_ui("legacy")
+                    group = dict(ui.groups[0], owner=ui.phone, avatar="old-avatar")
+                    selected = SimpleNamespace(bytes=b"offline fixture", name="avatar.jpg", path=None)
+                    def switch_session():
+                        ui.session = dict(ui.session, avatar="next-avatar")
+                    async def pick(**_):
+                        if switch_at == "picker":
+                            switch_session()
+                        return [selected]
+                    async def upload(*_):
+                        switch_session()
+                        return {"avatar": "stale-avatar", "group": dict(group, avatar="stale-avatar")}
+                    with patch.object(ft.FilePicker, "pick_files", side_effect=pick), \
+                            patch.object(ui, "call_api", side_effect=upload) as api, \
+                            patch.object(ui, "show_snack") as notify:
+                        if target == "account":
+                            await ui.pick_account_avatar()
+                        else:
+                            await ui.pick_group_avatar(group, ft.Container())
+                    self.assertEqual(api.await_count, int(switch_at == "upload"))
+                    self.assertEqual(ui.session["avatar"], "next-avatar")
+                    self.assertEqual(group["avatar"], "old-avatar")
+                    self.assertNotEqual(ui.store.settings.get("avatar"), "stale-avatar")
+                    notify.assert_not_called()
+
+    async def test_room_change_while_saving_selected_image_discards_only_unsent_copy(self):
+        ui = self.make_ui("legacy")
+        self.open_local_chat(ui)
+        source = ui.store.root / "user-selected.jpg"
+        source.write_bytes(b"fixture")
+        selected = SimpleNamespace(bytes=None, path=str(source), name=source.name)
+        write_bytes = Path.write_bytes
+        def write_then_leave(path, content):
+            result = write_bytes(path, content)
+            if path.suffix == ".img":
+                ui.chat_epoch += 1
+            return result
+        with patch.object(ft.FilePicker, "pick_files", AsyncMock(return_value=[selected])), \
+                patch.object(Path, "write_bytes", write_then_leave), \
+                patch.object(ui, "_send_outgoing_image", AsyncMock()) as send:
+            await ui.pick_chat_image()
+        send.assert_not_awaited()
+        self.assertEqual(list((ui.store.root / "outgoing_images").rglob("*.img")), [])
+        self.assertEqual(source.read_bytes(), b"fixture")
 
     def test_millennium_message_outline_is_uniform_for_rounded_avatar_facing_corners(self):
         ui = self.make_ui("millennium")

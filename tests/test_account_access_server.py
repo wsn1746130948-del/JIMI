@@ -10,8 +10,11 @@ Never import the server GUI, read account files, open a socket or sign a release
 
 import ast
 import copy
+from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import time
@@ -43,6 +46,7 @@ def isolated_server():
         "users": {"accepted": "fixture-password", "pending": "fixture-password"},
         "profiles": {"accepted": "已同意用户", "pending": "待同意用户"},
         "avatars": {},
+        "friends": {}, "groups": {}, "chats": {}, "reads": {},
         "uids": {"accounts": {"accepted": "00001", "pending": "00002"}},
         "bans": {},
         "policies": {
@@ -74,7 +78,9 @@ def isolated_server():
     names = {
         "active_account_ban", "account_ban_reason", "account_ban_details",
         "account_ban_status", "policy_status", "enforce_account_ban",
-        "enforce_policy_acceptance", "user_summary", "login", "heartbeat", "ping",
+        "enforce_policy_acceptance", "user_summary", "password_bytes", "account_password_matches",
+        "register", "plan_user_uids", "ensure_user_uids", "login", "change_password",
+        "delete_account", "delete_account_data", "heartbeat", "ping",
         "mobile_capabilities", "get_policies", "accept_policies",
         "normalize_update_channel", "check_update", "download_update",
     }
@@ -92,11 +98,13 @@ def isolated_server():
 
     env = {
         "app": app, "request": request, "jsonify": jsonify, "redirect": redirect,
-        "os": os, "send_file": send_fixture,
+        "os": os, "json": json, "sqlite3": sqlite3, "send_file": send_fixture,
+        "portrait_store": SimpleNamespace(path=SimpleNamespace(is_file=lambda: False)),
         "send_from_directory": Mock(side_effect=AssertionError("Unexpected disk access")),
         "DB_LOCK": threading.RLock(), "USER_DB": "users", "PROFILE_DB": "profiles",
         "AVATAR_DB": "avatars", "UID_DB": "uids", "POLICY_DB": "policies",
-        "load_db": lambda name: copy.deepcopy(databases[name]), "save_db": save,
+        "FRIEND_DB": "friends", "GROUP_DB": "groups", "CHAT_DB": "chats", "READ_DB": "reads",
+        "load_db": lambda name, default=None: copy.deepcopy(databases.get(name, default)), "save_db": save,
         "load_account_bans": lambda: copy.deepcopy(databases["bans"]),
         "load_policy_store": lambda: copy.deepcopy(databases["policies"]),
         "time": SimpleNamespace(time=lambda: NOW, localtime=time.localtime, strftime=time.strftime),
@@ -126,6 +134,175 @@ class AccountAccessServerTests(unittest.TestCase):
 
     def headers(self, account="pending"):
         return {"X-Jimi-Account": account}
+
+    def test_registration_preserves_damaged_stores_and_retries_before_login_is_enabled(self):
+        body = {"phone": "candidate", "password": "fixture-next", "nickname": "测试",
+                "policy_agreed": True, "policy_version": "policy-v2"}
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            for name, value in self.databases.items():
+                path = directory / (name + ".json")
+                path.write_text(json.dumps(value), encoding="utf-8")
+            paths = {name: str(directory / (name + ".json")) for name in self.databases}
+            uid_path = Path(paths["uids"])
+            uid_path.write_text(json.dumps({"accounts": {"accepted": "00001", "pending": "00002"},
+                                            "next_id": 3, "assignment_revision": 2}), encoding="utf-8")
+            def write(path, data):
+                Path(path).write_text(json.dumps(data), encoding="utf-8")
+            source = ast.parse((REPOSITORY / "123.py").read_text(encoding="utf-8"))
+            reader = next(n for n in source.body if getattr(n, "name", None) == "load_db")
+            self.server.update(USER_DB=paths["users"], PROFILE_DB=paths["profiles"], AVATAR_DB=paths["avatars"],
+                               POLICY_DB=paths["policies"], UID_DB=str(uid_path), save_db=write)
+            exec(compile(ast.Module(body=[reader], type_ignores=[]), "fixture-store", "exec"), self.server)
+            self.server["load_policy_store"] = lambda: json.loads(Path(paths["policies"]).read_text(encoding="utf-8"))
+            def contents():
+                return {path.name: path.read_bytes() for path in directory.iterdir()}
+            for key in ("users", "profiles", "avatars", "uids", "policies"):
+                target = Path(paths[key])
+                good = target.read_bytes()
+                target.write_bytes(b'{"broken"')
+                before = contents()
+                self.assertEqual(self.client.post("/api/register", json=body).status_code, 503)
+                self.assertEqual(contents(), before)
+                target.write_bytes(good)
+            for key, invalid in (("phone", []), ("password", None), ("nickname", "")):
+                before = contents()
+                self.assertEqual(self.client.post("/api/register", json={**body, key: invalid}).status_code, 400)
+                self.assertEqual(contents(), before)
+            def fail_activation(path, data):
+                if path == paths["users"]:
+                    raise OSError("unavailable")
+                write(path, data)
+            with patch.dict(self.server, save_db=fail_activation):
+                self.assertEqual(self.client.post("/api/register", json=body).status_code, 503)
+            self.assertNotIn("candidate", self.server["load_db"](paths["users"]))
+            reply = self.client.post("/api/register", json=body)
+            self.assertEqual(reply.json["status"], "success")
+            uids = self.server["load_db"](str(uid_path))["accounts"]
+            self.assertEqual((uids["accepted"], uids["pending"], uids["candidate"]), ("00001", "00002", reply.json["uid"]))
+            self.assertEqual(self.server["load_db"](paths["users"])["candidate"], "fixture-next")
+
+    def test_uid_planning_keeps_first_install_reservations_and_legacy_migration(self):
+        users, profiles = {"a": "fixture-a", "b": "fixture-b"}, {"a": "示例账号甲", "b": "示例账号乙"}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "uids.json"
+            self.server["UID_DB"] = str(path)
+            accounts, writes = self.server["plan_user_uids"](users, profiles)
+            self.assertEqual(accounts, {"a": "00001", "b": "00002"})
+            self.assertEqual(writes[0][1]["next_id"], 3)
+            self.assertFalse(path.exists())
+            old = {"accounts": {"a": "00002", "b": "00003"}, "next_id": 4}
+            path.write_text(json.dumps(old), encoding="utf-8")
+            accounts, writes = self.server["plan_user_uids"](users, profiles, new_account="c")
+            self.assertEqual(accounts, {"a": "00001", "b": "00002", "c": "00003"})
+            self.assertEqual(writes[0][1], old)
+            self.assertEqual(writes[1][1]["next_id"], 4)
+
+    def test_bad_credentials_do_not_create_accounts_or_replace_passwords(self):
+        users = self.databases["users"]
+        users["legacy-empty"] = None
+        self.databases["policies"]["published"] = None
+        before = dict(users)
+        cases = [None, [], {}, {"phone": "missing"},
+                 {"phone": "legacy-empty", "old_password": None},
+                 {"phone": "accepted", "old_password": "incorrect"},
+                 {"phone": "accepted", "old_password": ["fixture-password"]}]
+        for body in cases:
+            with self.subTest(body=body):
+                reply = self.client.post("/api/change_password", json=body)
+                self.assertEqual(reply.json["status"], "error")
+                self.assertEqual(self.client.post("/api/login", json=body).json["status"], "error")
+        for invalid in (None, "", {}, "\ud800"):
+            reply = self.client.post("/api/change_password", json={
+                "phone": "accepted", "old_password": "fixture-password", "new_password": invalid})
+            self.assertEqual(reply.json["status"], "error")
+        self.assertEqual(self.databases["users"], before)
+        self.server["mark_active"].assert_not_called()
+
+    def test_account_deletion_rejects_legacy_client_and_wrong_password_without_mutation(self):
+        self.ban("accepted")
+        before = copy.deepcopy(self.databases)
+        for password in (None, "", ["fixture-password"], "wrong"):
+            body = {"phone": "accepted"}
+            if password is not None:
+                body["password"] = password
+            response = self.client.post("/api/delete_account", json=body, headers=self.headers("accepted"))
+            self.assertEqual((response.status_code, response.json["code"]), (403, "ACCOUNT_PASSWORD_REQUIRED"))
+        self.assertEqual(self.databases, before)
+
+    def test_account_deletion_validates_stores_and_can_retry_interrupted_cleanup(self):
+        self.ban("accepted")
+        self.databases.update(
+            friends={"accepted": ["pending"], "pending": ["accepted"]},
+            groups={"owned": {"owner": "accepted", "members": ["accepted", "pending"]},
+                    "joined": {"owner": "pending", "members": ["pending", "accepted"]},
+                    "unrelated": {"owner": "pending", "members": []}},
+            chats={"group:owned": [], "group:joined": []},
+            reads={"accepted": {}, "pending": {"group:owned": 2, "group:joined": 1}})
+        body = {"phone": "accepted", "password": "fixture-password"}
+        self.databases["groups"]["corrupt"] = False
+        before = copy.deepcopy(self.databases)
+        response = self.client.post("/api/delete_account", json=body)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(self.databases, before)
+        del self.databases["groups"]["corrupt"]
+        save = self.server["save_db"]
+        def fail_writing_reads(path, data):
+            if path == "reads":
+                raise OSError("temporary disk problem")
+            save(path, data)
+        with patch.dict(self.server, save_db=fail_writing_reads):
+            self.assertEqual(self.client.post("/api/delete_account", json=body).status_code, 503)
+        self.assertIn("accepted", self.databases["users"])
+        self.assertIn("owned", self.databases["groups"])
+        self.assertNotIn("group:owned", self.databases["chats"])
+        result = self.client.post("/api/delete_account", json=body)
+        self.assertEqual(result.json["status"], "success")
+        self.assertNotIn("accepted", self.databases["users"])
+        self.assertNotIn("accepted", self.databases["profiles"])
+        self.assertEqual(self.databases["friends"], {"pending": []})
+        self.assertEqual(self.databases["groups"], {"joined": {"owner": "pending", "members": ["pending"]},
+                                                   "unrelated": {"owner": "pending", "members": []}})
+        self.assertEqual(self.databases["reads"], {"pending": {"group:joined": 1}})
+        self.assertEqual(self.databases["chats"], {"group:joined": []})
+
+    def test_concurrent_password_changes_only_accept_the_old_password_once(self):
+        read = self.server["load_db"]
+        def slow_read(name, default=None):
+            users = read(name, default)
+            if name == "users":
+                time.sleep(.01)
+            return users
+        self.server["load_db"] = slow_read
+        ready = threading.Barrier(2)
+        def change(new):
+            ready.wait(2)
+            reply = self.client.application.test_client().post("/api/change_password", json={
+                "phone": "accepted", "old_password": "fixture-password", "new_password": new})
+            return reply.json["status"], new
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = dict(workers.map(change, ["密码甲", "密码乙"]))
+        self.assertEqual(set(results), {"success", "error"})
+        self.assertEqual(self.databases["users"]["accepted"], results["success"])
+        self.assertEqual(self.client.post("/api/login", json={
+            "phone": "accepted", "password": results["success"]}).json["status"], "success")
+
+    def test_unreadable_account_store_cannot_be_overwritten_by_change_password(self):
+        source = ast.parse((REPOSITORY / "123.py").read_text(encoding="utf-8"))
+        reader = next(n for n in source.body if getattr(n, "name", None) == "load_db")
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "users.json"
+            env = {"json": json, "DB_LOCK": self.server["DB_LOCK"], "CHAT_DB": Path(folder) / "chats.json"}
+            exec(compile(ast.Module(body=[reader], type_ignores=[]), "isolated-account-storage", "exec"), env)
+            self.server.update(USER_DB=path, load_db=env["load_db"], save_db=Mock())
+            for raw in (b'{"accepted":', b"[]", b"null"):
+                path.write_bytes(raw)
+                for endpoint, fields in (("login", {"password": "fixture"}),
+                                         ("change_password", {"old_password": "fixture", "new_password": "new"})):
+                    reply = self.client.post("/api/" + endpoint, json={"phone": "accepted", **fields})
+                    self.assertEqual((reply.status_code, reply.json["code"]), (503, "ACCOUNT_STORE_UNAVAILABLE"))
+                self.assertEqual(path.read_bytes(), raw)
+            self.server["save_db"].assert_not_called()
 
     def ban(self, account="pending", mode="full"):
         self.databases["bans"][account] = {

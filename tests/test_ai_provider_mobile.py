@@ -47,6 +47,18 @@ class AIProviderMobileTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(ui._ai_release)
         self.urlopen.assert_not_called()
 
+    async def test_speech_catalog_is_independent_of_chat_updates(self):
+        ui = self.make_ui("new", seeded=True)
+        ui._ai_release = release()
+        data = {"name": "test", "voices": ["alpha", "beta"]}
+        with patch.object(ui.store, "save_ai_config") as save:
+            await self.sync(ui, {"configured": True, "updated": False,
+                                 "speech": dict(data, api_key="discard", base_url="discard")})
+            self.assertEqual(ui._speech_config, data)
+            await self.sync(ui, {"configured": False, "speech": {"name": "test", "voices": [""]}})
+            self.assertIsNone(ui._speech_config)
+            save.assert_not_called()
+
     async def test_fresh_release_replaces_cached_key_and_survives_offline_restart(self):
         ui = self.make_ui("legacy", seeded=True)
         old, new = release(), release("release-two", api_key="sk-offline-fixture-two")

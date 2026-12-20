@@ -87,9 +87,10 @@ class AISearchComposerTests(unittest.IsolatedAsyncioTestCase):
         field,host=ui.aurora_input,bridge.body_host
         field.value="保留草稿"
         self.assertIsNone(bridge.control)
-        ui._native_updater=SimpleNamespace(chat_composer_capabilities=AsyncMock(
+        service=SimpleNamespace(chat_composer_capabilities=AsyncMock(
             return_value={"available":True,"revision":1,"search_ai":True}))
-        await ui._chat_composer.prepare()
+        with patch.object(ui, "_app_icon_service", return_value=service):
+            await ui._chat_composer.prepare()
         self.assertIs(bridge.body_host,host)
         self.assertIs(bridge.control.input,field)
         self.assertEqual(bridge.control.text_value,"保留草稿")
@@ -129,7 +130,20 @@ class AISearchComposerTests(unittest.IsolatedAsyncioTestCase):
         ui._sync_search_ai_focus()
         self.assertTrue(ui._search_composer.control.active)
 
-    async def test_structured_model_content_is_saved_as_text_without_file_metadata(self):
+    async def test_structured_initial_context_is_saved_as_text_without_file_metadata(self):
+        ui = self.make_ui("legacy")
+        ui.show_primary("search", animate=False)
+        ui.aurora_input.value = "请说明"
+        response = {"answer": "回答正文", "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "请说明"},
+                                         {"type": "file", "file": {"file_id": "file-private"}}]},
+            {"role": "assistant", "content": [{"type": "output_text", "text": "回答正文"}]}]}
+        with patch.object(ui, "call_api", return_value=response), patch.object(ui, "_assert_plus_quota"):
+            await ui.perform_ai_search()
+        self.assertEqual(ui.store.history[0]["messages"], [
+            {"role": "user", "content": "请说明"}, {"role": "assistant", "content": "回答正文"}])
+
+    async def test_followup_preserves_full_local_history_when_provider_echo_is_partial(self):
         ui,bridge=self.conversation()
         record={"id":"fixture-ai","type":"ai","query":"你好","messages":list(ui.ai_context)}
         ui.current_ai_record=record
@@ -141,10 +155,35 @@ class AISearchComposerTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(ui,"call_api",AsyncMock(return_value=response)),patch.object(ui,"_assert_plus_quota"), \
                 patch.object(ui,"_scroll_ai_bottom",AsyncMock()):
             await ui.perform_ai_followup()
-        self.assertEqual(ui.ai_context,[{"role":"user","content":"原有文字"},
-                                       {"role":"assistant","content":"回答正文"}])
+        # A provider can echo only a truncated context. Keep the actual local transcript.
+        self.assertEqual(ui.ai_context,[
+            {"role":"user","content":"你好"}, {"role":"assistant","content":"回答"},
+            {"role":"user","content":"继续"}, {"role":"assistant","content":"回答正文"}])
+        self.assertEqual(ui.store.history[0]["messages"], ui.ai_context)
         self.assertNotIn("file-private",json.dumps(ui.store.history))
         self.assertTrue(all(isinstance(item["content"],str) for item in ui.store.history[0]["messages"]))
+
+    async def test_second_submit_while_attachment_answer_pending_runs_only_one_request(self):
+        ui, bridge = self.conversation()
+        bridge.attachments = [{"name": "fixture.txt"}]
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def answer(*_):
+            entered.set()
+            await finish.wait()
+            return {"answer": "已阅读"}
+
+        with patch.object(ui, "call_api", side_effect=answer) as run, \
+                patch.object(ui, "_assert_plus_quota"), patch.object(bridge, "attachment_allowed", return_value=True):
+            first = asyncio.create_task(ui.perform_ai_followup())
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                await asyncio.wait_for(ui.perform_ai_followup(), timeout=2)
+            finally:
+                finish.set()
+                await first
+        run.assert_awaited_once()
+        self.assertEqual(ui.ai_context[-1], {"role": "assistant", "content": "已阅读"})
 
     async def test_non_plus_and_unsupported_model_never_open_picker(self):
         ui,bridge=self.conversation()

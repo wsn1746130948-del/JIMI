@@ -26,6 +26,179 @@ def account():
 
 
 class LocalQuestionTests(unittest.TestCase):
+    def test_acknowledged_chat_refreshes_only_visible_suggestions_once_after_history_scan(self):
+        from jimi_personalization_sync import Journal, chat_candidates
+
+        async def run():
+            ui, profile = account()
+            ui._oxygen_search.pane = 1  # assistant welcome is on screen
+            renders = []
+            ui._oxygen_search.refresh_welcome.side_effect = lambda: renders.append(p.suggestions(ui, "assistant"))
+            ui.store.history = []
+            stamp = int((time.time() - 5 * 3600) * 1000)
+            profile.journal = Journal("unused", "synthetic")
+            state = {"snapshot": {"cursors": {}}}
+            profile.journal._change = lambda action: action(state)
+            rooms = {}
+            for i, (target, words) in enumerate((("room-a", "篮球运球怎么练"), ("room-b", "练篮球基本功"))):
+                row = dict(type="text", sender="fixture", id=f"{i+1:032x}", created_at=stamp+i, msg=words)
+                identity = ("1", "friend", target, "fixture")
+                room, t, identifier, _ = chat_candidates(*identity, [row])[0]
+                state["snapshot"]["cursors"][room] = [t, identifier]
+                rooms["chat:friend:" + target] = {"messages": [row]}
+            ui.store.portrait_chat_keys = lambda _, after: sorted(rooms) if not after else []
+            ui.store.read_cache = lambda _, name: rooms[name]
+            self.assertNotIn("篮球", str(p.suggestions(ui, "assistant")))
+            await p._scan_chat(ui, profile)
+            self.assertFalse(profile.conversation_hints)
+            self.assertEqual(len(renders), 1)
+            self.assertIn("篮球", str(renders[0]))
+            ui._search_suggestions.refresh_ranked.assert_not_called()
+            await p._scan_chat(ui, profile)
+            self.assertEqual(len(renders), 1)
+            # Even a direct cache delivery, outside a scan, should repopulate
+            # an empty in-memory context when all message cursors are acknowledged.
+            q.forget(profile)
+            await p._write_chat(ui, profile, profile.chat_revision, identity, [row])
+            self.assertEqual(len(renders), 2)
+            q.forget(profile)
+            ui.active_tab = "mine"
+            await p._scan_chat(ui, profile)
+            self.assertEqual(len(renders), 2)
+            ui._search_suggestions.refresh_ranked.assert_not_called()
+        asyncio.run(run())
+
+    def test_offline_yesterdays_own_chat_reaches_both_surfaces_as_specific_topic(self):
+        from jimi_personalization_sync import Journal
+
+        async def run():
+            ui, profile = account()
+            journal_state = {}
+            profile.journal = Journal("unused", "synthetic")
+            profile.journal._change = lambda action: action(journal_state)
+            stamp = int((time.time() - 5 * 3600) * 1000)
+            message = {"type": "text", "id": "f" * 32, "created_at": stamp,
+                       "sender": "fixture", "msg": "篮球运球和投篮怎么练"}
+            identity = ("1", "group", "testroom", "fixture")
+            def hints():
+                return [p.suggestions(ui, area) for area in ("search", "assistant")]
+            def recent_details():
+                return q.recent_conversation_details(ui, profile, time.time())
+            for excluded in [dict(message, sender="another"), dict(message, reply_to="id"),
+                             dict(message, quoted_message=True), dict(message, forwarded=True),
+                             dict(message, id="pending"), dict(message, share_data=True),
+                             dict(message, msg="验证码 123456，之后去打篮球")]:
+                q.note_messages(profile, identity, [excluded], 0)
+            q.note_messages(profile, ("2", *identity[1:]), [message], 0)
+            self.assertFalse(recent_details())
+            for _ in range(2):  # Simulate delivery followed by a history rescan, offline.
+                await p._write_chat(ui, profile, profile.chat_revision, identity, [message])
+                self.assertEqual(recent_details(), [("sports_basketball", stamp / 1000)])
+                for choices in hints():
+                    self.assertTrue(any("篮球" in text for text in choices), choices)
+                    self.assertFalse(any("跑步" in text for text in choices), choices)
+                    self.assertNotIn(message["msg"], str(choices))
+            self.assertFalse(profile.questions.observations)
+            self.assertNotIn("sports_basketball", str(journal_state))
+            p._save_projection(ui, profile)
+            self.assertNotIn("sports_basketball", str(ui._queue_cache.call_args))
+            p._choice(ui)["use_model"] = False
+            self.assertFalse(recent_details())
+            self.assertNotIn("篮球", str(hints()))
+            p._choice(ui)["use_model"] = True
+            p._choice(ui)["chat"] = False
+            self.assertFalse(recent_details())
+            self.assertNotIn("篮球", str(hints()))
+            p._choice(ui)["chat"] = True
+            self.assertFalse(q.recent_conversation_details(ui, profile, stamp / 1000 + 86401))
+            self.assertFalse(profile.questions.conversation_details)
+            profile.cleared_through = stamp
+            q.note_messages(profile, identity, [message], 0)
+            self.assertFalse(recent_details())
+        asyncio.run(run())
+
+    def test_restore_only_own_recent_explicit_ai_topic_without_restoring_old_private_text(self):
+        ui, profile = account()
+        stamp = int(time.time()) - 6 * 3600
+        def row(query, **overrides):
+            return {"type": "ai", "query": query, "profile_owner": "1",
+                    "created_at": datetime.fromtimestamp(stamp).isoformat(), **overrides}
+        history = [row("篮球运球"), row("徒步旅行", profile_suggested_first=True),
+                   row("游戏策略", profile_shared_first=True), row("古典音乐", profile_owner="2"),
+                   row("烘焙面包", created_at=datetime.fromtimestamp(stamp - 86400).isoformat())]
+        q.restore_questions(profile, history, "1", 0, allow_chat=False)
+        self.assertFalse(profile.questions.conversation_details)
+        q.restore_questions(profile, history, "1", 0, allow_chat=True)
+        self.assertEqual(profile.questions.conversation_details, {"sports_basketball": stamp})
+        self.assertFalse(profile.questions.observations)
+        q.forget(profile, {"chat", "assistant"})
+        self.assertFalse(profile.questions.conversation_details)
+        q.restore_questions(profile, history, "1", stamp * 1000, allow_chat=True)
+        self.assertFalse(profile.questions.conversation_details)
+
+    def test_late_usage_events_support_the_current_question_on_both_surfaces(self):
+        ui, profile = account()
+        p._choice(ui).update(installed_apps=True, installed_read=True, app_usage=True)
+        profile.installed_access = profile.usage_access = "granted"
+        stamp = time.time() - 10
+        utterance = "外语学习时总听不清英语连读"
+        older, newer = int((stamp + 2) * 1000), int((stamp + 4) * 1000)
+        activity = {"app_duolingo": older, "study_languages": older,
+                    "game_honor_of_kings": newer, "game_moba": newer}
+        for source, attribution in (("search", "主动搜索"), ("chat", "本人发言"), ("assistant", "本人提问")):
+            q.forget(profile)
+            q.note(profile, source, utterance, stamp)
+            q.note_recent_apps(profile, activity)
+            for area in ("search", "assistant"):
+                snapshot = q._snapshot(ui, profile, area, ("王者荣耀", "外语学习"))
+                self.assertEqual(snapshot[2], (("使用过", "多邻国"), (attribution, utterance)))
+                prompt = q.prompt_for(snapshot, ())
+                self.assertIn("连读", prompt)
+                self.assertIn("多邻国", prompt)
+                self.assertNotIn("王者荣耀", prompt)
+                self.assertNotIn(utterance, q.prefix_for(snapshot, 2))
+                self.assertFalse(q._acceptable(utterance + "？", snapshot))
+                self.assertFalse(q._acceptable("王者荣耀适合练什么英雄？", snapshot))
+                self.assertTrue(q._acceptable("英语连读的发音有什么练习方法？", snapshot))
+        profile.usage_access = "denied"
+        snapshot = q._snapshot(ui, profile, "assistant", ())
+        self.assertEqual(snapshot[2], (("本人提问", utterance),))
+        self.assertNotIn("多邻国", q.prompt_for(snapshot, ()))
+        q.forget(profile, {"apps"})
+        self.assertFalse(profile.questions.app_topics)
+
+    def test_newer_unrelated_activity_takes_precedence_after_focus_window(self):
+        ui, profile = account()
+        p._choice(ui).update(installed_apps=True, installed_read=True, app_usage=True)
+        profile.installed_access = profile.usage_access = "granted"
+        now = time.time()
+        q.note(profile, "chat", "这把总被对面打野抓", now - 1900)
+        q.note_recent_apps(profile, {"app_weread": int((now - 5) * 1000)})
+        snapshot = q._snapshot(ui, profile, "assistant", ("微信读书",))
+        self.assertEqual(snapshot[2][-1], ("使用过", "微信读书"))
+        self.assertFalse(q._direction(snapshot))
+        self.assertNotIn("打野", q.prompt_for(snapshot, ()))
+
+    def test_three_tags_from_one_app_visit_leave_room_for_other_recent_activities(self):
+        ui, profile = account()
+        p._choice(ui).update(installed_apps=True, installed_read=True, app_usage=True)
+        profile.installed_access = profile.usage_access = "granted"
+        stamp = int(time.time() * 1000) - 500
+        q.note_recent_apps(profile, {"games": stamp, "game_moba": stamp, "game_honor_of_kings": stamp,
+            "study": stamp - 500, "app_ebook_reading": stamp - 500, "app_weread": stamp - 500,
+            "music": stamp - 1000, "app_bandlab": stamp - 1000, "private.package": stamp})
+        clues = q._snapshot(ui, profile, "assistant", ())[2]
+        self.assertEqual(clues, (("使用过", "BandLab"), ("使用过", "微信读书"), ("使用过", "王者荣耀")))
+        # New single-session activity has no stable score yet. Both interfaces
+        # must still be relevant before the first model decode finishes.
+        for area in ("assistant", "search"):
+            hints = p.suggestions(ui, area)
+            self.assertTrue(any("微信读书" in text for text in hints), hints)
+            self.assertTrue(any("BandLab" in text for text in hints), hints)
+        profile.usage_access = "denied"
+        self.assertFalse(q._snapshot(ui, profile, "assistant", ())[2])
+        self.assertFalse(any("BandLab" in text for text in p.suggestions(ui, "search")))
+
     def test_empty_profile_can_fill_all_welcome_rows_without_a_second_worker(self):
         async def run():
             ui, profile = account()
@@ -103,6 +276,18 @@ class LocalQuestionTests(unittest.TestCase):
         self.assertFalse(q.excluded_categories(profile))
         profile.usage_access = "denied"
         self.assertNotIn("使用过", str(q._snapshot(ui, profile, "assistant", ())))
+
+    def test_generated_cards_remain_about_latest_task_and_validate_new_words(self):
+        listening = ("assistant", 1, (("主动搜索", "英文听力总听不清连读"),), ("游戏", "团队竞技"))
+        self.assertNotIn("游戏", q.prompt_for(listening, ("王者荣耀怎么玩？",)))
+        self.assertFalse(q._acceptable("有哪些新游戏值得玩？", listening))
+        self.assertEqual(q._acceptable("听不清英语连读时，应该怎么练习才能提高听力水平呢？", listening),
+                         "听不清英语连读时，应该怎么练习才能提高听力水平呢？")
+        stars = ("search", 2, (("使用过", "天文观测"),), ("游戏",))
+        self.assertFalse(q._acceptable("在城市里观星，有哪些适合初学者的船只？", stars))
+        self.assertEqual(q._acceptable("在城市里观星，有哪些适合初学者的望远镜？", stars),
+                         "在城市里观星，有哪些适合初学者的望远镜？")
+        self.assertFalse(q._acceptable("在城市里观星，有哪些适合初学者的望远镜？".replace("望远镜", "验证码1234567"), stars))
 
     def test_only_recent_confirmed_own_plain_messages_are_local_context(self):
         ui, profile = account()

@@ -38,6 +38,7 @@ class BackgroundInbox:
         self._waiters = threading.BoundedSemaphore(max_waiters)
         self._closed = False
         self._dirty = False
+        self._revision = 0
         self._state: dict[str, Any] = {}
         self._current: dict[tuple[str, str], int] = {}
         self._attempts: dict[str, tuple[float, int]] = {}
@@ -90,21 +91,38 @@ class BackgroundInbox:
     def refresh(self) -> None:
         # The callback acquires the app's DB_LOCK before our journal lock.
         # No waiter ever takes those locks in the reverse order.
-        self.reconcile(self._snapshot())
+        # A JSON commit can finish between releasing DB_LOCK in _snapshot()
+        # and acquiring the journal lock. Never apply its older ACL/chat view.
+        for _ in range(3):
+            with self._changed:
+                if self._closed:
+                    return
+                revision = self._revision
+            state = self._snapshot()
+            with self._changed:
+                if revision == self._revision:
+                    self.reconcile(state)
+                    return
+        raise InboxError("BACKGROUND_UNAVAILABLE", "后台收信正在同步，请稍后再试", 503)
 
     # 全量重建索引视图；首次初始化仅登记历史，不把历史消息当作新通知推送。
     def reconcile(self, state: dict) -> None:
         with self._changed:
             if self._closed:
                 return
+            # 这里长期保留的是收件资格和已读状态。聊天正文只在重建过程中用来提取索引，
+            # 不要直接把整个 state 保存为成员，否则会让已经读完的完整聊天库常驻内存。
             self._state = {key: value for key, value in state.items() if key != "chats"}
             if self._dirty:
                 self._seen = set(self._db.execute("SELECT room,message FROM seen"))
                 self._current = dict.fromkeys(self._db.execute("SELECT room,message FROM events"), 0)
-            initialized = self._db.execute("SELECT 1 FROM meta WHERE key='initialized'").fetchone() is not None
-            self._index(state.get("chats", {}), emit=initialized)
-            self._db.execute("INSERT OR IGNORE INTO meta VALUES ('initialized', '1')")
-            self._db.commit()
+            # 索引更新可能在改完内存后、提交 SQL 前失败。因此先置脏，退出事务成功才清除。
+            # 重试时用 SQLite 还原内存视图，不能仅仅重跑一次失败的 INSERT。
+            self._dirty = True
+            with self._db:
+                initialized = self._db.execute("SELECT 1 FROM meta WHERE key='initialized'").fetchone() is not None
+                self._index(state.get("chats", {}), emit=initialized)
+                self._db.execute("INSERT OR IGNORE INTO meta VALUES ('initialized', '1')")
             self._dirty = False
             self._changed.notify_all()
 
@@ -112,6 +130,11 @@ class BackgroundInbox:
     def database_saved(self, kind: str, data: Any) -> None:
         with self._changed:
             if self._closed:
+                return
+            self._revision += 1
+            if self._dirty:
+                # A full snapshot is already required. Do not emit or redact
+                # notifications using in-memory indexes from a rolled-back write.
                 return
             try:
                 if kind == "chats":
@@ -125,6 +148,7 @@ class BackgroundInbox:
             except Exception:
                 self._db.rollback()
                 self._dirty = True
+                self._changed.notify_all()
                 raise
 
     # 保存密码的带密钥摘要而非密码本身，密码改变会使旧后台令牌失效。
@@ -133,6 +157,8 @@ class BackgroundInbox:
 
     # 账号删除或完全封禁时拒绝后台收信；普通聊天封禁仍可收取消息。
     def _allowed(self, phone: str) -> None:
+        if self._dirty:
+            raise InboxError("BACKGROUND_UNAVAILABLE", "后台收信正在同步，请稍后再试", 503)
         if phone not in self._state.get("users", {}):
             raise InboxError("BACKGROUND_AUTH_REQUIRED", "账号凭据已失效，请重新登录")
         ban = self._state.get("bans", {}).get(phone) or {}
@@ -271,9 +297,10 @@ class BackgroundInbox:
     # 逐房间发现新 ID 并登记收件人；撤回或删除清空事件正文，保留游标连续性。
     def _index(self, chats: dict, *, emit: bool) -> None:
         current: dict[tuple[str, str], int] = {}
-        present: set[tuple[str, str]] = set()
+        # current 已经包含可通知的 ID。只额外记录撤回、输入中等仍存在的
+        # 例外项，避免每次发消息都为全部历史再建一份 set。
+        inactive: set[tuple[str, str]] = set()
         fresh = []
-        discovered = set()
         for room, messages in chats.items():
             if not isinstance(room, str) or not isinstance(messages, list):
                 continue
@@ -284,18 +311,19 @@ class BackgroundInbox:
                 if not isinstance(identifier, str) or not identifier:
                     continue
                 key = (room, identifier)
-                present.add(key)
                 if message.get("type", "text") not in {"text", "image", "share", "system", "file", "audio", "video"}:
+                    inactive.add(key)
                     continue
-                current[key] = position
-                if key not in self._seen and key not in discovered:
-                    discovered.add(key)
+                if emit and key not in self._seen and key not in current:
                     fresh.append((key, message))
+                current[key] = position
         now = time.time()
+        if not emit:
+            # 首次建库不推送历史记录，直接流式写入 ID，避免保留逐条消息引用。
+            self._db.executemany("INSERT OR IGNORE INTO seen VALUES (?,?)",
+                                 (key for key in current if key not in self._seen))
         for (room, identifier), message in fresh:
             self._db.execute("INSERT OR IGNORE INTO seen VALUES (?,?)", (room, identifier))
-            if not emit:
-                continue
             sender = str(message.get("sender") or "")
             recipients = self._recipients(room, sender)
             if not recipients:
@@ -304,15 +332,17 @@ class BackgroundInbox:
                                   (room, identifier, sender, str(message.get("sender_name") or sender)[:100],
                                    self._summary(message), now))
             self._db.executemany("INSERT INTO recipients VALUES (?,?)", ((row.lastrowid, p) for p in recipients))
+        # _seen 用于防止旧消息被当成新消息投递，_current 用于定位仍有效的消息及其在房间里的位置。
+        # 通知事件有保留期限，不能只凭事件表查重，否则下次重建会把过期通知再发一次。
         # Keep the set aligned with the transaction only after SQL succeeds.
-        self._seen.update(key for key, _ in fresh)
+        self._seen.update((key for key, _ in fresh) if emit else current.keys())
         self._db.executemany("UPDATE events SET removed=1,text='',sender_name='' WHERE room=? AND message=?",
-                             self._current.keys() - current.keys())
+                             (key for key in self._current if key not in current))
         self._current = current
         latest = self._latest()
         self._db.execute("DELETE FROM events WHERE seq <= ? OR created < ?", (latest - self.MAX_EVENTS, now - self.RETENTION_SECONDS))
         self._db.execute("DELETE FROM recipients WHERE NOT EXISTS (SELECT 1 FROM events WHERE events.seq=recipients.seq)")
-        absent = self._seen - present
+        absent = {key for key in self._seen if key not in current and key not in inactive}
         if absent:
             retained = set(self._db.execute("SELECT room,message FROM events"))
             obsolete = absent - retained
@@ -359,6 +389,8 @@ class BackgroundInbox:
             phone = self._authenticate(token)
             self._policy_allowed(phone)
             latest = self._latest()
+            # 通知游标由索引代次和全局事件序号组成，与聊天页的 after_index 不能混用。
+            # 收到 reset 时客户端应保存新游标，从最新位置继续，不能把这次空列表当作请求失败。
             prefix, _, digits = cursor.partition(":")
             if prefix != self._generation or not digits.isascii() or not digits.isdigit() or int(digits) > latest:
                 return {"status": "success", "cursor": self._cursor(latest), "events": [], "reset": True}
@@ -369,6 +401,8 @@ class BackgroundInbox:
         deadline = time.monotonic() + wait
         try:
             with self._changed:
+                # 条件等待会释放锁。等待期间可能退出账号、修改密码或发布新协议，
+                # 收到唤醒信号后要重新验证，再决定能否读取事件。
                 while True:
                     phone = self._authenticate(token)
                     self._policy_allowed(phone)

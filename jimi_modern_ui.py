@@ -198,6 +198,8 @@ def _line_icon_source(kind: str, color: str) -> str:
 def line_icon(data: Any, size: float = 22, color: str = "#242422") -> ft.Control:
     # 用本地图形替换静态图标，输出保留指定尺寸与前景色的控件。
     """Draw known icons with one SVG line style; retain native unknown icons."""
+    # 增加线条图标时同时维护矢量路径和名称映射。调用者有的传 Flet 图标对象，有的只给名称，
+    # 识别失败保留系统图标，以免新业务入口在未绘制专用图形时变成空白按钮。
     name = getattr(data, "name", data)
     kind = _ICON_LOOKUP.get(data) or _ICON_LOOKUP.get(name)
     if kind is None and isinstance(name, str):
@@ -422,7 +424,7 @@ def new_mine_page(ui: Any, version: str = "") -> ft.Control:
                 content=ft.ListView(expand=True, spacing=18,
                     padding=ft.Padding(20, 4, 20, ui._primary_navigation_clearance() + 20),
                     controls=[
-                        profile, _group(ui, menus), ui.plus_menu_card(),
+                        profile, _group(ui, menus), *ui.edition_menu_cards(), ui.plus_menu_card(),
                         ft.Container(alignment=ft.Alignment.CENTER, padding=ft.Padding(0, 8, 0, 0),
                             content=ft.Text(f"JIMI · {version}" if version else "JIMI", size=11,
                                             color=p.subtext, text_align=ft.TextAlign.CENTER)),
@@ -450,7 +452,7 @@ def new_search_box(ui: Any) -> ft.Container:
         always_call_on_tap=True, on_click=ui.activate_search_input,
         on_focus=ui.activate_search_input, on_blur=lambda _: ui.set_aurora_focus(False),
         on_tap_outside=ui.dismiss_search_input,
-        on_submit=lambda _: ui.page.run_task(ui.perform_normal_search),
+        on_submit=lambda _: ui.queue_search(ui.perform_normal_search),
     )
     ui.aurora_border = ft.Container(
         height=60, border_radius=18, bgcolor=p.card,
@@ -512,11 +514,11 @@ def new_search_page(ui: Any) -> ft.Control:
     view = ft.Container(
         expand=True, bgcolor=p.bg,
         content=ft.Column(expand=True, spacing=0, controls=[
-            ui_header(ui, "搜索"), new_search_box(ui),
+            ft.Container(height=0) if getattr(ui, "oxygen_active", False) and allowed(ui, "oxygen_assistant") and allowed(ui, "ai_search") else ui_header(ui, "搜索"), new_search_box(ui),
             ft.Container(padding=ft.Padding(20, 0, 20, 20), content=ft.Row(spacing=10, controls=[
-                ui_primary_button(ui, "搜索", lambda _: ui.page.run_task(ui.perform_normal_search),
+                ui_primary_button(ui, "搜索", lambda _: ui.queue_search(ui.perform_normal_search),
                                   icon=ft.Icons.SEARCH_ROUNDED, expand=True) if allowed(ui, "local_search") else ft.Container(visible=False),
-                _secondary_button(ui, "基米思考", lambda _: ui.page.run_task(ui.perform_ai_search),
+                _secondary_button(ui, "基米思考", lambda _: ui.queue_search(ui.perform_ai_search),
                                   ft.Icons.AUTO_AWESOME_ROUNDED),
             ])),
             ui.search_result_host,
@@ -564,6 +566,7 @@ def new_appearance_page(ui: Any, *, replace: bool = False) -> None:
                 content=ft.Column(expand=True, scroll=ft.ScrollMode.AUTO, spacing=18,
                     horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                     controls=[ui_version_selector(ui), ui.app_icon_settings_card(),
+                              ui._floating_shortcuts.settings_card(),
                               appearance_section(ui, dark_row, padding=0, feature="dark_mode"),
                               ui.wallpaper_settings_card()])),
         ]),
@@ -628,6 +631,8 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
                        and len(current_bg) == 9 and int(current_bg[1:3], 16) < 128)
         if current_bg and not translucent:
             background = current_bg
+        # 简约主题会在复用业务页面时统一去掉容器的渐变和阴影。若自定义卡片单独构建正常、
+        # 进入二级页后装饰却消失，先检查 show_secondary 是否经过了这里，再决定例外范围。
         if isinstance(control, ft.Container):
             control.gradient = None
             control.shadow = None
@@ -637,6 +642,8 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
         light_text = _dark_background(background)
         foreground = "#F3F1ED" if light_text else "#242422" if light_text is False else p.text
         if isinstance(control, ft.Icon):
+            # 替换图标时保留占位尺寸、可见性和提示文本。需要在点击后切换图标的控件还应检查
+            # 更新代码是否继续持有旧 ft.Icon，避免只替换首帧、后续图形不再响应。
             replacement = line_icon(control.icon, control.size or 22, foreground)
             for name in ("opacity", "visible", "tooltip", "width", "height", "expand"):
                 value = getattr(control, name, None)

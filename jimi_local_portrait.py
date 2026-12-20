@@ -79,6 +79,11 @@ _DESCRIPTIONS.update({
     "app_digital_drawing": "数字绘画，手绘插画、画笔和色彩",
     "app_music_creation": "音乐创作，编曲、录音与乐器演奏",
     "app_video_editing": "视频剪辑，素材编排、镜头和转场",
+    "app_photo_editing": "照片编辑，构图、裁切、色调和修图",
+    "app_instrument_practice": "乐器练习，节拍器、调音和练习曲",
+    "app_podcasts": "播客收听，声音节目、访谈和专题",
+    "app_stargazing": "天文观测，星图、星座和望远镜",
+    "app_office_documents": "文档排版，标题层级、表格和页面布局",
 })
 
 
@@ -212,6 +217,8 @@ def _summary(ranked, names, strengths):
 
 def analyze(root, evidence: tuple[Evidence, ...], *, current_period=None) -> LocalPortrait:
     """Return grounded prose and reusable local recommendation weights in [0, 1]."""
+    # 同一 slug 可能由多个入口提供。保留强证据再推断关联度，避免多入口重复描述。
+    # 这里的本地强度与后台同步的标签分数口径不同，不能直接用来替换后者。
     rows = {}
     names = {}
     strengths = {}

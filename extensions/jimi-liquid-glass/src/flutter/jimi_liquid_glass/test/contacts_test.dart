@@ -78,6 +78,11 @@ List<Text> glyphs(WidgetTester tester) => tester
     )
     .toList();
 
+LiquidSettings optics(WidgetTester tester, Finder finder) {
+  final surface = tester.widget<LiquidSurface>(finder);
+  return surface.paintSettings?.call() ?? surface.settings;
+}
+
 Future<void> clean(WidgetTester tester) async {
   await tester.pumpWidget(const SizedBox.shrink());
   await tester.pump();
@@ -97,20 +102,20 @@ void main() {
         find.byKey(const ValueKey('contacts-frosted-base')),
       );
       final shell = find.byKey(const ValueKey('contacts-liquid-selector'));
-      var lens = tester.widget<LiquidSurface>(shell);
+      var lens = optics(tester, shell);
       expect(base.settings.blurRadius, inInclusiveRange(8, 12));
       expect(base.settings.lensHeight, 0);
       expect(base.settings.lensAmount, 0);
-      expect(lens.settings.blurRadius, base.settings.blurRadius);
-      expect(lens.settings.lensAmount, 0);
-      expect(lens.settings.dispersion, isTrue);
+      expect(lens.blurRadius, base.settings.blurRadius);
+      expect(lens.lensAmount, 0);
+      expect(lens.dispersion, isTrue);
       final gesture = await tester.startGesture(tester.getCenter(shell));
       await tester.pump(const Duration(milliseconds: 600));
       await tester.pump(const Duration(milliseconds: 300));
-      lens = tester.widget<LiquidSurface>(shell);
-      expect(lens.settings.lensHeight, closeTo(12, .05));
-      expect(lens.settings.lensAmount, closeTo(16, .05));
-      expect(lens.settings.blurRadius, base.settings.blurRadius);
+      lens = optics(tester, shell);
+      expect(lens.lensHeight, closeTo(12, .05));
+      expect(lens.lensAmount, closeTo(16, .05));
+      expect(lens.blurRadius, base.settings.blurRadius);
       await gesture.up();
       await tester.pumpAndSettle();
       await clean(tester);
@@ -282,10 +287,11 @@ void main() {
       final selector = tester.getRect(
         find.byKey(const ValueKey('contacts-liquid-selector')),
       );
-      final lens = tester.widget<LiquidSurface>(
+      final lens = optics(
+        tester,
         find.byKey(const ValueKey('contacts-liquid-selector')),
       );
-      expect(lens.settings.lensAmount, greaterThan(5));
+      expect(lens.lensAmount, greaterThan(5));
       expect(selector.height, closeTo(40, .01));
       expect(
         selector.center.dx,
@@ -296,12 +302,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(changes, [1]);
       expect(
-        tester
-            .widget<LiquidSurface>(
-              find.byKey(const ValueKey('contacts-liquid-selector')),
-            )
-            .settings
-            .lensAmount,
+        optics(
+          tester,
+          find.byKey(const ValueKey('contacts-liquid-selector')),
+        ).lensAmount,
         0,
       );
       await tester.drag(find.byType(PageView), const Offset(300, 0));
@@ -331,10 +335,11 @@ void main() {
       expect(pages(tester).page, closeTo(1, .001));
       await mount(tester, changes, selected: 1);
       expect(pages(tester).page, closeTo(1, .001));
-      final lens = tester.widget<LiquidSurface>(
+      final lens = optics(
+        tester,
         find.byKey(const ValueKey('contacts-liquid-selector')),
       );
-      expect(lens.settings.press, 0);
+      expect(lens.press, 0);
       await mount(tester, changes, copy: true);
       await tester.tapAt(rect.center);
       await tester.drag(find.byType(PageView), const Offset(-300, 0));

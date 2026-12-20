@@ -5,6 +5,7 @@
 """Offline regressions for copyable text that must scroll with its page."""
 
 import copy
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -67,21 +68,47 @@ class ReadOnlyTextScrollTests(unittest.IsolatedAsyncioTestCase):
         self.connect.assert_not_called()
 
     def test_policy_documents_share_the_page_scroll_and_remain_copyable(self):
+        formatted = ("请阅读 **这段重点**\n\n| 项目 | 用途 |\n| --- | --- |\n| 通知 | 消息 |\n\n"
+                     "![流程图](https://example.invalid/flow.png)\n\n"
+                     "[说明附件](https://example.invalid/policy.pdf)")
         for style in STYLES:
             with self.subTest(style=style):
                 ui = self.make_ui(style)
-                ui.policy_document = {"agreement": LONG_TEXT, "privacy": LONG_TEXT + "隐私条款",
+                ui.policy_document = {"agreement": LONG_TEXT, "privacy": formatted,
+                                      "version": "policy-v1",
                                       "published_at": "2026-11-01T20:30:00+00:00"}
                 before = copy.deepcopy(ui.policy_document)
                 with patch.object(ui, "_policy_pending", return_value=False):
                     ui.open_policies_page()
                 root = ui._secondary_stack[-1]["body"]
                 self.one_page_scroll(root)
-                self.copyable(root, LONG_TEXT)
-                self.copyable(root, LONG_TEXT + "隐私条款")
+                documents = [node for node in walk(root) if isinstance(node, ft.Markdown)]
+                self.assertEqual([node.value for node in documents], [LONG_TEXT, formatted])
+                for node in documents:
+                    self.assertTrue(node.selectable and node.shrink_wrap and node.soft_line_break)
+                    self.assertEqual(node.extension_set, ft.MarkdownExtensionSet.GITHUB_FLAVORED)
+                    self.assertEqual(node.md_style_sheet.strong_text_style.weight, ft.FontWeight.W_700)
+                    self.assertIsInstance(node.image_error_content, ft.Text)
                 self.assertTrue(any(isinstance(node, ft.Text) and node.value == "发布时间：2026-11-02 04:30:00"
                                     for node in walk(root)))
+                with patch.object(ui, "show_dialog") as dialog:
+                    ui.show_policy_consent(registration=True)
+                consent_body = dialog.call_args.args[1]
+                self.one_page_scroll(consent_body)
+                self.assertEqual([node.value for node in walk(consent_body) if isinstance(node, ft.Markdown)],
+                                 [LONG_TEXT, formatted])
                 self.assertEqual(ui.policy_document, before)
+
+    async def test_policy_attachment_links_open_web_urls_by_tap(self):
+        ui = self.make_ui("new")
+        body = ui._policy_contents({"privacy": "[说明](https://example.invalid/policy.pdf)"})
+        markdown = [node for node in walk(body[-1]) if isinstance(node, ft.Markdown)][0]
+        with patch.object(ft.UrlLauncher, "launch_url", new_callable=AsyncMock) as launch:
+            self.assertFalse(markdown.auto_follow_links)
+            await markdown.on_tap_link(SimpleNamespace(data="https://example.invalid/policy.pdf"))
+            await markdown.on_tap_link(SimpleNamespace(data="file:///sdcard/policy.pdf"))
+            launch.assert_awaited_once_with("https://example.invalid/policy.pdf",
+                                            mode=ft.LaunchMode.EXTERNAL_APPLICATION)
 
     def test_favorite_message_ai_and_result_details_do_not_scroll_inside_text(self):
         records = (

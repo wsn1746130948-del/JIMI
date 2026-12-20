@@ -304,6 +304,13 @@ class RenderProgressiveHeaderBlur extends RenderBox {
   GlobalKey? snapshotOrigin;
   final _clip = LayerHandle<ClipRectLayer>();
   final _filter = LayerHandle<BackdropFilterLayer>();
+  (ui.FragmentShader, double, double, double, double, double, double, double)?
+      _filterInputs;
+  ui.ImageFilter? _gaussian;
+  double? _gaussianRadius;
+
+  @visibleForTesting
+  ui.ImageFilter? get debugFilter => _filter.layer?.filter;
   @override
   bool get alwaysNeedsCompositing => true;
   void update(
@@ -314,6 +321,14 @@ class RenderProgressiveHeaderBlur extends RenderBox {
     double p,
     GlobalKey? origin,
   ) {
+    if (identical(shader, next) &&
+        b == boundary &&
+        f == fadeExtent &&
+        s == sigma &&
+        p == dpr &&
+        identical(origin, snapshotOrigin)) {
+      return;
+    }
     shader = next;
     boundary = b;
     fadeExtent = f;
@@ -340,22 +355,42 @@ class RenderProgressiveHeaderBlur extends RenderBox {
     final c = matrix.entry(0, 1), d = matrix.entry(1, 1);
     final determinant = a * d - b * c;
     if (determinant.abs() < .00001) return;
-    shader.setFloat(2, origin.dx * dpr);
-    shader.setFloat(3, origin.dy * dpr);
-    shader.setFloat(4, -b / determinant);
-    shader.setFloat(5, a / determinant);
-    shader.setFloat(6, boundary * dpr);
-    shader.setFloat(7, math.max(1, fadeExtent * dpr));
     final radius = sigma.clamp(0, 24) * dpr;
     final filter = _filter.layer ??= BackdropFilterLayer();
-    filter.filter = ui.ImageFilter.compose(
-      outer: ui.ImageFilter.shader(shader),
-      inner: ui.ImageFilter.blur(
-        sigmaX: radius,
-        sigmaY: radius,
-        tileMode: ui.TileMode.clamp,
-      ),
+    // A horizontal page slide leaves a vertical gradient unchanged. Retain
+    // its shader snapshot even while its clip follows the page every frame.
+    final originX = b == 0 ? 0.0 : origin.dx * dpr;
+    final originY = a == 0 ? 0.0 : origin.dy * dpr;
+    final inverseYx = -b / determinant, inverseYy = a / determinant;
+    final boundaryPixels = boundary * dpr;
+    final fadePixels = math.max(1.0, fadeExtent * dpr);
+    final inputs = (
+      shader, originX, originY, inverseYx, inverseYy,
+      boundaryPixels, fadePixels, radius,
     );
+    if (_filterInputs != inputs) {
+      shader.setFloat(2, originX);
+      shader.setFloat(3, originY);
+      shader.setFloat(4, inverseYx);
+      shader.setFloat(5, inverseYy);
+      shader.setFloat(6, boundaryPixels);
+      shader.setFloat(7, fadePixels);
+      if (_gaussianRadius != radius) {
+        _gaussian = ui.ImageFilter.blur(
+          sigmaX: radius,
+          sigmaY: radius,
+          tileMode: ui.TileMode.clamp,
+        );
+        _gaussianRadius = radius;
+      }
+      // Cache filter descriptions only. The compositor still samples the
+      // current scrolling content, including during elastic overscroll.
+      filter.filter = ui.ImageFilter.compose(
+        outer: ui.ImageFilter.shader(shader),
+        inner: _gaussian!,
+      );
+      _filterInputs = inputs;
+    }
     filter.blendMode = ui.BlendMode.srcOver;
     _clip.layer = context.pushClipRect(
       true,

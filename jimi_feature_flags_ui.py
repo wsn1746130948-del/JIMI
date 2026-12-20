@@ -11,6 +11,7 @@ import inspect
 import flet as ft
 
 from jimi_feature_flags import DEFAULT_FLAGS, effective_enabled, normalize_flags
+from jimi_server_connection import server_storage_url
 
 
 MENU_FEATURES = {"账号": "account", "外观": "appearance", "搜索偏好": "search_preferences",
@@ -18,6 +19,7 @@ MENU_FEATURES = {"账号": "account", "外观": "appearance", "搜索偏好": "s
     "软件更新": "updates", "后台收信": "background_messages", "JIMI Plus": "plus",
     "用户协议与隐私政策": "policies", "意见与反馈": "feedback"}
 DETAIL_FEATURES = {"ai": "ai_search", "profile": "friends", "favorite_detail": "favorites",
+    "personalization": "search_preferences",
     "history_detail": "history", "feedback_new": "feedback", "feedback_detail": "feedback"}
 
 
@@ -57,12 +59,19 @@ def feature_view(key):
 
 
 class FeatureSwitches:
+    # 构造时先读取同一服务器的缓存，让首屏不必等待网络。start 每轮只安排一次
+    # 拉取，直到 stop 才重置。排查“服务器上刚关掉，手机还看得见”时先确认刷新
+    # 是否已完成，再看 _apply_feature_switches 有没有处理对应页面与旧回调。
     def __init__(self, ui, write_json):
         self.ui, self.write_json = ui, write_json
-        self.server = ui.api.base_url
+        # The VPS and tunnel are two routes to the same configuration store.
+        self.server = server_storage_url(ui.api.base_url)
         self.path = ui.store.root / "mobile-feature-flags.json"
         cached = ui.store._read(self.path, {})
-        self.flags = normalize_flags(cached.get("flags")) if isinstance(cached, dict) and cached.get("server") == self.server else dict(DEFAULT_FLAGS)
+        cached_server = cached.get("server") if isinstance(cached, dict) else None
+        self.flags = (normalize_flags(cached.get("flags"))
+                      if isinstance(cached_server, str) and server_storage_url(cached_server) == self.server
+                      else dict(DEFAULT_FLAGS))
         self.revision = ""
         self.sequence = 0
         self._task = None
@@ -108,13 +117,15 @@ class FeatureSwitches:
             return
         ui = self.ui
         async with self._lock:
-            if (ui._stopped or ui.api.base_url != self.server
+            if (ui._stopped or server_storage_url(ui.api.base_url) != self.server
                     or (expected_sequence is not None and expected_sequence != self.sequence)):
                 return
             self.sequence += 1
             if flags == self.flags:
                 return
             previous = self.flags
+            # 落盘和传入 UI 对比的都是原始选择。若把 effective() 的结果写回缓存，
+            # 父项暂时关闭后，用户下次启用就无法还原原来独立设置的子项。
             self.flags = flags
             self.revision = str(payload.get("revision") or "")
             ui._apply_feature_switches(previous)

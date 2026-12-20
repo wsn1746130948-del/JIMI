@@ -101,6 +101,10 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
           final advanced = control.getBool('advanced_material', false)!;
           final reduceMotion =
               advanced && MediaQuery.disableAnimationsOf(context);
+          final directKeyboard =
+              control.getBool('floating_actions', false)! ||
+              (control.getBool('glass_enabled', true)! &&
+                  Theme.of(context).platform == TargetPlatform.android);
           return Stack(
             fit: StackFit.expand,
             children: [
@@ -116,7 +120,7 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
                 ),
               ),
               _DialogSafeArea(
-                directKeyboard: control.getBool('floating_actions', false)!,
+                directKeyboard: directKeyboard,
                 child: BaseControl(
                   control: control,
                   child: LiquidMotionScope(
@@ -134,7 +138,7 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
                           ),
                         ),
                       ),
-                      child: _shell(context),
+                      child: _shell(context, directKeyboard: directKeyboard),
                     ),
                   ),
                 ),
@@ -146,7 +150,7 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
     );
   }
 
-  Widget _shell(BuildContext context) {
+  Widget _shell(BuildContext context, {required bool directKeyboard}) {
     // 单一材质壳包裹原 Flet 内容，光学开关不改变表单业务；键盘布局只作用于壳的位置。
     final theme = Theme.of(context);
     final dialogTheme = DialogTheme.of(context);
@@ -212,43 +216,40 @@ class _LiquidDialogControlState extends State<LiquidDialogControl> {
               ],
             ),
     );
-    if (floating) {
-      // The platform already animates its IME insets. A second AnimatedPadding
-      // retargeted on every sample trails behind that motion and remeasures the
-      // form long after the keyboard stops. Only this placement follows them;
-      // the stable child receives an inset-free MediaQuery.
-      return _DialogKeyboardPlacement(
-        insetPadding: control.getPadding(
-          'inset_padding',
-          const EdgeInsets.symmetric(horizontal: 40, vertical: 24),
-        )!,
-        alignment: control.getAlignment('alignment') ?? Alignment.center,
-        child: Material(
-          type: MaterialType.transparency,
-          child: Semantics(role: SemanticsRole.alertDialog, child: panel),
-        ),
-      );
-    }
-    // Dialog provides safe keyboard insets, alignment, focus and semantics.
-    // Its Material is transparent; the native surface owns all panel paint.
-    return Dialog(
-      backgroundColor: Colors.transparent,
-      surfaceTintColor: Colors.transparent,
-      elevation: control.getDouble('elevation', 0),
-      shadowColor:
-          control.getColor('shadow_color', context) ??
-          dialogTheme.shadowColor ??
-          Colors.transparent,
-      shape: shape,
-      clipBehavior: control.getClipBehavior('clip_behavior', Clip.none)!,
-      insetPadding: control.getPadding(
-        'inset_padding',
-        const EdgeInsets.symmetric(horizontal: 40, vertical: 24),
-      ),
-      alignment: control.getAlignment('alignment'),
-      semanticsRole: SemanticsRole.alertDialog,
-      child: panel,
-    );
+    final insetPadding = control.getPadding(
+      'inset_padding',
+      const EdgeInsets.symmetric(horizontal: 40, vertical: 24),
+    )!;
+    final alignment = control.getAlignment('alignment');
+    final Widget form = floating
+        ? Align(
+            alignment: alignment ?? Alignment.center,
+            child: Material(
+              type: MaterialType.transparency,
+              child: Semantics(role: SemanticsRole.alertDialog, child: panel),
+            ),
+          )
+        : Dialog(
+            backgroundColor: Colors.transparent,
+            surfaceTintColor: Colors.transparent,
+            elevation: control.getDouble('elevation', 0),
+            shadowColor:
+                control.getColor('shadow_color', context) ??
+                dialogTheme.shadowColor ??
+                Colors.transparent,
+            shape: shape,
+            clipBehavior: control.getClipBehavior('clip_behavior', Clip.none)!,
+            insetPadding: directKeyboard ? EdgeInsets.zero : insetPadding,
+            alignment: alignment,
+            semanticsRole: SemanticsRole.alertDialog,
+            child: panel,
+          );
+    // Android animates the IME insets itself. Feeding those samples through
+    // Dialog's AnimatedPadding as well makes the panel chase the keyboard.
+    // One placement updates per sample; the form sees stable, inset-free media.
+    return directKeyboard
+        ? _DialogKeyboardPlacement(insetPadding: insetPadding, child: form)
+        : form;
   }
 
   Widget _body(BuildContext context) {
@@ -550,11 +551,9 @@ class _DialogSafeArea extends StatelessWidget {
 class _DialogKeyboardPlacement extends StatelessWidget {
   const _DialogKeyboardPlacement({
     required this.insetPadding,
-    required this.alignment,
     required this.child,
   });
   final EdgeInsets insetPadding;
-  final AlignmentGeometry alignment;
   final Widget child;
 
   @override
@@ -563,9 +562,12 @@ class _DialogKeyboardPlacement extends StatelessWidget {
     return Padding(
       key: const ValueKey('dialog-keyboard-placement'),
       padding: EdgeInsets.fromLTRB(
-        media.viewPadding.left + insetPadding.left,
-        media.viewPadding.top + insetPadding.top,
-        media.viewPadding.right + insetPadding.right,
+        math.max(media.viewInsets.left, media.viewPadding.left) +
+            insetPadding.left,
+        math.max(media.viewInsets.top, media.viewPadding.top) +
+            insetPadding.top,
+        math.max(media.viewInsets.right, media.viewPadding.right) +
+            insetPadding.right,
         math.max(media.viewInsets.bottom, media.viewPadding.bottom) +
             insetPadding.bottom,
       ),
@@ -575,7 +577,7 @@ class _DialogKeyboardPlacement extends StatelessWidget {
           padding: EdgeInsets.zero,
           viewPadding: EdgeInsets.zero,
         ),
-        child: Align(alignment: alignment, child: child),
+        child: child,
       ),
     );
   }

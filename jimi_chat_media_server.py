@@ -53,6 +53,31 @@ def _media_signature(suffix: str, head: bytes) -> bool:
     return False
 
 
+# 普通文件也可能实际装着音频、视频或图片。这里按有限前缀识别常见容器，供功能开关
+# 交叉判断。空字符串只表示未识别。首部特征不足以证明文件可完整播放或解码。
+def detected_media_category(head: bytes) -> str:
+    """Classify common media formats in generic uploads from a bounded prefix."""
+    if head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand in {b"avif", b"avis", b"heic", b"heix", b"mif1", b"msf1"}:
+            return "image"
+        if brand in {b"M4A ", b"M4B ", b"F4A "}:
+            return "audio"
+        if brand in {b"isom", b"iso2", b"mp41", b"mp42", b"avc1", b"dash", b"qt  ", b"M4V "}:
+            return "video"
+    if (head.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a",
+                         b"II*\x00", b"MM\x00*"))
+            or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")):
+        return "image"
+    if _media_signature(".wav", head) or head.startswith((b"fLaC", b"OggS")):
+        return "audio"
+    if head.startswith(b"ID3") and len(head) >= 10 and head[3] in (2, 3, 4):
+        return "audio"
+    if head.startswith(b"\x1aE\xdf\xa3") or (head[:4] == b"RIFF" and head[8:12] == b"AVI "):
+        return "video"
+    return ""
+
+
 # 分块读取并限制总字节；随机 token 关联二进制文件及发送者/会话元数据。
 # 语音 WAV 单独验证采样参数、实际帧数与时长；任一失败会清理本次两个文件。
 def save_attachment(root, upload, *, sender, receiver, target_type, kind,
@@ -85,6 +110,8 @@ def save_attachment(root, upload, *, sender, receiver, target_type, kind,
         head = b""
         with path.open("xb") as destination:
             while True:
+                # 每次最多读取一小块，接近限制后只多读一个字节。这样恰好等于上限时仍可检查 EOF，
+                # 超出上限时立即退出，不依赖客户端声明的 Content-Length。
                 chunk = upload.stream.read(min(64 * 1024, MAX_ATTACHMENT_BYTES + 1 - size))
                 if not chunk:
                     break
@@ -110,12 +137,18 @@ def save_attachment(root, upload, *, sender, receiver, target_type, kind,
                     duration = frames / rate
                     if not 0 < duration <= 60.25:
                         raise ValueError("语音录音应在 60 秒以内")
-                    if len(recording.readframes(frames)) != frames * frame_bytes:
-                        raise ValueError("语音录音不完整")
+                    block_frames = 65536 // frame_bytes
+                    for start in range(0, frames, block_frames):
+                        count = min(block_frames, frames - start)
+                        if len(recording.readframes(count)) != count * frame_bytes:
+                            raise ValueError("语音录音不完整")
             except (wave.Error, EOFError, ZeroDivisionError) as exc:
                 raise ValueError("语音录音无法读取") from exc
         metadata = {"name": name, "size": size, "mime": mime,
                     "duration": round(duration, 2), "voice": bool(voice)}
+        media_category = detected_media_category(head) or (upload.mimetype or "").partition("/")[0]
+        if kind == "file" and media_category in ("image", "audio", "video"):
+            metadata["source_mime"] = media_category + "/*"
         record = {"sender": sender, "receiver": receiver, "target_type": target_type,
                   "kind": kind, "attachment": metadata}
         metadata_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
@@ -146,9 +179,18 @@ def validate_attachment(root, media_url, *, sender, receiver, target_type, kind)
     """Only previously uploaded content owned by this sender/room can be sent."""
     if not isinstance(media_url, str) or not media_url.startswith(_PREFIX):
         raise ValueError("附件地址无效，请重新上传")
-    _, record = read_attachment(root, media_url[len(_PREFIX):])
+    path, record = read_attachment(root, media_url[len(_PREFIX):])
     if any(record.get(key) != value for key, value in {
         "sender": sender, "receiver": receiver, "target_type": target_type, "kind": kind,
     }.items()):
         raise ValueError("附件不属于当前会话，请重新上传")
-    return dict(record["attachment"])
+    attachment = dict(record["attachment"])
+    # 普通文件走上传、发送两次权限判断。补出的 source_mime 会交给 123.py 的 send_msg
+    # 重新检查具体媒体开关，防止历史附件在管理员更改策略后仍沿用旧判断。
+    if kind == "file" and not attachment.get("source_mime"):
+        # Earlier versions did not record the container class on generic files.
+        with path.open("rb") as stream:
+            category = detected_media_category(stream.read(64))
+        if category:
+            attachment["source_mime"] = category + "/*"
+    return attachment

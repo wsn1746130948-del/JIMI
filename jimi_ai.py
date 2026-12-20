@@ -375,6 +375,9 @@ class QuestionCounter:
 
     def reserve(self, scope: str, limit: int, window_id: str = "lifetime", *,
                 server_used: int = 0, server_device_used: int = 0) -> object:
+        # 一次提问的责任分界：调用方预约 → request_completion 返回可用内容 → commit。
+        # 超时、用户取消或空回答走 release。切换模型、会员到期或跨重置时刻时，
+        # 结算仍依据预约时记录的账号和周期，不能重新读取当前页面显示的剩余次数。
         # 进程锁覆盖磁盘读取与内存预约；并发未完成请求也占可用名额，但不先写入已消费次数。
         """Hold one slot without publishing a debit; commit only a usable answer."""
         path, identifier = self._path(scope), self._window(window_id)
@@ -642,6 +645,8 @@ def request_completion(profile: dict[str, Any], payload: dict[str, Any], *,
 
     require_plus()
     checked = validate_attachments(attachments)
+    # 只改本次网络请求的副本。临时文件 ID 和厂商专用内容块有有效期，
+    # 写进会话历史会让后续追问复用失效附件，还会污染其他模型接收的消息结构。
     body = copy.deepcopy(payload)
     if (not isinstance(body, dict) or not isinstance(body.get("messages"), list)
             or not body["messages"] or not isinstance(body["messages"][-1], dict)

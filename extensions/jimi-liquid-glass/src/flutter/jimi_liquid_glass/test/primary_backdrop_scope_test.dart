@@ -3,12 +3,16 @@
 
 import 'dart:ui' as ui;
 
+import 'package:flet/flet.dart' show Control, ControlWidget, FletBackend;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:jimi_liquid_glass/jimi_liquid_glass.dart';
 import 'package:jimi_liquid_glass/src/liquid_surface.dart'
-    show RenderLiquidSurface, LiquidTransformClock;
+    show RenderLiquidSurface, LiquidTransformClock, LiquidMotionScope;
+import 'package:provider/provider.dart';
+
+import 'flet_projection_test.dart' show OfflineBackend;
 
 Future<List<int>> _physicalPixels(WidgetTester tester, GlobalKey key) async =>
     (await tester.runAsync(() async {
@@ -91,6 +95,180 @@ class _Wallpaper extends CustomPainter {
 }
 
 void main() {
+  testWidgets('Oxygen presses retain lens widgets and preserve optical pixels', (tester) async {
+    await tester.runAsync(LiquidProgram.capabilities);
+    final backend = OfflineBackend();
+    final capture = GlobalKey();
+    Future<({int builds, List<int> pixels})> record(bool oxygen) async {
+      final card = Control.fromMap({
+        '_c': 'JimiLiquidGlass', '_i': oxygen ? 25 : 24,
+        'width': 120.0, 'height': 56.0, 'interactive': true,
+        'oxygen_content_card': oxygen, 'blur_radius': 0.0, 'saturation': 1.0,
+      }, backend);
+      await tester.pumpWidget(ChangeNotifierProvider<FletBackend>.value(
+        value: backend,
+        child: MaterialApp(home: Center(child: RepaintBoundary(
+          key: capture, child: CustomPaint(painter: const _Wallpaper(false, false),
+            child: SizedBox(width: 150, height: 76, child: Center(child: ControlWidget(control: card)))),
+        ))),
+      ));
+      await tester.pumpAndSettle();
+      final render = tester.renderObject<RenderLiquidSurface>(find.byType(LiquidSurface));
+      final paints = render.debugPaintCount;
+      var builds = 0;
+      final previous = debugOnRebuildDirtyWidget;
+      debugOnRebuildDirtyWidget = (element, builtOnce) {
+        previous?.call(element, builtOnce);
+        if (element.widget is LiquidSurface) builds++;
+      };
+      try {
+        final gesture = await tester.startGesture(tester.getCenter(find.byKey(capture)));
+        for (var i = 0; i < 12; i++) {
+          await gesture.moveBy(const Offset(0.5, 0));
+          await tester.pump(const Duration(milliseconds: 12));
+        }
+        expect(render.debugPaintCount - paints, greaterThanOrEqualTo(12));
+        expect(render.debugSettings.press, greaterThan(.5));
+        final pixels = await _physicalPixels(tester, capture);
+        await gesture.up();
+        return (builds: builds, pixels: pixels);
+      } finally {
+        debugOnRebuildDirtyWidget = previous;
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    }
+    final original = await record(false);
+    final retained = await record(true);
+    expect(original.builds, greaterThanOrEqualTo(12));
+    expect(retained.builds, 0);
+    expect(retained.pixels, orderedEquals(original.pixels));
+    backend.dispose();
+  });
+
+  testWidgets('Oxygen advanced cards inside retained layers repaint on every page-motion tick', (tester) async {
+    await tester.runAsync(LiquidProgram.capabilities);
+    final backend = OfflineBackend();
+    final pageMotion = ValueNotifier<double>(0);
+    final card = Control.fromMap({
+      '_c': 'JimiLiquidGlass', '_i': 26, 'width': 152.0, 'height': 60.0,
+      'advanced_material': true, 'oxygen_content_card': true, 'interactive': true,
+    }, backend);
+    await tester.pumpWidget(ChangeNotifierProvider<FletBackend>.value(
+      value: backend, child: MaterialApp(home: Center(
+        child: LiquidMotionScope(motion: pageMotion, child: AnimatedBuilder(
+          animation: pageMotion,
+          child: RepaintBoundary(child: ControlWidget(control: card)),
+          builder: (_, child) => Transform.translate(offset: Offset(pageMotion.value, 0), child: child),
+        )),
+      )),
+    ));
+    await tester.pumpAndSettle();
+    final render = tester.renderObject<RenderLiquidSurface>(find.byType(LiquidSurface));
+    var paints = render.debugPaintCount;
+    for (var frame = 1; frame <= 12; frame++) {
+      pageMotion.value = frame * 4.0;
+      await tester.pump(const Duration(milliseconds: 12));
+      expect(render.debugPaintCount, greaterThan(paints));
+      paints = render.debugPaintCount;
+    }
+    await tester.pumpWidget(const SizedBox.shrink());
+    pageMotion.dispose();
+    backend.dispose();
+  });
+
+  testWidgets(
+    'Flet Oxygen slots share only opted-in backdrop inputs within each page',
+    (tester) async {
+      await tester.runAsync(LiquidProgram.capabilities);
+      final backend = OfflineBackend();
+      Map<String, dynamic> card(int id, bool grouped) => {
+        '_c': 'JimiLiquidGlass',
+        '_i': id,
+        'width': 120.0,
+        'height': 40.0,
+        'backdrop_grouped': grouped,
+      };
+      final host = Control.fromMap({
+        '_c': 'JimiPrimaryPages',
+        '_i': 800,
+        'animate': false,
+        'controls': [
+          {
+            '_c': 'Container',
+            '_i': 801,
+            'content': {
+              '_c': 'Column',
+              '_i': 802,
+              'controls': [card(803, true), card(804, true), card(805, false)],
+            },
+          },
+          // Older Hydrogen clients already supply a page scope themselves.
+          {
+            '_c': 'JimiPrimaryMotionScope',
+            '_i': 806,
+            'content': card(807, true),
+          },
+        ],
+      }, backend);
+      await tester.pumpWidget(
+        ChangeNotifierProvider<FletBackend>.value(
+          value: backend,
+          child: MaterialApp(home: ControlWidget(control: host)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      BackdropKey? input(int id) {
+        final control = find.byWidgetPredicate(
+          (w) => w is ControlWidget && w.control.id == id,
+        );
+        final surface = find.descendant(
+          of: control,
+          matching: find.byType(LiquidSurface),
+        );
+        return tester
+            .renderObject<RenderLiquidSurface>(surface)
+            .debugBackdropKey;
+      }
+
+      final first = input(803);
+      final second = input(807);
+      expect(find.byType(BackdropGroup), findsNWidgets(2));
+      expect(first, isNotNull);
+      expect(second, isNotNull);
+      expect(identical(first, second), isFalse);
+      expect(input(804), same(first));
+      expect(input(805), isNull);
+      var cardProjections = 0;
+      final previous = debugOnRebuildDirtyWidget;
+      debugOnRebuildDirtyWidget = (element, builtOnce) {
+        previous?.call(element, builtOnce);
+        final w = element.widget;
+        if (w is ControlWidget && [803, 804, 805, 807].contains(w.control.id)) {
+          cardProjections++;
+        }
+      };
+      try {
+        host.updateProperties({'selected_index': 1}, python: false, notify: true);
+        await tester.pumpAndSettle();
+      } finally {
+        debugOnRebuildDirtyWidget = previous;
+      }
+      expect(cardProjections, 0);
+      expect(input(803), same(first));
+      expect(input(807), same(second));
+      // Business patches to a hidden page must update the mounted view.
+      backend.controlsIndex.get(803)!.updateProperties(
+        {'backdrop_grouped': false}, python: false, notify: true,
+      );
+      await tester.pumpAndSettle();
+      expect(input(803), isNull);
+      expect(input(804), same(first));
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      backend.dispose();
+    },
+  );
+
   testWidgets(
     'primary panes own stable inputs and nested contacts override them',
     (tester) async {

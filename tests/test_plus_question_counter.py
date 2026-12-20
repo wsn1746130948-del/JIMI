@@ -354,7 +354,7 @@ class PlusPackagingTests(unittest.TestCase):
             self.assertIn(directory, defaults)
             self.assertTrue(any(fnmatch.fnmatchcase(directory, pattern) for pattern in cleanup))
             ignored = subprocess.run(["git", "check-ignore", "--no-index", directory + "/fixture.json"],
-                                     cwd=repository, capture_output=True, check=False)
+                                     env=os.environ.copy(), cwd=repository, capture_output=True, check=False)
             self.assertEqual(ignored.returncode, 0)
 
     def test_apk_inventory_rejects_state_even_when_a_manual_build_leaks_it(self):

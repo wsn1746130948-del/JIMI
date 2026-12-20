@@ -163,6 +163,8 @@ class _SubscriptionPage:
             _paint(self.view)
 
     def set_membership(self, is_plus: bool) -> None:
+        # “会员 → 非会员 → 会员”最终布尔值相同，期间发出的价格或收款码请求
+        # 却属于不同购买流程。membership_epoch 用来阻止迟到的结果恢复旧购买按钮。
         # Use entitlement, not remaining quota. Invalidate pending purchase replies
         # when membership changes, including a grant followed by expiry/revocation.
         if self.is_plus == is_plus:

@@ -323,6 +323,9 @@ def _json_value(value):
 
 class FunctionEffects:
     """One visible override of each kind; no retained webviews or timers."""
+    # 效果通过 _ATTRIBUTES 映射到宿主的临时属性，原来保存的主题设置保持不变。
+    # 每类效果只记录最后一次设置者。若 A 和 B 先后设置桌宠，撤销 A 的权限时
+    # 不应移除 B 的桌宠。新增效果要成对实现 _set 和 restore，并提供合适的空值。
     def __init__(self, ui):
         self.ui = ui
         self._owners = {}
@@ -422,6 +425,8 @@ class FunctionEffects:
         return {"ok": True}
 
     def _asset(self, opening, asset):
+        # 装饰或桌宠可能长时间留在界面上。文件大小限制控制读取成本，
+        # _image_preflight 另查像素与动画帧开销，避免压缩后很小的图片解码占用过高。
         try:
             relative = package_path(asset)
             root = Path(opening["root"])
@@ -451,6 +456,8 @@ class FunctionEffects:
         return path
 
     def _storage(self, session, method, params, granted):
+        # 所有键共用当前账号、功能 ID 和包摘要下的 state.json。对同一个 ID 换包后，
+        # 摘要会发生变化。排查“升级后看不到旧配置”时先区分包隔离和写入失败。
         _fields(params, ("key", "value") if method == "storage.set" else ("key",),
                 required=("key", "value") if method == "storage.set" else ("key",))
         key = params["key"]

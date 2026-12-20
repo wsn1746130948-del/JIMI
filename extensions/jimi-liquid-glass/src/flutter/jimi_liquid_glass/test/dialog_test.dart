@@ -489,6 +489,48 @@ void main() {
     backend.dispose();
   });
 
+  testWidgets('ordinary Android password dialog follows each IME frame', (
+    tester,
+  ) async {
+    await tester.runAsync(LiquidProgram.capabilities);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 720);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetViewInsets);
+    final backend = DialogOfflineBackend();
+    final control = backend.dialog(modal: true);
+    backend.controlsIndex.get(103)!.properties['password'] = true;
+    await mountDialog(tester, backend, control);
+    final field = find.byType(TextField);
+    await tester.tap(field);
+    await tester.enterText(field, 'fixture');
+    await tester.pumpAndSettle();
+    final originalField = tester.widget<TextField>(field);
+    final shell = find.byType(LiquidSurface);
+    final originalShell = tester.renderObject<RenderLiquidSurface>(shell);
+
+    for (final inset in [40.0, 96.0, 168.0, 252.0, 180.0, 60.0, 0.0]) {
+      tester.view.viewInsets = FakeViewPadding(bottom: inset);
+      await tester.pump(const Duration(milliseconds: 8));
+      final rect = tester.getRect(shell);
+      expect(rect.center.dy, closeTo((720 - inset) / 2, .01));
+      await tester.pump(const Duration(milliseconds: 32));
+      expect(tester.getRect(shell), rect);
+      expect(tester.widget<TextField>(field), same(originalField));
+      expect(originalField.controller!.text, 'fixture');
+      expect(originalField.focusNode!.hasFocus, isTrue);
+      expect(
+        tester.renderObject<RenderLiquidSurface>(shell),
+        same(originalShell),
+      );
+      expect(originalShell.debugLensFilter, isNotNull);
+    }
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox.shrink());
+    backend.dispose();
+  });
+
   testWidgets('mobile keyboard bounds scrolling while actions remain visible', (
     tester,
   ) async {

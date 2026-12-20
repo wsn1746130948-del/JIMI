@@ -1,5 +1,5 @@
 // 维护说明（职责与约束）
-// 三个主页面的保留与切换宿主，复用页面状态并安排过渡期间的显示层。
+// Hydrogen 三页和 Oxygen 五页的切换宿主，复用页面状态并安排过渡期间的显示层。
 // 页面模型变更与导航动作分开，避免点击底栏时重新创建所有输入、列表和背景。
 
 import 'package:flet/flet.dart';
@@ -8,8 +8,12 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
 import 'advanced_motion.dart';
+import 'primary_motion_scope.dart';
+import 'primary_navigation_gate.dart';
 import 'liquid_motion_budget.dart';
+import 'oxygen_speech_motion.dart';
 import 'liquid_surface.dart';
+import 'scene_stack.dart' show RetainedSceneControl;
 
 class PrimaryPagesControl extends StatelessWidget {
   const PrimaryPagesControl({super.key, required this.control});
@@ -24,12 +28,23 @@ class PrimaryPagesControl extends StatelessWidget {
         selectedIndex: control.getInt('selected_index', 0)!,
         animate: control.getBool('animate', true)!,
         advancedMaterial: control.getBool('advanced_material', false)!,
-        onSettled: (index) => control.triggerEvent('settled', {'index': index}),
+        // 结束一次转场要通知两个接收方。应用内通知交给 PrimaryNavigationGate 解开点击拦截，
+        // Flet 事件交给 Python 完成页面收尾，例如 Oxygen 回收离场媒体和启动当前视频。
+        onSettled: (index) {
+          PrimaryNavigationMotion(index, moving: false).dispatch(context);
+          control.triggerEvent('settled', {'index': index});
+        },
         children: [
           for (final page in pages)
             KeyedSubtree(
               key: ValueKey(page.id),
-              child: ControlWidget(control: page),
+              // Hydrogen may supply its own scope. Oxygen's plain page slots
+              // need the same stable backdrop input for opt-in sibling cards.
+              child: page.type == 'JimiPrimaryMotionScope'
+                  ? RetainedSceneControl(control: page)
+                  : NativePrimaryMotionScope(
+                      child: RetainedSceneControl(control: page),
+                    ),
             ),
         ],
       ),
@@ -60,6 +75,10 @@ class NativePrimaryPages extends StatefulWidget {
   State<NativePrimaryPages> createState() => NativePrimaryPagesState();
 }
 
+class _PageGlassMotion extends ChangeNotifier {
+  void moved() => notifyListeners();
+}
+
 class NativePrimaryPagesState extends State<NativePrimaryPages>
     with SingleTickerProviderStateMixin {
   late final AnimationController _position = AnimationController.unbounded(
@@ -67,6 +86,7 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
     value: _target.toDouble(),
   );
   final _budget = LiquidMotionBudget();
+  List<_PageGlassMotion>? _glassMotion;
   bool _reduceMotion = false;
   int _generation = 0;
   late Map<int, int> _slots = {_target: _target};
@@ -122,6 +142,8 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
     } else if (retained.containsKey(target)) {
       _slots = retained;
     } else {
+      // 例如从生活直接点“我的”，逻辑页号相隔四格，动画只需给目标页分配一个相邻槽位。
+      // 若手势中途改变目标，优先选择距当前画面更近的一侧，等距时才按页签顺序决定方向。
       final slots = retained.values.toList()..sort();
       final left = slots.first;
       final right = slots.last;
@@ -142,7 +164,8 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final reduced = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    _budget.reportMotionTo(OxygenSpeechMotion.reporterOf(context));
+    final reduced = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     if (reduced && !_reduceMotion && _position.isAnimating) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _retarget();
@@ -165,10 +188,17 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
     // 新目标接管当前位移与速度，代次使被打断动画不能发 settled；稳定后只保留目标槽映射。
     final serial = ++_generation;
     final target = _target;
+    if (widget.animate && !_reduceMotion) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && serial == _generation && _position.isAnimating) {
+          PrimaryNavigationMotion(target, moving: true).dispatch(context);
+        }
+      });
+    }
     final velocity = _position.velocity;
     _placeTarget(target);
     final targetSlot = _targetSlot;
-    _budget.setActive(true);
+    _budget.setActive(widget.animate && !_reduceMotion && (_position.value - targetSlot).abs() > .00001);
     try {
       if (_reduceMotion || !widget.animate) {
         _position.value = targetSlot.toDouble();
@@ -192,6 +222,8 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
         _visible = {target};
       });
       _budget.setActive(false);
+      // 此时最终槽位已经确定，但树还未画完。把通知放在帧末，让 Python 在最后一帧完成后
+      // 再卸载离场控件。帧末还要校验代次，以免新切换已开始却被旧通知提前结束。
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && serial == _generation) widget.onSettled(target);
       });
@@ -201,44 +233,62 @@ class NativePrimaryPagesState extends State<NativePrimaryPages>
     }
   }
 
+  // Oxygen uses five slots. Keep Hydrogen's existing motion source.
   @override
-  Widget build(BuildContext context) => LiquidMotionScope(
-    // 页面子树继续保留输入/滚动状态，只有可见页启用 ticker；每帧位置由 RenderPrimaryTrack 绘制。
-    motion: _position,
-    child: _PrimaryTrack(
-      position: _position,
-      selectedIndex: _target,
-      slots: _slots,
-      children: [
-        for (var i = 0; i < widget.children.length; i++)
-          TickerMode(
-            enabled: _visible.contains(i),
-            child: RepaintBoundary(child: widget.children[i]),
-          ),
-      ],
-    ),
-  );
+  Widget build(BuildContext context) {
+    final signals = widget.children.length == 5
+        ? (_glassMotion ??= List.generate(widget.children.length, (_) => _PageGlassMotion()))
+        : null;
+    return LiquidMotionScope(
+      motion: _position,
+      child: _PrimaryTrack(
+        position: _position,
+        pixelMotion: signals,
+        selectedIndex: _target,
+        slots: _slots,
+        children: [
+          for (var i = 0; i < widget.children.length; i++)
+            TickerMode(
+              enabled: _visible.contains(i),
+              child: RepaintBoundary(
+                child: signals == null
+                    ? widget.children[i]
+                    : LiquidMotionScope(
+                        motion: signals[i],
+                        child: widget.children[i],
+                      ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 
   @override
   void dispose() {
     ++_generation;
     _position.removeListener(_visibility);
     _position.dispose();
+    _glassMotion?.forEach((signal) => signal.dispose());
     _budget.dispose();
     super.dispose();
   }
 }
 
-class _PrimaryData extends ContainerBoxParentData<RenderBox> {}
+class _PrimaryData extends ContainerBoxParentData<RenderBox> {
+  Size? viewport;
+}
 
 class _PrimaryTrack extends MultiChildRenderObjectWidget {
   const _PrimaryTrack({
     required this.position,
+    required this.pixelMotion,
     required this.selectedIndex,
     required this.slots,
     required super.children,
   });
   final Animation<double> position;
+  final List<_PageGlassMotion>? pixelMotion;
   final int selectedIndex;
   final Map<int, int> slots;
 
@@ -249,13 +299,21 @@ class _PrimaryTrack extends MultiChildRenderObjectWidget {
         selectedIndex,
         slots,
         View.of(context).devicePixelRatio,
-      );
+      ).._pixelMotion = pixelMotion;
 
   @override
   void updateRenderObject(BuildContext context, RenderPrimaryTrack render) {
+    final pixelRatio = View.of(context).devicePixelRatio;
+    if (render.selectedIndex == selectedIndex &&
+        identical(render.slots, slots) &&
+        identical(render._pixelMotion, pixelMotion) &&
+        render.pixelRatio == pixelRatio)
+      return;
     render.selectedIndex = selectedIndex;
     render.slots = slots;
-    render.pixelRatio = View.of(context).devicePixelRatio;
+    render.pixelRatio = pixelRatio;
+    render._pixelMotion = pixelMotion;
+    render._refreshOptics();
     render.markNeedsPaint();
     render.markNeedsSemanticsUpdate();
   }
@@ -287,9 +345,22 @@ class RenderPrimaryTrack extends RenderBox
       if (slot < _firstSlot) _firstSlot = slot;
       if (slot > _lastSlot) _lastSlot = slot;
     }
+    if (hasSize) {
+      var index = 0;
+      for (var child = firstChild; child != null; child = childAfter(child)) {
+        if (value.containsKey(index) &&
+            (child.parentData! as _PrimaryData).viewport != size) {
+          markNeedsLayout();
+          break;
+        }
+        index++;
+      }
+    }
   }
 
   double pixelRatio;
+  List<_PageGlassMotion>? _pixelMotion;
+  double? _lastPaintedPosition;
   int debugLayoutCount = 0;
   final List<int> debugPaintedPages = [];
   final _clip = LayerHandle<ClipRectLayer>();
@@ -305,8 +376,32 @@ class RenderPrimaryTrack extends RenderBox
     position.addListener(_tick);
   }
 
+  void _refreshOptics() {
+    _lastPaintedPosition = null;
+    _pixelMotion?.forEach((signal) => signal.moved());
+  }
+
   void _tick() {
-    // 位移变化只标记绘制与语义失效，不触发布局；布局尺寸变化仍走正常 performLayout。
+    // The spring runs at the full display rate. Only skip a notification
+    // when every participating page would paint at the same physical pixel.
+    // Check each slot separately because viewport widths can be fractional.
+    // 这里的比较基准是上一次真正绘制的位置。若改为上一次弹簧采样值，多个不到一像素的
+    // 位移就可能永远无法累加成一次有效重绘，表现为动画尾部忽然停住。
+    final motion = _pixelMotion;
+    if (motion != null) {
+      final last = _lastPaintedPosition;
+      final current = _boundedPosition;
+      var moved = false;
+      for (final entry in slots.entries) {
+        if (last != null &&
+            _pixelX(entry.value, last) == _pixelX(entry.value, current)) {
+          continue;
+        }
+        motion[entry.key].moved();
+        moved = true;
+      }
+      if (!moved) return;
+    }
     markNeedsPaint();
     markNeedsSemanticsUpdate();
   }
@@ -320,32 +415,52 @@ class RenderPrimaryTrack extends RenderBox
   @override
   void performLayout() {
     debugLayoutCount++;
+    final resized = hasSize && size != constraints.biggest;
     size = constraints.biggest;
+    if (resized) _refreshOptics();
     RenderBox? child = firstChild;
+    var index = 0;
     while (child != null) {
-      child.layout(BoxConstraints.tight(size));
+      // Android animates the keyboard through many different viewport heights.
+      // A retained offscreen list can keep its last height until the next slide;
+      // both participating pages must have current constraints before it paints.
+      final data = child.parentData! as _PrimaryData;
+      if (slots.containsKey(index) || data.viewport?.width != size.width) {
+        data.viewport = size;
+      }
+      child.layout(BoxConstraints.tight(data.viewport!));
       child = childAfter(child);
+      index++;
     }
   }
 
   double get _boundedPosition =>
       position.value.clamp(_firstSlot, _lastSlot).toDouble();
 
+  double _pixelX(int slot, double at) =>
+      ((slot - at) * size.width * pixelRatio).roundToDouble();
+
+  // paint、hitTestChildren 和 applyPaintTransform 共用此偏移量。调整曲线或像素对齐时
+  // 要保持三处一致，否则视觉位置、手指命中位置与玻璃采样坐标会各自偏移。
   Offset _offset(int index) {
-    // 相邻页共用物理像素边界，避免分数像素上的两个透明覆盖边缘露出一像素缝隙。
-    final dx =
-        ((slots[index] ?? _boundedPosition + 2) - _boundedPosition) *
-        size.width;
+    final slot = slots[index];
+    if (slot == null) return Offset(_pixelX(2, 0) / pixelRatio, 0);
     // Both panes share a physical pixel boundary. Fractional texture edges
     // otherwise each contribute partial alpha and reveal a one-pixel seam.
-    return Offset((dx * pixelRatio).roundToDouble() / pixelRatio, 0);
+    return Offset(_pixelX(slot, _boundedPosition) / pixelRatio, 0);
   }
 
   @override
   bool get alwaysNeedsCompositing => true;
 
+  // The slide moves entire retained page layers. Keep its invalidations
+  // inside the track so sibling wallpaper and shell paint stay independent.
+  @override
+  bool get isRepaintBoundary => true;
+
   @override
   void paint(PaintingContext context, Offset offset) {
+    _lastPaintedPosition = _boundedPosition;
     debugPaintedPages.clear();
     _clip.layer = context.pushClipRect(true, offset, Offset.zero & size, (
       ctx,

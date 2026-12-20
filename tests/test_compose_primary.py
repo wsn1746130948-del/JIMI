@@ -46,6 +46,18 @@ class ComposePrimaryTests(unittest.TestCase):
         self.assertNotIn("13900000000", model["friends"][0]["subtitle"])
         self.assertEqual(model["groups"][0]["name"], "Offline group")
         self.assertTrue(all(p.content.content is not None for p in ui._primary_panes.values()))
+
+    def test_remote_edition_button_is_hidden_from_native_mine_and_stale_action(self):
+        ui = self.native_ui()
+        ui._startup_access_ready = True
+        ui.show_primary("mine", animate=False)
+        self.assertTrue(json.loads(ui.screen_host.content.model)["edition_switch"])
+
+        asyncio.run(ui._feature_flags.receive({"flags": {"edition_switch": False}}))
+        self.assertFalse(json.loads(ui.screen_host.content.model)["edition_switch"])
+        asyncio.run(self.send(ui, "oxygen"))
+        self.assertFalse(ui.oxygen_active)
+        self.assertEqual(ui.active_tab, "mine")
         self.urlopen.assert_not_called()
 
     def test_tabs_retain_native_view_and_ignore_old_ack(self):
@@ -261,6 +273,36 @@ class ComposePrimaryTests(unittest.TestCase):
         self.assertEqual(model["announcement"], "离线公告")
         self.assertEqual(model["search_error"], "暂时无法联网")
         self.assertTrue(model["searched"])
+
+    def test_leaving_search_results_restores_native_home_and_retains_query(self):
+        for action in ("back", "search_home", "leave"):
+            with self.subTest(action=action):
+                ui = self.native_ui()
+                ui.announcement_cache = "离线公告"
+                ui.show_primary("search", animate=False)
+                ui._search_catalogs[ui._cache_scope()] = {"测试": ["https://example.invalid/result"]}
+                asyncio.run(self.send(ui, "search", query="测试"))
+                self.assertTrue(compose.has_search_results(ui))
+                self.assertIs(ui.search_result_host.content, ui._search_home_list)
+                generation = ui._compose_primary.result_generation
+                if action == "back":
+                    ui.go_back()
+                elif action == "search_home":
+                    asyncio.run(self.send(ui, "search_home"))
+                else:
+                    asyncio.run(self.send(ui, "tab", index=2, serial=1))
+                    asyncio.run(self.send(ui, "navigation_motion", serial=1, active=False))
+                    asyncio.run(self.send(ui, "tab", index=1, serial=2))
+                    asyncio.run(self.send(ui, "navigation_motion", serial=2, active=False))
+                snapshot = json.loads(ui.screen_host.content.model)
+                self.assertFalse(snapshot["searched"])
+                self.assertFalse(snapshot["results"])
+                self.assertFalse(compose.has_search_results(ui))
+                self.assertIsNone(ui._compose_last_search)
+                self.assertEqual(snapshot["query"], "测试")
+                self.assertEqual(snapshot["announcement"], "离线公告")
+                self.assertGreater(snapshot["result_generation"], generation)
+                self.urlopen.assert_not_called()
 
     def test_focus_dismissal_does_not_run_hidden_python_glow(self):
         ui = self.native_ui()

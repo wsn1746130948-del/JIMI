@@ -177,6 +177,8 @@ async def open_search(ui: Any, query: str) -> None:
 
 
 def intercept_back(ui: Any) -> bool:
+    # True 表示返回事件已被浏览器接管，包括上一条返回命令仍在路上的情况。
+    # 若在等待 WebView 历史回退时向外层返回 False，一次连按就可能退出整个搜索页。
     controller = getattr(ui, "_embedded_browser", None)
     if controller is None or not controller.current() or controller.closing:
         return False

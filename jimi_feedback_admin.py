@@ -37,6 +37,8 @@ def open_window(root, service):
     def refresh():
         for state, lane in lanes.items():
             try:
+                # 两列独立分页，每列多读一条用于判断下一页是否可点。受理、解决或远控操作可能让
+                # 当前页变空，此时只将这一列退回第一页，保留另一列的位置。
                 batch = service.admin_list(state, offset=lane["offset"], limit=PAGE_SIZE + 1)
                 if lane["offset"] and not batch:
                     lane["offset"] = 0
@@ -48,6 +50,8 @@ def open_window(root, service):
             lane["prev"].configure(state="normal" if lane["offset"] else "disabled")
             lane["next"].configure(state="normal" if len(batch) > PAGE_SIZE else "disabled")
             lane["page"].configure(text=f"第 {lane['offset'] // PAGE_SIZE + 1} 页")
+            # 列表刷新发生在主线程。先比较摘要行再重建对应列，避免定时刷新反复销毁同样的按钮。
+            # 新增展示字段时需保证 admin_list 返回相应值，否则变化无法反映在比较结果中。
             if lane["rows"] == rows:
                 continue
             lane["rows"] = rows

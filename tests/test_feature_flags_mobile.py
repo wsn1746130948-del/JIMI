@@ -12,6 +12,7 @@ import test_liquid_contacts as fixtures
 from test_ui_versions import app, children, ft
 from jimi_feature_flags import DEFAULT_FLAGS
 from jimi_feature_flags_ui import FeatureSwitches
+from jimi_server_connection import DIRECT_SERVER_URL, LEGACY_SERVER_URL
 
 
 def visible_labels(root):
@@ -44,6 +45,40 @@ class MobileFeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(another.enabled("ai_search"))
         self.urlopen.assert_not_called()
         self.connect.assert_not_called()
+
+    async def test_edition_switch_sync_and_cache_survive_switching_server_routes(self):
+        ui = self.make_ui("legacy")
+        ui.api.base_url = LEGACY_SERVER_URL
+        state = ui._feature_flags = FeatureSwitches(ui, app._atomic_json_write)
+        ui._startup_access_ready = True
+        ui.show_primary("mine", animate=False)
+        self.assertIn("切换至 JIMI Oxygen", visible_labels(ui.screen_host))
+
+        async def respond_on_direct(_):
+            ui.api.route.url = DIRECT_SERVER_URL
+            return {"flags": {"edition_switch": False}, "revision": "from-vps"}
+
+        with patch.object(ui, "call_api", side_effect=respond_on_direct):
+            await state.refresh()
+        self.assertFalse(state.enabled("edition_switch"))
+        self.assertNotIn("切换至 JIMI Oxygen", visible_labels(ui.screen_host))
+        self.assertFalse(FeatureSwitches(ui, app._atomic_json_write).enabled("edition_switch"))
+        app._atomic_json_write(state.path, {"server": DIRECT_SERVER_URL, "flags": {"edition_switch": False}})
+        ui.api.route.url = LEGACY_SERVER_URL
+        self.assertFalse(FeatureSwitches(ui, app._atomic_json_write).enabled("edition_switch"))
+        await state.receive({"flags": {"edition_switch": True}, "revision": "from-tunnel"})
+        self.assertIn("切换至 JIMI Oxygen", visible_labels(ui.screen_host))
+
+    async def test_returning_from_account_repaints_the_mine_switch(self):
+        ui = self.make_ui("legacy")
+        ui._startup_access_ready = True
+        ui.show_primary("mine", animate=False)
+        ui.show_secondary(ft.Text("账号详情"), kind="account", animate=False)
+        entry = ui._secondary_stack[-1]
+        await ui._feature_flags.receive({"flags": {"edition_switch": False}})
+        self.assertIs(ui._secondary_stack[-1], entry)
+        self.assertTrue(ui._pop_secondary_now())
+        self.assertNotIn("切换至 JIMI Oxygen", visible_labels(ui.screen_host))
 
     async def test_old_entry_response_cannot_undo_newer_entry_switches(self):
         ui = self.make_ui("legacy")
@@ -166,7 +201,9 @@ class MobileFeatureTests(unittest.IsolatedAsyncioTestCase):
     async def test_completed_entry_request_is_not_repeated_until_real_background_return(self):
         ui = self.make_ui("legacy")
         state = ui._feature_flags
-        async def resume(*_):
+        permission_checks = []
+        async def resume(*, check_app_permissions):
+            permission_checks.append(check_app_permissions)
             state.start()
         with (patch.object(ui.page, "run_task", side_effect=lambda fn: asyncio.create_task(fn())),
               patch.object(ui, "_resume_online_tasks", new=AsyncMock(side_effect=resume)),
@@ -187,6 +224,7 @@ class MobileFeatureTests(unittest.IsolatedAsyncioTestCase):
             await state._task
             await ui._handle_online_lifecycle(SimpleNamespace(state=ft.AppLifecycleState.RESUME))
             self.assertEqual(2, request.await_count)
+            self.assertEqual(permission_checks, [True, False, False, True])
 
     async def test_failed_entry_request_keeps_cache_without_retry_until_next_entry(self):
         ui = self.make_ui("legacy")

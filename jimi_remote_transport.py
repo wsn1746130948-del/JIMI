@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,8 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit, unquote
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from jimi_server_connection import DIRECT_ROUTE_LOST, GATEWAY_ERRORS
 
 
 # 外层 HTTP 只运输公开身份证明和 TLS 密文；内层认证成功前应用帧限制为 64 KiB。
@@ -57,6 +60,9 @@ def _decode(value):
 
 
 class _TLS:
+    # 阅读顺序是客户端 request → _exchange → 服务端 exchange → _dispatch。
+    # 外层传输成功只说明收到了记录，内层还要检查业务状态。排查“能连接却无法操作”
+    # 时可分别检查握手、会话和业务错误码，不应把令牌或解密后的请求体写入日志。
     # MemoryBIO 将 OpenSSL 握手与记录读写拆成可由多次 HTTP 往返驱动的状态机。
     def __init__(self, context, *, server=False):
         self.incoming, self.outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
@@ -141,8 +147,10 @@ def _http(server_url, endpoint, value=None, timeout=15):
                     410: "加密连接已过期，请重新登录。",
                     503: "服务端尚未准备好加密管理通道，请在服务端「远程管理」页查看原因。"}
         raise TransportError(messages.get(code, "加密管理通道无法连接，请检查服务端。"), status_code=code) from None
-    except (URLError, OSError, ValueError):
-        raise TransportError("无法连接管理服务器，请确认网络正常后重试。") from None
+    except (URLError, OSError, http.client.HTTPException):
+        raise TransportError("无法连接管理服务器，请确认网络正常后重试。", code="CONNECTION_ERROR") from None
+    except ValueError:
+        raise TransportError("服务端没有返回有效的加密管理通道。") from None
     if not isinstance(result, dict) or result.get("status") != "success":
         raise TransportError("服务端没有返回有效的加密管理通道。")
     return result
@@ -151,8 +159,9 @@ def _http(server_url, endpoint, value=None, timeout=15):
 class SecureAdminTransport:
     # 此对象只负责已验证证书上的消息通道；账号、手机私钥及配对 UI 由调用端分别管理。
     # 必须先 fetch_identity 验证固定公钥授权，再把返回证书交给本构造函数。
-    def __init__(self, server_url, certificate_pem, timeout=15):
+    def __init__(self, server_url, certificate_pem, timeout=15, *, route=None):
         self.server_url, self.timeout = server_url, timeout
+        self._route = route
         self.token = ""
         self._certificate = certificate_pem
         self._channel = ""
@@ -186,8 +195,15 @@ class SecureAdminTransport:
 
     def _exchange(self):
         records = self._tls.outgoing.read()
-        reply = _http(self.server_url, "exchange", {"channel": self._channel,
-                      "records": base64.b64encode(records).decode("ascii")}, timeout=self.timeout)
+        try:
+            reply = _http(self.server_url, "exchange", {"channel": self._channel,
+                          "records": base64.b64encode(records).decode("ascii")}, timeout=self.timeout)
+        except TransportError as exc:
+            if (self._route is not None
+                    and (exc.code == "CONNECTION_ERROR" or exc.status_code in GATEWAY_ERRORS)
+                    and self._route.fallback(self.server_url)):
+                raise TransportError(str(exc), code=DIRECT_ROUTE_LOST) from None
+            raise
         identifier = reply.get("channel")
         if (not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{64}", identifier)
                 or (self._channel and self._channel != identifier)):
@@ -230,8 +246,12 @@ class SecureAdminTransport:
                 result = self._tls.message()
                 if result is None or self._tls.buffer:
                     raise ValueError("Invalid TLS response frame")
-            except (ssl.SSLError, ValueError, OSError, TransportError):
+            except (ssl.SSLError, ValueError, OSError, TransportError) as exc:
                 self.close()
+                if getattr(exc, "code", None) == DIRECT_ROUTE_LOST:
+                    message = ("上次读取中断，请重新打开刚才的页面。" if method == "GET"
+                               else "上次操作结果暂时无法确认，请先核对结果。")
+                    raise TransportError(message, code=DIRECT_ROUTE_LOST) from None
                 if method != "GET" and path != "auth/login":
                     raise TransportError("连接中断，操作结果暂时无法确认；重新登录后先查看结果，勿重复提交。") from None
                 raise TransportError("加密连接失败或已过期，请确认服务器身份并重新登录。") from None
@@ -356,6 +376,9 @@ class ServerTransport:
             data, headers["Content-Type"] = _decode(message["binary"]), "application/octet-stream"
         elif "values" in message:
             data, headers["Content-Type"] = _json_bytes(message["values"]), "application/json"
+        # 这里借用 Flask 的请求上下文执行真实业务，full_dispatch_request 仍会经过
+        # 蓝图的 before_request。新增需要匿名访问的设备认证步骤时，两层允许的路径
+        # 必须一致，普通读写操作仍应要求已登录的会话。
         # This private WSGI environment flag cannot be supplied through an HTTP header.
         with self.app.test_request_context(PREFIX + path + ("?" + query if query else ""), method=method,
                  data=data, headers=headers, environ_overrides={"jimi.secure_channel": True,
@@ -415,6 +438,8 @@ class ServerTransport:
                 if tls.buffer:
                     raise ValueError("Only one message per request")
                 reply = self._dispatch(message, address, identifier, entry["token_digest"])
+                # 配对申请成功只延长等待电脑确认的时间。只有登录成功才提高消息上限，
+                # 允许上传分块，并把此次会话的摘要绑定在当前通道上。
                 if message.get("path") == "auth/device/login" and reply["status_code"] == 200:
                     tls.max_message = MAX_MESSAGE
                     entry["token_digest"] = hashlib.sha256(reply["payload"]["token"].encode()).hexdigest()

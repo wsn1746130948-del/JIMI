@@ -16,10 +16,15 @@ MAX_FILE_SIZE = 8 * 1024 * 1024
 MAX_FILES = 500
 MAX_FUNCTIONS = 100
 CATALOG_TYPE = "jimi-functions-v1"
+# 查询参数表示客户端认识 personalization.read 这个权限名，不代表用户已同意。
+# 遇到“旧版本功能库一片空白”时检查服务端 catalog_for_client 的目录筛选与签名。
+# 旧客户端可能因一个未知权限拒绝整份目录，新增权限时也要考虑这种兼容路径。
+FUNCTION_CATALOG_PATH = "/api/functions/catalog?personalization=1"
 SDK_VERSION = 1
 # 权限是签名清单的一部分；不得由网页运行时自行扩大。旧包没有声明时保持零权限。
 FUNCTION_PERMISSIONS = {
     "account.read": "读取当前账号基本资料",
+    "personalization.read": "读取你的个性化推荐兴趣标签",
     "search.history.read": "读取当前账号搜索记录",
     "chat.history.read": "读取当前账号普通聊天记录",
     "ai.history.read": "读取当前账号 AI 对话记录",
@@ -33,8 +38,11 @@ FUNCTION_PERMISSIONS = {
     "storage.write": "写入此功能的独立存储",
 }
 # 网页只能调用这里列出的语义操作；没有 SQL、任意路径、eval 或任意宿主对象入口。
+# 新增读取方法需要同时加入 jimi_function_access.DATA_METHODS 和 dispatch 的处理表。
+# Functions._pump 依据 DATA_METHODS 分流，未列入的数据方法会被送到效果处理器。
 SDK_METHOD_PERMISSIONS = {
     "account.get": "account.read",
+    "personalization.get": "personalization.read",
     "search.history.list": "search.history.read",
     "chat.conversations.list": "chat.history.read",
     "chat.messages.list": "chat.history.read",
@@ -96,6 +104,8 @@ def validate_manifest(value) -> dict:
         raise ValueError("功能图标仅支持 PNG、JPG、WebP 或 GIF")
     if not isinstance(icon, str):
         raise ValueError("功能图标路径无效")
+    # 旧包可省略权限字段，默认只运行静态页面。声明过权限的包需要宿主认识
+    # 全部名称，防止安装时静默丢掉一项，运行后用户才发现交互不可用。
     sdk = value.get("sdk_version", SDK_VERSION)
     permissions = value.get("permissions", [])
     if type(sdk) is not int or sdk != SDK_VERSION:
@@ -167,6 +177,8 @@ def inspect_package(path) -> dict:
             if manifest_bytes is None:
                 raise ValueError("ZIP 根目录必须有 function.json")
             value = validate_manifest(json.loads(manifest_bytes.decode("utf-8")))
+            # 入口和图标按实际文件名精确核对。Windows 上仅大小写不同也可能打开，
+            # 发到区分大小写的 Android 文件系统后会表现为图标缺失或整个页面空白。
             if value["entry"] not in files or (value["icon"] and value["icon"] not in files):
                 raise ValueError("功能入口或图标文件不存在")
             return value

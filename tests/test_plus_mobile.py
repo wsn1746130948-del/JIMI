@@ -47,6 +47,22 @@ class PlusMobileTests(unittest.IsolatedAsyncioTestCase):
             result = await ui.call_api(ui._run_ai, question, [], prompt)
         return result, infer
 
+    async def test_oxygen_forward_enables_search_for_one_request_and_uses_existing_quota(self):
+        ui, _ = self.configured(limit=2)
+        frozen = ui._ai_request_context()
+        frozen["profile"] = {**frozen["profile"], "web_search": False}
+        before = ui._plus_usage_report()["used"]
+        search = {"results": [{"url": "https://fixture.invalid/source", "title": "离线资料"}]}
+        completion = {"choices": [{"message": {"content": "测试回答"}}]}
+        with patch.object(ui, "_ai_request_context", return_value=frozen), patch.object(
+                app.jimi_ai, "_post_json", side_effect=[search, completion]) as transport:
+            result = await ui.call_api(ui._run_ai, "测试片名，好看吗？", [], app.JIMI_SYSTEM_PROMPT, None, None, True)
+        self.assertIn("/tools/search", transport.call_args_list[0].args[0])
+        self.assertIn("/chat/completions", transport.call_args_list[1].args[0])
+        self.assertEqual(result["sources"][0]["url"], "https://fixture.invalid/source")
+        self.assertFalse(frozen["profile"]["web_search"])
+        self.assertEqual(ui._plus_usage_report()["used"], before + 1)
+
     async def test_each_plus_question_consumes_one_and_exhaustion_blocks_the_provider(self):
         ui, _ = self.configured(limit=2)
         await self.ask(ui)

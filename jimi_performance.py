@@ -37,6 +37,8 @@ def make_chat_preview(value: dict) -> dict:
         result["_revision"] = value["_revision"]
     # Reserve the envelope before adding records; dropping an oversized newest
     # record must not present older records as if they were the newest suffix.
+    # 只截取连续的最新一段，不能跳过放不下的记录再拼更早消息。即使一条也放不下，
+    # 仍保留总条数和游标，open_chat 会根据 _partial 安排读取完整历史。
     budget = CHAT_PREVIEW_BYTES - len(json.dumps(result, ensure_ascii=False).encode("utf-8")) - 8
     records = []
     for message in reversed(messages[-CHAT_PREVIEW_MESSAGES:]):
@@ -166,6 +168,8 @@ class PerformanceMode:
                 self.native_supported = capabilities.get("performance_mode") is True
             if not self.native_supported:
                 return
+            # 原生设置跨 await 生效，用户可能在等待中切换模式。每轮只确认实际发出去的值，
+            # 若目标又变了就继续同步最新值，避免接口返回时错误覆盖用户刚做的选择。
             while self.native_applied != self.native_desired:
                 desired = self.native_desired
                 result = await setter(desired[0], warm_glass=desired[1], timeout=4.0)
@@ -186,20 +190,29 @@ class PerformanceMode:
         finally:
             self.native_running = False
 
+    def _preparation_target(self):
+        ui = self.ui
+        scenes = getattr(ui, "_oxygen_scenes", None)
+        if scenes is not None and scenes.native and ui.liquid_ui and scenes.live(ui):
+            return (id(scenes.host), scenes.key), ("chat", "mine")
+        if ui._primary_stack is not None:
+            return (id(ui._primary_stack), ui._primary_scene_key), ("mine", "search", "chat")
+        return None, ()
+
     def schedule(self) -> None:
         self.sync_native()
         ui = self.ui
         # Reading recent messages is basic navigation preparation in every
         # theme; the opt-in native material mode only controls pane/GPU work.
         self._schedule_chats()
-        if not self.preparation_allowed() or ui._primary_stack is None:
+        key, tabs = self._preparation_target()
+        if not self.preparation_allowed() or key is None:
             self.generation += 1
             self.pending = None
             return
-        key = (id(ui._primary_stack), ui._primary_scene_key)
         if self.pending is not None and self.pending[1] == key:
             return
-        if all(pane.content.content is not None for pane in ui._primary_panes.values()):
+        if all(ui._primary_panes[tab].content.content is not None for tab in tabs):
             return
         self.generation += 1
         token = (self.generation, key)
@@ -209,7 +222,7 @@ class PerformanceMode:
     def idle(self, token: tuple) -> bool:
         ui = self.ui
         return (self.pending == token and self.preparation_allowed()
-                and token[1] == (id(ui._primary_stack), ui._primary_scene_key)
+                and token[1] == self._preparation_target()[0]
                 and self._quiet())
 
     def _quiet(self) -> bool:
@@ -237,6 +250,8 @@ class PerformanceMode:
             self.chat_cache.pop(name, None)
         return token
 
+    # 两个计数解决不同的竞争。chat_write_serial 使写入前开始的预读失效，
+    # chat_latest_write 按房间筛掉晚于新写入才完成的旧写入。两者都不是服务端消息游标。
     def finish_cache_write(self, token: tuple | None, value: dict | None = None) -> None:
         if token is not None:
             self.chat_writes.discard(token)
@@ -318,6 +333,8 @@ class PerformanceMode:
         ui = self.ui
         try:
             await asyncio.sleep(0.20)
+            # 优先预热用户最近打开的房间，再轮流补好友和群聊列表前几项。去重后共享 CHAT_SLOTS，
+            # 这样即使账号有很多联系人，也不会为一轮预热遍历和加载整个聊天库。
             candidates = list(reversed(self.chat_recent))
             for index in range(self.CHAT_SLOTS):
                 for kind, rows, key in (("friend", ui.friends, "phone"), ("group", ui.groups, "id")):
@@ -352,18 +369,24 @@ class PerformanceMode:
         try:
             # Let the visible page and its entry transition settle first.
             await asyncio.sleep(0.45)
-            for tab in ("mine", "search", "chat"):
+            for tab in self._preparation_target()[1]:
                 if not self.idle(token):
                     return
                 pane = ui._primary_panes[tab]
                 if pane.content.content is not None:
                     continue
+                # 构造离屏搜索页也可能修改宿主上的 AI 会话引用。用 finally 保留用户当前上下文，
+                # 同时通过 Oxygen 的 populate 维护页面自己的缓存标记。新增预热入口时也要检查副作用。
                 context, record = ui.ai_context, ui.current_ai_record
+                scenes = getattr(ui, "_oxygen_scenes", None)
                 try:
-                    pane.content.content = ui._primary_view(tab)
+                    if scenes is not None and scenes.live(ui):
+                        scenes.populate(ui, tab)
+                    else:
+                        pane.content.content = ui._primary_view(tab)
                 finally:
                     ui.ai_context, ui.current_ai_record = context, record
-                if tab == "mine":
+                if tab == "mine" and scenes is None:
                     ui._primary_mine_key = (
                         ui.phone, ui.session.get("nickname"), ui.session.get("avatar"))
                 # Layout offscreen, without painting or starting animations.

@@ -26,14 +26,19 @@ def _reason(value):
 
 class AccountProof:
     """Give each service its own narrowly scoped login grant."""
-    def __init__(self, lock, users, uids, *, scope, error_code, error_type):
+    def __init__(self, lock, users, uids, *, scope, error_code, error_type,
+                 load_secret=None, max_age=24 * 60 * 60):
         self.lock, self.users, self.uids = lock, users, uids
         self.field = scope + "_token"
         self.error_code, self.error_type = error_code, error_type
-        self._secret = secrets.token_bytes(32)
-        self._tokens = URLSafeTimedSerializer(self._secret, salt="jimi-" + scope + "-session")
+        self._salt = "jimi-" + scope + "-session"
+        self._max_age = max_age
+        self._load_secret = load_secret
+        self._secret = secrets.token_bytes(32) if load_secret is None else None
+        self._tokens = (URLSafeTimedSerializer(self._secret, salt=self._salt)
+                        if self._secret is not None else None)
 
-    # 作用域令牌同时绑定账号、UID 和当前密码摘要；改密、重新注册或服务重启会使旧令牌失效。
+    # 令牌绑定账号、UID 和当前密码摘要。使用进程密钥的服务在重启后需要重新授权。
     def authenticate(self, data):
         def invalid():
             supplied = data.get("password")
@@ -46,19 +51,27 @@ class AccountProof:
         uid = self.uids().get(phone)
         if not isinstance(password, str) or not password or not isinstance(uid, str) or not uid:
             raise invalid()
+        supplied = data.get("password")
+        valid_password = (isinstance(supplied, str)
+                          and hmac.compare_digest(supplied.encode(), password.encode()))
+        token = data.get(self.field)
+        if not valid_password and not (isinstance(token, str) and 0 < len(token) <= 2048):
+            raise invalid()
+        if self._secret is None:
+            # Callers hold the service's account lock while authenticating.
+            key = self._load_secret()
+            self._tokens = URLSafeTimedSerializer(key, salt=self._salt)
+            self._secret = key
         stamp = hmac.digest(self._secret, password.encode(), "sha256").hex()
         claim = [phone, uid, stamp]
-        supplied = data.get("password")
-        if isinstance(supplied, str) and hmac.compare_digest(supplied.encode(), password.encode()):
+        if valid_password:
             return phone, uid, self._tokens.dumps(claim)
-        token = data.get(self.field)
-        if isinstance(token, str) and 0 < len(token) <= 2048:
-            try:
-                signed = self._tokens.loads(token, max_age=24 * 60 * 60)
-                if signed == claim:
-                    return phone, uid, token
-            except BadSignature:
-                pass
+        try:
+            signed = self._tokens.loads(token, max_age=self._max_age)
+            if signed == claim:
+                return phone, uid, token
+        except BadSignature:
+            pass
         raise invalid()
 
     def install(self, app):
@@ -119,6 +132,8 @@ class BanAppeals:
             ban = {**self.details(record), "ban_id": self._episode(record, uid)}
         items = [item for item in record.get("appeals", [])
                  if item["owner_uid"] == uid and (not ban or item["ban_id"] == ban["ban_id"])]
+        # 解封或自然到期后 ban 可能为空，客户端仍要看到最近一次处理结果。不要仅因没有
+        # 当前封禁就清空 latest。展示旧决定和是否还可发起下一次申请是两个独立问题。
         latest = items[-1] if items else None
         used = sum(item["ban_id"] == latest["ban_id"] for item in items) if latest else 0
         return {"status": "success", "account_ban": ban, "appeal_token": token,
@@ -165,6 +180,8 @@ class BanAppeals:
             requested = data.get("ban_id")
             if not isinstance(requested, str) or not requested:
                 raise AppealError("请先刷新封禁状态。", "APPEAL_STALE_BAN", 409)
+            # 第二次及以后的申诉需要指明所回应的驳回记录 after_appeal_id。超时重试沿用原值，
+            # 这样第一次已经成功入库时，重试只拿到最新状态，不会再扣一次机会。
             latest = state["appeal"]
             if latest and latest["ban_id"] == requested:
                 # Only an explicit follow-up to the latest rejection is another
@@ -215,6 +232,8 @@ class BanAppeals:
                 appeal = next((item for item in record.get("appeals", []) if item["id"] == appeal_id), None)
                 if appeal is None:
                     continue
+                # 桌面窗口和远控都可能长时间停在详情页。审批时重新按当前 UID、封禁批次和到期时间
+                # 判断是否仍然待审，不能让上一次封禁的同意决定解除同一账号新受到的限制。
                 uid = self.uids().get(phone) if phone in self.users() else None
                 if self._view(appeal, record, uid)["status"] != "pending":
                     raise AppealError("这条申诉已处理或对应封禁已失效，请刷新。")

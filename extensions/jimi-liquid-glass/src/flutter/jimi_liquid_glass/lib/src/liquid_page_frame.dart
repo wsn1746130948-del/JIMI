@@ -10,6 +10,7 @@ import 'package:flutter/physics.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'liquid_motion_budget.dart';
+import 'oxygen_speech_motion.dart';
 import 'liquid_refresh_budget.dart';
 import 'liquid_surface.dart';
 import 'scene_snapshot.dart';
@@ -165,9 +166,10 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _budget.reportMotionTo(OxygenSpeechMotion.reporterOf(context));
     _avatarRegistry = ChatAvatarScope.of(context);
     _avatarScene = ChatAvatarScene.of(context);
-    final reduced = MediaQuery.maybeOf(context)?.disableAnimations ?? false;
+    final reduced = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
     if (reduced && !_reduceMotion && _motion.isAnimating) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _retarget();
@@ -268,7 +270,7 @@ class NativeLiquidPageFrameState extends State<NativeLiquidPageFrame>
       _retired = false;
     });
     _notifyCoverage(false);
-    _budget.setActive(true);
+    _budget.setActive(!_reduceMotion && (_motion.value - target).abs() >= .00001);
     try {
       if (_reduceMotion || (_motion.value - target).abs() < 0.00001) {
         _motion.value = target;

@@ -349,7 +349,7 @@ class RemoteTransportTests(unittest.TestCase):
                 verified = wire.SecureAdminTransport.fetch_identity("http://fixture")
                 client = wire.SecureAdminTransport("http://fixture", verified["certificate"])
                 client.request("POST", "auth/login", values={"username": "远程管理员", "password": "private-admin-password"})
-            http.assert_called_once_with("http://fixture", "identity")
+        http.assert_called_once_with("http://fixture", "identity")
         self.assertEqual(self.service.accounts.audit_page()["items"], [])
 
     def test_missing_changed_or_wrong_purpose_identity_is_refused(self):

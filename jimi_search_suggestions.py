@@ -24,6 +24,7 @@ class SearchSuggestions:
         self.transition = None
         self.new_visit = True
         self.preparing_slide = False
+        self.presented = set()
 
     def attach(self, field, input_control, *, left, size):
         self.detach()
@@ -81,6 +82,7 @@ class SearchSuggestions:
         self.cards = ()
         self.visible_choice = ""
         self.new_visit = True
+        self.presented.clear()
 
     def set_active(self, active):
         if self.active != active:
@@ -101,10 +103,23 @@ class SearchSuggestions:
         self.host.visible = bool(text)
         if update:
             self._update(self.field)
-            self._update(self.host)
-        if text:
-            from jimi_personalization import remember_suggestions
-            remember_suggestions(self.ui, "search", (text,))
+            if self._update(self.host):
+                self._present(text)
+            elif text and self.host.parent is None:
+                # Oxygen activates the input before publishing a newly built pane.
+                self.ui.page.run_task(self._after_mount, self.host, text)
+
+    async def _after_mount(self, host, text):
+        await asyncio.sleep(0)
+        if host is self.host and host.parent is not None and self.visible_choice == text:
+            self._present(text)
+
+    def _present(self, text):
+        if not text or text in self.presented or not self._eligible() or not self.host.visible:
+            return
+        from jimi_personalization import remember_suggestions
+        self.presented.add(text)
+        remember_suggestions(self.ui, "search", (text,))
 
     def refresh_ranked(self):
         """Apply late local evidence without interrupting a slide or a typed draft."""
@@ -113,7 +128,10 @@ class SearchSuggestions:
         elif self.transition is None and not self.preparing_slide:
             from jimi_personalization import suggestions
             choices = suggestions(self.ui, "search")
-            if choices and self.visible_choice != choices[0]:
+            if not choices:
+                self._cancel()
+                self._display("")
+            elif self.visible_choice not in choices or (self.visible_choice != choices[0] and choices[0] not in self.presented):
                 self._display(choices[0])
 
     def refresh(self):
@@ -128,6 +146,7 @@ class SearchSuggestions:
 
         if self.new_visit:
             begin_suggestion_visit(self.ui, "search")
+            self.presented.clear()
             self.new_visit = False
         items = suggestions(self.ui, "search")
         if not items:
@@ -141,6 +160,8 @@ class SearchSuggestions:
             self.task = self.ui.page.run_task(self._rotate, self.rotation)
 
     def query(self):
+        # 动画中两张卡片同时存在。以单调时钟过半点决定用户眼前是哪一行，
+        # 避免点击时轮播协程尚未恢复，提交的仍是上一条。修改过渡时长要同步检查 _rotate。
         if not self._eligible() or not self.host.visible:
             return ""
         if self.transition is not None:
@@ -149,22 +170,43 @@ class SearchSuggestions:
                 return target
         return self.visible_choice
 
-    async def _rotate(self, rotation):
-        from jimi_personalization import remember_suggestions, suggestions
+    def accept(self):
+        """Snapshot the submitted line before the input change cancels its slide."""
+        text = self.query()
+        if text:
+            from jimi_reco_mobile import selected
+            # After midpoint the incoming line may be tapped before _rotate resumes.
+            self._present(text)
+            selected(self.ui, "search", text)
+        return text
 
+    def _next_choice(self):
+        from jimi_personalization import advance_search_slate, suggestions
+
+        choices = suggestions(self.ui, "search")
+        fresh = next((text for text in choices if text not in self.presented and text != self.visible_choice), "")
+        if fresh or not choices:
+            return fresh
+        advance_search_slate(self.ui)
+        self.presented.clear()
+        self.presented.add(self.visible_choice)
+        return next((text for text in suggestions(self.ui, "search") if text != self.visible_choice), "")
+
+    async def _rotate(self, rotation):
         host = self.host
         try:
+            if host is not None and host.parent is not None and rotation is self.rotation:
+                self._present(self.visible_choice)
             while self._eligible() and host is self.host and rotation is self.rotation:
                 await asyncio.sleep(self.interval)
                 if not self._eligible() or rotation is not self.rotation:
                     return
-                choices = suggestions(self.ui, "search")
-                if len(choices) < 2:
-                    self._display(choices[0] if choices else "")
-                    return
-                current = choices.index(self.visible_choice) if self.visible_choice in choices else -1
-                next_choice = choices[(current + 1) % len(choices)]
+                next_choice = self._next_choice()
+                if not next_choice:
+                    continue
                 old, incoming = self.cards[self.index], self.cards[1 - self.index]
+                # 复用两张卡片，一张留在视口，一张在下方准备。这里只换提示内容，
+                # 不向输入框写 value，避免破坏正在组合的文字或把灰色提示当作草稿。
                 self.preparing_slide = True
                 incoming.animate_offset = None
                 incoming.offset = ft.Offset(0, 1)
@@ -184,10 +226,10 @@ class SearchSuggestions:
                 if not self._update(self.viewport):
                     return
                 await asyncio.sleep(self.transition_ms / 1000)
-                if rotation is not self.rotation:
+                if rotation is not self.rotation or not self._eligible():
                     return
                 self.visible_choice = next_choice
-                remember_suggestions(self.ui, "search", (next_choice,))
+                self._present(next_choice)
                 self.transition = None
                 self.index = 1 - self.index
         finally:

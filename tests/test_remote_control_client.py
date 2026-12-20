@@ -347,7 +347,7 @@ class RemoteAndroidPackagingTests(unittest.TestCase):
             (native / "pyproject.toml").touch()
             (source / "jimi_remote_control.py").write_text("fixture source", encoding="utf-8")
             (source / "jimi_remote_transport.py").write_text("fixture TLS transport", encoding="utf-8")
-            for name in ("jimi_server_connection.py", "jimi_update_protocol.py"):
+            for name in ("jimi_server_connection.py", "jimi_update_protocol.py", "jimi_interest_catalog.py"):
                 (source / name).write_text("public fixture", encoding="utf-8")
             trust = source / "jimi_update_trust.json"
             trust.write_bytes((remote_build.ROOT / trust.name).read_bytes())
@@ -355,7 +355,7 @@ class RemoteAndroidPackagingTests(unittest.TestCase):
                 (source / name).write_text("fixture secret", encoding="utf-8")
             prepared = remote_build.prepare_project(source, destination)
             self.assertEqual({p.name for p in prepared.iterdir()}, {"jimi_remote_control.py", "jimi_remote_transport.py", "jimi_server_connection.py",
-                              "jimi_update_trust.json", "jimi_update_protocol.py", "pyproject.toml"})
+                              "jimi_update_trust.json", "jimi_update_protocol.py", "jimi_interest_catalog.py", "pyproject.toml"})
             config = tomllib.loads((prepared / "pyproject.toml").read_text(encoding="utf-8"))
             self.assertEqual(config["project"]["dependencies"], ["flet==0.86.5", "jimi-device-key==0.1.0"])
             self.assertEqual(Path(config["tool"]["flet"]["dev_packages"]["jimi-device-key"]), native)

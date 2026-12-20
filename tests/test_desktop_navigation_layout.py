@@ -72,9 +72,29 @@ def probe():
         buttons = {b.text(): b for b in live["nav_buttons"]}
         visible = lambda: {label for label, b in buttons.items() if b.isVisibleTo(root)}
         inspector.assertEqual(visible(), {"搜索", "聊天", "搜索记录", "我的"})
+        inspector.assertIsNone(live["desktop_feed_view"])
+        inspector.assertIsNone(live["desktop_life_view"])
+        inspector.assertFalse(live["desktop_assistant_button"].isVisibleTo(root))
+        for target in ("desktop_feed_frame", "desktop_life_frame", "ai_frame"):
+            live["navigate_to"](live[target])
+        live["open_desktop_assistant"]("不应打开")
+        inspector.assertIs(live["current_frame"], live["home_frame"])
+        inspector.assertFalse(live["is_animating"])
+        # The original AI search continues to render its result and follow-up in Hydrogen.
+        live["home_search_box"].setText("测试问题")
+        launch = live["launch_desktop_ai"]
+        live["launch_desktop_ai"] = lambda *unused: None
+        live["start_ask_ai"]()
+        live["show_ai_chat_result"]("测试回答")
+        live["launch_desktop_ai"] = launch
+        wait_for(lambda: live["current_frame"] is live["ai_frame"] and not live["is_animating"])
+        inspector.assertEqual(live["ai_page_title"].text(), "基米思考")
+        inspector.assertIn("测试回答", live["ai_textbox"].toPlainText())
         live["switch_desktop_edition"]()
         wait_for(lambda: not live["is_animating"] and live["desktop_oxygen_active"]())
         inspector.assertEqual(visible(), {"生活", "搜索", "首页", "聊天", "搜索记录", "我的"})
+        inspector.assertIsNotNone(live["desktop_feed_view"])
+        inspector.assertIsNone(live["desktop_life_view"])
 
         root.resize(1180, 760)
         QTest.qWait(100)
@@ -134,6 +154,11 @@ def probe():
             inspector.assertEqual((root.width(), root.height()), (width, height))
             rail_origin = rail.mapTo(root, QPoint())
             body_origin = body.mapTo(root, QPoint())
+            indicator = live["status_lbl"]
+            inspector.assertIs(indicator.parentWidget(), root)
+            inspector.assertTrue(root.rect().contains(indicator.geometry()))
+            inspector.assertLess(indicator.geometry().bottom(), live["glass_card"].mapTo(root, QPoint()).y())
+            inspector.assertTrue(indicator.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
             inspector.assertLessEqual(rail_origin.x() + rail.width(), body_origin.x())
             inspector.assertGreater(rail.height(), rail.width() * 2)
             rail_widths[name] = rail.width()
@@ -203,6 +228,45 @@ def probe():
                 inspector.assertTrue(root.rect().contains(button.mapTo(root, corner)), key)
                 parent = button.parentWidget()
                 inspector.assertTrue(parent.rect().contains(button.mapTo(parent, corner)), key)
+        actions["oxygen_assistant"].click()
+        wait_for(lambda: live["current_frame"] is live["ai_frame"] and not live["is_animating"])
+        inspector.assertEqual(live["ai_page_title"].text(), "小基米")
+        from unittest.mock import Mock
+        ai_service = Mock()
+        ai_service.ask.return_value = {"answer": "延迟的助手回复"}
+        live["get_desktop_ai"] = lambda: ai_service
+        with patch.object(live["threading"], "Thread") as runner:
+            live["ai_followup_box"].setText("测试延迟回复")
+            live["start_followup_ai"]()
+            deliver_answer = runner.call_args.kwargs["target"]
+        inspector.assertIsNotNone(live["desktop_ai_pending"])
+        live["navigate_to"](live["desktop_life_frame"])
+        inspector.assertIsNotNone(live["desktop_life_view"])
+        live["navigate_to"](live["desktop_feed_frame"])  # Queued behind the weather transition.
+        live["switch_desktop_edition"]()
+        deliver_answer()
+        QTest.qWait(550)
+        inspector.assertFalse(live["desktop_oxygen_active"]())
+        inspector.assertFalse(live["is_animating"])
+        inspector.assertIsNone(live["pending_frame"])
+        inspector.assertIs(live["current_frame"], live["home_frame"])
+        inspector.assertFalse(live["desktop_life_frame"].isVisibleTo(root))
+        inspector.assertFalse(live["desktop_feed_frame"].isVisibleTo(root))
+        inspector.assertFalse(live["desktop_assistant_button"].isVisibleTo(root))
+        inspector.assertEqual(visible(), {"搜索", "聊天", "搜索记录", "我的"})
+        inspector.assertIsNone(live["desktop_ai_origin"])
+        inspector.assertIsNone(live["desktop_ai_pending"])
+        inspector.assertNotIn("延迟的助手回复", live["ai_textbox"].toPlainText())
+        inspector.assertEqual(live["ai_page_title"].text(), "基米思考")
+        inspector.assertEqual(live["_read_theme_settings"]().get("edition"), "hydrogen")
+        live["logout_from_account"]()
+        QTest.qWait(100)
+        inspector.assertEqual(indicator.geometry().top(), 1)
+        live["DESKTOP_SESSION"] = object()
+        live["finish_desktop_login"]("fixture-second", "", {"nickname": "第二账号"}, live["DESKTOP_SESSION"])
+        inspector.assertIsNone(live["desktop_feed_view"])
+        inspector.assertIsNone(live["desktop_life_view"])
+        inspector.assertIs(live["current_frame"], live["home_frame"])
         root.hide()
 
 

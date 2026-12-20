@@ -196,6 +196,14 @@ void main() {
       final input = render.debugInputFilter;
       final lens = render.debugLensFilter;
       final updates = render.debugWidgetUpdateCount;
+      final idleMaterial = render.debugSettings;
+      final initialPaintCount = render.debugPaintCount;
+      for (var i = 0; i < 24; i++) {
+        render.markNeedsPaint();
+        await tester.pump();
+        expect(identical(render.debugSettings, idleMaterial), isTrue);
+      }
+      expect(render.debugPaintCount - initialPaintCount, 24);
       background.value = Colors.blue;
       await tester.pump();
       final second = await pixels(tester, key);
@@ -206,6 +214,7 @@ void main() {
       );
       press.value = .7;
       await tester.pump();
+      expect(identical(render.debugSettings, idleMaterial), isFalse);
       expect(identical(input, render.debugInputFilter), true);
       expect(identical(lens, render.debugLensFilter), true);
       expect(render.debugWidgetUpdateCount, updates);

@@ -16,6 +16,7 @@ import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
+from flet.messaging.session import Session
 
 import test_liquid_contacts as fixtures
 from test_ui_versions import app, ft
@@ -60,6 +61,29 @@ class PrimaryNavigationLatencyTests(unittest.TestCase):
 
     def assert_not_moving(self, ui):
         self.assertTrue(all(not scope.moving for scope in ui._primary_motion_scopes.values()))
+
+    def test_keyboard_geometry_events_do_not_patch_the_retained_page(self):
+        ui = self.make_ui("liquid")
+        ui._native_direct_primary_motion = ui._oxygen_dock_ready = True
+        ui.switch_edition()
+        ui.show_primary("chat", animate=False)
+        page = ui.page
+        session = object.__new__(Session)
+        session._Session__page = page
+        session._Session__conn = object()
+        page.offline_session.components_mode = False
+        page.offline_session.index = {page._i: page}
+        page.offline_session.after_event = session.after_event
+
+        async def sample(event_name, event):
+            await page._trigger_event(event_name, {}, e=event)
+
+        before = page.update_count
+        for bottom in (24, 58, 103, 161, 234, 280, 234, 161, 103, 58, 24, 0):
+            asyncio.run(sample("media_change", SimpleNamespace(view_insets=SimpleNamespace(bottom=bottom))))
+            asyncio.run(sample("resize", SimpleNamespace(height=844 - bottom)))
+        self.assertEqual(page.update_count - before, 0)
+        self.assertEqual(ui._last_view_inset_bottom, 0)
 
     def test_cached_large_contact_list_switches_without_recursive_glass_discovery(self):
         ui = self.make_scoped_ui()

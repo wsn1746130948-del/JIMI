@@ -32,6 +32,7 @@ _IMAGE = re.compile(r"[0-9a-f]{64}\.img\Z")
 _OUTGOING = re.compile(r"[0-9a-f]{32}\.img\Z")
 _ATTACHMENT = re.compile(r"[0-9a-f]{64}\.[a-z0-9]{1,10}\Z")
 _OUTGOING_ATTACHMENT = re.compile(r"[0-9a-f]{32}\.[a-z0-9]{1,10}\Z")
+_DOWNLOAD_PARTIAL = re.compile(r"[0-9a-f]{64}(?:-[0-9a-f]{32})?\.partial\Z")
 _WALLPAPER = re.compile(r"[0-9a-f]{64}\.(?:jpg|png|webp)\Z")
 _PICKER_IMAGE = re.compile(r"IMAGE_\d{8}_\d{6}_[\w-]+\.(?:jpeg|jpg|png|webp)\Z")
 _SNAPSHOT = re.compile(r"jimi-update-[\w-]+\.apk\Z")
@@ -110,6 +111,26 @@ def _safe_stat(path: Path, boundary: Path):
 
 def _stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def local_outgoing_attachment(root, scope, recorded, client_id=None):
+    """Resolve a persisted attachment only inside its originating account's queue."""
+    if not isinstance(recorded, (str, Path)) or not isinstance(scope, str) or not _HASH.fullmatch(scope):
+        return None
+    try:
+        path = Path(recorded)
+        if (not path.is_absolute() or ".." in path.parts or path.parts[-3:-1] != ("outgoing_media", scope)
+                or not _OUTGOING_ATTACHMENT.fullmatch(path.name) or (client_id and path.stem != client_id)):
+            return None
+        # Older Android records can spell the same application root /data/user/0 or /data/data.
+        boundary = Path(root).resolve()
+        if path.parents[2].resolve() != boundary:
+            return None
+        candidate = boundary / "outgoing_media" / scope / path.name
+        info = _safe_stat(candidate, boundary)
+        return candidate if info and stat.S_ISREG(info.st_mode) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def _path_keys(value):
@@ -373,7 +394,8 @@ class StorageCleaner:
         grace = 300 if self.manual else _DAY
         result = []
         if valid:
-            for folder, pattern in (("chat_media", _ATTACHMENT), ("outgoing_images", _OUTGOING),
+            for folder, pattern in (("chat_media", _ATTACHMENT), ("oxygen_media", _IMAGE),
+                                    ("outgoing_images", _OUTGOING),
                                     ("outgoing_media", _OUTGOING_ATTACHMENT),
                                     ("wallpapers", _WALLPAPER)):
                 directory = self.root / folder
@@ -386,7 +408,8 @@ class StorageCleaner:
                         continue
                     if str(path) in paths or now - info.st_mtime < grace:
                         continue
-                    if folder == "chat_media" and (path.stem in hashes or relative.parts[0] in scopes):
+                    expired_download = temporary and _DOWNLOAD_PARTIAL.fullmatch(path.name)
+                    if folder == "chat_media" and not expired_download and (path.stem in hashes or relative.parts[0] in scopes):
                         continue
                     result.append(_Candidate(path, self.root, _stamp(info), info.st_size))
         # If reference metadata is unreadable, keep picker/outgoing sources too.
@@ -454,6 +477,8 @@ class StorageCleaner:
         emit = progress or (lambda value: None)
         emit(CleanupProgress("scanning", 0))
         plan, metadata, valid = self._plan()
+        # 计划只说明扫描时哪些文件可能可删。此后用户仍可能开始发送附件或下载更新，
+        # 所以删除前要在 CACHE_GUARD 内复核。更新包交给更新器自己的清理入口处理。
         freed = deleted = failed = skipped = 0
         if not valid:
             skipped += 1

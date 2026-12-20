@@ -205,6 +205,8 @@ def temporary_uploads(attachments, *, token, user_agent, deadline, cancelled=Non
             identifier = _upload(attachment, token=token, user_agent=user_agent,
                                  deadline=deadline, cancelled=cancelled)
             identifiers.append(identifier)
+            # 上传刚完成就可能收到取消请求。必须先登记已分配的 ID，再检查取消，
+            # 这样部分成功或中途离开时，finally 仍能找到此前已经上传的文件。
             check_cancelled(cancelled)
             uploaded.blocks.append({"type": "file", "file_id": identifier})
         yield uploaded

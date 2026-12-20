@@ -28,6 +28,9 @@ void main() {
       expect(motion['chat_avatar_flight'], true);
       expect(motion['floating_chat'], true);
       expect(motion['embedded_browser'], false);
+      expect(motion['anime_player'], false);
+      final withPlayer = await probeMotionCapabilities(animePlayer: () async => true);
+      expect(withPlayer['anime_player'], true);
     },
   );
 

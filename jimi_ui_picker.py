@@ -41,17 +41,17 @@ def appearance_section(ui: Any, content: ft.Control, *,
     """The style row's borderless surface, also for always-open settings."""
     if feature and not allowed(ui, feature):
         return ft.Container(visible=False)
-    surface_type = ft.Container
-    if getattr(ui, "liquid_ui", False):
-        from jimi_liquid_ui import native_controls
-        surface_type = native_controls()[0]
     options = dict(data="appearance-section", bgcolor=ui.palette.card,
                    border_radius=18, border=None, padding=padding, height=height)
-    if getattr(ui, "liquid_ui", False):
-        options["dark"] = bool(ui.dark)
-        options["advanced_material"] = bool(getattr(ui, "advanced_material_active", False))
     options.update(kwargs)
-    return surface_type(content=content, **options)
+    if not getattr(ui, "liquid_ui", False):
+        return ft.Container(content=content, **options)
+    from jimi_liquid_ui import liquid_surface, native_controls
+    if getattr(ui, "oxygen_active", False):
+        return liquid_surface(ui, content, **options)
+    options.setdefault("dark", bool(ui.dark))
+    options.setdefault("advanced_material", bool(getattr(ui, "advanced_material_active", False)))
+    return native_controls()[0](content=content, **options)
 
 
 class StylePicker:
@@ -279,6 +279,8 @@ class StylePicker:
 
     def open(self, event: Any = None) -> None:
         # 只允许一个活动选择器；记录打开上下文，按原生能力选择菜单实现和关闭路径。
+        # 菜单尚在缩回时再次展开，原生端直接沿当前轨迹反向。递增 motion_epoch 并撤销待提交值，
+        # 否则旧的关闭回调会把刚打开的菜单销毁，甚至提交用户已取消的选择。
         if self._native_panel is not None and self.closing and self._mounted():
             if self.is_busy() or getattr(self.ui, "_stopped", False):
                 return
@@ -440,6 +442,8 @@ class StylePicker:
         content = ft.Column(spacing=0, scroll=ft.ScrollMode.AUTO, controls=self.items)
         self.panel = liquid_surface(self.ui, content, role="picker", expand=True,
             border_radius=20, padding=MENU_PADDING, data="ui-version-picker-panel")
+        # page_frame 使用相对整个可用区域的四边比例。右、下两个值是到屏幕边缘的留距，
+        # 不能直接拿像素坐标当比例。改对齐方式时需同时复核 _layout_menu 的边缘约束。
         ax, ay = self.arrow_center
         half = COMPACT_DRAWN_SIZE / 2
         frame = page_frame(content=self.panel, opened=True, advanced_material=True,
@@ -616,6 +620,8 @@ class StylePicker:
         self._release_press(update=False)
         self.row.bgcolor = self.ui.palette.card
         self._update()
+        # 关闭动画期间列表选项或外部设置可能已经变化。和 _native_settled 一样，必须在移除
+        # 浮层后核对原值与当前页面，防止过期选择盖掉别处刚保存的设置。
         if (version in dict(self.choices) and self._same_context()
                 and self.get_value() == self.original_version
                 and not self.is_busy()

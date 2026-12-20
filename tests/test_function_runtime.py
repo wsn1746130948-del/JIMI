@@ -59,6 +59,31 @@ class FunctionRuntimeTests(unittest.TestCase):
         self.assertTrue(session.closed)
         self.assertIsNone(host._active)
 
+    def test_personalization_is_read_only_after_live_native_grant_is_rechecked(self):
+        for still_allowed in (True, False):
+            with self.subTest(still_allowed=still_allowed):
+                ui = self.make_ui("new")
+                host = ui._functions
+                opening = dict(self.opening(), permissions=["personalization.read"])
+                session = host.access.begin(opening)
+                event = {"id": "r1", "method": "personalization.get", "params": {}}
+                service = SimpleNamespace(function_events=AsyncMock(side_effect=[
+                    {"active": True, "events": [event], "granted": ["personalization.read"]},
+                    {"active": True, "events": [], "granted": ["personalization.read"] if still_allowed else []},
+                    {"active": False, "events": []}]), function_result=AsyncMock(), close_function=AsyncMock())
+                active = {"id": "fixture", "session": session, "opening": opening, "service": service}
+                host._active = active
+                result = {"interests": [{"category": "music", "label": "音乐"}]}
+                with patch("jimi_personalization.function_recommendation_summary", return_value=result) as read:
+                    asyncio.run(host._pump(active))
+                response = service.function_result.call_args.kwargs
+                if still_allowed:
+                    read.assert_called_once_with(ui)
+                    self.assertEqual(response, {"result": result})
+                else:
+                    read.assert_not_called()
+                    self.assertEqual(response["error"]["code"], "PERMISSION_DENIED")
+
     def test_all_theme_accents_apply_temporarily_and_restore(self):
         for style in ("legacy", "new", "millennium", "liquid"):
             with self.subTest(style=style):

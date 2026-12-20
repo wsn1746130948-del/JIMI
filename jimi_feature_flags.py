@@ -6,7 +6,30 @@
 """Small shared catalog for the server-controlled mobile feature switches."""
 from __future__ import annotations
 
+import mimetypes
 
+CHAT_UPLOAD_FLAGS = {"file": "chat_files", "image": "chat_images", "audio": "chat_audio",
+                     "voice": "chat_audio", "video": "chat_video"}
+
+
+def chat_upload_flags(kind, filename="", mime=""):
+    # 返回值中的开关需要全部满足。以“文件”发送一张照片仍需通过 chat_images，
+    # 语音气泡与音频附件共用 chat_audio。修改分类时同时检查发送按钮和服务器上传校验。
+    flag = CHAT_UPLOAD_FLAGS.get(kind) if isinstance(kind, str) else None
+    if kind != "file":
+        return (flag,) if flag else ()
+    keys = [flag]
+    # The generic file picker also accepts media. Apply both choices even
+    # when the picker only supplies application/octet-stream.
+    guessed, _ = mimetypes.guess_type(str(filename).rsplit("/", 1)[-1])
+    for value in (guessed, mime):
+        category = str(value or "").partition("/")[0].lower()
+        if category in ("image", "audio", "video") and CHAT_UPLOAD_FLAGS[category] not in keys:
+            keys.append(CHAT_UPLOAD_FLAGS[category])
+    return tuple(keys)
+# 每行依次为持久化键、名称、管理页分组、父开关、是否保留固定位置。
+# 分组只帮助管理员找开关，真正的依赖由 parent 指定。例如同组内两项可以各自开关。
+# 改显示文案时保留 key，否则旧设备和已保存的开关会把它当成默认开启的新功能。
 _ROWS = (
     ("chat", "聊天主界面", "主界面", "", True),
     ("search", "搜索主界面", "主界面", "", True),
@@ -16,11 +39,14 @@ _ROWS = (
     ("add_friend", "添加好友与入群申请", "聊天", "chat", False),
     ("create_group", "创建群聊", "聊天", "groups", False),
     ("private_chat", "临时加密聊天", "聊天", "friends", False),
-    ("send_messages", "发送消息", "聊天", "chat", False),
-    ("chat_images", "发送聊天照片", "聊天", "send_messages", False),
+    ("send_messages", "发送消息（总开关）", "聊天", "chat", False),
     ("chat_wallpaper", "聊天背景设置", "聊天", "chat", False),
     ("group_settings", "群聊设置", "聊天", "groups", False),
     ("group_assistant", "小基米群助手", "聊天", "groups", False),
+    ("chat_images", "发送聊天图片", "聊天附件", "send_messages", False),
+    ("chat_audio", "上传音频与语音消息", "聊天附件", "send_messages", False),
+    ("chat_video", "上传视频", "聊天附件", "send_messages", False),
+    ("chat_files", "上传文件", "聊天附件", "send_messages", False),
     ("local_search", "内容库搜索", "搜索", "search", False),
     ("ai_search", "基米思考", "搜索", "search", False),
     ("web_search", "联网搜索", "搜索", "search", False),
@@ -45,6 +71,21 @@ _ROWS = (
     ("wallpaper", "主界面背景设置", "外观", "appearance", False),
     ("ai_model", "AI 模型选择", "搜索偏好", "search_preferences", False),
     ("search_engine", "搜索引擎选择", "搜索偏好", "search_preferences", False),
+    ("oxygen", "JIMI Oxygen", "JIMI Oxygen", "", False),
+    ("edition_switch", "显示 Oxygen／Hydrogen 切换按钮", "JIMI Oxygen", "oxygen", False),
+    ("oxygen_life", "生活", "JIMI Oxygen", "oxygen", True),
+    ("oxygen_feed", "首页信息流", "JIMI Oxygen", "oxygen", True),
+    ("oxygen_feed_search", "搜索首页帖子", "JIMI Oxygen", "oxygen_feed", False),
+    ("oxygen_publish", "发布帖子", "JIMI Oxygen", "oxygen_feed", False),
+    ("oxygen_publish_video", "发布视频帖子", "JIMI Oxygen", "oxygen_publish", False),
+    ("oxygen_likes", "帖子点赞", "JIMI Oxygen", "oxygen_feed", False),
+    ("oxygen_favorites", "帖子收藏", "JIMI Oxygen", "oxygen_feed", False),
+    ("oxygen_share", "转发首页内容", "JIMI Oxygen", "oxygen_feed", False),
+    ("oxygen_anime", "番剧推荐与站内播放", "JIMI Oxygen", "oxygen_feed", False),
+    ("oxygen_assistant", "小基米对话", "JIMI Oxygen", "oxygen", False),
+    ("oxygen_voice", "小基米语音转文字", "JIMI Oxygen", "oxygen_assistant", False),
+    ("oxygen_ai_forward", "转发给小基米", "JIMI Oxygen", "oxygen_assistant", False),
+    ("oxygen_ai_history", "小基米最近对话", "JIMI Oxygen", "oxygen_assistant", False),
 )
 FEATURE_SPECS = tuple(dict(zip(("key", "label", "group", "parent", "fixed"), row)) for row in _ROWS)
 DEFAULT_FLAGS = {item["key"]: True for item in FEATURE_SPECS}

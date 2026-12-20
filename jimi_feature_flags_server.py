@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 import threading
 
-from jimi_feature_flags import FEATURE_SPECS, normalize_flags, effective_enabled
+from jimi_feature_flags import FEATURE_SPECS, normalize_flags, effective_enabled, chat_upload_flags
 
 
 class FeatureFlagStore:
@@ -47,6 +47,8 @@ class FeatureFlagStore:
 
     # 先检查预期修订号，再在同目录写临时文件并原子替换；无变化不触盘。
     def update(self, patch, expected_revision=None):
+        # 本机窗口和远控都可能提交修改。携带 expected_revision 的调用者必须基于当前版本编辑，
+        # 遇到冲突先重新读取再应用用户选择，直接去掉版本检查重试会覆盖其他管理员的新设置。
         normalize_flags(patch, strict=True)
         with self.lock:
             flags = self._read()
@@ -73,6 +75,8 @@ class FeatureFlagStore:
 
 # Account access, policies, update recovery, admin and session cleanup remain
 # reachable independently of whether their optional mobile entries are shown.
+# 表中键是 Flask endpoint，通常是视图函数名。改函数名或改用蓝图时一并核对这里。
+# 同一路由需要根据目标、消息类型等判断多个开关时，在下方请求钩子里补充动态条件。
 _ENDPOINTS = {
     "get_friends": "chat", "add_friend": "add_friend", "respond_friend_request": "add_friend",
     "search_group": "add_friend", "request_group_join": "add_friend", "respond_group_request": "add_friend",
@@ -92,7 +96,7 @@ _ENDPOINTS = {
 
 # 功能开关用于业务可用性，不替代账号权限；会话离开及更新恢复入口独立保留。
 def install_feature_flag_routes(app, store):
-    from flask import jsonify, request
+    from flask import g, jsonify, request
 
     @app.get("/api/mobile/features")
     def mobile_features():
@@ -117,8 +121,28 @@ def install_feature_flag_routes(app, store):
             keys.append("groups" if data.get("target_type") == "group" else "friends")
             if endpoint == "send_msg":
                 keys.append("send_messages")
-                if data.get("content_type") == "image":
-                    keys.append("chat_images")
+                share = data.get("share_data")
+                if data.get("content_type") == "share" and isinstance(share, dict):
+                    if share.get("kind") in ("oxygen_post", "anime_subject"):
+                        keys.append("oxygen_share")
+                    if share.get("kind") == "anime_subject":
+                        keys.append("oxygen_anime")
+                keys.extend(chat_upload_flags(data.get("content_type")))
+        if endpoint == "upload_chat_attachment":
+            keys.extend(("groups" if request.form.get("target_type") == "group" else "friends",
+                         "send_messages"))
+            upload = request.files.get("file")
+            keys.extend(chat_upload_flags(request.form.get("kind"), getattr(upload, "filename", ""),
+                                          getattr(upload, "mimetype", "")))
+            # 读完文件头必须归位，否则真正入库时会丢失文件起始字节。这里与发送已上传附件时
+            # 使用同一套媒体分类规则，增加文件格式时同步查看 jimi_chat_media_server。
+            if upload is not None and request.form.get("kind") == "file":
+                from jimi_chat_media_server import detected_media_category
+                category = detected_media_category(upload.stream.read(64))
+                upload.stream.seek(0)
+                keys.extend(chat_upload_flags(category))
+        # 即使关闭新密聊也应允许现有双方发出 leave，以便清理中继房间。类似地，
+        # 新加会话类开关要分别考虑禁止进入和允许退出两条路径。
         if endpoint == "private_chat_relay" and (request.view_args or {}).get("op") != "leave":
             keys.append("private_chat")
         if request.path in {"/api/background/messages", "/api/background/register"}:
@@ -129,6 +153,7 @@ def install_feature_flag_routes(app, store):
             snapshot = store.snapshot()
         except (OSError, ValueError, TypeError):
             return jsonify(status="error", msg="功能配置暂时无法读取"), 503
+        g.mobile_feature_flags = snapshot["flags"]
         for key in keys:
             if not effective_enabled(snapshot["flags"], key):
                 return jsonify(status="error", code="FEATURE_DISABLED", feature=key,
@@ -154,6 +179,9 @@ def build_feature_flags_tab(parent, store):
         if item["group"] != last_group:
             last_group = item["group"]
             ctk.CTkLabel(scroll, text=last_group, font=("Arial", 16, "bold")).pack(anchor="w", pady=(12, 6))
+            if last_group == "聊天附件":
+                ctk.CTkLabel(scroll, text="各类型可单独关闭。发送消息总开关关闭时，聊天只读。",
+                             wraplength=480, justify="left").pack(anchor="w", padx=8, pady=(0, 5))
         control = ctk.CTkSwitch(scroll, text=item["label"])
         control.pack(anchor="w", padx=8, pady=5)
         controls[item["key"]] = control

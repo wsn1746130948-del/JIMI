@@ -111,6 +111,8 @@ class GroupAssistantEngine:
         with self._condition:
             if self._closed:
                 return False
+            # 这里排的是群内消息 ID。pending、inflight 和有上限的 _seen 依次覆盖排队、执行、
+            # 近期已处理三个阶段。跨进程或更久的重试还要依靠 123.py 里的 ai_event_id 检查。
             key = group_id, message_id
             if key in self._seen:
                 self._seen.move_to_end(key)
@@ -156,6 +158,8 @@ class GroupAssistantEngine:
                     if mention is not None:
                         selected = group_id, group, (mention,), True
                         break
+                    # 连续发言会推迟 auto_ready_at，任务完成后则更新 cooldown_until。只有两者都到期
+                    # 才处理合并后的普通发言。若只想调节连发合并窗口，改去抖时长即可，保留冷却限制。
                     due = max(group.auto_ready_at, group.cooldown_until)
                     if due <= now and automatic is None:
                         automatic = (group_id, group,
@@ -319,6 +323,8 @@ def parse_conversation_decision(answer: Any, *, strict: bool = False) -> tuple[s
     Malformed output never sends a message or silently ends a live session.
     A legacy reply-only object is a valid decision with end_session=False.
     """
+    # 输出协议允许模型判断“无需插话”，也允许独立请求结束本次会话。strict 模式将格式错误
+    # 和合法的沉默分开，让调用方可以分别处理推理失败与 no_reply 的额度结算。
     def invalid():
         if strict:
             raise ValueError("群助手返回了无效的聊天判断")

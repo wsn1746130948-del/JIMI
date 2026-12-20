@@ -7,6 +7,9 @@ from pathlib import Path
 
 
 def init_keys(private_path, public_path):
+    # 这组公私钥的使用范围跨越手机更新、功能包目录与管理端服务器身份证明。
+    # 迁移 VPS 时先核对原服务端签名文件和客户端内置公钥。Android 系统检查的
+    # APK 签名由构建工具另外管理，替换其中一套无法修复另一套的签名不匹配。
     # 显式初始化固定信任身份；排他创建防止误覆盖，私钥必须留在服务端且不能进入 APK/下载目录。
     # 两个文件顺序创建并非跨文件事务，第二步失败时应保留原私钥排查，不得直接重新生成替换。
     from cryptography.hazmat.primitives.asymmetric import rsa

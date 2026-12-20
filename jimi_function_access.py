@@ -20,7 +20,7 @@ from jimi_functions_protocol import FUNCTION_PERMISSIONS, SDK_METHOD_PERMISSIONS
 
 MAX_RESPONSE_BYTES = 192 * 1024
 MAX_ROOM_HANDLES = 512
-DATA_METHODS = frozenset({"account.get", "search.history.list", "chat.conversations.list",
+DATA_METHODS = frozenset({"account.get", "personalization.get", "search.history.list", "chat.conversations.list",
                           "chat.messages.list", "ai.history.list", "ai.usage.get"})
 
 
@@ -84,10 +84,13 @@ class FunctionSession:
                 or len(set(permissions)) != len(permissions)):
             raise FunctionAccessError("INVALID_MANIFEST", "功能权限或包标识无效")
         self.ui = ui
+        # 用户退出再用相同的账号登录时，手机号和存储范围可能完全一样。
+        # 同时保存这次登录的对象引用以及当时的 UID，供 check 识别旧窗口的异步请求。
         self.scope = ui._cache_scope()
         self.phone = ui.phone
         self.server = ui.api.base_url
         self._login_session = getattr(ui, "session", None)
+        self._login_uid = self._login_session.get("uid") if isinstance(self._login_session, dict) else None
         self.function_id = function_id
         self.package_digest = package_digest
         self.permissions = frozenset(permissions)
@@ -102,7 +105,8 @@ class FunctionSession:
         # 只接受原生会话返回的授权快照；在 await 后再调用一次可阻止迟到数据回填新账号。
         ui = self.ui
         if (self.closed or not self.phone or self.scope != ui._cache_scope() or self.phone != ui.phone
-                or self.server != ui.api.base_url or self._login_session is not getattr(ui, "session", None)):
+                or self.server != ui.api.base_url or self._login_session is not getattr(ui, "session", None)
+                or (isinstance(self._login_session, dict) and self._login_session.get("uid") != self._login_uid)):
             self.close()
             raise FunctionAccessError("SESSION_REVOKED", "账号已切换或功能已关闭，请重新打开")
         if (getattr(ui, "_stopped", False) or getattr(ui, "_full_account_ban", False)
@@ -127,7 +131,8 @@ class FunctionSession:
             params = {}
         if not isinstance(params, dict):
             raise FunctionAccessError("INVALID_ARGUMENTS", "接口参数必须为对象")
-        handlers = {"account.get": self._account, "search.history.list": self._search_history,
+        handlers = {"account.get": self._account, "personalization.get": self._recommendations,
+                    "search.history.list": self._search_history,
                     "chat.conversations.list": self._conversations, "chat.messages.list": self._messages,
                     "ai.history.list": self._ai_history, "ai.usage.get": self._ai_usage}
         try:
@@ -138,6 +143,13 @@ class FunctionSession:
         if len(json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf8")) > MAX_RESPONSE_BYTES:
             raise FunctionAccessError("RESPONSE_TOO_LARGE", "记录过大，请减少每页数量")
         return result
+
+    def _recommendations(self, params):
+        # 权限允许小功能向宿主请求摘要，实际可见字段仍由个性化模块按当前设置裁剪。
+        # 扩展返回值先看 function_recommendation_summary，不要直接返回用户画像缓存。
+        _no_args(params)
+        from jimi_personalization import function_recommendation_summary
+        return function_recommendation_summary(self.ui)
 
     def _account(self, params):
         _no_args(params)
@@ -183,6 +195,9 @@ class FunctionSession:
         return target[:160]
 
     def _conversations(self, params):
+        # 只列当前账号已有的普通聊天缓存。每次返回一页时记下本次运行认可的句柄，
+        # _messages 据此找回缓存键。小功能不能指定任意缓存名称或触发服务器补拉。
+        # 达到 MAX_ROOM_HANDLES 后，较早的句柄需要重新通过会话列表获取。
         offset, limit = _page(params)
         db = self._db()
         try:

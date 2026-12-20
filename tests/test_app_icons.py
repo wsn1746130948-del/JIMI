@@ -44,6 +44,16 @@ class AppIconTests(TestCase):
                 self.assertIn("新图标", ui_test_support.labels(picker.overlay))
                 picker.dispose()
 
+    def test_only_flet_services_are_mounted_and_the_bridge_is_reused(self):
+        registry = self.ui.page._services
+        self.ui.page.attach(registry)
+        self.assertIs(self.ui._app_icon_service(), self.native)
+        self.assertFalse(any(item is self.native for item in registry._services))
+        self.ui._native_updater = None
+        service = self.ui._app_icon_service()
+        self.assertIs(self.ui._app_icon_service(), service)
+        self.assertEqual(sum(item is service for item in registry._services), 1)
+
     def test_success_persists_and_changes_checks_without_reentering_page(self):
         self.ui.open_appearance_page()
         scene = self.ui._secondary_stack[-1]
@@ -114,7 +124,7 @@ class AppIconTests(TestCase):
 
             self.native.launcher_icon_state.side_effect = delayed_state
             query = asyncio.create_task(self.ui._load_app_icon())
-            await started.wait()
+            await asyncio.wait_for(started.wait(), 3)
             await self.ui.change_app_icon("cat")
             finish.set()
             await query
@@ -133,7 +143,7 @@ class AppIconTests(TestCase):
 
             self.native.set_launcher_icon.side_effect = delayed_switch
             switch = asyncio.create_task(self.ui.change_app_icon("cat"))
-            await started.wait()
+            await asyncio.wait_for(started.wait(), 3)
             await self.ui.change_app_icon("classic")
             finish.set()
             await switch

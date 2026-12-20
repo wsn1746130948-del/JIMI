@@ -348,6 +348,8 @@ class _Compose(_Screen):
                     raise ValueError("请选择问题类型，并填写 1 至 5000 字的反馈。")
                 journal, cursor, diagnostics, log_unavailable = None, 0, "", False
                 if category == "bug":
+                    # 只有缺陷反馈读取诊断摘要。读不到日志仍允许提交用户自己的说明和图，
+                    # 避免“记录异常的模块出错”反过来阻断反馈入口。
                     journal = self.ui._feedback_log
                     try:
                         cursor, diagnostics = await asyncio.to_thread(journal.snapshot)

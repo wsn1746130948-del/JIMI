@@ -35,22 +35,25 @@ class AIConfigPackagingTests(unittest.TestCase):
         self.root = Path(self.temp.name)
 
     def synthetic_project(self):
+        (self.root / "assets").mkdir()
         for name in build_apk.REQUIRED_APP_FILES:
+            (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             (self.root / name).write_text("offline fixture", encoding="utf-8")
         (self.root / "pyproject.toml").write_text(
             '[tool.flet.app]\nexclude = [".git", "tests"]\n', encoding="utf-8")
-        (self.root / "assets").mkdir()
         return self.root
 
     def test_new_ai_module_is_required_but_configuration_is_excluded(self):
         root = self.synthetic_project()
         (root / "ai_services_db.json").write_text('{"test":"fake key"}', encoding="utf-8")
+        (root / "speech_services_db.json").write_text('{"test":"fake key"}', encoding="utf-8")
         (root / "ai_services").mkdir()
         (root / "ai_services" / ("a" * 64 + ".json")).write_text("sealed fixture", encoding="utf-8")
         self.assertIn("jimi_ai.py", build_apk.REQUIRED_APP_FILES)
         excluded = build_apk.packaging_exclusions(root)
         self.assertNotIn("jimi_ai.py", excluded)
         self.assertIn("ai_services_db.json", excluded)
+        self.assertIn("speech_services_db.json", excluded)
         self.assertIn("ai_services", excluded)
         self.assertFalse(set(build_apk.REQUIRED_APP_FILES) & set(excluded))
 
@@ -64,14 +67,14 @@ class AIConfigPackagingTests(unittest.TestCase):
         config = tomllib.loads((REPOSITORY / "pyproject.toml").read_text(encoding="utf-8"))
         excluded = config["tool"]["flet"]["app"]["exclude"]
         cleaned = config["tool"]["flet"]["cleanup"]["app_files"]
-        for name in ("ai_services_db.json", "ai_services"):
+        for name in ("ai_services_db.json", "speech_services_db.json", "ai_services"):
             self.assertIn(name, excluded)
             self.assertTrue(any(fnmatch.fnmatchcase(name, pattern) for pattern in cleaned), name)
         self.assertNotIn("jimi_ai.py", excluded)
         self.assertFalse(any(fnmatch.fnmatchcase("jimi_ai.py", pattern) for pattern in cleaned))
 
     def test_post_build_check_rejects_private_ai_files(self):
-        for name in ("ai_services_db.json", "ai_services/" + "a" * 64 + ".json"):
+        for name in ("ai_services_db.json", "speech_services_db.json", "ai_services/" + "a" * 64 + ".json"):
             with self.subTest(name=name):
                 inner = io.BytesIO()
                 with zipfile.ZipFile(inner, "w") as app:
@@ -86,7 +89,7 @@ class AIConfigPackagingTests(unittest.TestCase):
         paths = ["ai_services_db.json", "ai_services/" + "a" * 64 + ".json", "jimi_ai.py"]
         result = subprocess.run(["git", "check-ignore", "--no-index", "--stdin", "-z"],
                                 input=("\0".join(paths) + "\0").encode("utf-8"),
-                                cwd=REPOSITORY, capture_output=True, check=False)
+                                env=os.environ.copy(), cwd=REPOSITORY, capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(set(result.stdout.decode("utf-8").rstrip("\0").split("\0")), set(paths[:2]))
 
@@ -94,6 +97,7 @@ class AIConfigPackagingTests(unittest.TestCase):
         self.assertTrue(is_hot_path("jimi_ai.py"))
         self.assertTrue(is_hot_path("jimi_ai.pyc"))
         self.assertFalse(is_hot_path("ai_services_db.json"))
+        self.assertFalse(is_hot_path("speech_services_db.json"))
         self.assertFalse(is_hot_path("ai_services/" + "a" * 64 + ".json"))
 
     def test_manual_and_automatic_cleanup_keep_ai_configuration(self):

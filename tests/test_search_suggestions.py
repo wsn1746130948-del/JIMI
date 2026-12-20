@@ -363,6 +363,46 @@ class SearchSuggestionTests(unittest.TestCase):
         self.assertIsNone(state.task)
         self.assertFalse(self.tasks("_read_recommendation_apps"))
 
+    def test_search_visits_new_topics_in_one_stay_and_welcome_uses_the_same_interests(self):
+        import jimi_personalization as p
+
+        ui = self.ui
+        self.mount_signed_in("oxygen")
+        set_consent(ui, True)
+        active = ui._personal_interest
+        active.loaded = True
+        p._choice(ui).update(installed_apps=True, installed_read=True, app_usage=True)
+        active.installed_access = active.usage_access = "granted"
+        active.installed = {key: .8 for key in ("app_weread", "app_bandlab", "app_bilibili",
+            "game_honor_of_kings", "app_pydroid", "app_duolingo", "app_xiachufang", "travel_hiking")}
+        active.usage = {"game_honor_of_kings": 1, "app_bilibili": .9}
+        ui.show_primary("search", animate=False)
+        search = ui._search_suggestions
+        queries = [search.query()]
+
+        async def tick(seconds):
+            if seconds == search.interval:
+                if len(queries) > 1 or search.query() != queries[0]:
+                    queries.append(search.query())
+                if len(queries) == 12:
+                    search.set_active(False)
+
+        with patch("jimi_search_suggestions.asyncio.sleep", side_effect=tick):
+            asyncio.run(search._rotate(search.rotation))
+        self.assertEqual(len(set(queries)), 12, queries)
+        self.assertEqual(active.questions.visits["search"], 1)
+        labels = ("微信读书", "BandLab", "哔哩哔哩", "王者荣耀", "Pydroid", "多邻国", "下厨房", "徒步")
+        self.assertGreaterEqual(sum(any(label in text for text in queries) for label in labels), 6)
+
+        assistant = ui._oxygen_search
+        questions = []
+        for _ in range(4):
+            assistant._select(1, animate=False)
+            questions.extend(assistant._suggestion_choices.values())
+            assistant._select(2, animate=False)
+        self.assertEqual(len(set(questions)), 12, questions)
+        self.assertGreaterEqual(sum(any(label in item for item in questions) for label in labels), 6)
+
     @patch("jimi_personalization.suggestions", return_value=("千与千寻", "机器人技术"))
     def test_focus_and_draft_pause_rotation(self, candidates):
         ui = self.ui
@@ -555,17 +595,27 @@ class SearchSuggestionTests(unittest.TestCase):
                 assistant._select(1, animate=False)
                 return set(assistant._suggestion_choices.values())
 
-            first, second = visit(), visit()
-            self.assertEqual(len(first), 3)
-            self.assertEqual(len(second), 3)
-            self.assertTrue(first.isdisjoint(second))
-            self.assertFalse(visit())
-            self.assertFalse(visit())
+            shown = set()
+            for _ in range(4):
+                slate = visit()
+                self.assertEqual(len(slate), 3)
+                self.assertTrue(shown.isdisjoint(slate))
+                shown.update(slate)
+            # With no personal signals, public starters can fill several visits.
+            # Once all are cooling down, never recycle the first three to fill a row.
+            for _ in range(10):
+                slate = visit()
+                self.assertTrue(shown.isdisjoint(slate))
+                if not slate:
+                    break
+                shown.update(slate)
+            else:
+                self.fail("Public fallback should be bounded")
 
             profile.record_text(ui, "search", "原神圣遗物怎么配")
             revised = visit()
             self.assertTrue(any("圣遗物" in question for question in revised), revised)
-            self.assertTrue(revised.isdisjoint(first | second))
+            self.assertTrue(revised.isdisjoint(shown))
 
             clock.return_value += 31 * 60
             self.assertTrue(visit())

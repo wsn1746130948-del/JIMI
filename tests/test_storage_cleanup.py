@@ -117,6 +117,20 @@ class StorageCleanupTests(unittest.TestCase):
         self.assertFalse(orphan.exists())
         self.assertFalse(sent.exists())
 
+    def test_old_download_partials_are_cleaned_in_protected_scopes(self):
+        digest = "b" * 64
+        prefix = f"chat_media/{self.scope}/{digest}"
+        old = self.file(prefix + ".partial")
+        orphan = self.file(prefix + "-" + "a" * 32 + ".partial")
+        fresh = self.file(prefix + "-" + "c" * 32 + ".partial", age=120)
+        leased = self.file(prefix + "-" + "d" * 32 + ".partial")
+        complete = self.file(prefix + ".wav")
+        protect_cache_path(leased)
+        result = self.cleaner(protected_media_scopes=(self.scope,)).clean()
+        self.assertEqual(result.deleted_files, 2)
+        self.assertFalse(old.exists() or orphan.exists())
+        self.assertTrue(fresh.exists() and leased.exists() and complete.exists())
+
     def test_manual_cleanup_removes_redownloadable_audio_without_removing_photos(self):
         audio_url = self.base + "/api/chat_attachment/" + "e" * 48
         audio = self.file(f"chat_media/{self.scope}/{hashlib.sha256(audio_url.encode()).hexdigest()}.wav")

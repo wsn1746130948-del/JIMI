@@ -165,6 +165,8 @@ class _Settings:
             self.ui._group_assistant_settings_dialog = None
 
     async def save(self, _: Any = None) -> None:
+        # 这里保存的是群级配置。谁能开启聊天模式、何时开始监听和如何扣群主额度
+        # 还要核对服务端与 jimi_group_assistant；仅改变选项的可见性不能改变执行权限。
         # 去除无效名称并复核权限，再提交服务端；只有仍在同一设置上下文才更新群摘要和关闭弹窗。
         if not self.current() or self.busy:
             return

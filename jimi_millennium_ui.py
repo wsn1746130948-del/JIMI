@@ -280,6 +280,8 @@ def glossy_icon(data: Any, size: float = 22, color: str | None = None) -> ft.Con
         kind = name.lower() if name.lower() in _ICON_SHAPES else _ICON_LOOKUP.get(name.upper())
     if kind is None:
         return ft.Icon(data, size=size, color=color or _COBALT)
+    # 图标绘制采用有限几种配色，白色标题栏图标和危险操作有各自的分支。
+    # 给业务按钮传入任意颜色不一定直接变成填色，要对照 _glossy_icon_source 的处理。
     palette = ("#FFFFFF" if color == "#FFFFFF" else "#4B6D87" if color in ("#4B6D87", "#769DBC")
                else "#CE443A" if color == "#CE443A" else None)
     return _mark(ft.Image(
@@ -528,6 +530,8 @@ def decorate_navigation(ui: Any, navigation: ft.Container) -> ft.Container:
         recoil.border = _bevel("#6F9DC3")
         recoil.shadow = _surface_shadow(4)
         _mark(recoil, "navigation")
+    # 轨道、选中底板和文字是不同层。调整它们的遮挡次序时重排同一批对象，
+    # 让主程序保留的 _nav_selector 和回弹动画引用仍指向实际显示的对象。
     track = getattr(ui, "_nav_track", None)
     selector = getattr(ui, "_nav_selector", None)
     if isinstance(track, ft.Stack) and any(control is selector for control in track.controls):
@@ -687,6 +691,8 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
         visited.add(id(control))
         if getattr(control, "data", None) == "ui-version-selector":
             return control
+        # 已由 _mark 标出角色的表面按角色处理，未标记的通用容器才按原底色推断风格。
+        # 新建带特殊高光的容器应先考虑标记角色，避免第二次遍历时被当成普通卡片重涂。
         role = getattr(control, "_millennium_role", None)
         if role in {"wallpaper", "portrait", "native-back"} or isinstance(control, ft.Image):
             return control
@@ -841,7 +847,8 @@ def appearance_page(ui: Any, replace: bool = False) -> None:
         content=ft.Column(expand=True, spacing=0, controls=[
             ui_header(ui, "外观", back=ui.go_back),
             ft.ListView(expand=True, spacing=12, padding=ft.Padding(16, 4, 16, 22),
-                        controls=[ui._ui_version_selector(), ui.app_icon_settings_card()]),
+                        controls=[ui._ui_version_selector(), ui.app_icon_settings_card(),
+                                  ui._floating_shortcuts.settings_card()]),
         ]),
     )
     normalize_tree(ui, view)

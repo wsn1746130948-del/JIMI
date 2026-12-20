@@ -48,23 +48,25 @@ class LiquidSettings {
   final Color? surfaceColor, surfaceOverlayColor;
   final bool softHighlight;
 
-  LiquidSettings withInteraction(double value, Offset location) =>
-      LiquidSettings(
-        blurRadius: blurRadius,
-        saturation: saturation,
-        lensHeight: lensHeight,
-        lensAmount: lensAmount,
-        dispersion: dispersion,
-        dark: dark,
-        highlight: highlight,
-        highlightBlendMode: highlightBlendMode,
-        press: value,
-        pointer: location,
-        innerShadow: innerShadow,
-        surfaceColor: surfaceColor,
-        surfaceOverlayColor: surfaceOverlayColor,
-        softHighlight: softHighlight,
-      );
+  LiquidSettings withInteraction(double value, Offset location) {
+    if (value == press && location == pointer) return this;
+    return LiquidSettings(
+      blurRadius: blurRadius,
+      saturation: saturation,
+      lensHeight: lensHeight,
+      lensAmount: lensAmount,
+      dispersion: dispersion,
+      dark: dark,
+      highlight: highlight,
+      highlightBlendMode: highlightBlendMode,
+      press: value,
+      pointer: location,
+      innerShadow: innerShadow,
+      surfaceColor: surfaceColor,
+      surfaceOverlayColor: surfaceOverlayColor,
+      softHighlight: softHighlight,
+    );
+  }
 
   /// Regular, readable control material. This is our cross-platform tuning,
   /// not an Apple system material. It changes the optical shell only: the
@@ -317,7 +319,15 @@ class LiquidProgram {
     required double pixelScale,
     required LiquidSettings settings,
     List<double> basis = const [1, 0, 0, 1],
+    bool originOnly = false,
   }) {
+    if (originOnly) {
+      // Each lens owns its shader. During pure translation only u_rect.xy
+      // changes; the engine still snapshots this frame's live backdrop.
+      shader.setFloat(2, rect.left);
+      shader.setFloat(3, rect.top);
+      return;
+    }
     final values = <double>[
       rect.left,
       rect.top,
@@ -330,9 +340,7 @@ class LiquidProgram {
       radii.bottomLeft.x * pixelScale,
       math.max(settings.lensHeight, 0) * pixelScale,
       math.max(settings.lensAmount, 0) * pixelScale,
-      0,
       settings.dispersion ? 1.0 : 0,
-      1,
     ];
     // Float slots 0/1 and sampler slot 0 belong to the engine, not Dart.
     for (int i = 0; i < values.length; i++) {
@@ -434,6 +442,8 @@ class LiquidTransformClock {
   static final _budget = LiquidMotionBudget();
   static final _ticker = Ticker((_) {
     _tickCount++;
+    // 监听器可能在通知期间卸载，例如前一个回调使整页离场。用快照遍历避免集合被修改，
+    // 每次调用前再确认仍有订阅，这样不会请求已经销毁的表面重绘。
     for (final listener in List<VoidCallback>.of(_listeners.keys)) {
       if (_listeners.containsKey(listener)) listener();
     }
@@ -566,6 +576,8 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
     }
   }
 
+  // 祖先移动时即使本地尺寸没有改变，透镜映射到背景的区域也已经改变。
+  // 只标记 RenderObject 需要重绘，不在每个滚动事件里重建按钮、文本或整页布局。
   void _repaint() {
     if (!_paintEnabled) return;
     final render = _paintKey.currentContext?.findRenderObject();
@@ -590,6 +602,8 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
       _ancestorMotion = ancestor;
       _ancestorMotion?.addListener(_repaint);
     }
+    // 页面滑动和列表滚动是独立的位移来源。前者由上方的祖先动画通知，后者跟随当前
+    // ScrollPosition。越界回弹时仍要采样新坐标，不能在达到列表末端时撤掉监听。
     final position = Scrollable.maybeOf(context)?.position;
     if (position != _scrollPosition) {
       _scrollPosition?.removeListener(_repaint);
@@ -620,19 +634,22 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
   @override
   Widget build(BuildContext context) {
     // build 选择材质/无障碍回退，不驱动动画；不支持 Impeller 时高级材质保留可操作的实色内容。
-    final media = MediaQuery.maybeOf(context);
+    // IME insets do not change the optical material. Subscribe only to the
+    // accessibility inputs it uses; moving lenses still repaint in screen space.
+    final highContrast = widget.advancedMaterial && MediaQuery.highContrastOf(context);
+    final reduceMotion = widget.advancedMaterial && MediaQuery.disableAnimationsOf(context);
     LiquidSettings resolve(LiquidSettings settings, {bool fallback = false}) {
       if (!widget.advancedMaterial) return settings;
       return widget.materialRole == LiquidMaterialRole.selector
           ? settings.advancedSelector(
-              highContrast: media?.highContrast ?? false,
+              highContrast: highContrast,
               reduceTransparency: fallback || widget.reduceTransparency,
-              reduceMotion: media?.disableAnimations ?? false,
+              reduceMotion: reduceMotion,
             )
           : settings.advancedRegular(
-              highContrast: media?.highContrast ?? false,
+              highContrast: highContrast,
               reduceTransparency: fallback || widget.reduceTransparency,
-              reduceMotion: media?.disableAnimations ?? false,
+              reduceMotion: reduceMotion,
             );
     }
 
@@ -667,12 +684,28 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
       }
       return Opacity(opacity: 0, child: widget.child);
     }
+    final base = widget.settings;
+    final material = resolve(base);
+    final readSettings = widget.paintSettings;
+    LiquidSettings? lastInput;
+    LiquidSettings? lastMaterial;
+    LiquidSettings readMaterial() {
+      final current = readSettings!();
+      if (!widget.advancedMaterial) return current;
+      // Content scroll and ancestor slides change lens geometry every frame,
+      // while most cards retain the very same tint, pointer and pressure.
+      if (identical(current, base)) return material;
+      if (current == lastInput) return lastMaterial!;
+      lastInput = current;
+      return lastMaterial = resolve(current);
+    }
+
     return _LiquidRenderWidget(
       key: _paintKey,
       shader: _shader!,
       highlightShader: _highlightShader!,
       interactiveShader: _interactiveShader!,
-      settings: resolve(widget.settings),
+      settings: material,
       borderRadius: widget.borderRadius,
       dpr: MediaQuery.maybeDevicePixelRatioOf(context) ?? 1,
       backdropKey:
@@ -680,9 +713,7 @@ class _LiquidSurfaceState extends State<LiquidSurface> {
           (widget.backdropGrouped
               ? BackdropGroup.of(context)?.backdropKey
               : null),
-      paintSettings: widget.paintSettings == null
-          ? null
-          : () => resolve(widget.paintSettings!.call()),
+      paintSettings: readSettings == null ? null : readMaterial,
       snapshotOrigin: SnapshotSpace.of(context),
       child: widget.child,
     );
@@ -784,6 +815,14 @@ class RenderLiquidSurface extends RenderProxyBox {
   Size? _innerShadowSize;
   BorderRadius? _innerShadowRadii;
   double? _innerShadowPress;
+  // Edge lighting uses local geometry. Moving the card changes the lens
+  // coordinates every frame but leaves this shader and stroke unchanged.
+  (ui.FragmentShader, Size, BorderRadius, double, double, bool, BlendMode)?
+      _edgePaintInputs;
+  Paint? _edgePaint;
+  Paint? _pressPaint;
+  Offset? _lastPointer;
+  double? _lastPointerRadius, _lastPress;
   int _widgetUpdateCount = 0;
   int _layoutCount = 0;
   int _paintCount = 0;
@@ -814,6 +853,8 @@ class RenderLiquidSurface extends RenderProxyBox {
   @visibleForTesting
   ui.ImageFilter? get debugLensFilter => _lensFilter;
   @visibleForTesting
+  Paint? get debugEdgePaint => _edgePaint;
+  @visibleForTesting
   Path? get debugInnerShadowPath => _innerShadowPath;
 
   @override
@@ -842,6 +883,7 @@ class RenderLiquidSurface extends RenderProxyBox {
         identical(_snapshotOrigin, snapshotOrigin))
       return;
     if (!identical(_shader, shader)) _lensFilter = null;
+    if (!identical(_interactiveShader, interactiveShader)) _pressPaint = null;
     _shader = shader;
     _highlightShader = highlightShader;
     _interactiveShader = interactiveShader;
@@ -865,6 +907,8 @@ class RenderLiquidSurface extends RenderProxyBox {
         _inputSaturation != _settings.saturation ||
         _inputDpr != _dpr;
     if (inputChanged) _cacheInputFilter();
+    // 磨砂和折射由不同参数控制。Oxygen 内容卡可以把 blurRadius 设为零并保留折射；
+    // 若把无模糊当作关闭整层的条件，就会连同边缘透镜一起移除。
     final hasLens = _settings.lensHeight > 0 && _settings.lensAmount > 0;
     if (!hasLens) {
       // The reference Lens effect is identity when either optical dimension
@@ -890,16 +934,22 @@ class RenderLiquidSurface extends RenderProxyBox {
         matrix.entry(0, 1),
         matrix.entry(1, 1),
       ];
+      // 二维变换接近奇异时无法可靠地反算采样位置，例如页面缩放到接近零。
+      // 先跳过这一帧，保持原滤镜状态，下一帧矩阵恢复有效后再重算映射。
       if ((basis[0] * basis[3] - basis[1] * basis[2]).abs() < 0.00001) return;
-      if (!_lensActive ||
+      final opticsChanged = !_lensActive ||
           _lensFilter == null ||
           inputChanged ||
-          _filterRect != rect ||
+          _filterRect?.width != rect.width ||
+          _filterRect?.height != rect.height ||
           _filterRadii != _radii ||
           !listEquals(_filterBasis, basis) ||
           _filterLensHeight != _settings.lensHeight ||
           _filterLensAmount != _settings.lensAmount ||
-          _filterDispersion != _settings.dispersion) {
+          _filterDispersion != _settings.dispersion;
+      // 纯平移只改变采样矩形的起点，因此允许 setUniforms 走 originOnly。
+      // 一旦修改圆角、缩放、镜片等参数，则要更新完整映射。新增光学参数时同步检查上面的失效条件。
+      if (opticsChanged || _filterRect != rect) {
         LiquidProgram.setUniforms(
           _shader,
           rect: rect,
@@ -907,6 +957,7 @@ class RenderLiquidSurface extends RenderProxyBox {
           pixelScale: _dpr,
           settings: _settings,
           basis: basis,
+          originOnly: !opticsChanged,
         );
         ui.ImageFilter filter = ui.ImageFilter.shader(_shader);
         // Uniform snapshots are refreshed only when optical geometry changes.
@@ -1023,10 +1074,33 @@ class RenderLiquidSurface extends RenderProxyBox {
     }
     final progress = _settings.press.clamp(0.0, 1.0);
     if (progress <= 0) return;
-    _configureHighlight(_interactiveShader, 0, interactive: true);
+    // highlight.frag returns from the interactive branch before reading
+    // slots 0..11. During a drag only the pointer or pressure usually changes.
+    final first = _pressPaint == null;
+    final pointer = _settings.pointer;
+    final radius = math.min(size.width, size.height) * 1.5;
+    if (first || _lastPointer?.dx != pointer.dx) {
+      _interactiveShader.setFloat(12, pointer.dx);
+    }
+    if (first || _lastPointer?.dy != pointer.dy) {
+      _interactiveShader.setFloat(13, pointer.dy);
+    }
+    if (first || _lastPointerRadius != radius) {
+      _interactiveShader.setFloat(14, radius);
+    }
+    if (first || _lastPress != progress) {
+      _interactiveShader.setFloat(15, progress);
+    }
+    if (first) {
+      _interactiveShader.setFloat(16, 1);
+      _pressPaint = Paint()..shader = _interactiveShader;
+    }
+    _lastPointer = pointer;
+    _lastPointerRadius = radius;
+    _lastPress = progress;
     canvas.save();
     canvas.translate(offset.dx, offset.dy);
-    canvas.drawRect(Offset.zero & size, Paint()..shader = _interactiveShader);
+    canvas.drawRect(Offset.zero & size, _pressPaint!);
     canvas.restore();
   }
 
@@ -1070,13 +1144,11 @@ class RenderLiquidSurface extends RenderProxyBox {
   void _paintHighlight(Canvas canvas, Offset offset) {
     if (_settings.highlight <= 0) return;
     final alpha = _settings.highlight.clamp(0.0, 1.0);
-    _configureHighlight(_highlightShader, alpha);
-    canvas.save();
-    canvas.translate(offset.dx, offset.dy);
-    canvas.clipRRect(_radii.toRRect(Offset.zero & size));
-    canvas.drawRRect(
-      _radii.toRRect(Offset.zero & size),
-      Paint()
+    final inputs = (_highlightShader, size, _radii, alpha, _dpr,
+        _settings.softHighlight, _settings.highlightBlendMode);
+    if (_edgePaintInputs != inputs) {
+      _configureHighlight(_highlightShader, alpha);
+      _edgePaint = Paint()
         ..shader = _highlightShader
         ..style = PaintingStyle.stroke
         ..strokeWidth = _settings.softHighlight
@@ -1086,38 +1158,32 @@ class RenderLiquidSurface extends RenderProxyBox {
           ui.BlurStyle.normal,
           (_settings.softHighlight ? 1.20 : 0.25) * 0.57735 + 0.5 / _dpr,
         )
-        ..blendMode = _settings.highlightBlendMode,
-    );
+        ..blendMode = _settings.highlightBlendMode;
+      _edgePaintInputs = inputs;
+    }
+    final outline = _radii.toRRect(Offset.zero & size);
+    canvas.save();
+    canvas.translate(offset.dx, offset.dy);
+    canvas.clipRRect(outline);
+    canvas.drawRRect(outline, _edgePaint!);
     canvas.restore();
   }
 
-  void _configureHighlight(
-    ui.FragmentShader shader,
-    double alpha, {
-    bool interactive = false,
-  }) {
-    final uniforms = <double>[
-      size.width,
-      size.height,
-      _radii.topLeft.x,
-      _radii.topRight.x,
-      _radii.bottomRight.x,
-      _radii.bottomLeft.x,
-      alpha,
-      alpha,
-      alpha,
-      alpha,
-      math.pi / 4,
-      1,
-      _settings.pointer.dx,
-      _settings.pointer.dy,
-      math.min(size.width, size.height) * 1.5,
-      _settings.press.clamp(0.0, 1.0),
-      interactive ? 1 : 0,
-    ];
-    for (int i = 0; i < uniforms.length; i++) {
-      shader.setFloat(i, uniforms[i]);
-    }
+  void _configureHighlight(ui.FragmentShader shader, double alpha) {
+    shader
+      ..setFloat(0, size.width)
+      ..setFloat(1, size.height)
+      ..setFloat(2, _radii.topLeft.x)
+      ..setFloat(3, _radii.topRight.x)
+      ..setFloat(4, _radii.bottomRight.x)
+      ..setFloat(5, _radii.bottomLeft.x)
+      ..setFloat(6, alpha)
+      ..setFloat(7, alpha)
+      ..setFloat(8, alpha)
+      ..setFloat(9, alpha)
+      ..setFloat(10, math.pi / 4)
+      ..setFloat(11, 1)
+      ..setFloat(16, 0);
   }
 
   @override

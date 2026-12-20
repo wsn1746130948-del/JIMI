@@ -19,6 +19,11 @@ _APP_ACTIVITIES = {
     "app_digital_drawing": ("tech", "数字绘画"),
     "app_music_creation": ("music", "音乐创作"),
     "app_video_editing": ("video", "视频剪辑"),
+    "app_photo_editing": ("tech", "照片编辑"),
+    "app_instrument_practice": ("music", "乐器练习"),
+    "app_podcasts": ("music", "播客收听"),
+    "app_stargazing": ("study", "天文观测"),
+    "app_office_documents": ("tech", "文档排版"),
 }
 # Named apps have stronger evidence of identity than a category shared by several apps.
 LOCAL_APP_NAMES = {
@@ -124,6 +129,8 @@ GENRE_LABELS = frozenset(DETAIL_LABELS[key] for key in (*_GENRES, *_TOPICS))
 
 def public_interest_summary(ranked_keys):
     """Mini-functions only receive ordered, public catalogue labels."""
+    # 函数只做输出裁剪，授权在调用方。保持传入的排名，过滤未知主题、重复键和
+    # 无有效父类的细分标签。每项只下发类别与公开名称，不附带分数、时间或推断来源。
     interests = []
     seen = set()
     for key in ranked_keys:

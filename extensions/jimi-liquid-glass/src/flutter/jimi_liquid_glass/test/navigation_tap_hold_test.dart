@@ -71,6 +71,50 @@ void _expectIdle(WidgetTester tester, dynamic motion) {
 }
 
 void main() {
+  testWidgets('far taps release the small pulse while the live lens travels', (
+    tester,
+  ) async {
+    await _prepare(tester);
+    final key = GlobalKey(), changes = <int>[];
+    await _mount(
+      tester,
+      key,
+      changes,
+      labels: const ['生活', '搜索', '首页', '聊天', '我的'],
+    );
+    await tester.pumpAndSettle();
+    final dynamic motion = key.currentState;
+    final surfaces = _surfaces(tester);
+    await tester.tapAt(const Offset(268, 192));
+    await tester.pump();
+    final builds = motion.debugMotionBuildCount;
+    final layouts = motion.debugTrackLayoutCount;
+    var maxPress = 0.0, maxHeight = 0.0, liveLensFrames = 0;
+    var travelledPastMiddle = false;
+    for (var frame = 0; frame < 72; frame++) {
+      await tester.pump(const Duration(microseconds: 8333));
+      final press = surfaces.last.debugSettings.press;
+      final height = (motion.debugLensBounds as Rect).height;
+      if (press > maxPress) maxPress = press;
+      if (height > maxHeight) maxHeight = height;
+      if (surfaces.last.debugLensShaderActive) liveLensFrames++;
+      travelledPastMiddle |= motion.debugPosition > 2;
+      expect(motion.debugMotionBuildCount, builds);
+      expect(motion.debugTrackLayoutCount, layouts);
+    }
+    expect(changes, [4]);
+    expect(travelledPastMiddle, isTrue);
+    expect(maxPress, greaterThan(0.1));
+    expect(maxPress, lessThan(0.35));
+    expect(maxHeight, greaterThan(56));
+    expect(maxHeight, lessThan(64));
+    expect(liveLensFrames, greaterThan(5));
+    expect(surfaces.last.debugSettings.press, 0);
+    await tester.pumpAndSettle();
+    _expectIdle(tester, motion);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   for (final hz in [60, 90, 120]) {
     testWidgets('0.5.8 press grows immediately and releases at $hz Hz', (
       tester,

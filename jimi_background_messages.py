@@ -10,6 +10,8 @@ from typing import Any
 
 import flet as ft
 
+from jimi_server_connection import server_storage_url
+
 
 GUIDE_EDITION = "background_messages_v1"
 
@@ -96,7 +98,10 @@ class BackgroundMessages:
             self._scheduled = False
 
     def _matches(self, state: dict[str, Any], phone: str, server: str) -> bool:
-        return str(state.get("phone") or "") == phone and str(state.get("base_url") or "").rstrip("/") == server.rstrip("/")
+        # 通知可能在进程被回收后才点开。原生保存的地址和当前 API 地址要按同一规则
+        # 归一化，再核实账号。只比会话号会让同一台手机的另一账号收到错误跳转。
+        return (str(state.get("phone") or "") == phone
+                and server_storage_url(str(state.get("base_url") or "")) == server_storage_url(server))
 
     async def sync(self) -> None:
         # 同一把异步锁串行化查询、清理和配置；先移除其他账号的接收状态，再应用当前账号授权。
@@ -104,7 +109,7 @@ class BackgroundMessages:
             return
         async with self._lock:
             ui = self.ui
-            scope, phone, server = ui._cache_scope(), ui.phone, ui.api.base_url
+            scope, phone, server = ui._cache_scope(), ui.phone, server_storage_url(ui.api.base_url)
             try:
                 native = self.native()
                 state = await native.background_messages_state()
@@ -332,7 +337,7 @@ class BackgroundMessages:
         self._busy = True
         self.render()
         ui = self.ui
-        scope, phone, server = ui._cache_scope(), ui.phone, ui.api.base_url
+        scope, phone, server = ui._cache_scope(), ui.phone, server_storage_url(ui.api.base_url)
         try:
             async with self._lock:
                 native = self.native()
@@ -386,7 +391,7 @@ class BackgroundMessages:
         try:
             click = await self.native().background_messages_pending_click()
             if (click.get("available") is not True or click.get("account") != ui.phone
-                    or str(click.get("base_url") or "").rstrip("/") != ui.api.base_url.rstrip("/")
+                    or server_storage_url(str(click.get("base_url") or "")) != server_storage_url(ui.api.base_url)
                     or type(click.get("group")) is not bool or scope != ui._cache_scope()):
                 return False
             identity = str(click.get("conversation_id") or "")

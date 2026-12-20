@@ -192,6 +192,7 @@ class WelcomeEntryTests(unittest.TestCase):
                 self.assertTrue(ui._startup_access_ready)
                 self.assertEqual(ui.active_tab, "chat")
                 self.assertIsNotNone(ui.screen_host.content)
+                self.assertTrue(ui._recommendation_banner.visible)
                 self.assertEqual(len(self.welcome_tasks(ui)), 1)
                 self.assertIs(self.welcome_tasks(ui)[0][1][0], ui)
 
@@ -227,10 +228,11 @@ class WelcomeEntryTests(unittest.TestCase):
         self.assertEqual(ui.phone, "13900000001")
         self.assertTrue(ui._startup_access_ready)
         self.assertEqual(ui.active_tab, "chat")
+        self.assertTrue(ui._recommendation_banner.visible)
         self.assertEqual(len(self.welcome_tasks(ui)), 1)
         native = SimpleNamespace(show_welcome=AsyncMock(return_value={"available": True, "shown": True}))
-        ui._native_updater = native
-        with patch("jimi_welcome.Path.is_file", return_value=True):
+        with patch.object(ui, "_app_icon_service", return_value=native), \
+                patch("jimi_welcome.Path.is_file", return_value=True):
             handler, args, kwargs = self.welcome_tasks(ui)[0]
             self.assertTrue(asyncio.run(handler(*args, **kwargs)))
         self.assertEqual(native.show_welcome.call_args.args[1], f"{WELCOME_EDITION}_{ui._cache_scope()[:24]}")
@@ -242,8 +244,10 @@ class WelcomeEntryTests(unittest.TestCase):
         ui._policy_accepted_version = ""
         ui.mount_shell()
         self.assertTrue(ui._policy_gate_visible)
+        self.assertFalse(ui._recommendation_banner.visible)
         self.assertFalse(self.welcome_tasks(ui))
         ui._policy_accepted_version = "new-policy"
         ui.mount_shell()
         self.assertFalse(ui._policy_gate_visible)
+        self.assertTrue(ui._recommendation_banner.visible)
         self.assertEqual(len(self.welcome_tasks(ui)), 1)

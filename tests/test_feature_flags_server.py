@@ -28,7 +28,8 @@ class FeatureFlagTests(unittest.TestCase):
         install_feature_flag_routes(self.app, self.store)
         for endpoint, path in (("heartbeat", "/api/heartbeat"), ("login", "/api/login"),
                 ("get_policies", "/api/policies"), ("check_update", "/api/check_update"),
-                ("send_msg", "/api/send_msg"), ("group_info", "/api/group_info"),
+                ("send_msg", "/api/send_msg"), ("upload_chat_image", "/api/upload_chat_image"),
+                ("group_info", "/api/group_info"),
                 ("background_messages", "/api/background/messages"),
                 ("background_revoke", "/api/background/revoke")):
             self.app.add_url_rule(path, endpoint, lambda: jsonify(status="success"), methods=["POST"])
@@ -110,6 +111,7 @@ class FeatureFlagTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/send_msg", json={}).status_code, 403)
         self.assertEqual(self.client.post("/api/send_msg", json={"target_type": "group"}).status_code, 200)
         self.store.update({"chat_images": False})
+        self.assertEqual(self.client.post("/api/upload_chat_image").json["feature"], "chat_images")
         self.assertEqual(self.client.post("/api/send_msg", json={"target_type": "group", "content_type": "image"}).status_code, 403)
 
     def test_disabled_group_assistant_never_queues_or_spends_inference(self):
@@ -146,11 +148,20 @@ class FeatureFlagConsoleTests(unittest.TestCase):
                 yield from widgets(child)
         initial = list(widgets(parent))
         switches = [view for view in initial if isinstance(view, ctk.CTkSwitch)]
+        switches_by_label = {view.cget("text"): view for view in switches}
         buttons = {view.cget("text"): view for view in initial if isinstance(view, ctk.CTkButton)}
         self.assertEqual(len(switches), len(FEATURE_SPECS))
         for _ in range(25):
             buttons["刷新"].invoke()
         self.assertEqual(list(widgets(parent)), initial)
+        switches_by_label["显示 Oxygen／Hydrogen 切换按钮"].deselect()
+        switches_by_label["发送聊天图片"].deselect()
+        buttons["保存并发布"].invoke()
+        published = FeatureFlagStore(store.path).snapshot()["flags"]
+        self.assertFalse(published["edition_switch"])
+        self.assertFalse(published["chat_images"])
+        for key in ("oxygen", "send_messages", "chat_audio", "chat_video", "chat_files"):
+            self.assertTrue(published[key], key)
         switches[0].deselect()
         buttons["保存并发布"].invoke()
         self.assertFalse(store.enabled("chat"))

@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from flask import Flask
 from PIL import Image, PngImagePlugin
 
-from jimi_functions_protocol import inspect_package, validate_catalog, validate_manifest
+from jimi_functions_protocol import FUNCTION_CATALOG_PATH, inspect_package, validate_catalog, validate_manifest
 from jimi_functions_server import (FunctionPublisher, install_function_routes, create_example_package,
                                    MAX_COVER_SIZE)
 from jimi_update_protocol import verify_envelope
@@ -47,9 +47,11 @@ class FeaturePublicationTests(unittest.TestCase):
         install_function_routes(self.app, self.publisher)
         self.client = self.app.test_client()
 
-    def pack(self, identifier="calculator", *, version="1.0.0", additions=None):
+    def pack(self, identifier="calculator", *, version="1.0.0", additions=None, permissions=()):
         archive = self.root / f"{identifier}-{version}.zip"
         manifest = {"id": identifier, "name": "计算器", "version": version, "entry": "index.html", "icon": "icon.png"}
+        if permissions:
+            manifest["permissions"] = list(permissions)
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
             output.writestr("function.json", json.dumps(manifest))
             output.writestr("index.html", "<html><body>calculator</body></html>")
@@ -83,6 +85,20 @@ class FeaturePublicationTests(unittest.TestCase):
         restarted.unpublish(item["id"])
         self.assertEqual(self.publisher.catalog()["payload"]["items"], [])
         self.assertEqual(self.client.get(replacement["url"]).status_code, 404)
+
+    def test_recommendation_packages_require_capable_clients_and_preserve_both_signed_views(self):
+        basic = self.publisher.publish(self.pack())
+        specific = self.publisher.publish(self.pack("reader", permissions=["personalization.read"]))
+        def items(path):
+            envelope = self.client.get(path).json["catalog"]
+            return validate_catalog(verify_envelope(envelope, self.public))["items"]
+        legacy = "/api/functions/catalog"
+        self.assertEqual(items(FUNCTION_CATALOG_PATH), [basic, specific])
+        self.assertEqual(items(legacy), [basic])
+        self.assertEqual(items(legacy), [basic])
+        self.publisher.unpublish(basic["id"])
+        self.assertEqual(items(legacy), [])
+        self.assertEqual(items(FUNCTION_CATALOG_PATH), [specific])
 
     def test_failed_signing_preserves_previous_catalog_and_artifact(self):
         old = self.publisher.publish(self.pack())

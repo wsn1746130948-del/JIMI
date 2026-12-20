@@ -5,12 +5,14 @@
 import 'dart:async';
 import 'package:flet/flet.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 
 import 'liquid_frame_metrics.dart';
 import 'liquid_surface.dart';
 import 'performance_mode.dart';
 import 'compose_primary.dart';
 import 'embedded_browser.dart';
+import 'feed_video.dart';
 import 'liquid_capability_probe.dart';
 import 'native_browser.dart';
 
@@ -21,6 +23,8 @@ class LiquidCapabilityService extends FletService {
   final NativePerformanceMode _performance = NativePerformanceMode();
   final NativeBrowserBridge _browser = NativeBrowserBridge();
   String? _functionSession;
+  AppLifecycleListener? _videoLifecycle;
+  String? _videoPrefetchScope;
   bool _disposed = false;
   int _activeInvocations = 0;
 
@@ -28,6 +32,17 @@ class LiquidCapabilityService extends FletService {
   void init() {
     super.init();
     control.addInvokeMethodListener(_invoke);
+    _videoLifecycle = AppLifecycleListener(
+      onStateChange: (state) {
+        if (state != AppLifecycleState.resumed) _stopVideoPrefetch();
+      },
+    );
+  }
+
+  void _stopVideoPrefetch() {
+    final scope = _videoPrefetchScope;
+    _videoPrefetchScope = null;
+    if (scope != null) unawaited(prefetchFeedVideos(scope, const <String>[]));
   }
 
   Future<dynamic> _invoke(String method, dynamic arguments) async {
@@ -50,22 +65,64 @@ class LiquidCapabilityService extends FletService {
     if (method == 'motion_capabilities') {
       return probeMotionCapabilities(
         browser: embeddedBrowserSupported,
+        feedVideo: feedVideoSupported,
         nativeBrowser: nativeBrowserSupported,
+        animePlayer: () async =>
+            await const MethodChannel('jimi/liquid_glass/performance')
+                .invokeMethod<bool>('animePlayerSupported') == true,
       );
     }
     if (method == 'capabilities') {
+      final feedVideo = feedVideoSupported();
       final result = await probeLiquidCapabilities(
         shader: LiquidProgram.capabilities,
         compose: originalComposeCapabilities,
         browser: embeddedBrowserSupported,
         nativeBrowser: nativeBrowserSupported,
       );
-      return {...result, ...nativeMotionCapabilities};
+      return {...result, ...nativeMotionCapabilities, 'feed_video': await feedVideo};
     }
     if (arguments != null && arguments is! Map) {
       throw ArgumentError('Capability arguments must be a map');
     }
     final args = arguments as Map? ?? const {};
+    if (method == 'prefetch_feed_videos') {
+      final scope = args['cache_scope'];
+      final urls = args['urls'];
+      if (scope is! String || urls is! List || !urls.every((url) => url is String)) {
+        return false;
+      }
+      final state = WidgetsBinding.instance.lifecycleState;
+      if (urls.isNotEmpty && state != null && state != AppLifecycleState.resumed) {
+        return false;
+      }
+      if (urls.isNotEmpty) {
+        _videoPrefetchScope = scope;
+      } else if (_videoPrefetchScope == scope) {
+        _videoPrefetchScope = null;
+      }
+      return prefetchFeedVideos(scope, urls.cast<String>());
+    }
+    if (method == 'search_full_animeko') {
+      return const MethodChannel('jimi/anime_catalog').invokeMethod<String>('search', args);
+    }
+    if (method == 'recommended_full_animeko') {
+      return const MethodChannel('jimi/anime_catalog').invokeMethod<String>('recommend', args);
+    }
+    if (method == 'full_animeko_cover') {
+      return const MethodChannel('jimi/anime_catalog').invokeMethod<String>('cover', args);
+    }
+    if (method == 'take_anime_share') {
+      return const MethodChannel('jimi/liquid_glass/performance').invokeMapMethod<String, dynamic>('takeAnimeShare', args);
+    }
+    if (method == 'full_animeko_supported' || method == 'open_full_animeko') {
+      return const MethodChannel('jimi/liquid_glass/performance').invokeMethod<bool>(
+          method == 'full_animeko_supported' ? 'fullAnimekoSupported' : 'openFullAnimeko', args);
+    }
+    if (method == 'open_anime_player') {
+      return const MethodChannel('jimi/liquid_glass/performance')
+          .invokeMethod<bool>('openAnimePlayer', args);
+    }
     if (method == 'open_function') {
       if (_disposed) throw StateError('Function service is closed');
       final reply = await const MethodChannel('jimi/liquid_glass/performance').invokeMethod('openFunction', args);
@@ -123,6 +180,8 @@ class LiquidCapabilityService extends FletService {
   @override
   void dispose() {
     _disposed = true;
+    _videoLifecycle?.dispose();
+    _stopVideoPrefetch();
     final function = _functionSession;
     _functionSession = null;
     if (function != null) {

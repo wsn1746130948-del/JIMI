@@ -22,12 +22,13 @@ import threading
 import time
 import unittest
 import unicodedata
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import uuid
 
 from flask import Flask
 
 import jimi_ai as ai_runtime
+from jimi_policy_documents import PolicyDocuments, PolicyImportError, draft_values
 from jimi_remote_admin import install_remote_admin, PREFIX
 
 
@@ -91,13 +92,19 @@ class RemoteActionTests(unittest.TestCase):
         self.backend["load_plus_store"] = lambda: self.read("PLUS_DB")
         self.backend["load_ai_service_store"] = lambda: self.read("AI_SERVICES_DB")
         self.backend["load_policy_store"] = lambda: self.read("POLICY_DB")
+        self.backend.update(PolicyImportError=PolicyImportError, draft_values=draft_values)
+        self.backend["policy_documents"] = PolicyDocuments(
+            self.folder / "policy-documents", self.backend["DB_LOCK"], self.backend["load_policy_store"],
+            lambda store: save(self.backend["POLICY_DB"], store))
         self.backend["plus_status_for"] = lambda phone: {"enabled": self.read("PLUS_DB").get("users", {}).get(phone, {}).get("enabled", False)}
         self.backend["load_update_manifest"] = lambda migrate=False: self.read("VERSION_FILE")
         self.backend["perform_update_publication"] = Mock()
+        self.backend["portrait_store"] = Mock()
+        self.backend["portrait_store"].path.is_file.return_value = False
         self.backend["mobile_update_publisher"] = Mock()
         self.backend["mark_active"] = Mock(side_effect=AssertionError("admin never impersonates online activity"))
-        functions = {"account_ban_deadline", "set_account_ban", "release_account_ban", "save_plus_policy", "set_user_plus",
-                     "save_policy_draft", "publish_policies", "save_ai_service_profile", "publish_ai_services", "delete_ai_service",
+        functions = {"account_ban_deadline", "set_account_ban", "release_account_ban", "save_plus_policy", "set_user_plus", "delete_account_data",
+                     "_check_policy_editor", "save_policy_draft", "publish_policies", "save_ai_service_profile", "publish_ai_services", "delete_ai_service",
                      "default_moderation_rules", "load_moderation_rules", "validate_moderation_rules", "normalize_moderation_text"}
         tree = ast.parse((ROOT / "123.py").read_text(encoding="utf-8-sig"))
         nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in functions]
@@ -159,6 +166,97 @@ class RemoteActionTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.json)
         return identifier
 
+    def word_upload(self, *, complete=True):
+        raw = b"isolated document transport fixture"
+        response = self.client.post(PREFIX + "/uploads/begin", json={
+            "purpose": "policy_word", "filename": "隐私说明.docx", "size": len(raw)}, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.json)
+        identifier = response.json["upload"]["id"]
+        if complete:
+            response = self.client.put(PREFIX + f"/uploads/{identifier}/chunks?offset=0", data=raw, headers=self.headers)
+            self.assertEqual(response.status_code, 200)
+        return identifier
+
+    def test_word_import_stages_selected_draft_preserves_published_and_uses_receipt(self):
+        documents = self.backend["policy_documents"]
+        def render(path, output):
+            self.assertEqual(path.read_bytes(), b"isolated document transport fixture")
+            (output / "1.png").write_bytes(b"rendered page fixture")
+            return "隐私说明的可读正文"
+        documents.renderer = render
+        self.backend["policy_word_label"] = documents.label
+        self.backend["import_policy_word"] = Mock(wraps=documents.import_word)
+        identifier = self.word_upload()
+        body = self.body("policies", "policy.import_word", {"kind": "privacy", "upload_id": identifier})
+        self.assertEqual(self.client.post(PREFIX + "/actions/policy.import_word", json=body).status_code, 401)
+        response = self.client.post(PREFIX + "/actions/policy.import_word", json=body, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.json)
+        job = response.json["job"]
+        self.assertEqual(self.wait_job(job["id"])["state"], "done")
+        repeated = self.client.post(PREFIX + "/actions/policy.import_word", json=body, headers=self.headers)
+        self.assertEqual(repeated.json["job"]["id"], job["id"])
+        self.backend["import_policy_word"].assert_called_once()
+        self.assertEqual(self.backend["import_policy_word"].call_args.kwargs,
+                         {"expected_value": "旧隐私", "filename": "隐私说明.docx"})
+        self.assertIsNone(self.read("POLICY_DB")["published"])
+        draft = self.read("POLICY_DB")["draft"]
+        self.assertEqual(draft["agreement"], "旧协议")
+        token = draft["privacy"]
+        self.assertRegex(token, r"^\[\[jimi-word:[0-9a-f]{64}\]\]$")
+        self.assertFalse(list((self.folder / "updates" / "remote-upload").iterdir()))
+        forms = self.forms("policies")
+        self.assertNotIn(token, str(forms))
+        self.assertIn("隐私说明.docx", str(forms))
+        edit = next(f for f in forms["forms"] if f["id"] == "policy.draft")
+        identifier = next(f for f in edit["fields"] if f["name"] == "privacy")["preview_id"]
+        url = PREFIX + "/manage/policies/draft/privacy/" + identifier + "/1"
+        self.assertEqual(self.client.get(url).status_code, 401)
+        self.assertEqual(self.client.get(url, headers=self.headers,
+            environ_overrides={"jimi.secure_channel": False}).status_code, 403)
+        self.assertEqual(self.client.get(url.replace("/privacy/", "/agreement/"), headers=self.headers).status_code, 404)
+        self.assertEqual(self.client.get(url[:-1] + "2", headers=self.headers).status_code, 404)
+        audit_count = self.audit.call_count
+        preview = self.client.get(url, headers=self.headers)
+        self.assertEqual(base64.b64decode(preview.json["image"]), b"rendered page fixture")
+        self.assertEqual(preview.json["pages"], 1)
+        self.assertEqual(self.audit.call_count, audit_count)
+        self.assertIsNone(documents.published_page(identifier, 1))
+        # A photographic page can exceed the encrypted preview budget. Its smaller
+        # JPEG is returned only for this read; publication still uses the PNG.
+        from PIL import Image
+        original = documents.folder / identifier / "1.png"
+        with Image.new("RGB", (1600, 1400), "white") as large:
+            large.save(original, format="PNG", compress_level=0)
+        before = original.stat().st_size
+        self.assertGreater(before, 2 * 1024 * 1024)
+        smaller = self.client.get(url, headers=self.headers)
+        with Image.open(io.BytesIO(base64.b64decode(smaller.json["image"]))) as page:
+            self.assertEqual(page.format, "JPEG")
+            self.assertLessEqual(max(page.size), 1440)
+        self.assertEqual(original.stat().st_size, before)
+        self.act("policies", "policy.publish", {"agreement": "已修改", "privacy": ""})
+        published = self.read("POLICY_DB")["published"]
+        self.assertEqual((published["agreement"], published["privacy"]), ("已修改", "隐私说明的可读正文"))
+        self.assertEqual(set(published["word_documents"]), {"privacy"})
+        self.assertEqual(published["word_documents"]["privacy"]["name"], "隐私说明.docx")
+        directory = self.client.get(PREFIX + "/sections/policies", headers=self.headers)
+        self.assertNotIn("word_document", str(directory.json))
+        detail = self.client.get(PREFIX + "/sections/policies/privacy", headers=self.headers)
+        self.assertEqual(detail.json["document"]["word_document"], published["word_documents"]["privacy"])
+        self.act("policies", "policy.draft", {"agreement": "已修改", "privacy": "新的纯文字草稿"})
+        self.assertEqual(self.client.get(url, headers=self.headers).status_code, 404)
+        self.assertTrue(documents.published_page(identifier, 1).is_file())
+
+    def test_policy_word_rejects_wrong_upload_type_size_and_incomplete_transfer(self):
+        for filename, size in (("file.zip", 1), ("file.doc", 16 * 1024 * 1024 + 1)):
+            response = self.client.post(PREFIX + "/uploads/begin", json={
+                "purpose": "policy_word", "filename": filename, "size": size}, headers=self.headers)
+            self.assertEqual(response.status_code, 400)
+        for upload_id in (self.upload(), self.word_upload(complete=False)):
+            self.act("policies", "policy.import_word", {"kind": "agreement", "upload_id": upload_id}, expected=400)
+        uploaded = self.word_upload()
+        self.act("updates", "update.publish", {"upload_id": uploaded, "version": "1.0"}, expected=400)
+
     def test_actions_require_authorization_and_remote_enable_before_any_write(self):
         body = self.body("users", "user.rename", {"nickname": "new"}, "a")
         for headers in ({}, {"Authorization": "Bearer " + "a" * 64}):
@@ -168,16 +266,37 @@ class RemoteActionTests(unittest.TestCase):
         self.assertEqual(self.client.post(PREFIX + "/actions/user.rename", json=body, headers=self.headers).status_code, 404)
         self.assertEqual(self.writes, [])
 
+    def test_wrong_shape_database_is_not_replaced_by_user_deletion(self):
+        body = self.body("users", "user.delete", {}, "a")
+        # READ_DB is only read when executing the mutation. A malformed store
+        # must stop the deletion before the first file is written.
+        self.write("READ_DB", ["preserve this original value"])
+        before = {key: self.read(key) for key in ("USER_DB", "PROFILE_DB", "CHAT_DB", "READ_DB")}
+        reply = self.client.post(PREFIX + "/actions/user.delete", json=body, headers=self.headers)
+        self.assertGreaterEqual(reply.status_code, 400)
+        self.assertEqual({key: self.read(key) for key in before}, before)
+
+    def test_list_catalog_remains_readable_without_risk_of_overwriting_it(self):
+        self.write("VIDEO_DB", [{"title": "旧条目", "url": "https://example.invalid/old"}])
+        rows = self.client.get(PREFIX + "/sections/videos", headers=self.headers).json["items"]
+        self.assertEqual(rows[0]["title"], "旧条目")
+        reply = self.client.get(PREFIX + "/manage/videos", headers=self.headers)
+        self.assertGreaterEqual(reply.status_code, 400)
+        self.assertEqual(self.read("VIDEO_DB")[0]["title"], "旧条目")
+
     def test_feature_switches_use_authorization_atomic_revision_and_existing_audit(self):
-        from jimi_feature_flags_server import FeatureFlagStore
+        from jimi_feature_flags_server import FeatureFlagStore, install_feature_flag_routes
         from jimi_feature_flags import FEATURE_SPECS
         store = FeatureFlagStore(self.folder / "mobile_features.json")
         self.backend["feature_flags"] = store
+        install_feature_flag_routes(self.app, store)
         initial = store.snapshot()
         form = self.forms("feature_flags")
         fields = form["forms"][0]["fields"]
         self.assertEqual({row["name"] for row in fields}, {row["key"] for row in FEATURE_SPECS})
         self.assertTrue(all(row["type"] == "boolean" and row["value"] is True for row in fields))
+        edition = next(row for row in fields if row["name"] == "edition_switch")
+        self.assertEqual(edition["label"], "显示 Oxygen／Hydrogen 切换按钮")
         body = self.body("feature_flags", "feature_flags.save", {"chat": False, "ai_search": False})
         path = PREFIX + "/actions/feature_flags.save"
         self.assertEqual(self.client.post(path, json=body).status_code, 401)
@@ -185,10 +304,16 @@ class RemoteActionTests(unittest.TestCase):
         store.update({"web_search": False})
         self.assertEqual(self.client.post(path, json=body, headers=self.headers).status_code, 409)
         self.assertTrue(store.snapshot()["flags"]["chat"])
-        self.act("feature_flags", "feature_flags.save", {"chat": False, "ai_search": False})
-        flags = store.snapshot()["flags"]
+        self.act("feature_flags", "feature_flags.save", {"chat": False, "ai_search": False, "edition_switch": False})
+        published = self.client.get("/api/mobile/features")
+        self.assertEqual(published.status_code, 200)
+        self.assertEqual(published.headers["Cache-Control"], "no-store")
+        self.assertEqual(published.json, store.snapshot())
+        flags = published.json["flags"]
         self.assertFalse(flags["chat"])
         self.assertFalse(flags["web_search"])
+        self.assertFalse(flags["edition_switch"])
+        self.assertTrue(flags["oxygen"])
         self.assertTrue(flags["friends"])
         self.assertEqual(self.audit.call_args.args[:3], ("feature_flags.save", "手机功能开关", True))
         page = self.client.get(PREFIX + "/sections/feature_flags", headers=self.headers)
@@ -265,6 +390,32 @@ class RemoteActionTests(unittest.TestCase):
         self.assertNotIn("group:g", self.read("READ_DB")["b"])
         self.assertEqual(self.read("UID_DB"), uid)
 
+    def test_admin_delete_retries_after_disk_failure_without_losing_unrelated_groups(self):
+        groups = self.read("GROUP_DB")
+        groups["empty"] = {"owner": "b", "members": []}
+        self.write("GROUP_DB", groups)
+        save = self.backend["save_db"]
+        def fail_on_group_write(path, data):
+            if path == self.backend["GROUP_DB"]:
+                raise OSError("simulated disk error")
+            save(path, data)
+        body = self.body("users", "user.delete", target="a")
+        route = PREFIX + "/actions/user.delete"
+        with patch.dict(self.backend, save_db=fail_on_group_write):
+            response = self.client.post(route, json=body, headers=self.headers)
+        self.assertEqual((response.status_code, response.json["code"]), (503, "ACTION_UNAVAILABLE"))
+        self.assertIn("a", self.read("USER_DB"))
+        self.assertIn("g", self.read("GROUP_DB"))
+        self.assertNotIn("group:g", self.read("CHAT_DB"))
+        self.assertNotIn("group:g", self.read("READ_DB")["b"])
+        self.assertEqual(self.client.post(route, json=body, headers=self.headers).status_code, 503)
+        self.assertEqual(self.audit.call_count, 1)
+        self.act("users", "user.delete", target="a")
+        self.assertNotIn("a", self.read("USER_DB"))
+        self.assertNotIn("g", self.read("GROUP_DB"))
+        self.assertEqual(self.read("GROUP_DB")["empty"], groups["empty"])
+        self.assertEqual([call.args[2] for call in self.audit.call_args_list], [False, True])
+
     def test_delete_message_is_tombstone_without_shifting_paged_history(self):
         self.act("rooms", "message.delete", {"message_id": "m22"}, "a_b")
         messages = self.read("CHAT_DB")["a_b"]
@@ -309,6 +460,84 @@ class RemoteActionTests(unittest.TestCase):
         self.assertEqual(self.read("AI_SERVICES_DB")["published"]["profiles"][0]["name"], "新服务名")
         self.act("ai", "ai.delete", target="model-1")
         self.assertEqual(self.read("AI_SERVICES_DB")["profiles"], [])
+
+    def enable_speech_management(self):
+        from jimi_assistant_speech_server import SpeechServices
+        path = str(self.folder / "speech.json")
+        speech = SpeechServices(path, self.backend["DB_LOCK"], self.backend["save_db"])
+        self.backend.update(SPEECH_SERVICES_DB=path, load_speech_service_store=speech.load,
+                            save_speech_service_profile=speech.save, select_speech_service=speech.select,
+                            delete_speech_service=speech.delete)
+        self.service.audit_operation = self.original_audit
+        return speech
+
+    def test_speech_profiles_switch_independently_and_keep_credentials_server_side(self):
+        speech = self.enable_speech_management()
+        original = self.read("AI_SERVICES_DB")
+        key = "isolated-test-voice-credential"
+        profile = {"name": "朗读一", "base_url": "https://speech.example.test/v1",
+                   "voice": "voice-a,voice-b", "api_key": key, "model": "test-tts"}
+        created = self.act("ai", "speech.save", profile).json
+        target = created["id"]
+        identifier = target.removeprefix("speech:")
+        self.assertTrue(target.startswith("speech:"))
+        self.assertFalse(speech.load()["active_id"])
+        self.act("ai", "speech.select", {"active_id": identifier})
+        self.assertEqual(speech.load()["active_id"], identifier)
+        rows = self.client.get(PREFIX + "/sections/ai", headers=self.headers).json["items"]
+        self.assertTrue(next(row for row in rows if row["id"] == target)["enabled"])
+        editor = self.forms("ai", target)
+        self.assertNotIn("ai.save", [f["id"] for f in editor["forms"]])
+        self.assertNotIn("speech.save", [f["id"] for f in self.forms("ai", "model-1")["forms"]])
+        editor_form = next(f for f in editor["forms"] if f["id"] == "speech.save")
+        password = next(f for f in editor_form["fields"] if f["name"] == "api_key")
+        self.assertEqual(password["type"], "password")
+        self.assertNotIn("value", password)
+        self.act("ai", "speech.save", {"name": "朗读新版", "api_key": ""}, target)
+        self.assertEqual(speech.load()["profiles"][0]["api_key"], key)
+        self.act("ai", "speech.save", {"base_url": "https://different.example.test/v1"}, target, expected=400)
+        self.assertNotIn("different", speech.load()["profiles"][0]["base_url"])
+        second = self.act("ai", "speech.save", dict(profile, name="朗读二", api_key=SECRET)).json["id"]
+        second_id = second.removeprefix("speech:")
+        self.act("ai", "speech.select", {"active_id": second_id})
+        self.assertEqual(speech.load()["active_id"], second_id)
+        self.act("ai", "speech.select", {"active_id": ":off"})
+        self.assertFalse(speech.load()["active_id"])
+        self.act("ai", "speech.select", {"active_id": identifier})
+        self.act("ai", "speech.delete", target=target)
+        self.assertFalse(speech.load()["active_id"])
+        self.assertEqual([p["id"] for p in speech.load()["profiles"]], [second_id])
+        self.assertEqual(self.read("AI_SERVICES_DB"), original)
+        audit = self.service.audit_page(0)["items"]
+        self.assertEqual(audit[0]["action"], "speech.delete")
+        self.assertEqual(audit[0]["target_label"], "朗读新版")
+        self.assertTrue(any(row["target_label"] == "停用云端朗读" for row in audit))
+        for exposed in [created, rows, editor, self.forms("ai"), audit]:
+            for credential in (key, SECRET):
+                self.assertNotIn(credential, json.dumps(exposed))
+
+    def test_speech_remote_mutations_require_fresh_authorized_confirmed_forms(self):
+        speech = self.enable_speech_management()
+        values = {"name": "测试", "base_url": "https://speech.example.test/v1",
+                  "model": "test-tts", "voice": "test", "api_key": SECRET}
+        body = self.body("ai", "speech.save", values)
+        create = PREFIX + "/actions/speech.save"
+        self.assertEqual(self.client.post(create, json=body).status_code, 401)
+        response = self.client.post(create, json=body, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(self.client.post(create, json=body, headers=self.headers).json, response.json)
+        self.assertEqual(len(speech.load()["profiles"]), 1)
+        target = response.json["id"]
+        identifier = target.removeprefix("speech:")
+        select = self.body("ai", "speech.select", {"active_id": identifier})
+        select_url = PREFIX + "/actions/speech.select"
+        refused = self.client.post(select_url, json=dict(select, confirmed=False), headers=self.headers)
+        self.assertEqual(refused.json["code"], "CONFIRMATION_REQUIRED")
+        speech.save(dict(values, id=identifier, model="new-tts"))
+        conflict = self.client.post(select_url, json=select, headers=self.headers)
+        self.assertEqual(conflict.json["code"], "REVISION_CONFLICT")
+        self.act("ai", "speech.select", {"active_id": "missing"}, expected=400)
+        self.assertFalse(speech.load()["active_id"])
 
     def test_quota_and_video_edits_are_persisted(self):
         self.act("plus", "plus.policy", {"free_question_limit": 8, "plus_question_limit": 88, "reset_seconds": 0})
@@ -374,6 +603,33 @@ class RemoteActionTests(unittest.TestCase):
         self.assertEqual(self.client.post(PREFIX + f"/uploads/{identifier}/cancel", headers=self.headers).status_code, 200)
         self.assertEqual(list((self.folder / "updates" / "remote-upload").iterdir()), [])
 
+    def test_locked_expired_upload_cannot_block_or_be_reused_by_other_requests(self):
+        from jimi_remote_actions import ActionError, RemoteActions
+
+        manager = RemoteActions(self.service)
+        with self.app.test_request_context(headers=self.headers):
+            expired = manager.begin_upload({"filename": "old.apk", "size": 2})["upload"]["id"]
+            entry = manager._uploads[expired]
+            entry["touched"] -= 3601
+            orphan = manager.upload_dir / ("f" * 32 + ".apk")
+            orphan.write_bytes(b"old")
+            os.utime(orphan, (1, 1))
+            unlink = Path.unlink
+            def locked(path, *args, **kwargs):
+                if path in {entry["path"], orphan}:
+                    raise PermissionError("fixture sharing violation")
+                return unlink(path, *args, **kwargs)
+            with patch.object(Path, "unlink", locked):
+                active = manager.begin_upload({"filename": "new.apk", "size": 3})["upload"]["id"]
+                self.assertEqual(manager.upload_status(active)["upload"]["offset"], 0)
+                with self.assertRaises(ActionError) as failure:
+                    manager.upload_status(expired)
+                self.assertEqual(failure.exception.code, "UPLOAD_NOT_FOUND")
+                self.assertIn(expired, manager._uploads)
+            manager.begin_upload({"filename": "later.apk", "size": 1})
+            self.assertFalse(entry["path"].exists())
+            self.assertFalse(orphan.exists())
+
     def test_function_cover_upload_cannot_be_seen_or_cancelled_by_another_admin(self):
         response = self.client.post(PREFIX + "/uploads/begin", json={"filename": "cover.png", "size": 4,
             "purpose": "function_cover"}, headers=self.headers)
@@ -408,6 +664,18 @@ class RemoteActionTests(unittest.TestCase):
         self.assertEqual(self.wait_job(response.json["job"]["id"])["state"], "done")
         self.assertEqual(self.backend["perform_update_publication"].call_count, 1)
         self.assertEqual(list((self.folder / "updates" / "remote-upload").iterdir()), [])
+
+    def test_uploaded_update_preserves_auto_mode_and_reports_generated_artifacts(self):
+        summary = "已生成 2 个基包差分，压缩下载 12.0 MB。"
+        self.backend["perform_update_publication"] = Mock(return_value=summary)
+        identifier = self.upload()
+        response = self.act("updates", "update.publish", {"upload_id": identifier, "version": "3.0.0"})
+        job = self.wait_job(response.json["job"]["id"])
+        self.assertEqual(job["state"], "done")
+        self.assertEqual(job["msg"], summary)
+        args = self.backend["perform_update_publication"].call_args.args
+        self.assertIs(args[-1], True)
+        self.assertTrue(args[-2].endswith(".apk"))
 
     def test_withdraw_waits_for_publisher_outside_db_and_preserves_new_other_channel(self):
         publication_lock = threading.Lock()

@@ -3,8 +3,11 @@
 # 临时文件只属于本次用例，结束后应清理；不要把真实账号、密钥或聊天数据库带进夹具。
 # 维护时先核对产品规格与断言是否一致，再区分行为回归和过期预期；勿通过删断言掩盖失败。
 
+import ast
 import http.client
+import json
 import logging
+import os
 from pathlib import Path
 import socket
 import sys
@@ -15,6 +18,7 @@ import types
 import unittest
 from unittest.mock import patch
 
+from flask import jsonify
 from werkzeug.serving import ThreadedWSGIServer
 
 from jimi_server_runtime import (BoundedThreadedWSGIServer, configure_runtime_logging,
@@ -41,11 +45,44 @@ class _Socket:
     def shutdown(self, how):
         pass
 
+    def recv(self, size):
+        return b""
+
     def close(self):
         self.closed = True
 
 
 class ServerRuntimeTests(unittest.TestCase):
+    def test_send_preserves_unreadable_chat_database_and_recovers_after_repair(self):
+        from test_ai_provider_server import isolated_server
+
+        server, _, _, client = isolated_server()
+        root = Path(__file__).resolve().parents[1]
+        source = ast.parse((root / "123.py").read_text(encoding="utf-8"))
+        names = {"ChatHistoryUnavailable", "chat_history_unavailable", "load_db", "save_db"}
+        nodes = [node for node in source.body if getattr(node, "name", None) in names]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "chats.json"
+            storage = {"CHAT_DB": path, "DB_LOCK": server["DB_LOCK"], "json": json,
+                       "os": os, "tempfile": tempfile, "app": client.application, "jsonify": jsonify}
+            exec(compile(ast.Module(body=nodes, type_ignores=[]), "isolated-chat-storage", "exec"), storage)
+            read_other = server["load_db"]
+            server["CHAT_DB"] = path
+            server["load_db"] = lambda name: storage["load_db"](name) if name == path else read_other(name)
+            server["save_db"] = storage["save_db"]
+            body = {"sender": "friend", "receiver": "fixture", "msg": "fixture message"}
+            for contents in (b'{"previous":', b"[]", b"\xff"):
+                with self.subTest(contents=contents):
+                    path.write_bytes(contents)
+                    reply = client.post("/api/send_msg", json=body)
+                    self.assertEqual((reply.status_code, reply.json["code"]), (503, "CHAT_HISTORY_UNAVAILABLE"))
+                    self.assertEqual(path.read_bytes(), contents)
+            path.write_text('{"existing":[]}', encoding="utf-8")
+            self.assertEqual(client.post("/api/send_msg", json=body).status_code, 200)
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIn("existing", saved)
+            self.assertEqual(saved["fixture_friend"][0]["msg"], "fixture message")
+
     def server(self, **kwargs):
         server = BoundedThreadedWSGIServer("127.0.0.1", 0, _app, **kwargs)
         self.addCleanup(server.server_close)
@@ -75,6 +112,23 @@ class ServerRuntimeTests(unittest.TestCase):
         self.assertEqual(server.worker_counts()["active"], 0)
         self.assertTrue(server._worker_slots.acquire(blocking=False))
         server._worker_slots.release()
+
+    def test_overload_drain_is_bounded_for_a_client_still_transmitting(self):
+        server = self.server(max_workers=1)
+        self.assertTrue(server._worker_slots.acquire(blocking=False))
+        self.addCleanup(server._worker_slots.release)
+        client = _Socket()
+        read_sizes = []
+        def receive(size):
+            self.assertIn(b"503 Service Unavailable", client.sent)
+            read_sizes.append(size)
+            return bytes(size)
+        with patch.object(client, "recv", side_effect=receive), patch.object(client, "shutdown") as shutdown:
+            server.process_request(client, ("127.0.0.1", 1))
+        shutdown.assert_called_once_with(socket.SHUT_WR)
+        self.assertGreater(sum(read_sizes), 0)
+        self.assertLessEqual(sum(read_sizes), 65536)
+        self.assertTrue(client.closed)
 
     def test_normal_and_failed_worker_both_return_slot(self):
         for failure in (None, RuntimeError("secret")):

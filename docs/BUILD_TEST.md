@@ -4,6 +4,8 @@
 
 ## 1. 开始工作与解释器
 
+普通 APK 与完整宿主共用 `build_apk.verify_apk`，从编译后的 manifest 校验应用 ID 为 `com.flet.jimi`。应用内交给系统安装前，原生更新桥还会核对包名和签名兼容性。发布时沿用原签名身份，以便 Android 将新版本覆盖到原应用并保留登录期和加密群密钥。
+
 先读根目录 `AGENTS.md`，运行 `git status --short`，保留已有修改。工作使用 `codex/` 任务分支；重大重构前先完成语法/隔离测试并提交恢复点。不要把其他人的未提交改动混入自己的提交。不要添加 remote 或推送本仓库，除非用户要求。
 
 在 PowerShell 中从仓库根目录执行：
@@ -47,6 +49,12 @@ New-Item -ItemType Directory -Force -Path 'D:\JIMI备份' | Out-Null
 ```
 
 `build_apk.py --check-only` 检查 TOML、必需文件、资源目录、ABI 和离线语音模型，在创建 Flet 子进程之前返回。它不校验已有 APK、不验证 Android SDK，也不生成产物。
+
+Android 推荐模型的权重、分词器和授权说明位于 `assets/models/interest-model2vec/`。普通客户端和带 Animeko 的完整客户端共用 APK 校验器，校验器从成品的 `assets/app.zip` 读取权重和分词器并核对固定版本的 SHA-256。新安装可直接离线使用，回归测试见 `tests/test_bundled_recommendation_model.py`。
+
+端侧画像的离线回归见 `tests/test_local_portrait.py`、`tests/test_personalization.py` 和 `tests/test_search_suggestions.py`。用相同的应用安装列表、不同的前台使用时段验证真实模型的介绍及排序，再检查撤权、切换账号和另一台设备清空画像时的在途回调。Android 原生测试 `AppUsagePreferencesTest` 用合成前台事件验证跨午夜、时区、锁屏和授权边界。厂商系统实际保留的事件时长与系统授权页行为需要在对应手机验证。
+
+画像可见性测试分别覆盖两个用户端模式和管理端。在 `tests/test_search_suggestions.py` 中确认授权设置可用且不显示画像。在 `tests/test_profile_server.py` 和 `tests/test_remote_controls_ui.py` 中验证普通账号同步响应不含管理介绍，授权管理员看到的是所选账号的已同步结论。
 
 离线语音模型（`model.int8.onnx` 约 25 MB 与 `tokens.txt`）**不在 Git 里**，只在打包机本地：必须按 [CHAT_VOICE.md](../CHAT_VOICE.md) 复制到 `extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/`。缺失时检查与打包都会报错停下，只有加 `--allow-missing-voice-model` 才继续（那种包首次用语音会在线下载）。`--check-only` 通过时会打印 `Bundled offline voice model: …`，据此确认模型真的会被打包。
 
@@ -98,7 +106,7 @@ $BuildNumber = '<本次确认的正整数>'
 
 ## 4. 独立 Android 管理端
 
-入口 `jimi_remote_control.py` 与聊天手机端不同。`build_remote_control.py::prepare_project` 只复制 `CONTROLLER_FILES` 中五个文件并生成配置：控制器、传输层、服务器连接工具、更新协议和公开信任文件；依赖为 Flet 0.86.5 与 `jimi-device-key==0.1.0`。本地设备密钥扩展的绝对路径写入暂存 TOML，故单独搬走暂存目录不能保证可构建。
+入口 `jimi_remote_control.py` 与聊天手机端不同。`build_remote_control.py` 的 `prepare_project` 按 `CONTROLLER_FILES` 复制控制器、传输层、服务器连接工具、更新协议、公开信任文件和兴趣目录 `jimi_interest_catalog.py`，再生成配置。新增直接导入时检查该清单，根目录能导入的模块未必存在于独立远控包。依赖为 Flet 0.86.5 与 `jimi-device-key==0.1.0`。本地设备密钥扩展的绝对路径写入暂存 TOML，单独搬走暂存目录不能保证可构建。
 
 ```powershell
 # 仅在用户明确要求构建独立管理端时；必须填本次管理端自己的发行值。
@@ -112,6 +120,16 @@ $RemoteBuildNumber = '<本次确认的正整数>'
 管理端的 JNI 覆盖为 `1.1.0`；聊天项目保持 `jni = 1.0.0`。这是两个独立项目的兼容性选择，不要为了统一写法互相复制。两个脚本都保留端口 7897 和三个既有 Flet 输出/doctor 参数，但管理端直接返回 Flet 退出码，没有调用聊天端的 `verify_apk`；聊天端必需文件清单不适用它。
 
 ## 5. Python 隔离测试与语法检查
+
+手机端侧推荐共用仓库根目录下的 `jimi_reco/`，运行时适配器是 `jimi_reco_mobile.py`。独立试用目录中的样例、网页和测试不打入 APK。首次引入该子包要构建完整的集成 APK，旧客户端单靠根目录 Python 热更新拿不到子包。沿用下方 Python 环境，在仓库根目录做专项验证。
+
+```powershell
+# 先导入根目录正式包，防止 discover 优先拾取演示目录的同名实现。
+python -B -c "import pathlib, unittest, jimi_reco as r, sys; assert pathlib.Path(r.__file__).resolve().parent == pathlib.Path('jimi_reco').resolve(); suite = unittest.defaultTestLoader.discover('previews/jimi_recommender'); sys.exit(not unittest.TextTestRunner(verbosity=0).run(suite).wasSuccessful())"
+python -B -m unittest discover -s tests -p "test_*reco*.py" -q
+```
+
+构建后核对 `assets/app.zip` 中的适配器、`jimi_reco/` 全部模块以及 `assets/models/interest-model2vec` 资源。真机上分别验证列表和使用情况授权、系统撤权后返回、跨账号切换、清空后重新联网、横滑期间点击推荐以及离线首页翻页。
 
 语法检查不应启动应用。下面使用 `ast.parse`，不导入业务模块，也不生成 `.pyc`；按本次修改扩大文件列表：
 
@@ -196,9 +214,76 @@ try {
 
 `--no-pub` 不会更新已解析依赖。运行前检查宿主 `.dart_tool/package_config.json` 中插件的 `rootUri`：当前生成宿主可能仍指 `build/flutter-packages`，那只验证打包副本。对最新 Dart 改动，应使用已解析到当前源码的专用依赖宿主，再跑相同命令；不要把旧副本的通过结果当成新源码验证。Gradle init 的源码重定向只影响 Android 项目，不会改 Flutter 的 package_config。更完整渲染用例及测试前提见 `extensions/jimi-liquid-glass/README.md`。
 
+### JIMI 同包集成 Animeko 的安卓构建
+
+Hydrogen 和 Oxygen 是同一个 JIMI 应用里的模式，共用一个安装包和应用 ID `com.flet.jimi`。包含 Oxygen 原版选源与 BT 的构建入口为 `tools/animeko_full/run.py`，将 JIMI 的 Flutter、Python 和本地插件接入 Animeko 安卓手机工程。中间文件默认位于 `build/animeko-full`，验证成功的最终安装包统一输出到原有的 `build/apk/JIMI.apk`，并更新旁边的 SHA-1 文件。集成版限 arm64、Android 8.1（API 27）及以上。APK 使用与已装 JIMI 相同的签名身份才能覆盖升级。
+
+从项目根目录运行。先设置 `$Jdk17` 为构建原有 JIMI 的 JDK 路径，`$Jbr21` 为 JetBrains JDK 21 路径。当前项目的默认中间目录 `D:\ai code\build\animeko-full` 满足 Windows 上 aapt2 对纯 ASCII 路径的要求。首次运行会下载官方 v6.4.1，并核对提交 `0aec07af6b4e04ff2a500170ea93368a7ee7ac25`。已有干净的本地源码可用 `--upstream` 指定。Gradle 构建需要 Android SDK 37。
+
+```powershell
+python tools/animeko_full/run.py --version 3.0.0 --build-number 30000 --flutter-jdk $Jdk17 --animeko-jdk $Jbr21 --proxy-port 7897
+```
+
+每次准备构建时，Flet 将命令中的版本号和构建号交给 Flutter 的 `--config-only` 步骤，更新 Android 配置后再交给 Gradle 导出。若导出版本与请求版本不符且尚未生成宿主工程，直接重跑原命令即可，已有 Gradle 缓存可复用。
+
+部分 Kotlin 库会在 APK 的 `META-INF/` 中生成带有组名和模块名的 `.kotlin_module` 元数据文件，例如 `META-INF/me.him188.ani:app-data.kotlin_module`。更新协议仅在读取外层 APK 和计算 APK 字节差分时接受这一特定格式，不将这些成员解包到 Windows 文件系统。应用快照、Python 运行库和差分补丁 ZIP 的路径规则继续拒绝冒号、目录上跳和其他危险路径。修改更新协议后，必须把新源码重新装入 APK，再校验最终成品。
+
+2026-11-20 实际构建完成三端验证。JIMI 为 `3.0.0 / 30001`，包名 `com.flet.jimi`，最终 APK 为 129,979,085 字节。远控为 `0.1.3 / 7`，包名 `com.jimi.remotecontrol`，最终 APK 为 54,903,103 字节。两个 APK 均经 `apksigner verify` 验证，并与各自备份旧包比对证书，另核对版本、ARM64 和 SHA-1 文件。JIMI 成品中更新协议、天气与悬浮球源码已与工作区原文逐字比对。Windows 服务端 PyInstaller 返回成功，生成 46,872,849 字节的 x64 GUI EXE，静态归档检查包含修复后的更新协议及必需模块。此记录覆盖构建与产物检查，真机交互、联网和线上升级需另行验收。
+
+本次完整构建日志在 `build/animeko-full/build-30001.log`，更新协议修复后的重新封装及最终校验在 `build/animeko-full/final-build-30001.log`。远控日志为 `build/remote-control-verification.log`，服务端日志为 `build/server-plus-verification.log`。本次使用的中间工程位于 `build/animeko-full/release-30001`，下载缓存仍复用 `build/animeko-full/gradle-cache`，同一源码重试可沿用该工作目录和发布参数并加 `--resume`。
+
+默认任务编译代码、合并安卓清单、检查重复依赖与原生库。Windows 上 JBR、Gradle 分发包及缓存也应放在纯 ASCII 实体路径，指向中文目录的联接可能导致 Kotlin DSL 解析失败。准备阶段会核验 Flet 的 app.zip 以及原生插件来源。已准备好源码、仅重试 Gradle 时，加 `--resume` 并使用相同工作目录和版本参数。修改客户端源码后应重新准备。要正式生成安装包才加 `--apk`；签名沿用既有 JIMI 的 `FLET_ANDROID_SIGNING_*` 环境配置。发行前需核对上游 AGPL-3.0 许可及对应源码交付。
+
+最终 APK 校验会读取编译后的清单，检查私有番剧 Activity 和 Compose Multiplatform 的 `AndroidContextProvider` 同属 `:jimi_animeko`。后者为该进程初始化字符串和图片读取环境。验收时先在仅装 JIMI 的手机上打开番剧库，再安装官方独立版，点同一张番剧卡对照启动路径。两次使用相同的订阅、条目、集数与线路，分别核查界面显示、选源、首播和返回。
+
+集成版的语音输入和 Animeko 使用不同版本的 ONNX Runtime。准备脚本校验已锁定的 arm64 语音库后，将它和两个调用方的库名配对改为 `libjimi_sherpa.so`，让 Animeko 的 Java JNI 继续加载自己的 `libonnxruntime.so`。升级 Sherpa 后若摘要变化，需重新核对导入、导出及符号版本，并在同一台手机上测试语音识别和播放。直接用 Gradle 的 `pickFirst` 保留其中一个版本会丢失另一方所需的接口。
+
+### JIMI Refresh Windows 客户端与 Animeko
+
+Windows 客户端入口为 `jimitalk(refresh).py`，PyInstaller 配置为 `jimitalk(refresh).spec`。原有单文件产物名称仍为 `jimitalk(refresh).exe`。PyInstaller 使用自己的 PySide6 钩子收集 Qt WebEngine 和 WebChannel，并嵌入公开的 `jimi_update_trust.json` 供小功能验签。离线检查使用测试夹具，避免执行会启动后台任务的客户端主入口。
+
+打包后执行 `Start-Process -FilePath $JimiExe -ArgumentList '--check-runtime' -WindowStyle Hidden -Wait -PassThru`，退出码应为 0。该模式验证成品中的 QtCore、Windows 平台插件、WebEngine 和 OpenSSL，并在登录和后台服务之前退出。QtCore 使用 Windows 提供的 ICU。打包时从 DLL 搜索路径排除 Codex 宿主的原生依赖，验包同时拒绝夹带的 `icuuc.dll`。
+
+在单独的 64 位 Windows Python 3.12 或更新环境中安装 `requirements-desktop.txt`。以下命令检查依赖和信任文件，不启动界面或生成 EXE。
+
+```powershell
+python -m pip install -r requirements-desktop.txt
+python tools/build_jimi_windows.py --check-only
+```
+
+若只需要重建主程序，可运行 `python -m PyInstaller 'jimitalk(refresh).spec'`，单文件产物位于 `dist/`。
+
+包含 Oxygen 看番功能的 Windows 发布物需要先生成 Animeko 6.4.1 的伴随应用镜像。它使用带 `jmods/jcef.jmod` 的 Windows JetBrains Runtime SDK 21，以及 Animeko 所需的本机工具链。x64 构建需要 MSVC、CMake 和 vcpkg 依赖。Android 构建用的 JBR SDK 如果缺少 JCEF，不能用于该桌面任务。源码准备与 Windows 跳转桥见 [Animeko Windows 伴随程序](../tools/animeko_desktop/README.md)。
+
+```powershell
+$AnimekoUpstream = 'D:\path\to\animeko'
+$AnimekoJbr = 'D:\path\to\jbrsdk_jcef-21'
+
+python tools/animeko_desktop/prepare.py --upstream $AnimekoUpstream --work 'D:\jimi-animeko-win-src' --jdk $AnimekoJbr --output 'D:\jimi-animeko-win-image'
+python tools/build_jimi_windows.py --upstream $AnimekoUpstream --animeko 'D:\jimi-animeko-win-image' --output 'D:\JIMI-Windows'
+```
+
+发布目录和 ZIP 各包含主 EXE、同级 `Animeko/` 与修改版 Animeko 的对应源代码压缩包。Animeko 的程序、运行时和许可文件必须一起解压到同一发布目录，用户双击 JIMI 的主 EXE 即可。打包脚本验证两个程序的架构一致、伴随镜像具备剧集跳转标记，并核对主 EXE 中的 Qt WebEngine 资源及信任文件。已有通过这些检查的最新单文件 EXE 时，可用 `--desktop-exe` 跳过 PyInstaller。伴随程序的更新随完整 Windows 发布 ZIP 交付，现有主 EXE 更新通道只替换主程序。
+
 ## 7. Windows 服务端产物与更新边界
 
-`requirements-server.txt` 是服务端依赖清单。PyInstaller 的以下三个历史 spec 都使用 **`Analysis(['123.py'], ...)`**，不要按文件名推断入口是 `serve plus.py`：
+正式的 `server plus.spec` 单文件 Windows 服务端自带 Word 排版组件。上传格式为 Word 97–2003 `.doc` 和 Word `.docx`。DOC 通过随包的 b2xtranslator 转换；所需 .NET Framework 4.x 由 Windows 提供。服务端随后使用 ReportLab 排版及 PDFium 生成协议预览。VPS 无需单独下载办公套件或字体。手机远控和电脑管理窗口复用同一导入流程，已发布的页面和用户同意记录沿用原有存储。
+
+首次在打包电脑上构建时，在仓库根目录执行：
+
+```powershell
+$env:PYTHONUTF8 = '1'
+$deps = Join-Path (Get-Location) 'build/server-package-deps'
+python -m pip install -r requirements-server.txt --target $deps
+$env:PYTHONPATH = "$(Get-Location);$deps"
+python tools/policy_doc/prepare.py
+python tools/policy_doc/prepare_fonts.py
+python -m PyInstaller --noconfirm --workpath build/server-word-work --distpath build/server-word-release 'server plus.spec'
+```
+
+DOC 转换器源码、构建工具、Android 开源项目的 Droid Sans Fallback 字体和版权文件均按固定版本校验。已有构建缓存后，两个准备脚本都支持 `--offline`。打包配置只收集转换器及其两份许可/来源文件、字体及其许可、ReportLab 许可和实际运行依赖。正式构建强制要求 EXE **小于 100,000,000 字节**。确认 Word 测试、EXE 内文件和大小都通过后，将临时输出目录中的 `server plus.exe` 复制到交付目录；替换旧产物前先备份到 D 盘。
+
+`requirements-server.txt` 是服务端依赖清单。视频预览与压缩使用 `imageio-ffmpeg`，请用打包时的 Python 安装该清单。三个服务端 spec 会收集该依赖自带的 FFmpeg 及归属说明，VPS 可以直接运行打好的 EXE。三个 spec 都以 `123.py` 为入口。
 
 | spec | `EXE.name` | 显式 `collect_all` |
 | --- | --- | --- |
@@ -227,3 +312,17 @@ git bundle verify $Bundle
 改版前源码标签为 `ui-before-redesign-20261001`。可用 `git show` 阅读，或在 `D:\JIMI备份` 下新建独立 worktree 查看；不要把当前有改动的工作树直接切回旧版。恢复应按文件/提交审阅，在任务分支上应用需要的修复。未经用户明确授权禁止 `git reset --hard`、`git clean` 或覆盖用户修改。
 
 提交前执行 `git diff --check`、语法检查、相关隔离 UI 测试，并再次查看 `git status --short` 与暂存差异。数据库、账号数据、凭据、日志、构建输出、虚拟环境不得提交；`.gitignore` 只是辅助，仍要审阅实际暂存列表。报告测试名称、通过/失败和未验证的层级，不把“没运行”记为“通过”。
+
+## Android 随包模型
+
+### Android 小基米云端朗读
+
+构建不再下载、校验或编译 Qwen3-TTS 离线权重及 JNI。普通和 Animeko 宿主构建都排除旧模型、专用库和服务端的 `speech_services_db.json`，即使开发机仍留有旧文件。语音转文字和 MiniMind 推荐继续随包提供。升级旧安装需要更新原生 APK，单独替换 Python 资源无法移除旧壳内的模型或清理它在应用私有目录解包的副本。
+
+同时部署新版服务端及 HTTPS 代理规则，详见 [后台文档](SERVER_REMOTE.md#小基米回答朗读)。远控沿用动态 AI 管理表单。云端语音默认关闭，管理员设置密钥并启用后才会调用。执行 `test_assistant_speech_server`、`test_assistant_speech_playback`、`test_ai_model_preferences`、`test_ai_provider_server` 和 `test_remote_actions` 等离线测试可验证配置与播放流程。正式启用前还需在测试账号和获准的供应商环境验证 HTTPS、实际音色、首段延迟、切换与中途停播。
+
+### MiniMind2 本地推荐
+
+Android 扩展的 `android/src/main/assets/models/minimind2/` 随完整原生客户端分发 MiniMind2 Q4、来源说明和许可证。权重为 63,656,672 字节。构建完成后的 APK 检查会从 APK 外层的 `assets/models/minimind2/Q4-MiniMind2.gguf` 读取并核对 SHA-256。Python 热更新的单文件限制仍为 32 MiB。首次交付此功能需要包含新原生桥、模型与 llama 运行库的 APK 或相应的 APK 差分更新。Android Studio SDK 需提供 NDK 和 CMake 3.22.1。
+
+用 `tests/test_local_questions.py` 检查普通聊天、应用权限和历史重置边界，另用 `tests/test_profile_server.py` 检查跨端去重和管理员查看。真机验收需在飞行模式下打开已有授权账号的小基米欢迎页，检查首次推理延迟、切页时的帧率和退出后内存。随后用同一款游戏、两种不同的本人表达验证推荐的方向。

@@ -67,8 +67,10 @@ class ServerMediaTests(unittest.TestCase):
         self.client = app.test_client()
 
     def upload(self, content=b"document", name="notes.txt", kind="file", **extra):
-        return self.client.post("/api/upload_chat_attachment", data={"sender": "a", "receiver": "b",
+        response = self.client.post("/api/upload_chat_attachment", data={"sender": "a", "receiver": "b",
             "target_type": "friend", "kind": kind, "file": (io.BytesIO(content), name), **extra})
+        response.request.environ["wsgi.input"].close()
+        return response
 
     def send(self, uploaded, **extra):
         return self.client.post("/api/send_msg", json={"sender": "a", "receiver": "b", "target_type": "friend",
@@ -80,6 +82,48 @@ class ServerMediaTests(unittest.TestCase):
                 self.assertEqual(self.upload(payload).status_code, 400)
             self.assertEqual(list(self.root.iterdir()), [])
 
+    def test_remote_switches_block_upload_and_reuse_independently(self):
+        from PIL import Image
+        from jimi_feature_flags_server import FeatureFlagStore, install_feature_flag_routes
+        store = FeatureFlagStore(self.root / "flags.json")
+        install_feature_flag_routes(self.client.application, store)
+        photo = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(photo, format="PNG")
+        picture = self.upload(photo.getvalue(), "photo").json
+        self.assertEqual(picture["attachment"]["source_mime"], "image/*")
+        store.update({"chat_images": False})
+        self.assertEqual(self.upload(photo.getvalue(), "photo.png").json["feature"], "chat_images")
+        self.assertEqual(self.send(picture).json["feature"], "chat_images")
+        mp4 = b"\0\0\0\x18ftyp" + bytes(64)
+        generic = self.upload(mp4, "movie.mp4").json
+        disguised = self.upload(wav(), "record.bin").json
+        audio = self.upload(wav(), "sound.wav", "audio", voice="1").json
+        store.update({"chat_video": False, "chat_audio": False})
+        for response, flag in (
+            (self.upload(mp4, "movie.mp4", "video"), "chat_video"),
+            (self.upload(mp4, "movie.mp4"), "chat_video"),
+            (self.send(generic), "chat_video"),
+            (self.upload(wav(), "record.bin"), "chat_audio"),
+            (self.send(disguised), "chat_audio"),
+            (self.upload(wav(), "sound.wav", "audio", voice="1"), "chat_audio"),
+            (self.send(audio, content_type="audio"), "chat_audio"),
+        ):
+            self.assertEqual((response.status_code, response.json["feature"]), (403, flag))
+        doc = self.upload().json
+        self.assertEqual(self.send(doc).json["status"], "success")
+        store.update({"chat_files": False, "chat_video": True})
+        self.assertEqual(self.upload().json["feature"], "chat_files")
+        self.assertEqual(self.send(doc).json["feature"], "chat_files")
+        self.assertEqual(self.upload(mp4, "movie.mp4", "video").json["status"], "success")
+        response = self.client.get(doc["media_url"], headers={"X-Jimi-Account": "b"})
+        self.assertEqual(response.status_code, 200)
+        response.close()
+        store.update({"send_messages": False})
+        self.assertEqual(self.upload(mp4, "movie.mp4", "video").json["feature"], "send_messages")
+        store.update({"send_messages": True})
+        self.assertTrue(store.enabled("chat_video"))
+        self.assertFalse(store.enabled("chat_images"))
+
     def test_filename_mime_and_untrusted_metadata_are_safe_and_canonical(self):
         uploaded = self.upload(b"<script>alert(1)</script>", "../../hello.html").json
         self.assertEqual(uploaded["attachment"]["name"], "hello.html")
@@ -90,6 +134,64 @@ class ServerMediaTests(unittest.TestCase):
         self.assertEqual(response.mimetype, "application/octet-stream")
         self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
         response.close()
+
+    def test_oxygen_share_validates_owner_live_post_and_only_stores_canonical_card(self):
+        from jimi_feature_flags_server import FeatureFlagStore
+        from jimi_oxygen_server import OxygenFeed, OxygenError
+        from PIL import Image
+        plus = set()
+        store = FeatureFlagStore(self.root / "flags.json")
+        feed = OxygenFeed(self.root, lock=self.env["DB_LOCK"], flags=store, users=lambda: {"a":"password"},
+                          uids=lambda: {"a":"uid-a"}, nickname=lambda _: "测试用户",
+                          policy=lambda _: {}, ban=lambda _: None, plus=plus.__contains__,
+                          moderate=lambda *args: None)
+        feed.install(self.client.application)
+        self.db["friends"] = {"a":["b"]}
+        self.env.update(oxygen_feed=feed, OxygenError=OxygenError, FRIEND_DB="friends")
+        grant = self.client.post("/api/oxygen/auth", json={"phone":"a","password":"password"}).json["oxygen_token"]
+        def share(pid, **extra):
+            forged = {"kind":"oxygen_post", "post_id":pid, "title":"伪造", "url":"https://wrong.invalid",
+                      "oxygen_token":"不应存储"}
+            return self.client.post("/api/send_msg", json={"sender":"a", "receiver":"b",
+                "target_type":"friend", "content_type":"share", "share_data":forged, "oxygen_token":grant, **extra})
+        photo = io.BytesIO()
+        Image.new("RGB", (6,6)).save(photo, format="PNG")
+        photo.seek(0)
+        pid = self.client.post("/api/oxygen/posts", headers={"X-JIMI-Account":"a","X-JIMI-Oxygen-Token":grant},
+            data={"sender":"a", "text":"原帖", "kind":"image", "file":(photo,"photo.png")}).json["post"]["id"]
+        self.assertEqual(share(pid).json["code"],"PLUS_REQUIRED")
+        plus.add("a")
+        self.assertEqual(share(pid, oxygen_token="invalid").status_code,401)
+        self.assertEqual(share(pid, receiver="c").status_code,403)
+        sent = share(pid).json["message"]["share_data"]
+        self.assertEqual(sent["title"],"原帖")
+        self.assertEqual(sent["url"],"")
+        self.assertNotIn("oxygen_token",sent)
+        self.assertNotIn(grant,str(self.db["chats"]))
+        # A catalogue title need not have a JIMI feed post. Only public
+        # identifiers survive the server, even when sharing the current episode.
+        plus.clear()
+        episode = {"kind": "anime_subject", "subject_id": 84171, "episode_id": 89001,
+                   "title": "排球少年！！", "url": "https://wrong.invalid", "session": "private"}
+        canonical = {"kind": "anime_subject", "subject_id": 84171, "episode_id": 89001,
+                     "title": "排球少年！！", "query": "番剧", "content": "点击观看", "url": ""}
+        for target in ({}, {"target_type": "group", "receiver": "g"}):
+            self.assertEqual(share(None, share_data=episode, **target).json["message"]["share_data"], canonical)
+        series = {k: v for k, v in episode.items() if k != "episode_id"}
+        self.assertNotIn("episode_id", share(None, share_data=series).json["message"]["share_data"])
+        self.assertEqual(share(None, share_data=episode, oxygen_token="invalid").status_code, 401)
+        self.assertEqual(share(None, share_data=episode, receiver="c").status_code, 403)
+        for invalid in ({"subject_id": True}, {"episode_id": 0}, {"title": ""}):
+            self.assertEqual(share(None, share_data={**episode, **invalid}).status_code, 400)
+        store.update({"oxygen_anime": False})
+        self.assertEqual(share(None, share_data=episode).status_code, 403)
+        store.update({"oxygen_anime": True})
+        store.update({"oxygen_share":False})
+        self.assertEqual(share(pid).json["code"], "FEATURE_DISABLED")
+        self.assertEqual(share(None, share_data=episode).json["code"], "FEATURE_DISABLED")
+        store.update({"oxygen_share":True})
+        feed.unpublish(pid)
+        self.assertEqual(share(pid).status_code,404)
 
     def test_sender_room_type_and_download_membership_are_checked(self):
         uploaded = self.upload().json
@@ -122,6 +224,18 @@ class ServerMediaTests(unittest.TestCase):
         self.assertEqual(self.upload(wav(61), "voice.wav", "audio", voice="1").status_code, 400)
         self.assertEqual(self.upload(wav(), "voice.wav", "audio", duration="nan").status_code, 400)
 
+    def test_voice_validation_bounds_sample_reads_and_rejects_truncated_recordings(self):
+        recording = wav(40)
+        reads = []
+        readframes = wave.Wave_read.readframes
+        def measured(stream, frames):
+            reads.append(frames * stream.getnchannels() * stream.getsampwidth())
+            return readframes(stream, frames)
+        with patch.object(wave.Wave_read, "readframes", measured):
+            self.assertEqual(self.upload(recording, "ok.wav", "audio", voice="1").status_code, 200)
+            self.assertEqual(self.upload(recording[:-1], "cut.wav", "audio", voice="1").status_code, 400)
+        self.assertLessEqual(max(reads), 64 * 1024)
+
     def test_retries_are_idempotent_and_moderation_sees_metadata(self):
         uploaded = self.upload().json
         first = self.send(uploaded).json
@@ -145,6 +259,63 @@ class ServerMediaTests(unittest.TestCase):
 
 
 class ClientMediaTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_queue_open_and_retry_check_account_filename_and_message(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            scope, client = "a" * 64, "c" * 32
+            owner = root / "outgoing_media" / scope / (client + ".wav")
+            other = root / "outgoing_media" / ("b" * 64) / owner.name
+            unrelated = root / owner.name
+            wrong_message = owner.with_name("d" * 32 + ".wav")
+            wrong_name = owner.with_name("notes.wav")
+            for path in (owner, other, unrelated, wrong_message, wrong_name):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"offline fixture")
+            room = {"id": "b", "type": "friend"}
+            message = {"client_message_id": client, "sender": "a", "type": "audio", "_send_state": "failed",
+                       "attachment": {"name": "voice.wav"}, "_upload_filename": "voice.wav"}
+            ui = SimpleNamespace(store=SimpleNamespace(root=root), _cache_scope=lambda: scope, chat_epoch=1,
+                api=SimpleNamespace(upload_bytes=Mock(), send_message=Mock()), _sending_ids=set(), active_chat=room,
+                feature_enabled=lambda _: True, _outgoing_room=lambda *args: ("a", "b"),
+                _outgoing_retry_allowed=lambda *args: True, _publish_outgoing=lambda *args: args[-1],
+                page=SimpleNamespace(run_task=Mock()), _scroll_outgoing_latest=AsyncMock(), call_api=AsyncMock(),
+                show_chat_error=Mock())
+            ui._finish_outgoing = ui._sending_ids.discard
+            media_client = ChatMedia(ui)
+            self.assertEqual(media_client._download(dict(message, _local_attachment=str(owner)), scope, "a"), owner)
+            # Cached confirmed messages from older clients can omit the client ID.
+            self.assertEqual(media_client._download({"_local_attachment": str(owner)}, scope, "a"), owner)
+            for path in (other, unrelated, wrong_message, wrong_name):
+                with self.subTest(path=path):
+                    invalid = dict(message, _local_attachment=str(path))
+                    with self.assertRaises(ValueError):
+                        media_client._download(invalid, scope, "a")
+                    await media_client.retry(invalid)
+                    self.assertIn("待发附件已失效", str(ui.show_chat_error.call_args.args[0]))
+            ui.call_api.assert_not_awaited()
+
+    async def test_simultaneous_open_and_transcription_do_not_share_partial_files(self):
+        gate = threading.Barrier(2, timeout=4)
+        class SimultaneousResponse(io.BytesIO):
+            def read(self, size):
+                if self.tell() == 0:
+                    gate.wait()
+                return super().read(size)
+        with tempfile.TemporaryDirectory() as folder:
+            ui = SimpleNamespace(store=SimpleNamespace(root=Path(folder)),
+                api=SimpleNamespace(absolute_media_url=lambda path: "https://fixture.invalid" + path))
+            message = {"media_url": "/api/chat_attachment/" + "a" * 48,
+                       "attachment": {"name": "voice.wav", "size": 7}}
+            controller = ChatMedia(ui)
+            opener = Mock()
+            opener.open.side_effect = lambda *args, **kwargs: SimultaneousResponse(b"fixture")
+            with patch("jimi_chat_media.urllib.request.build_opener", return_value=opener):
+                first, second = await asyncio.gather(*[
+                    asyncio.to_thread(controller._download, message, "scope", "account") for _ in range(2)])
+            self.assertEqual(first, second)
+            self.assertEqual(first.read_bytes(), b"fixture")
+            self.assertEqual(list(first.parent.glob("*.partial")), [])
+
     async def test_malformed_cached_attachment_still_renders(self):
         ui = SimpleNamespace(palette=SimpleNamespace(text="#111111", on_accent="#ffffff"))
         controller = ChatMedia(ui)
@@ -194,6 +365,7 @@ class ClientMediaTests(unittest.IsolatedAsyncioTestCase):
         response = {"status": "success", "message": {"id": "confirmed"}}
         api = SimpleNamespace(upload_bytes=Mock(), send_message=Mock())
         ui = SimpleNamespace(active_chat=chat, chat_epoch=3, _cache_scope=lambda: "scope", _sending_ids=set(),
+            feature_enabled=lambda key: True,
             _outgoing_room=lambda chat, scope: (scope, chat["type"], chat["id"]),
             _outgoing_retry_allowed=lambda *args: True, _publish_outgoing=lambda chat, scope, message: posted.append(dict(message)) or message,
             page=SimpleNamespace(run_task=Mock()), _scroll_outgoing_latest=AsyncMock(),
@@ -214,7 +386,7 @@ class ClientMediaTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_scope_change_during_picker_does_not_send(self):
         ui = SimpleNamespace(active_chat={"id": "b", "type": "friend"}, chat_epoch=3,
-                             _cache_scope=lambda: "scope", show_chat_error=Mock())
+                             _cache_scope=lambda: "scope", show_chat_error=Mock(), feature_enabled=lambda key: True)
         controller = ChatMedia(ui)
         async def picked(**kwargs):
             ui.chat_epoch += 1
@@ -223,6 +395,17 @@ class ClientMediaTests(unittest.IsolatedAsyncioTestCase):
             picker.return_value.pick_files = picked
             await controller.pick("file")
             queue.assert_not_awaited()
+
+    async def test_generic_picker_rechecks_media_kind_after_selecting_file(self):
+        flags = {"chat_files": True, "chat_video": False}
+        ui = SimpleNamespace(active_chat={"id": "b"}, chat_epoch=1, _cache_scope=lambda: "scope",
+                             feature_enabled=flags.__getitem__, show_chat_error=Mock())
+        client = ChatMedia(ui)
+        with patch("jimi_chat_media.ft.FilePicker") as picker, patch.object(client, "_queue", new_callable=AsyncMock) as queue:
+            picker.return_value.pick_files = AsyncMock(return_value=[SimpleNamespace(name="film.mp4")])
+            await client.pick("file")
+            queue.assert_not_awaited()
+            self.assertIn("视频", str(ui.show_chat_error.call_args.args[0]))
 
     async def test_voice_bubble_hides_size_and_offers_play_pause_and_seek(self):
         import flet as ft

@@ -201,7 +201,19 @@ class LiquidShaderReferenceTests(unittest.TestCase):
         self.assertRegex(sample, r"uv\.y\s*=\s*1\.0\s*-\s*uv\.y")
         main = function_body(self.shader, "main")
         self.assertIn("FlutterFragCoord()", main)
-        self.assertRegex(main, r"vec3\s*\(\s*0\.213\s*,\s*0\.715\s*,\s*0\.072\s*\)")
+        # Vibrancy is evaluated by the input color matrix, before refraction.
+        surface = (NATIVE_SOURCE / "lib/src/liquid_surface.dart").read_text(encoding="utf-8")
+        filters = function_body(surface, "_cacheInputFilter")
+        weights = dict(re.findall(r"final ([rgb]) = ([\d.]+) \* inverse;", filters))
+        self.assertEqual(weights, {"r": "0.213", "g": "0.715", "b": "0.072"})
+        matrix = re.search(r"ColorFilter\.matrix\(\[([^\]]+)\]", filters)
+        self.assertIsNotNone(matrix)
+        self.assertEqual([v.strip() for v in matrix.group(1).split(",") if v.strip()],
+                         ["r + s", "g", "b", "0", "0", "r", "g + s", "b", "0", "0",
+                          "r", "g", "b + s", "0", "0", "0", "0", "0", "1", "0"])
+        self.assertIn("compose(outer: blur, inner: inputFilter)", filters)
+        self.assertIn("compose(outer: filter, inner: _inputFilter!)", function_body(surface, "paint"))
+        self.assertIn("clamp(color.rgb, 0.0, color.a)", main)
         self.assertNotIn("u_press", main)
 
 
@@ -218,10 +230,13 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertTrue(all(self.tabs.count(marker) == 1 for marker in markers))
         settings = function_body(self.tabs, "_settings")
-        self.assertRegex(settings, r"lensHeight:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress")
-        self.assertRegex(settings, r"lensAmount:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress")
-        self.assertRegex(settings, r"lensHeight:\s*10\s*\*\s*progress")
-        self.assertRegex(settings, r"lensAmount:\s*14\s*\*\s*progress")
+        # Hydrogen and fully raised Oxygen retain the reference optics. The
+        # Home transition scales them down to zero on the opaque dock.
+        self.assertIn("widget.expansion?.value.clamp(0.0, 1.0) ?? 1.0", settings)
+        for field in ("lensHeight", "lensAmount"):
+            self.assertRegex(settings, rf"{field}:\s*\(layer == 0 \? 24 : 24 \* progress\) \* glass")
+        self.assertRegex(settings, r"lensHeight:\s*10 \* progress \* glass")
+        self.assertRegex(settings, r"lensAmount:\s*14 \* progress \* glass")
         self.assertRegex(settings, r"dispersion:\s*true")
         for layer in range(3):
             self.assertRegex(self.tabs, rf"paintSettings:\s*\(\)\s*=>\s*_settings\({layer},\s*width,\s*ltr\)")
@@ -233,17 +248,17 @@ class LiquidNativeLayerContracts(unittest.TestCase):
         self.assertIn("_settings(0, width, ltr)", base)
         self.assertIn("_settings(1, width, ltr)", blue)
         settings = function_body(self.tabs, "_settings")
-        for pattern in (r"blurRadius:\s*8\b", r"saturation:\s*1\.5\b",
-                        r"lensHeight:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress",
-                        r"lensAmount:\s*layer\s*==\s*0\s*\?\s*24\s*:\s*24\s*\*\s*progress",
-                        r"withValues\(alpha:\s*0\.4\)",
-                        r"highlight:\s*layer\s*==\s*0\s*\?\s*_navigationEdgeHighlight\s*:\s*_navigationEdgeHighlight\s*\*\s*progress"):
+        self.assertIn("samplesBackdrop = glass > 0", settings)
+        for pattern in (r"blurRadius:\s*samplesBackdrop \? 8 : 0",
+                        r"saturation:\s*samplesBackdrop \? 1\.5 : 1",
+                        r"withValues\(alpha:\s*0\.4 \* glass\)",
+                        r"highlight:\s*layer == 0\s*\?\s*_navigationEdgeHighlight \* glass\s*:\s*_navigationEdgeHighlight \* progress \* glass"):
             self.assertRegex(settings, pattern)
         self.assertIn("const Color(0xff121212)", settings)
         self.assertIn("const Color(0xfffafafa)", settings)
-        self.assertRegex(self.tabs, r"Transform\.scale\(\s*scale:\s*1\s*\+\s*0\.2\s*\*\s*progress,\s*child:\s*glyphs\[index\]")
-        self.assertIn("_LiquidGlyphScale(scale: paintScale, child: glyphs[index])", self.tabs)
-        self.assertRegex(blue, r"paintScale:\s*\(\)\s*=>\s*1\s*\+\s*0\.2\s*\*\s*_press\.value\.clamp\(0\.0,\s*1\.0\)")
+        self.assertIn("_icons(activeGlyphs, interactive: false)", blue)
+        self.assertRegex(self.tabs, r"_LiquidGlyphScale\(\s*scale: \(\) => _glyphScale,\s*visible: \(\) => _glyphTouchesLens\(index\),\s*child: glyphs\[index\]")
+        self.assertIn("get _glyphScale => 1 + 0.2 * _press.value.clamp(0.0, 1.0)", self.tabs)
         glyphs = self.tabs[self.tabs.index("_glyphs(Color color)"):
                           self.tabs.index("Widget _icons(")]
         self.assertIn("Column(", glyphs)
@@ -264,9 +279,13 @@ class LiquidNativeLayerContracts(unittest.TestCase):
 
     def test_navigation_map_clip_matches_lens_local_origin_and_deformation(self):
         clip = self.tabs.split("RRect get blueClip {", 1)[1].split("Matrix4 transform(", 1)[0]
-        self.assertRegex(clip, r"center:\s*Offset\(selectedLeft\s*\+\s*tabWidth\s*/\s*2,\s*28\)")
-        self.assertRegex(clip, r"Radius\.elliptical\(28\s*\*\s*sx,\s*28\s*\*\s*sy\)")
-        self.assertIn("index == 0 ? 0 : 4", function_body(self.tabs, "transform"))
+        self.assertIn("this.height = 64", self.tabs)
+        self.assertIn("Offset(selectedLeft + tabWidth / 2, (height - 8) / 2)", clip)
+        self.assertIn("final radius = (height - 8) / 2", clip)
+        self.assertIn("Radius.elliptical(radius * sx, radius * sy)", clip)
+        transform = function_body(self.tabs, "transform")
+        self.assertIn("Offset(tabWidth / 2, (height - 8) / 2)", transform)
+        self.assertIn("index == 0 ? 0 : 4", transform)
 
     def test_selected_capsule_has_constant_outer_shadow_and_separate_black_overlay(self):
         self.assertRegex(self.tabs, r"blurRadius:\s*24\b")

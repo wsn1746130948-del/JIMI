@@ -191,12 +191,13 @@ class ChatComposerBridgeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_liquid_startup_also_probes_native_composer(self):
         ui = self.make_ui("liquid")
-        ui._native_updater = SimpleNamespace(chat_composer_capabilities=AsyncMock(
-            return_value={"available": True, "revision": 1}))
-        with patch.object(ui, "_ensure_liquid_renderer", AsyncMock(return_value=True)):
+        probe = AsyncMock(return_value={"available": True, "revision": 1})
+        # FakePage has no mounted native service registry. Isolate the capability response.
+        with patch.object(ui, "_app_icon_service", return_value=SimpleNamespace(chat_composer_capabilities=probe)), \
+                patch.object(ui, "_ensure_liquid_renderer", AsyncMock(return_value=True)):
             await ui.prepare_saved_ui()
         self.assertTrue(ui._chat_composer.ready)
-        ui._native_updater.chat_composer_capabilities.assert_awaited_once()
+        probe.assert_awaited_once()
 
     async def test_late_recording_is_discarded_without_sending(self):
         ui, bridge = self.open()

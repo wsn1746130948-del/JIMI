@@ -74,6 +74,9 @@ _MORE_PROMPTS = {
     "study": ("怎样把笔记做成记得住的练习题？", "笔记转练习题方法"),
 }
 _TITLE = re.compile(r"^[^\x00-\x1f\x7f<>]{1,80}$")
+_APP_LABEL_PARENTS = {**{label: key for key, label in BASE_LABELS.items()},
+                      **{label: DETAIL_PARENTS[key] for key, label in DETAIL_LABELS.items()},
+                      **{label: parent for parent, label in LOCAL_APP_TOPICS.values()}}
 
 
 @dataclass(frozen=True)
@@ -100,6 +103,9 @@ class _Profile:
     pending: list = field(default_factory=list)
     loaded: bool = False
     installed: dict = field(default_factory=dict)
+    recommender: object | None = field(default=None, repr=False)
+    reco_recent: dict = field(default_factory=dict, repr=False)
+    reco_since: int = 0
     installed_task: asyncio.Task | None = None
     installed_checked: float | None = None
     installed_interactive: bool = False
@@ -110,6 +116,8 @@ class _Profile:
     usage: dict = field(default_factory=dict)
     usage_checked: float | None = None
     usage_read_at: float | None = None
+    usage_retry_at: float | None = None
+    usage_failures: int = 0
     usage_access: str = "unknown"
     usage_opening: bool = False
     usage_return_pending: bool = False
@@ -142,6 +150,9 @@ class _Profile:
     chat_scan: bool = False
     chat_backlog: bool = False
     chat_revision: int = 0
+    conversation_hints: dict = field(default_factory=dict)
+    conversation_read: int = 0
+    conversation_redraw: int | None = None
     cleared_through: int = 0
     questions: local_questions.Questions = field(default_factory=local_questions.Questions)
 
@@ -201,6 +212,7 @@ def set_account_preference(ui, key, enabled):
     if key == "basic_enabled" and not enabled:
         updates["basic_bookmarks"] = {}
     _write_account_settings(ui, updates)
+    _reconcile(ui)
 
 
 def set_basic_enabled(ui, enabled):
@@ -237,6 +249,7 @@ def set_detail_sync(ui, enabled):
     previous = settings.copy()
     settings["detail_sync"] = enabled
     _save_choices(ui, settings, previous)
+    _reconcile(ui)
 
 
 def installed_decision(ui) -> bool | None:
@@ -276,8 +289,10 @@ def set_installed_decision(ui, enabled: bool) -> None:
         profile.installed_task = profile.installed_checked = None
         profile.installed_settings_pending = False
         profile.installed_access = profile.usage_access = "unknown"
+        _reconcile(ui)
         profile.usage.clear()
         profile.usage_checked = profile.usage_read_at = None
+        profile.usage_retry_at, profile.usage_failures = None, 0
         profile.usage_return_pending = False
         _invalidate_model(profile)
         if not enabled:
@@ -298,6 +313,9 @@ def set_model_enabled(ui, enabled: bool) -> None:
     local = getattr(ui, "_personal_interest", None)
     if local is not None and _attached(ui, local):
         local_questions.forget(local)
+        if getattr(ui, "mobile_recommendations", False) is True:
+            from jimi_reco_mobile import activate
+            activate(ui, local, erase=True)
         _invalidate_model(local)
         _refresh_suggestion_views(ui)
 
@@ -333,7 +351,9 @@ def set_usage_decision(ui, enabled: bool) -> None:
     if profile is not None and _attached(ui, profile):
         local_questions.forget(profile, {"apps"})
         profile.usage_checked = profile.usage_read_at = None
+        profile.usage_retry_at, profile.usage_failures = None, 0
         profile.usage_access = "unknown"
+        _reconcile(ui)
         profile.usage_return_pending = False
         profile.usage.clear()
         _invalidate_model(profile)
@@ -399,11 +419,13 @@ def set_source_consent(ui, source, enabled):
         if profile is not None:
             profile.city = profile.visit_city = ()
             _save_projection(ui, profile)
+    _reconcile(ui)
     if source == "chat" and (profile := _profile(ui)) is not None:
         profile.chat_revision += 1
         if enabled:
             ui.page.run_task(_scan_chat, ui, profile)
         else:
+            profile.conversation_hints.clear()
             local_questions.forget(profile, {"chat", "assistant"})
             profile.assistant_recent = [event for event in profile.assistant_recent if event.source != "chat"]
             profile.assistant_feedback.clear()
@@ -413,6 +435,16 @@ def set_source_consent(ui, source, enabled):
             ui.page.run_task(_stop_chat, profile.journal)
 
 
+def _reconcile(ui):
+    profile = getattr(ui, "_personal_interest", None)
+    if profile is not None and _attached(ui, profile):
+        if not installed_ready(ui) or profile.usage_access != "granted" or usage_decision(ui) is not True:
+            profile.reco_recent.clear()
+            profile.reco_since = 0
+        if profile.recommender is not None:
+            profile.recommender.reconcile()
+
+
 def _attached(ui, profile):
     return (getattr(ui, "_personal_interest", None) is profile
             and getattr(ui, "session", None) is profile.session and consent(ui) is True
@@ -420,10 +452,16 @@ def _attached(ui, profile):
 
 
 def _profile(ui):
+    # 手机、桌面等宿主都从这里取得当前会话的内存对象。_Profile 管理页面状态，
+    # Journal 管理待同步修改，手机上的 Session 管理即时排序。这三份状态生命周期不同。
+    # 新入口先确认是否允许触发 _load；单纯展示已有摘要可参考 function_recommendation_summary。
     if consent(ui) is not True or getattr(ui, "_stopped", False):
         return None
     profile = getattr(ui, "_personal_interest", None)
     if profile is None or not _attached(ui, profile):
+        if getattr(profile, "recommender", None) is not None:
+            from jimi_reco_mobile import detach
+            detach(ui)
         profile = ui._personal_interest = _Profile(_settings_scope(ui), ui.session)
         if getattr(ui.store, "root", None) is not None:
             profile.journal = _journal(ui)
@@ -434,8 +472,16 @@ def _profile(ui):
 async def _load(ui, profile):
     saved = await asyncio.to_thread(ui.store.read_cache, ui._cache_scope(), _projection_key(profile.scope),
                                     max_bytes=64 * 1024)
+    floor = None
+    if _attached(ui, profile) and model_enabled(ui) and profile.journal is not None:
+        try:
+            floor = await asyncio.to_thread(profile.journal.analysis_floor)
+        except (OSError, ValueError, sqlite3.Error):
+            pass
     if not _attached(ui, profile):
         return
+    if floor and getattr(ui, "mobile_recommendations", False) is True:
+        profile.cleared_through = max(profile.cleared_through, floor)
     values = saved.get("entries")
     titles = saved.get("titles")
     if isinstance(titles, dict):
@@ -459,14 +505,11 @@ async def _load(ui, profile):
             and (not profile.cleared_through or city[3] > profile.cleared_through // 86_400_000)):
         profile.city = tuple(city)
     _restore_shown(profile, saved.get("shown"))
-    if model_enabled(ui) and profile.journal is not None:
-        try:
-            floor = await asyncio.to_thread(profile.journal.analysis_floor)
-        except (OSError, ValueError, sqlite3.Error):
-            floor = None
-        if not _attached(ui, profile):
-            return
-        if floor is not None and model_enabled(ui):
+    if floor is not None and model_enabled(ui):
+        if getattr(ui, "mobile_recommendations", False) is True:
+            from jimi_reco_mobile import activate
+            activate(ui, profile)
+        if profile.recommender is None:
             local_questions.restore_questions(profile, getattr(ui.store, "history", ()), _owner(ui), floor,
                                               allow_chat=source_consent(ui, "chat"))
     profile.loaded = True
@@ -478,6 +521,7 @@ async def _load(ui, profile):
     _refresh_suggestion_views(ui)
     _start_sync(ui, profile)
     if source_consent(ui, "chat"):
+        await _refresh_conversation_hints(ui, profile, profile.chat_revision)
         await _scan_chat(ui, profile)
 
 
@@ -497,6 +541,8 @@ def _save_projection(ui, profile):
 
 
 def clear_profile(ui, *, rebuild=False, clear_basic=True):
+    # “清空”和“从历史重建”共用这条路径。只清 UI 会在下次同步或历史扫描时复活旧标签；
+    # 还要保留本地待重置标志、推进使用记录起点，并让旧会话的后台任务失去写回资格。
     if not getattr(ui, "phone", None):
         return
     if clear_basic:
@@ -516,9 +562,14 @@ def clear_profile(ui, *, rebuild=False, clear_basic=True):
         if profile is not None:
             profile.journal = journal
         ui.page.run_task(_flush_reset, ui, journal, ui.session, rebuild)
+    if getattr(ui, "mobile_recommendations", False) is True:
+        from jimi_reco_mobile import detach, activate
+        detach(ui, erase=True)
     ui._personal_interest = profile
     ui._queue_cache(_projection_key(scope), {"entries": {}})
     if profile is not None:
+        if getattr(ui, "mobile_recommendations", False) is True:
+            activate(ui, profile, erase=True)
         _start_sync(ui, profile)
 
 
@@ -567,13 +618,22 @@ def refresh_active_apps(ui):
     """Called on an existing foreground tick. No timer or native read per heartbeat."""
     profile = getattr(ui, "_personal_interest", None)
     if profile is None or not _attached(ui, profile):
+        if (basic_enabled(ui) and local_questions._visible(ui, "assistant")
+                and time.monotonic() >= getattr(ui, "_basic_suggestion_due", 0)):
+            begin_suggestion_visit(ui, "assistant")
+            _refresh_suggestion_views(ui, "assistant")
         return
     _schedule_portrait(ui, profile)
     now = time.monotonic()
+    if profile.usage_retry_at is not None:
+        if profile.usage_read_at is not None and now - profile.usage_read_at >= _USAGE_SNAPSHOT_TTL:
+            _interrupt_usage(ui, profile, "unavailable")
+        if now >= profile.usage_retry_at:
+            _schedule_usage_read(ui, profile)
     if now >= profile.questions.next_refresh:
         profile.questions.next_refresh = now + 75
         for area in ("assistant", "search"):
-            if local_questions._visible(ui, area) and model_enabled(ui):
+            if local_questions._visible(ui, area) and (area == "assistant" or model_enabled(ui)):
                 begin_suggestion_visit(ui, area)
                 _refresh_suggestion_views(ui, area)
                 break
@@ -588,8 +648,73 @@ def _start_sync(ui, profile):
         ui.page.run_task(_sync_loop, ui, profile)
 
 
+async def _restore_cached_ranking(ui, profile):
+    worker = profile.recommender
+    if worker is not None:
+        snapshot = await asyncio.to_thread(profile.journal.recommendation_snapshot)
+        _, _, floor, labels, _ = snapshot
+    else:
+        floor, labels = await asyncio.to_thread(profile.journal.cached_ranking)
+    if not _attached(ui, profile):
+        return
+    reset = floor > profile.cleared_through
+    if reset:
+        # The OS still holds usage events after an account-wide reset.
+        # Persist the barrier before accepting the reset, also for an
+        # offline restart, and invalidate any outstanding native read.
+        settings = _choice(ui)
+        if usage_decision(ui) is True and _usage_floor(settings) < floor:
+            previous = settings.copy()
+            settings["usage_since"] = floor
+            _save_choices(ui, settings, previous)
+        profile.usage.clear()
+        profile.reco_recent.clear()
+        profile.reco_since = 0
+        profile.usage_checked = profile.usage_read_at = None
+        profile.usage_retry_at, profile.usage_failures = None, 0
+        profile.app_refresh_due = 0
+        profile.cleared_through = floor
+        profile.entries = {key: value for key, value in profile.entries.items()
+                           if value[1] * 1000 > floor}
+        profile.titles = {key: name for key, name in profile.titles.items() if key in profile.entries}
+        profile.city, profile.recent, profile.visit_city = (), (), ()
+        profile.short.clear()
+        profile.dedup.clear()
+        profile.shown.clear()
+        profile.visit_history.clear()
+        profile.visit_seen.clear()
+        profile.assistant_recent.clear()
+        profile.conversation_hints.clear()
+        local_questions.forget(profile)
+        profile.assistant_feedback.clear()
+        profile.assistant_impressions.clear()
+        profile.assistant_excluded = frozenset()
+        profile.assistant_styles.clear()
+        profile.chat_revision += 1
+        _save_projection(ui, profile)
+    if worker is not None and worker.alive():
+        worker.reconcile()
+        worker.snapshot_changed(snapshot)
+    shared = {label: (score, stamp / 1000) for label, score, stamp, _ in labels}
+    active = {label for label, _, _, state in labels if state == "active"}
+    if reset or profile.shared != shared or profile.shared_active != active:
+        profile.shared = shared
+        profile.shared_active = active
+        if reset:
+            _invalidate_model(profile)
+        else:
+            _mark_portrait_changed(ui, profile)
+        _refresh_suggestion_views(ui)
+
+
 async def _sync_loop(ui, profile):
+    # 网络慢时先提供上一份本地结论。判断结果归属用 _attached，不能只比手机号，
+    # 同一用户退出再登录也会有新的会话。断线重试和版本冲突由 Journal.sync 处理。
     try:
+        try:
+            await _restore_cached_ranking(ui, profile)
+        except (OSError, ValueError, sqlite3.Error):
+            pass
         while _attached(ui, profile):
             try:
                 token = await ui._load_oxygen_token()
@@ -603,50 +728,13 @@ async def _sync_loop(ui, profile):
                             and _attached(ui, profile) and source_consent(ui, "chat")):
                         profile.chat_backlog = False
                         ui.page.run_task(_scan_chat, ui, profile)
-                floor = await asyncio.to_thread(profile.journal.history_floor)
-                labels = await asyncio.to_thread(profile.journal.labels, include_state=True)
-                if _attached(ui, profile):
-                    reset = floor > profile.cleared_through
-                    if reset:
-                        # The OS still holds usage events after an account-wide reset.
-                        # Persist the barrier before accepting the reset, also for an
-                        # offline restart, and invalidate any outstanding native read.
-                        settings = _choice(ui)
-                        if usage_decision(ui) is True and _usage_floor(settings) < floor:
-                            previous = settings.copy()
-                            settings["usage_since"] = floor
-                            _save_choices(ui, settings, previous)
-                        profile.usage.clear()
-                        profile.usage_checked = profile.usage_read_at = None
-                        profile.app_refresh_due = 0
-                        profile.cleared_through = floor
-                        profile.entries = {key: value for key, value in profile.entries.items()
-                                           if value[1] * 1000 > floor}
-                        profile.titles = {key: name for key, name in profile.titles.items() if key in profile.entries}
-                        profile.city, profile.recent, profile.visit_city = (), (), ()
-                        profile.short.clear()
-                        profile.dedup.clear()
-                        profile.shown.clear()
-                        profile.visit_history.clear()
-                        profile.visit_seen.clear()
-                        profile.assistant_recent.clear()
-                        local_questions.forget(profile)
-                        profile.assistant_feedback.clear()
-                        profile.assistant_impressions.clear()
-                        profile.assistant_excluded = frozenset()
-                        profile.assistant_styles.clear()
-                        profile.chat_revision += 1
-                        _save_projection(ui, profile)
-                    shared = {label: (score, stamp / 1000) for label, score, stamp, _ in labels}
-                    active = {label for label, _, _, state in labels if state == "active"}
-                    if reset or profile.shared != shared or profile.shared_active != active:
-                        profile.shared = shared
-                        profile.shared_active = active
-                        if reset:
-                            _invalidate_model(profile)
-                        else:
-                            _mark_portrait_changed(ui, profile)
-                        _refresh_suggestion_views(ui)
+            except (OSError, ValueError, sqlite3.Error):
+                pass  # Cached conclusions remain available when the server is offline.
+            try:
+                if not _attached(ui, profile):
+                    return
+                await _restore_cached_ranking(ui, profile)
+                await _refresh_conversation_hints(ui, profile, profile.chat_revision)
             except (OSError, ValueError, sqlite3.Error):
                 pass
             await asyncio.sleep(60)
@@ -666,6 +754,36 @@ async def _stop_chat(journal):
             pass
 
 
+def _refresh_conversation_views(ui, profile, revision):
+    if (profile.chat_scan or profile.conversation_redraw != revision or revision != profile.chat_revision
+            or not _attached(ui, profile) or not source_consent(ui, "chat")):
+        return
+    profile.conversation_redraw = None
+    for area in ("search", "assistant"):
+        if local_questions._visible(ui, area):
+            _refresh_suggestion_views(ui, area)
+
+
+async def _refresh_conversation_hints(ui, profile, revision):
+    if (profile.journal is None or not _attached(ui, profile) or revision != profile.chat_revision
+            or not source_consent(ui, "chat")):
+        return
+    profile.conversation_read += 1
+    request = profile.conversation_read
+    try:
+        scores = await asyncio.to_thread(profile.journal.pending_conversation_scores)
+    except (OSError, ValueError, sqlite3.Error):
+        _refresh_conversation_views(ui, profile, revision)
+        return
+    if (not _attached(ui, profile) or revision != profile.chat_revision or request != profile.conversation_read
+            or not source_consent(ui, "chat")):
+        return
+    if scores != profile.conversation_hints:
+        profile.conversation_hints = scores
+        profile.conversation_redraw = revision
+    _refresh_conversation_views(ui, profile, revision)
+
+
 def _chat_identity(ui, chat):
     return (str(ui.session.get("uid") or ui.session.get("user_id") or ""),
             str(chat.get("type") or ""), str(chat.get("id") or ""), ui.phone)
@@ -678,15 +796,23 @@ def record_chat(ui, chat, messages):
 
 
 async def _write_chat(ui, profile, revision, identity, messages):
+    ranked = False
     try:
         for offset in range(0, len(messages), 128):
             if not _attached(ui, profile) or revision != profile.chat_revision:
                 return
             chunk = messages[offset:offset + 128]
-            warning, accepted, floor = await asyncio.to_thread(_write_chat_chunk, ui, profile, revision, identity, chunk)
+            # 同一批消息有两个消费方。先让同步日志判断能否接受这批数据，再按账号、
+            # 授权与扫描代次决定是否给手机排序器或旧版问句生成器。告警只走本地提示。
+            warning, accepted, floor, eligible = await asyncio.to_thread(
+                _write_chat_chunk, ui, profile, revision, identity, chunk)
+            ranked = ranked or eligible
             if (accepted and _attached(ui, profile) and revision == profile.chat_revision
                     and source_consent(ui, "chat") and model_enabled(ui)):
-                local_questions.note_messages(profile, identity, chunk, floor)
+                if profile.recommender is not None:
+                    await profile.recommender.submit("chat", identity[1], identity[2], chunk)
+                elif local_questions.note_messages(profile, identity, chunk, floor):
+                    profile.conversation_redraw = revision
             if warning and _attached(ui, profile) and source_consent(ui, "chat"):
                 ui.show_snack("近期多次出现需要关注的表达。如果你正在经历困难，可以联系信任的人寻求帮助。", True)
             if not accepted:
@@ -695,18 +821,24 @@ async def _write_chat(ui, profile, revision, identity, messages):
             await asyncio.sleep(0)
     except (OSError, ValueError, sqlite3.Error):
         pass
+    finally:
+        if ranked and not profile.chat_scan:
+            await _refresh_conversation_hints(ui, profile, revision)
+        else:
+            _refresh_conversation_views(ui, profile, revision)
 
 
 def _write_chat_chunk(ui, profile, revision, identity, messages):
     from jimi_personalization_sync import chat_candidates
 
     if not _attached(ui, profile) or revision != profile.chat_revision or not source_consent(ui, "chat"):
-        return False, True, 0
+        return False, True, 0, False
     floor = profile.journal.analysis_floor()
-    accepted = profile.journal.add_chat(chat_candidates(*identity, messages, after=floor))
+    candidates = chat_candidates(*identity, messages, after=floor)
+    accepted, changed = profile.journal.add_chat(candidates, report_change=True)
     own = (message for message in messages if isinstance(message, dict)
            and str(message.get("sender")) == str(identity[3]))
-    return profile.journal.observe_risk(own), accepted, floor
+    return profile.journal.observe_risk(own), accepted, floor, changed
 
 
 async def _scan_chat(ui, profile):
@@ -745,35 +877,64 @@ async def _scan_chat(ui, profile):
     except (OSError, ValueError, sqlite3.Error):
         pass
     finally:
-        profile.chat_scan = False
+        try:
+            await _refresh_conversation_hints(ui, profile, revision)
+        finally:
+            profile.chat_scan = False
+            _refresh_conversation_views(ui, profile, revision)
 
 
 def record_ai(ui, record):
     if source_consent(ui, "chat") and (profile := _profile(ui)) is not None and profile.journal is not None:
-        ui.page.run_task(_write_ai, ui, profile, profile.chat_revision, dict(record), True)
+        row = dict(record)
+        # LocalStore.add_history stamps its own copy. Keep the sanitised live
+        # messages (attachments removed), and use only the persisted metadata.
+        if not row.get("profile_owner") and row.get("id"):
+            stored = next((r for r in getattr(ui.store, "history", ()) if isinstance(r, dict)
+                           and r.get("type") == "ai" and r.get("id") == row["id"]), {})
+            for name in ("created_at", "profile_owner", "profile_search_recorded",
+                         "profile_shared_first", "profile_suggested_first"):
+                if name in stored:
+                    row[name] = stored[name]
+        ui.page.run_task(_write_ai, ui, profile, profile.chat_revision, row, True)
 
 
 async def _write_ai(ui, profile, revision, row, only_latest):
+    captured = int(time.time() * 1000)
     def detect():
         if not _attached(ui, profile) or revision != profile.chat_revision or not source_consent(ui, "chat"):
-            return False
+            return False, False
+        owner = row.get("profile_owner")
+        if owner is not None and owner != _owner(ui):
+            return False, False
+        # Older rows have no UID stamp. The store isolates history by server
+        # and phone, and deliberately never imports the old global history.
+        if not only_latest and not owner and getattr(ui.store, "_history_scope", None) != ui._cache_scope():
+            return False, False
         stamp = row.get("created_at")
         try:
             created = int(datetime.fromisoformat(stamp).timestamp() * 1000) if isinstance(stamp, str) else 0
         except (ValueError, OverflowError, OSError):
-            return False
+            return False, False
         messages = row.get("messages")
         if not isinstance(messages, list):
-            return False
+            return False, False
         own = profile.journal.add_ai(row.get("id"), created, messages, only_latest=only_latest,
                                      skip_first=(row.get("profile_search_recorded") is True
                                                  or row.get("profile_suggested_first") is True
                                                  or row.get("profile_shared_first") is True))
-        return profile.journal.observe_risk(own)
+        return profile.journal.observe_risk(own), bool(own)
 
     try:
-        if await asyncio.to_thread(detect) and _attached(ui, profile) and source_consent(ui, "chat"):
+        warning, observed = await asyncio.to_thread(detect)
+        if (profile.recommender is not None and _attached(ui, profile)
+                and revision == profile.chat_revision and source_consent(ui, "chat")
+                and (not only_latest or observed)):
+            await profile.recommender.submit("ai", row, latest_at=captured if only_latest else None)
+        if warning and _attached(ui, profile) and source_consent(ui, "chat"):
             ui.show_snack("近期多次出现需要关注的表达。如果你正在经历困难，可以联系信任的人寻求帮助。", True)
+        if observed and not profile.chat_scan:
+            await _refresh_conversation_hints(ui, profile, revision)
     except (OSError, ValueError, sqlite3.Error):
         pass
 
@@ -865,6 +1026,9 @@ def record_text(ui, action, text):
         return
     if action in {"assistant", "message"} and not source_consent(ui, "chat"):
         return
+    if action == "feature" and getattr(ui, "mobile_recommendations", False) is True:
+        from jimi_reco_mobile import feature
+        feature(ui, text)
     if action == "search" and getattr(ui, "oxygen_active", False):
         from jimi_assistant_intents import text_signal
 
@@ -897,6 +1061,9 @@ def record_weather(ui, city):
     if not isinstance(city, str) or not re.fullmatch(r"[\w\u3400-\u9fff ·-]{1,32}", city):
         return
     profile.visit_city = (city, time.monotonic())
+    if profile.recommender is not None:
+        from jimi_reco_mobile import weather
+        weather(ui, city)
     home, candidate, days, last = profile.city or ("", "", 0, -1)
     day = int(time.time() // 86400)
     if city == home:
@@ -1003,6 +1170,8 @@ def ai_preference_context(ui):
 
 
 def _public_recommendations(ui, profile):
+    # AI 回答偏好和扩展的摘要共用白名单，不要把完整本机画像作为“更多信息”返回。
+    # 同步与本机可能描述同一个兴趣，取较高分而非累加。扩展授权另在功能桥检查。
     scores = {}
     if profile is not None:
         now = time.time()
@@ -1114,7 +1283,10 @@ def _detail_evidence(ui):
     for row in _portrait_evidence(ui, profile):
         if row.slug in BASE_LABELS:
             continue
-        score = max(row.local_score, row.shared_score) + 2 * row.short + row.installed * 2 + row.usage * 5
+        # Some Android devices expose repeated foreground events but no daily
+        # UsageStats. Those time buckets are evidence of actual use in their own right.
+        usage = max(row.usage, max((weight for _, weight in row.periods), default=0))
+        score = max(row.local_score, row.shared_score) + 2 * row.short + row.installed * 2 + usage * 5
         if score:
             yield ((row.parent, row.name), min(100, score), row)
 
@@ -1141,7 +1313,7 @@ def detail_reasons(ui):
             reasons.append("账号已同步的兴趣")
         if row.installed:
             reasons.append("已安装相关应用")
-        if row.usage:
+        if row.usage or row.periods:
             reasons.append("近期使用相关应用")
     return {key: tuple(dict.fromkeys(reasons)) for key, reasons in result.items()}
 
@@ -1271,6 +1443,10 @@ def basic_public_labels(ui):
 
 def recommendation_interests(ui):
     """Merge observed details with a bounded model contribution for eligible content."""
+    profile = getattr(ui, "_personal_interest", None)
+    worker = getattr(profile, "recommender", None)
+    if worker is not None and worker.alive() and worker.slates:
+        return worker.interests
     observed = interest_details(ui)
     basic = _basic_label_counts(ui)
     if basic:
@@ -1284,9 +1460,12 @@ def recommendation_interests(ui):
     if portrait is None or portrait.status != "ready":
         return observed
     scores = {(parent, name): score for parent, name, score in observed}
-    for parent, name, affinity in portrait.themes:
-        key = parent, name
-        scores[key] = min(100, scores.get(key, 0) + 4 * max(0, min(1, affinity)))
+    # The short list of themes is for summarizing a portrait. The ranker can
+    # use every scored interest in its bounded result, including quieter domains.
+    for item in portrait.interests:
+        if item.relevance > 0:
+            key = item.parent, item.name
+            scores[key] = min(100, scores.get(key, 0) + 4 * item.relevance)
     return tuple((parent, name, score) for (parent, name), score in sorted(
         scores.items(), key=lambda item: (-item[1], item[0])))
 
@@ -1308,8 +1487,41 @@ for _player in ("QQ音乐", "网易云音乐", "酷狗音乐"):
     _APP_QUESTIONS[_player] = (f"想在{_player}听些新风格，有哪些歌单适合入门？", f"{_player} 入门歌单推荐")
 
 
+_ACTIVITY_QUESTIONS = {
+    LOCAL_APP_TOPICS["app_ebook_reading"]: (
+        ("discover", "想找本两三个晚上能读完的书，有什么推荐？", "适合晚上读的短篇书单"),
+        ("technique", "读电子书时怎么做笔记，过一阵子还能用得上？", "电子书读书笔记方法")),
+    LOCAL_APP_TOPICS["app_digital_drawing"]: (
+        ("starter", "刚开始练板绘，用哪几种笔刷比较容易上手？", "板绘入门笔刷选择"),
+        ("technique", "画线稿时手容易抖，有什么练线条的小练习？", "板绘线稿练习")),
+    LOCAL_APP_TOPICS["app_music_creation"]: (
+        ("project", "有一小段旋律，怎么给它配上和弦？", "旋律编配和弦入门"),
+        ("technique", "编曲时鼓点听起来太平了，可以怎么改？", "编曲鼓点变化技巧")),
+    LOCAL_APP_TOPICS["app_video_editing"]: (
+        ("technique", "剪视频时怎么找到适合切镜头的音乐节拍？", "剪视频 音乐节拍切镜头"),
+        ("project", "几段零散的手机素材，怎样剪成一个小故事？", "手机短片剪辑叙事")),
+    LOCAL_APP_TOPICS["app_photo_editing"]: (
+        ("technique", "逆光拍的照片怎么提亮人脸，还能保住天空的颜色？", "逆光照片 局部提亮"),
+        ("starter", "修照片时，应该先调曝光还是先调白平衡？", "修图 曝光和白平衡的顺序")),
+    LOCAL_APP_TOPICS["app_instrument_practice"]: (
+        ("practice", "练一小段总跟不上节拍，怎么用节拍器慢慢提速？", "节拍器 慢练提速"),
+        ("technique", "练琴时怎么听出自己是在抢拍还是拖拍？", "练琴 抢拍拖拍练习")),
+    LOCAL_APP_TOPICS["app_podcasts"]: (
+        ("discover", "想换个口味，有哪些单集半小时左右的中文播客？", "半小时中文播客推荐"),
+        ("compare", "想听同一个话题的不同观点，可以从哪些访谈播客开始？", "中文访谈播客推荐")),
+    LOCAL_APP_TOPICS["app_stargazing"]: (
+        ("starter", "第一次对着星图看夜空，先找哪颗星比较容易？", "观星入门 星图辨认"),
+        ("gear", "在城市里观星，用普通双筒望远镜能看到什么？", "城市观星 双筒望远镜")),
+    LOCAL_APP_TOPICS["app_office_documents"]: (
+        ("technique", "一份长文档怎么排标题，自动目录才不会乱？", "长文档 标题样式 自动目录"),
+        ("project", "表格里的数据很多，怎样排版能让人一眼找到重点？", "表格排版 突出重点")),
+}
+
+
 def _detail_questions(parent, name, genre):
     """A work, a genre and an app used to discover works suggest different questions."""
+    if prompts := _ACTIVITY_QUESTIONS.get((parent, name)):
+        return prompts
     app = _APP_QUESTIONS.get(name)
     if app and (parent, name) in LOCAL_APP_TOPICS.values():
         return (("discover", *app),
@@ -1361,16 +1573,32 @@ def _candidates(ui, profile, area):
     details = [(parent, name, score) for parent, name, score in interests
                if name != recent and name != BASE_LABELS.get(parent)
                and (parent != "anime" or ui.feature_enabled("oxygen_anime"))]
-    # Leave room for more than one strong interest, even when a single game
-    # or series supplied several related genre labels at the same time.
-    highest = details[0][2] if details else 0
+    # Reserve a place for every observed domain before filling from the strongest
+    # details. A frequently played game must not exclude a less frequently used
+    # reading or music app from every future visit.
     seen_parents, representatives = set(), []
     for row in details:
-        if row[0] not in seen_parents and row[2] >= highest * .2:
+        if row[0] not in seen_parents:
             representatives.append(row)
             seen_parents.add(row[0])
-    selected = list(dict.fromkeys([*representatives, *details]))[:5]
+    selected = list(dict.fromkeys([*representatives, *details]))[:24]
     topics = [(parent, name, 4 + math.log1p(score)) for parent, name, score in selected]
+    # A freshly used app may not yet have two days of usage evidence. Let it
+    # influence this visit immediately, even when a model decode is unavailable.
+    now = time.time()
+    conversation_topics = [(DETAIL_PARENTS[key], DETAIL_LABELS[key], 6 + 2 * (1 - (now - stamp) / 86400))
+                           for key, stamp in local_questions.recent_conversation_details(ui, profile, now)
+                           if DETAIL_PARENTS[key] != "anime" or ui.feature_enabled("oxygen_anime")]
+    topics = conversation_topics + topics
+    recent_broad = {}
+    for stamp, name in local_questions.recent_app_context(ui, profile, now):
+        parent = _APP_LABEL_PARENTS.get(name)
+        if parent:
+            strength = 5 + 3 * (1 - (now - stamp) / 1800)
+            if name == BASE_LABELS[parent]:
+                recent_broad[parent] = strength
+            else:
+                topics.append((parent, name, strength))
     if recent:
         topics.insert(0, ("anime", recent, 9.5))
     context = []
@@ -1401,32 +1629,42 @@ def _candidates(ui, profile, area):
                 if topic not in context:
                     context.append(topic)
 
-    for parent, name, score in topics[:5]:
+    detailed_parents = {parent for parent, _, _ in topics}
+    for parent, name, score in topics:
         context.append(name)
         for index, (intent, question, query) in enumerate(_detail_questions(parent, name, name in GENRE_LABELS)):
             add(query if area == "search" else question, score - index * .18, name, intent, parent)
-    now = time.time()
     categories = []
     installed, usage = _authorized_app_scores(ui, profile)
     broad = {parent: score for parent, name, score in interests if name == BASE_LABELS.get(parent)}
+    conversation = profile.conversation_hints if source_consent(ui, "chat") else {}
+    specific_conversation_parents = {parent for parent, _, _ in conversation_topics}
     for category in _PROMPTS:
         value = profile.entries.get(category)
         score = 0 if value is None else _decayed(value[0], value[1], now)
         if synced := profile.shared.get(category):
             score = max(score, _decayed(*synced, now))
+        if category not in specific_conversation_parents and (pending := conversation.get(category)):
+            score = max(score, _decayed(*pending, now))
         score += 2 if profile.short.get(category, 0) > time.monotonic() else 0
         score += installed.get(category, 0) + usage.get(category, 0) * 2
         score += broad.get(category, 0)
-        if score:
+        if score or category in recent_broad or (category in detailed_parents and category not in specific_conversation_parents):
             categories.append((category, score))
-    for category, score in sorted(categories, key=lambda row: -row[1])[:5]:
+    for category, score in sorted(categories, key=lambda row: -row[1]):
         context.append(_WORDS[category][0])
         for index, prompts in enumerate((_PROMPTS[category], _MORE_PROMPTS[category])):
-            weight = 1.5 + math.log1p(score) - index * .25
+            weight = max(1.5 + math.log1p(score), recent_broad.get(category, 0)) - index * .25
             add(prompts[area == "search"], weight, category, ("discover", "starter")[index], category)
     for index, prompt in enumerate(_DEFAULT[area]):
         add(prompt, 0, prompt, f"general{index}", prompt)
-    return "，".join(context)[:240], pool
+    # Sparse profiles can run out of personal cards while the decoder is still
+    # working. Public discovery is last in line and never becomes profile evidence.
+    for catalogue in (_PROMPTS, _MORE_PROMPTS):
+        for category, pair in catalogue.items():
+            if category != "anime" or ui.feature_enabled("oxygen_anime"):
+                add(pair[area == "search"], -.25, category, "explore", category)
+    return "，".join(dict.fromkeys(context))[:240], pool
 
 
 def _fingerprint(text):
@@ -1447,6 +1685,8 @@ def _restore_shown(profile, saved):
 
 
 def begin_suggestion_visit(ui, area):
+    # “重新进入一次”与“当前页重绘一次”不同。只在前者推进访问轮次，
+    # 否则键盘弹出、主题重绘和异步数据返回都可能让用户刚要点的词换掉。
     if area not in _DEFAULT:
         return
     if (profile := _profile(ui)) is None:
@@ -1459,8 +1699,12 @@ def begin_suggestion_visit(ui, area):
             counter = visit[0] + 1 if visit else secrets.randbelow(1 << 30)
             previous = tuple(dict.fromkeys((*visit[2], *visit[1])))[:24] if visit else ()
             state[1][area] = (counter, previous, ())
+            if area == "assistant":
+                ui._basic_suggestion_due = time.monotonic() + 75
     else:
         profile.questions.visits[area] = profile.questions.visits.get(area, 0) + 1
+        if profile.recommender is not None:
+            profile.recommender.refresh(area)
         profile.questions.next_refresh = time.monotonic() + 75
         profile.visit_history[area] = tuple(profile.shown.get(area, ()))
         profile.visit_seen[area] = set()
@@ -1471,9 +1715,30 @@ def begin_suggestion_visit(ui, area):
             profile.assistant_excluded = frozenset(profile.assistant_impressions)
 
 
+def advance_search_slate(ui):
+    """Rank the next three placeholders without starting another decode per slide."""
+    profile = _profile(ui)
+    if profile is None:
+        begin_suggestion_visit(ui, "search")
+    else:
+        if profile.recommender is not None:
+            profile.recommender.refresh("search")
+        profile.visit_history["search"] = tuple(profile.shown.get("search", ()))
+        profile.visit_seen["search"] = set()
+
+
 def remember_suggestions(ui, area, texts):
     profile = getattr(ui, "_personal_interest", None)
-    if profile is None or not _attached(ui, profile) or area not in profile.visit_seen:
+    if profile is None or not _attached(ui, profile):
+        basic = getattr(ui, "_basic_suggestion_visits", None)
+        if basic and basic[0] == (_settings_scope(ui), id(ui.session)) and area in basic[1] and basic_enabled(ui):
+            visit, previous, seen = basic[1][area]
+            shown = tuple(_fingerprint(text) for text in texts if text)
+            basic[1][area] = (visit, previous, tuple(dict.fromkeys((*shown, *seen)))[:24])
+        return
+    if profile.recommender is not None and area in _DEFAULT:
+        profile.recommender.visible(area, texts)
+    if area not in profile.visit_seen:
         return
     seen = profile.visit_seen[area]
     new = [_fingerprint(text) for text in texts if text]
@@ -1501,7 +1766,15 @@ def remember_suggestions(ui, area, texts):
 
 
 def _rank(pool, model_scores, previous):
-    penalties = {key: max(2, 8 - index * .5) for index, key in enumerate(previous)}
+    # Only impressions from a completed visit/rotation affect this slate.
+    # Rebuilding the widget or finishing inference cannot consume a suggestion.
+    age = {key: index for index, key in enumerate(previous)}
+    recency = {text: age.get(_fingerprint(text)) for text in pool}
+    topic_exposure = {}
+    for text, index in recency.items():
+        if index is not None and index < 9:
+            topic = pool[text][1]
+            topic_exposure[topic] = topic_exposure.get(topic, 0) + (9 - index) / 5
     # The Chinese candidates naturally have tightly clustered cosine scores.
     # Scale their relative differences, with a floor to avoid amplifying ties.
     semantic = {}
@@ -1509,15 +1782,25 @@ def _rank(pool, model_scores, previous):
         low, high = min(model_scores.values()), max(model_scores.values())
         span, middle = max(high - low, .12), (high + low) / 2
         semantic = {text: 4 * (score - middle) / span for text, score in model_scores.items()}
-    weights = {text: row[0] + semantic.get(text, 0) - penalties.get(_fingerprint(text), 0)
+    weights = {text: row[0] + semantic.get(text, 0) - topic_exposure.get(row[1], 0)
                for text, row in pool.items()}
     selected = []
     topics = []
     while weights and len(selected) < 3:
         # A single recent favourite can dominate by raw score. Reserve at least
         # one row for another interest/intent when the slate has alternatives.
-        eligible = [text for text in weights if topics.count(pool[text][1]) < 2]
-        best = max(eligible or weights, key=weights.get)
+        fresh = [text for text in weights if recency[text] is None]
+        # Defaults can be semantically similar to almost any context. Keep
+        # them for the point where the device has run out of grounded options.
+        grounded = [text for text in fresh if pool[text][0] > 0]
+        if grounded:
+            fresh = grounded
+        available = fresh or list(weights)
+        eligible = [text for text in available if topics.count(pool[text][1]) < 2]
+        if fresh:
+            best = max(eligible or available, key=weights.get)
+        else:
+            best = max(eligible or available, key=lambda text: (recency[text], weights[text]))
         selected.append(best)
         del weights[best]
         _, topic, intent, category = pool[best]
@@ -1530,6 +1813,9 @@ def _rank(pool, model_scores, previous):
 
 
 def suggestions(ui, area) -> tuple[str, ...]:
+    # 调试推荐先认清分支。无增强画像时看基础收藏和默认文案；有存活的手机
+    # Session 时直接读它的排序批次；未接入该会话的宿主才会继续走 _candidates
+    # 和下方的本地问题生成路径。仅改 _DEFAULT 无法修改已完成排序的推荐。
     if area not in _DEFAULT or not getattr(ui, "oxygen_active", False):
         return ()
     profile = _profile(ui)
@@ -1560,19 +1846,44 @@ def suggestions(ui, area) -> tuple[str, ...]:
             for index in range(3):
                 text = public[(visit * 3 + index) % len(public)]
                 pool.setdefault(text, (.3 - index * .05, text, text, text))
-            choices = _rank(pool, {}, previous)
-            state[1][area] = (visit, previous, tuple(map(_fingerprint, choices)))
-            return choices
+            return _rank(pool, {}, previous)
         return _rank(pool, {}, ())
+    if (worker := profile.recommender) is not None and worker.alive():
+        _schedule_usage_read(ui, profile)
+        slate = worker.slates.get(area)
+        if slate and slate.items:
+            if area == "assistant":
+                profile.assistant_styles = {item.text: item.intent for item in slate.items}
+            return slate.texts
+        # A cold engine is warming on the worker. Don't start another model
+        # on the UI thread and don't flash another account's results.
+        return tuple(q for q in _DEFAULT[area] if ui.feature_enabled("oxygen_anime") or "番剧" not in q)
     context, pool = _candidates(ui, profile, area)
     if excluded := local_questions.excluded_categories(profile):
         pool = {text: row for text, row in pool.items() if row[3] not in excluded}
     if area == "assistant" and profile.assistant_excluded:
         pool = {text: row for text, row in pool.items() if _fingerprint(text) not in profile.assistant_excluded}
     _schedule_usage_read(ui, profile)
-    _schedule_model(ui, profile, area, context, tuple(pool))
+    # Model2Vec scores up to 48 texts. Give each eligible subject one entry
+    # before spending the remaining budget on alternative questions about it.
+    representatives = {}
+    for text, (_, topic, _, _) in pool.items():
+        representatives.setdefault(topic, text)
+    semantic_candidates = tuple(dict.fromkeys((*representatives.values(), *pool)))[:48]
+    _schedule_model(ui, profile, area, context, semantic_candidates)
     selected = _rank(pool, profile.model_scores.get(area, {}), profile.visit_history.get(area, ()))
-    generated = local_questions.recommendation(ui, profile, area, tuple(filter(None, context.split("，"))),
+    # Let the decoder work on the newly selected interests too. Passing the
+    # first four lifetime favourites here produces the same topics every visit
+    # even when the ranker has already found fresh evidence.
+    interests = tuple(filter(None, context.split("，")))
+    selection = (profile.questions.visits.get(area, 0), interests)
+    cached = profile.questions.topic_selection.get(area)
+    if cached is None or cached[0] != selection:
+        selected_topics = (pool[text][1] for text in selected if pool[text][1] in interests)
+        cached = selection, tuple(dict.fromkeys((*selected_topics, *interests)))
+        profile.questions.topic_selection[area] = cached
+    topics = cached[1]
+    generated = local_questions.recommendation(ui, profile, area, topics,
                                                _refresh_suggestion_views, ranked=selected, count=3 if area == "assistant" else 1)
     if area == "assistant":
         profile.assistant_styles = {text: pool[text][2] for text in selected}
@@ -1580,6 +1891,9 @@ def suggestions(ui, area) -> tuple[str, ...]:
         replies = profile.questions.slates.get(area)
         ready = profile.questions.results.get(area)
         generated_rows = replies[1] if ready and replies and replies[0] == ready[0] and generated == ready[1] else (generated,)
+        if area == "search":
+            previous = profile.visit_history.get(area, ())
+            generated_rows = tuple(text for text in generated_rows if _fingerprint(text) not in previous)
         if area == "assistant":
             profile.assistant_styles.update(dict.fromkeys(generated_rows, "local_followup"))
         selected = tuple(dict.fromkeys((*generated_rows, *selected)))[:3]
@@ -1599,7 +1913,8 @@ def _app_category_scores(values, *, usage=False):
             if not usage or len(parts) != 3 or parts[1] not in APP_TIME_SLOTS:
                 continue
             topic = parts[2]
-        if (topic in {"games", "music", "video", "tech_programming", "study_languages", "music_classical", "food_home"}
+        if (topic in {"games", "music", "video", "tech_programming", "study_languages", "music_classical",
+                      "food_home", "food_baking", "sports_football", "sports_basketball", "travel_hiking"}
                 or topic in LOCAL_APP_TOPICS or DETAIL_PARENTS.get(topic) == "games"):
             checked[key] = value
     return checked
@@ -1683,12 +1998,14 @@ async def _read_installed(ui, profile, request_access):
         previous_status = profile.installed_access
         profile.installed_access = status
         if status not in ("granted", "not_required"):
+            _reconcile(ui)
             ready = installed_ready(ui)
             if ready or profile.questions.recent_apps:
                 local_questions.forget(profile, {"apps"})
             profile.installed.clear()
             profile.usage.clear()
             profile.installed_checked = profile.usage_read_at = profile.usage_checked = None
+            profile.usage_retry_at, profile.usage_failures = None, 0
             _invalidate_model(profile)
             if ready:
                 settings = _choice(ui)
@@ -1724,6 +2041,8 @@ async def _read_installed(ui, profile, request_access):
             profile.installed = scores
             _invalidate_model(profile)
             _refresh_suggestion_views(ui)
+        if profile.recommender is not None:
+            profile.recommender.refresh_apps()
         if first or previous_status != status:
             _update_access_view(ui)
         _schedule_usage_read(ui, profile)
@@ -1736,14 +2055,21 @@ async def _read_installed(ui, profile, request_access):
             profile.installed_interactive = False
 
 
+_USAGE_SNAPSHOT_TTL = 2 * 3600
+_USAGE_RETRY_DELAYS = (30, 120, 600, 3600)
+
+
 def _schedule_usage_read(ui, profile, *, force=False):
     if (not installed_ready(ui) or usage_decision(ui) is not True
             or profile.installed_access in ("denied", "blocked", "unavailable")
             or not getattr(getattr(ui, "_background_messages", None), "visible", True)):
         return
     now = time.monotonic()
-    if not force and profile.usage_checked is not None and now - profile.usage_checked < 3600:
+    retry_due = profile.usage_retry_at is not None and now >= profile.usage_retry_at
+    if not force and not retry_due and profile.usage_checked is not None and now - profile.usage_checked < 3600:
         return
+    if retry_due:
+        profile.usage_retry_at = None
     profile.usage_checked = now
     ui.page.run_task(_read_app_usage, ui, profile, now)
 
@@ -1756,12 +2082,16 @@ async def _usage_status(bridge):
 
 
 def _usage_floor(settings):
+    # 授权时间按毫秒存储。这里的 0 代表缺失有效起点，调用方还要结合系统状态
+    # 与清空画像的边界判断，不能据此把读取范围扩大到全部历史。
     since = settings.get("usage_since")
     return since if type(since) is int and since > 0 else 0
 
 
 def _interrupt_usage(ui, profile, status):
     """Remember an observed system revocation even if the process restarts."""
+    profile.usage_access = status
+    _reconcile(ui)
     if profile.usage or profile.questions.recent_apps:
         local_questions.forget(profile, {"apps"})
         profile.usage.clear()
@@ -1821,8 +2151,15 @@ async def _read_app_usage(ui, profile, scheduled):
                 and profile.installed_access not in ("denied", "blocked", "unavailable")
                 and profile.usage_checked == scheduled)
 
+    def retry():
+        delay = _USAGE_RETRY_DELAYS[min(profile.usage_failures, len(_USAGE_RETRY_DELAYS) - 1)]
+        profile.usage_retry_at = time.monotonic() + delay
+        profile.usage_failures = min(profile.usage_failures + 1, len(_USAGE_RETRY_DELAYS))
+
     if not current():
         return
+    bridge = None
+    recent_only = False
     try:
         bridge = ui._app_icon_service()
         status = await _usage_status(bridge)
@@ -1833,7 +2170,13 @@ async def _read_app_usage(ui, profile, scheduled):
             _update_access_view(ui)
         if status != "granted":
             _interrupt_usage(ui, profile, status)
+            if status == "unavailable":
+                retry()
+            else:
+                profile.usage_retry_at, profile.usage_failures = None, 0
             return
+        if profile.usage_retry_at is not None and time.monotonic() < profile.usage_retry_at:
+            return  # A foreground permission recheck does not bypass read backoff.
         settings = _choice(ui)
         if settings.get("usage_interrupted") or not _usage_floor(settings):
             previous = settings.copy()
@@ -1846,8 +2189,11 @@ async def _read_app_usage(ui, profile, scheduled):
             values = await bridge.app_usage_preferences(consent=True, since_ms=since, recent_only=True)
         else:
             values = await bridge.app_usage_preferences(consent=True, since_ms=since)
-        if not current() or not isinstance(values, dict):
+        if not current():
             return
+        if not isinstance(values, dict):
+            raise OSError("App usage snapshot unavailable")
+        profile.usage_retry_at, profile.usage_failures = None, 0
         # Recent use is session-local. Never mix timestamps into portrait scores or sync.
         now = int(time.time() * 1000)
         raw = values.get("recent", {})
@@ -1855,15 +2201,43 @@ async def _read_app_usage(ui, profile, scheduled):
         recent = {key: raw[key] for key in allowed if type(raw[key]) is int
                   and max(since, now - 30 * 60_000) <= raw[key] <= now}
         recent_changed = note_recent_apps(profile, recent)
+        profile.reco_recent, profile.reco_since = recent, since
         if recent_only:
+            if profile.recommender is not None:
+                profile.recommender.refresh_apps(recent, recent_only=True, since=since)
             if recent_changed:
                 _refresh_suggestion_views(ui)
             return
         if current():
             profile.usage_read_at = time.monotonic()
-    except (AttributeError, RuntimeError, OSError, ValueError):
-        values = {}
-        recent_changed = False
+    except (AttributeError, RuntimeError, OSError, ValueError) as exc:
+        if not current():
+            return
+        # Permissions may have changed while Android queried its usage service.
+        # The installed-list reader also checks the live grant on a cache hit.
+        list_allowed = await read_installed_apps(ui, profile.session)
+        if not current():
+            return
+        status = await _usage_status(bridge)
+        if not current():
+            return
+        if isinstance(exc, PermissionError) and status == "granted":
+            status = "denied"
+        if profile.usage_access != status:
+            profile.usage_access = status
+            _update_access_view(ui)
+        if (not list_allowed or status != "granted" or profile.usage_read_at is None
+                or time.monotonic() - profile.usage_read_at >= _USAGE_SNAPSHOT_TTL):
+            _interrupt_usage(ui, profile, status)
+        if status == "denied":
+            profile.usage_retry_at, profile.usage_failures = None, 0
+        elif recent_only and list_allowed and status == "granted" and profile.usage_read_at is not None:
+            # Some devices provide daily totals but always return null for events.
+            # Retry at the next normal full read, instead of polling their event stream.
+            profile.usage_retry_at = profile.usage_read_at + 3600
+        else:
+            retry()
+        return
     if current() and isinstance(values, dict):
         scores = _app_category_scores(values, usage=True)
         if profile.usage != scores:
@@ -1872,6 +2246,8 @@ async def _read_app_usage(ui, profile, scheduled):
             _refresh_suggestion_views(ui)
         elif recent_changed:
             _refresh_suggestion_views(ui)
+        if profile.recommender is not None:
+            profile.recommender.refresh_apps(recent, since=since)
 
 
 def _invalidate_model(profile):

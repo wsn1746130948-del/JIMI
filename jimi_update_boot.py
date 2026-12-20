@@ -74,6 +74,9 @@ def select_slot(engine, runtime):
     with engine.lock:
         state = engine.state()
         if "pending_base" in state:
+            # 特例是服务端重新发布了本机已有的 APK，但当前有热快照盖在上面。
+            # stage_bundled_if_needed 留下恢复标记。核对批次和实包后清除覆盖层即可，
+            # 避免让用户重新下载和安装同一份 APK。
             request = state.pop("pending_base")
             if (runtime and isinstance(request, dict) and request.get("release_id")
                     and request["release_id"] == state.get("current_release_id")
@@ -100,6 +103,8 @@ def select_slot(engine, runtime):
             state["failed_release_ids"] = blocked[-32:]
             engine._save(state)
         for key in ("pending", "active", "previous"):
+            # 先试待启用快照，再试当前和上一次快照。手机在两次启动间可能安装了
+            # 其他 APK，所以既要核对安装包归属和兼容性，也要复查磁盘中的快照是否完整。
             record = state.get(key)
             if not isinstance(record, dict) or record.get("base_sha256") != runtime.get("sha256"):
                 continue
@@ -168,6 +173,8 @@ def dispatch_if_active(base_entry):
     original_bytecode = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
     _DISPATCHING = True
+    # 业务代码和资源需要来自同一份快照。sys.path 决定模块查找顺序，asset_path
+    # 则读取这里设置的资源目录。更新后“界面已变但图片还是旧的”可从这两处检查。
     _ACTIVE_ASSETS = entry.parent / "assets"
     sys.path.insert(0, str(entry.parent))
     # An interpreter may be reused by Flet. Only evict the allowlisted UI helper

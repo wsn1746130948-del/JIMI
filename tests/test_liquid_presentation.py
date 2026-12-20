@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import flet as ft
 import jimi_liquid_ui as design
 import jimi_ui_picker as picker_module
+from jimi_floating_ball import FloatingShortcuts
 from jimitalk_phone import MobileUI
 import test_liquid_contacts as contact_fixtures
 
@@ -45,6 +46,13 @@ def walk(root):
 
 class PresentationUI:
     _mine_footer_links = MobileUI._mine_footer_links
+    edition_menu_cards = MobileUI.edition_menu_cards
+    feature_enabled = MobileUI.feature_enabled
+    liquid_ui = True
+    oxygen_active = False
+
+    def switch_edition(self, _=None):
+        self.events.append("edition")
 
     def open_feedback_page(self, _=None):
         self.events.append("feedback")
@@ -56,6 +64,7 @@ class PresentationUI:
 
     def __init__(self, dark=False):
         self.dark = dark
+        self._floating_shortcuts = FloatingShortcuts(self)
         self.palette = design.apply_palette(SimpleNamespace(dark=dark, accent="#2563EB"))
         self.events = []
         self.page = SimpleNamespace(width=390, height=844, run_task=self.run_task)
@@ -192,11 +201,73 @@ class LiquidPresentationTests(unittest.TestCase):
             control.on_click(SimpleNamespace(control=control))
         self.assertIn("account", ui.events)
         self.assertIn("appearance", ui.events)
+        self.assertIn("edition", ui.events)
         self.assertIn("functions", ui.events)
         self.assertIn("history", ui.events)
         self.assertIn("favorites", ui.events)
         self.assertIn("cleanup", ui.events)
         self.assertTrue(any(event[0] == "task" for event in ui.events if isinstance(event, tuple)))
+
+    def test_oxygen_mine_scroll_cards_keep_live_lenses_with_one_filter(self):
+        ui = PresentationUI()
+        hydrogen = [node for node in walk(design.mine_page(ui)) if isinstance(node, self.glass)]
+        ui.oxygen_active = True
+        oxygen = [node for node in walk(design.mine_page(ui)) if isinstance(node, self.glass)]
+        self.assertGreater(len(oxygen), 8)
+        self.assertEqual(len(oxygen), len(hydrogen))
+        for regular, scrolling in zip(hydrogen, oxygen):
+            self.assertFalse(regular.oxygen_content_card)
+            self.assertTrue(scrolling.oxygen_content_card)
+            self.assertEqual((regular.blur_radius, regular.saturation), (8.0, 1.5))
+            self.assertEqual((scrolling.blur_radius, scrolling.saturation), (0.0, 1.0))
+            self.assertTrue(scrolling.backdrop_grouped)
+            self.assertTrue(scrolling.glass_enabled)
+            self.assertGreater(scrolling.lens_height, 0)
+            self.assertEqual(scrolling.lens_amount, regular.lens_amount)
+
+    def test_generic_cards_reuse_mine_optics_and_restore_hydrogen_on_rebind(self):
+        for dark in (False, True):
+            for advanced in (False, True):
+                with self.subTest(dark=dark, advanced=advanced):
+                    ui = PresentationUI(dark=dark)
+                    ui.advanced_material_active = advanced
+                    ui.oxygen_active = True
+                    panel = design.card(ui, ft.Text("公告"))
+                    menu = design.mine_menu(ui, "收藏", "", ft.Icons.STAR, lambda _: None)
+                    reference = next(c for c in walk(menu) if isinstance(c, self.glass))
+                    for control in (panel, reference):
+                        self.assertTrue(control.glass_enabled)
+                        self.assertEqual((control.blur_radius, control.saturation), (0.0, 1.0))
+                        self.assertEqual(control.lens_amount, 24.0)
+                        self.assertEqual(control.bgcolor, ui.palette.card)
+                    button = design.icon_button(ui, ft.Icons.ADD, lambda _: None)
+                    action = next(c for c in walk(button) if isinstance(c, self.glass))
+                    self.assertEqual((action.blur_radius, action.saturation), (8.0, 1.5))
+                    ui.oxygen_active = False
+                    design.normalize_tree(ui, panel)
+                    self.assertEqual((panel.blur_radius, panel.saturation), (8.0, 1.5))
+                    self.assertEqual(panel.glass_enabled, not advanced)
+                    self.assertFalse(panel.oxygen_content_card)
+                    ui.oxygen_active = True
+                    design.normalize_tree(ui, panel)
+                    self.assertTrue(panel.glass_enabled)
+                    self.assertTrue(panel.oxygen_content_card)
+                    self.assertEqual((panel.blur_radius, panel.saturation), (0.0, 1.0))
+                    self.assertEqual(panel.bgcolor, ui.palette.card)
+                    self.assertIsNotNone(panel.border)
+
+    def test_appearance_picker_row_has_edition_material_before_mount(self):
+        ui = PresentationUI()
+        ui.advanced_material_active = True
+        for oxygen in (True, False):
+            ui.oxygen_active = oxygen
+            picker = picker_module.StylePicker(ui, get_value=lambda: "liquid",
+                                                on_select=lambda _: None)
+            self.assertTrue(picker.row.glass_enabled)
+            self.assertIsNone(picker.row.border)
+            self.assertIs(picker.detector.content, picker.row)
+            self.assertEqual((picker.row.blur_radius, picker.row.saturation),
+                             (0.0, 1.0) if oxygen else (8.0, 1.5))
 
     def test_search_decoration_keeps_all_input_and_focus_objects(self):
         ui = PresentationUI()

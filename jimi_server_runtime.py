@@ -10,8 +10,10 @@ from logging.handlers import RotatingFileHandler
 from functools import lru_cache
 import math
 from pathlib import Path
+import socket
 import sys
 import threading
+import time
 import traceback
 from typing import Any
 
@@ -25,6 +27,8 @@ _RESOURCE_KEYS = frozenset({
     "http_active", "http_peak", "http_rejected", "group_queue", "group_seen",
 })
 _BUSY_BODY = b"Server busy. Please retry shortly.\n"
+_BUSY_DRAIN_SECONDS = 0.05
+_BUSY_DRAIN_BYTES = 64 * 1024
 _BUSY_RESPONSE = (
     b"HTTP/1.1 503 Service Unavailable\r\n"
     b"Connection: close\r\nRetry-After: 1\r\n"
@@ -60,6 +64,8 @@ class _SafeFormatter(logging.Formatter):
         }:
             event = "server_log"
         result = f"{self.formatTime(record)} {record.levelname} {event}"
+        # 新增内存诊断指标时需要同时修改采样端和 _RESOURCE_KEYS。只接收非负整数，
+        # 缺失字段不会自动补零。监控解析端应区分“没有采样”和“占用确实为零”。
         if event == "resource_snapshot":
             for name, value in sorted(getattr(record, "jimi_counts", {}).items()):
                 if name in _RESOURCE_KEYS and type(value) is int and value >= 0:
@@ -234,20 +240,39 @@ class BoundedThreadedWSGIServer(ThreadedWSGIServer):
         except OSError:
             self.shutdown_request(request)
             return
+        # 这里占用的是 HTTP 工作线程配额。长轮询等待时仍占一个槽位。调整并发上限时
+        # 一并核对 BackgroundInbox 的 max_waiters，给短请求留出空间。
         if not self._worker_slots.acquire(blocking=False):
             with self._metrics_lock:
                 self._rejected_requests += 1
             try:
                 request.settimeout(min(1.0, self.socket_timeout))
                 request.sendall(_BUSY_RESPONSE)
+                # A close with unread input can reset TCP before Windows peers
+                # see the 503. Send FIN first, then briefly drain without
+                # parsing or retaining a rejected request on the accept thread.
+                request.shutdown(socket.SHUT_WR)
+                deadline = time.monotonic() + min(_BUSY_DRAIN_SECONDS, self.socket_timeout)
+                remaining = _BUSY_DRAIN_BYTES
+                while remaining:
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        break
+                    request.settimeout(timeout)
+                    block = request.recv(min(8192, remaining))
+                    if not block:
+                        break
+                    remaining -= len(block)
             except OSError:
                 pass
             finally:
-                self.shutdown_request(request)
+                self.close_request(request)
             return
         with self._metrics_lock:
             self._active_workers += 1
             self._peak_workers = max(self._peak_workers, self._active_workers)
+        # 工作线程启动前由当前线程负责释放。父类调用成功后，槽位转交 process_request_thread
+        # 直至请求结束。此处用 finally 无条件释放，会让仍在工作的线程不计入上限。
         try:
             super().process_request(request, client_address)
         except BaseException:

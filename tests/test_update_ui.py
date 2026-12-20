@@ -218,7 +218,11 @@ class UpdateUITests(unittest.TestCase):
     def test_native_install_status_does_not_claim_actual_installation(self):
         for native_result, expected_notice in (
             ({"status": "submitted"}, "安装请求已提交，请完成系统确认"),
-            ({"status": "permission_required"}, "请允许 JIMI 安装更新，然后再次点击更新"),
+            ({"status": "permission_required"},
+             "请允许 JIMI 安装更新，返回后再次点击更新即可继续安装已下载的更新包"),
+            ({"status": "permission_required", "permission_resume_supported": True},
+             "请允许 JIMI 安装更新，返回后会自动继续安装"),
+            ({"status": "unsupported", "reason": "install_in_progress"}, "正在准备系统安装，请稍候"),
             ({"status": "unsupported", "reason": "fixture"}, "无法安装更新：fixture"),
         ):
             with self.subTest(status=native_result["status"]):
@@ -233,7 +237,7 @@ class UpdateUITests(unittest.TestCase):
                     before["opened_mobile_release"] = envelope()["payload"]["release_id"]
                 self.assertEqual(self.ui.store.settings, before)
                 self.assertEqual(self.ui.show_snack.call_args.args[0], expected_notice)
-        self.assertEqual(self.native.install_apk.await_count, 3)
+        self.assertEqual(self.native.install_apk.await_count, 5)
 
     def test_submitted_batch_still_allows_manual_retry_and_a_new_batch_with_same_apk(self):
         original = envelope()
@@ -363,7 +367,7 @@ class UpdateUITests(unittest.TestCase):
             "kind": "delta", "download_size": 3_000_000, "apk_size": 20_000_000})
         action = self.install_action(value)
         dialog = self.page._dialogs.controls[-1]
-        self.assertIn("3.00 MB 差分", dialog.content.controls[-1].value)
+        self.assertIn("3.00 MB 更新", dialog.content.controls[-1].value)
         self.updater.prepare_apk.assert_not_called()
         self.updater.prepare_apk.side_effect = [
             update_client.FullApkFallbackRequired(20_000_000),
@@ -374,11 +378,11 @@ class UpdateUITests(unittest.TestCase):
         self.assertEqual(self.updater.prepare_apk.call_count, 1)
         self.assertEqual(self.updater.prepare_apk.call_args.kwargs, {})
         fallback = self.page._dialogs.controls[-1]
-        self.assertEqual(fallback.title.value, "差分更新未完成")
+        self.assertEqual(fallback.title.value, "更新未完成")
         self.assertIn("尚未开始", fallback.content.value)
         self.assertIn("20.00 MB", fallback.content.value)
         self.assertEqual([button.content for button in fallback.actions],
-                         ["稍后", "重试差分", "允许整包更新"])
+                         ["稍后", "重试更新", "允许整包更新"])
         asyncio.run(fallback.actions[-1].on_click(None))
         self.assertEqual(self.updater.prepare_apk.call_count, 2)
         self.assertEqual(self.updater.prepare_apk.call_args.kwargs,
@@ -390,7 +394,7 @@ class UpdateUITests(unittest.TestCase):
             "kind": "full", "download_size": 120_000_000, "apk_size": 120_000_000})
         self.install_action()
         dialog = self.page._dialogs.controls[-1]
-        self.assertIn("120.00 MB 完整包", dialog.content.controls[-1].value)
+        self.assertIn("120.00 MB 完整更新包", dialog.content.controls[-1].value)
         self.updater.prepare_apk.assert_not_called()
 
     def test_first_publication_with_compatible_runtime_uses_real_hot_path_not_installer(self):

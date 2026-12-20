@@ -26,6 +26,38 @@ class _Stripes extends CustomPainter {
 }
 
 void main() {
+  testWidgets('horizontal slide retains the vertical gradient, vertical motion remaps it', (tester) async {
+    final offset = ValueNotifier(Offset.zero);
+    addTearDown(offset.dispose);
+    await tester.pumpWidget(MaterialApp(
+      home: ValueListenableBuilder<Offset>(
+        valueListenable: offset,
+        builder: (_, value, child) => Transform.translate(offset: value, child: child),
+        child: const SizedBox(
+          height: 100,
+          child: ProgressiveHeaderBlur(boundary: 64, fadeExtent: 24, sigma: 12),
+        ),
+      ),
+    ));
+    await tester.runAsync(() async {
+      await ui.FragmentProgram.fromAsset('packages/jimi_liquid_glass/shaders/header_blur.frag');
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    });
+    await tester.pumpAndSettle();
+    final header = tester.allRenderObjects
+        .whereType<RenderProgressiveHeaderBlur>().toSet().single;
+    final filter = header.debugFilter;
+    expect(filter, isNotNull);
+    offset.value = const Offset(38, 0);
+    header.markNeedsPaint();
+    await tester.pump();
+    expect(identical(header.debugFilter, filter), isTrue);
+    offset.value = const Offset(38, 13);
+    header.markNeedsPaint();
+    await tester.pump();
+    expect(identical(header.debugFilter, filter), isFalse);
+  });
+
   testWidgets(
     'header viewport keeps content full height and toolbar usable under IME',
     (tester) async {
@@ -135,12 +167,16 @@ void main() {
       controller.jumpTo(140);
       await tester.pump();
       expect(find.byType(ProgressiveHeaderBlur), findsOneWidget);
-      expect(
-        tester.allRenderObjects
-            .whereType<RenderProgressiveHeaderBlur>()
-            .toSet(),
-        hasLength(1),
-      );
+      final header = tester.allRenderObjects
+          .whereType<RenderProgressiveHeaderBlur>().toSet().single;
+      final initialFilter = header.debugFilter;
+      expect(initialFilter, isNotNull);
+      for (var i = 1; i <= 24; i++) {
+        controller.jumpTo(140.0 + 8 * i);
+        header.markNeedsPaint();
+        await tester.pump();
+        expect(identical(header.debugFilter, initialFilter), isTrue);
+      }
       final data = (await tester.runAsync(() async {
         final image =
             await (capture.currentContext!.findRenderObject()!

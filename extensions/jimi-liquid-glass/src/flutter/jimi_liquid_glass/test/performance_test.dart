@@ -39,6 +39,41 @@ Future<List<int>> pixels(WidgetTester tester, GlobalKey key) async =>
     }))!;
 
 void main() {
+  testWidgets('inset animation does not rebuild retained optical surfaces', (tester) async {
+    expect((await tester.runAsync(() => LiquidProgram.capabilities()))?['available'], true);
+    final metrics = ValueNotifier(const MediaQueryData());
+    addTearDown(metrics.dispose);
+    await tester.pumpWidget(ValueListenableBuilder<MediaQueryData>(
+      valueListenable: metrics,
+      child: const Row(textDirection: TextDirection.ltr, children: [
+        LiquidSurface(child: SizedBox.square(dimension: 32)),
+        LiquidSurface(advancedMaterial: true, child: SizedBox.square(dimension: 32)),
+      ]),
+      builder: (_, data, child) => MediaQuery(data: data, child: child!),
+    ));
+    await tester.pump();
+    final builds = <bool>[];
+    final previous = debugOnRebuildDirtyWidget;
+    debugOnRebuildDirtyWidget = (element, builtOnce) {
+      previous?.call(element, builtOnce);
+      final widget = element.widget;
+      if (widget is LiquidSurface) builds.add(widget.advancedMaterial);
+    };
+    addTearDown(() => debugOnRebuildDirtyWidget = previous);
+    for (final inset in [40.0, 90.0, 180.0, 90.0, 40.0, 0.0]) {
+      metrics.value = metrics.value.copyWith(viewInsets: EdgeInsets.only(bottom: inset));
+      await tester.pump();
+    }
+    expect(builds, isEmpty);
+    metrics.value = metrics.value.copyWith(highContrast: true);
+    await tester.pump();
+    expect(builds, [true]);
+    builds.clear();
+    metrics.value = metrics.value.copyWith(devicePixelRatio: 2);
+    await tester.pump();
+    expect(builds, unorderedEquals([false, true]));
+  });
+
   testWidgets('zero optics matches identity shader pixels and restores live lens', (
     tester,
   ) async {
@@ -598,6 +633,15 @@ void main() {
     );
     expect(identical(surface.debugInputFilter, input), isFalse);
     expect(identical(surface.debugLensFilter, movedLens), isFalse);
+    await render(const Color(0xff35becf), const LiquidSettings());
+    final edge = surface.debugEdgePaint;
+    expect(edge, isNotNull);
+    final stationaryLens = surface.debugLensFilter;
+    await render(const Color(0xff35becf), const LiquidSettings(), x: 64);
+    expect(surface.debugEdgePaint, same(edge));
+    expect(surface.debugLensFilter, isNot(same(stationaryLens)));
+    await render(const Color(0xff35becf), const LiquidSettings(highlight: .8));
+    expect(surface.debugEdgePaint, isNot(same(edge)));
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
   });

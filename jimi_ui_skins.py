@@ -200,6 +200,8 @@ class SkinRuntime:
             section = data.get(mode, {})
             _keys(section, {"components", "icons"})
             components, icons = section.get("components", {}), section.get("icons", {})
+            # 数据皮肤只接收明确允许的装饰属性。新增一个可配置项时，除了扩展 _PROPS 还需
+            # 补上具体类型和取值校验，并确认 _prepare 能在配置被撤回后恢复原值。
             _keys(components, ROLES)
             if type(icons) is not dict or len(icons) > 128:
                 raise SkinError("Invalid skin icons")
@@ -303,6 +305,8 @@ class SkinRuntime:
         content = getattr(surface, "content", None)
         if art_token:
             art_path, art_hash = art_token
+            # 记录真实图标作为移除装饰时的还原目标。如果业务已经把播放图标切成暂停，
+            # 下一次换肤应保留新的暂停图标，不能用首次绑定时的旧图标覆盖它。
             if content is not current_art and isinstance(content, (ft.Icon, ft.Image)):
                 original, current_art = content, None
             if original is None and isinstance(content, (ft.Icon, ft.Image)):

@@ -358,6 +358,8 @@ class StorageCleanupUI:
             self._paint(self.dialog)
 
     def to_background(self) -> None:
+        # “转到后台”仅把进度从弹窗移交给指示器。复用同一份运行状态和进度，
+        # 避免重新打开页面时又发起一次扫描，与仍在工作的清理任务竞争文件。
         if not self.running:
             self._hide_dialog()
             return

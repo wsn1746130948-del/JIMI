@@ -45,7 +45,8 @@ def _safe_insets(ui: Any) -> dict[str, float]:
 
 
 def enabled(ui: Any) -> bool:
-    return bool(getattr(ui, "liquid_ui", False) and getattr(ui, "_compose_primary_ready", False))
+    return bool(getattr(ui, "liquid_ui", False) and getattr(ui, "_compose_primary_ready", False)
+                and not getattr(ui, "oxygen_active", False))
 
 
 def current(ui: Any) -> Any:
@@ -80,6 +81,14 @@ def search_results(ui: Any, query: str, results: list[dict]) -> bool:
     return True
 
 
+def has_search_results(ui: Any) -> bool:
+    controller = current(ui)
+    if controller is not None:
+        return controller.searched
+    previous = getattr(ui, "_compose_last_search", None)
+    return bool(previous is not None and previous[0] == ui._cache_scope())
+
+
 def search_home(ui: Any) -> None:
     """回到公告与小功能首页：清掉本次搜索的覆盖层状态，但保留输入框里的文字。"""
     ui._compose_last_search = None
@@ -88,6 +97,7 @@ def search_home(ui: Any) -> None:
         return
     controller.results = []
     controller.result_query = ""
+    controller.result_generation += 1
     controller.searched = False
     controller.error = ""
     controller.sync()
@@ -230,8 +240,12 @@ class Controller:
         ui = self.ui
         self._missing_avatars.clear()
         status = getattr(ui, "_contacts_status", None)
+        # 新增原生菜单至少检查三处：此处是否传入可见状态，Android 是否绘制并返回动作，
+        # action 是否在当前页和当前权限下分派。只改普通 Flet 菜单不会自动改变原生主页面。
         return {"generation": self.generation, "nav_ack": self.nav_ack,
             "features": ui._feature_flags.effective() if hasattr(ui, "_feature_flags") else {},
+            "edition_switch": ui.feature_enabled("edition_switch"),
+            "secure_group_entry": ui._secure_groups.visible,
             "tab": TABS.index(ui.active_tab) if ui.active_tab in TABS else 0,
             "safe_insets": _safe_insets(ui),
             "dark": ui.dark, "accent": ui.palette.accent, "advanced": ui.advanced_material_active,
@@ -303,6 +317,8 @@ class Controller:
             return  # A new client reports the real spring endpoint.
         await self._finish_navigation(serial)
 
+    # 动画完成有两条来源：新版客户端回报运动结束，兼容路径由 after_navigation 延迟处理。
+    # 先核对 serial 再解锁，用 _finished_navigation 防止同一次切换触发两次联系人刷新。
     async def _finish_navigation(self, serial: int) -> None:
         if not self.current() or serial != self.nav_ack:
             return
@@ -329,6 +345,8 @@ class Controller:
         self.revision += 1
         # Geometry is consumed outside the retained page content in Compose.
         # In particular keyboard/safe-area changes must not restart its lists.
+        # 若将新字段归为纯布局元数据，下面 shell 的字段列表和原生端解析器也要同步修改。
+        # 只在这里排除它会让小更新漏发，直到账户或内容下一次发生变化才会生效。
         content = {k: v for k, v in model.items() if k not in {
             "tab", "nav_ack", "dismiss_focus", "generation", "safe_insets"}}
         content_changed = content != self._content_previous
@@ -396,12 +414,21 @@ class Controller:
                 self.nav_ack = serial
                 ui.aurora_active = False
                 show_primary(ui, TABS[index], self.version, native_event=True)
+                if index != 1 and self.searched:
+                    ui.restore_search_home()
+            return
+        if name == "search_home":
+            if ui.active_tab == "search" and allowed(ui, "search"):
+                ui.restore_search_home()
             return
         feature = {"ai": "ai_search", "search": "local_search", "cleanup": "storage_cleanup",
                    "update": "updates", "function_open": "functions", "function_remove": "functions",
                    "functions_reorder": "functions", "result_favorite": "favorites",
                    "result_share": "send_messages", "result_open": "local_search"}.get(name, name)
         if not allowed(ui, feature) or not allowed(ui, ui.active_tab):
+            return
+        if name == "secure_groups" and ui.active_tab == "chat":
+            ui._secure_groups.open()
             return
         if name == "contact_tab":
             if type(payload.get("index")) is int and payload["index"] in (0, 1):
@@ -462,6 +489,9 @@ class Controller:
                     else:
                         ui.open_chat(row, is_group=group)
             return
+        if name == "oxygen":
+            ui.switch_edition()
+            return
         actions = {"account": ui.open_account_page, "appearance": ui.open_appearance_page,
             "functions": ui.open_functions_page,
             "search_preferences": ui.open_search_preferences_page,
@@ -475,7 +505,7 @@ class Controller:
             return
         if name in {"search", "ai", "update"}:
             self.busy.add(name)
-            if name == "search":
+            if name == "search" and ui.search_query():
                 self.result_query = str(payload.get("query") or "").strip()
                 self.searched, self.error = True, ""
                 self.results = []
@@ -492,6 +522,8 @@ class Controller:
                 self.busy.discard(name)
                 self.sync()
             return
+        # 结果行的下标只在对应的一批结果内有效。相同关键词也可能刷新出不同结果，
+        # 因此要检查 result_generation 再根据行号执行打开、收藏、分享。
         if name in {"result_open", "result_share", "result_favorite"}:
             index = payload.get("index")
             if (payload.get("result_generation") != self.result_generation

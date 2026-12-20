@@ -242,14 +242,20 @@ class LauncherTemplateTests(unittest.TestCase):
             self.assertNotIn("AnimationDuration", path.read_text("utf-8"))
         self.assertNotEqual(self.template["ref"], "jimi-icons-2")
 
-    def test_flutter_boot_overlay_is_not_a_second_static_logo(self):
-        # The pinned Flet default boot widget shows spinner/status only. Keep
-        # its lifecycle and animation untouched rather than adding a new logo.
+    def test_android_phone_boot_shows_live_status_and_keeps_flet_error_fallback(self):
         shell = self.render("boot-overlay")
         source = (shell / "lib/main.dart").read_text("utf-8")
-        self.assertIn("builder: (context, _) => resolveBootScreen(", source)
-        self.assertNotIn("Image.asset(", source)
-        self.assertNotIn("JimiCatIcon", source)
+        screen = (shell / "lib/jimi_boot_screen.dart").read_text("utf-8")
+        self.assertIn("defaultTargetPlatform == TargetPlatform.android", source)
+        self.assertIn("pythonModuleName == 'jimitalk_phone'", source)
+        self.assertIn("bootScreenName == 'flet'", source)
+        self.assertIn("JimiBootScreen(status: widget.status, errorBuilder: fallback)", source)
+        self.assertIn("=> resolveBootScreen(", source)
+        self.assertIn("return fallback(context)", source)
+        self.assertIn("Text('JIMI'", screen)
+        self.assertIn("CircularProgressIndicator(", screen)
+        self.assertIn("if (current.error != null) return errorBuilder(context)", screen)
+        self.assertNotIn("Image.asset(", source + screen)
 
 
 if __name__ == "__main__":

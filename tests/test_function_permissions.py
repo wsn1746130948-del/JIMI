@@ -5,6 +5,7 @@ import io
 import json
 import sqlite3
 import tempfile
+import time
 import unittest
 from urllib.parse import urlsplit
 import zipfile
@@ -96,6 +97,47 @@ class FunctionPermissionTests(unittest.TestCase):
                          {"account":"fixture-user","nickname":"测试账号","uid":"001"})
         with self.assertRaises(FunctionAccessError):
             self.call("account.get", {"phone":"someone-else"})
+
+    def test_personalization_projects_only_ranked_public_labels_for_current_account(self):
+        import jimi_personalization as personalization
+        from jimi_interest_catalog import public_interest_summary
+
+        scope = personalization._settings_scope(self.ui)
+        choice = {"enabled": True, "basic_enabled": False}
+        self.store.settings = {personalization._SETTING: {scope: choice}}
+        profile = personalization._Profile(scope, self.ui.session, loaded=True)
+        self.ui._personal_interest = profile
+        now = time.time()
+        profile.shared = {"anime_scifi": (48, now), "app_weread": (100, now), "study": (0, now)}
+        profile.shared_active = set(profile.shared)
+        profile.entries = {"anime": (15, now, 3, now, 6), "music": (20, now, 1, now, 1)}
+        profile.city = ("private-city", now)
+        profile.titles["private-title"] = ("anime", 100, now)
+        expected = {"interests": [{"category": "anime", "label": "科幻番剧"},
+                                  {"category": "anime", "label": "动漫"}]}
+        self.assertEqual(self.call("personalization.get", permission="personalization.read"), expected)
+        with self.assertRaises(FunctionAccessError) as exc:
+            self.call("personalization.get", permission="account.read")
+        self.assertEqual(exc.exception.code, "PERMISSION_DENIED")
+        with self.assertRaises(FunctionAccessError) as exc:
+            self.call("personalization.get", {"uid": "other"})
+        self.assertEqual(exc.exception.code, "INVALID_ARGUMENTS")
+        undeclared = FunctionSession(self.ui, function_id="other", package_digest="e"*64, permissions=[])
+        with self.assertRaises(FunctionAccessError):
+            undeclared.dispatch("personalization.get", granted=["personalization.read"])
+        choice["enabled"] = False
+        self.assertEqual(self.call("personalization.get"), {"interests": []})
+        choice.update(basic_enabled=True, basic_bookmarks={"1":["music"], "2":["music"]})
+        self.assertEqual(self.call("personalization.get"), {"interests": [{"category": "music", "label": "音乐"}]})
+        self.ui.session["uid"] = "002"
+        with self.assertRaises(FunctionAccessError) as exc:
+            self.call("personalization.get")
+        self.assertEqual(exc.exception.code, "SESSION_REVOKED")
+        self.assertEqual(personalization.function_recommendation_summary(self.ui), {"interests": []})
+        keys = ["app_weread", [], "anime", "anime", *personalization.DETAIL_LABELS]
+        rows = public_interest_summary(keys)["interests"]
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(len({tuple(row.values()) for row in rows}), 8)
 
     def test_scope_server_logout_and_explicit_close_revoke(self):
         for mutate in (lambda:setattr(self,"scope",self.other_scope),

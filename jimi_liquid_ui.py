@@ -153,14 +153,38 @@ def _content_fill(ui: Any, color: Any) -> Any:
 _LIST_ROLES = {"message", "contact"}
 
 
-def liquid_glass_allowed(role: str, advanced: bool) -> bool:
-    """玻璃只给少数固定表面；列表行在任何材质档位下都不做实时折射。"""
-    return role not in _LIST_ROLES and not (advanced and role == "card")
+def _configure_surface(ui: Any, surface: ft.Container) -> None:
+    """Apply the edition's optics both on creation and when reusing a control."""
+    # 是否折射由控件角色和当前模式共同决定。这里的 clear_card 只命中 Oxygen 的内容卡和菜单，
+    # 调节文字背后的磨砂程度时，无需一起修改底栏、选择器或 Hydrogen 的材质。
+    role = getattr(surface, "_liquid_role", "card")
+    advanced = bool(getattr(ui, "advanced_material_active", False))
+    content_card = role in {"card", "menu"}
+    clear_card = content_card and getattr(ui, "oxygen_active", False)
+    was_enabled = surface.glass_enabled
+    surface.oxygen_content_card = bool(clear_card)
+    surface.advanced_material = advanced
+    surface.glass_enabled = role not in _LIST_ROLES and (clear_card or not (advanced and role == "card"))
+    # 保存初次装配的填色、边框和光学参数，让同一控件切回原模式时可逆。
+    # 不能在每次 normalize_tree 时把当前值当初值，否则切走再切回会继承上一次的透明度。
+    if not hasattr(surface, "_liquid_regular_paint"):
+        surface._liquid_regular_paint = (surface.bgcolor, surface.border)
+    color, border = surface._liquid_regular_paint
+    if advanced and not surface.glass_enabled:
+        surface.bgcolor, surface.border = _content_fill(ui, color), None
+    elif not advanced or not was_enabled:
+        surface.bgcolor, surface.border = color, border
+    if content_card:
+        if not hasattr(surface, "_liquid_regular_optics"):
+            surface._liquid_regular_optics = (surface.blur_radius, surface.saturation)
+        # Oxygen cards keep the live lens and rim over the unblurred backdrop.
+        surface.blur_radius, surface.saturation = (
+            (0.0, 1.0) if clear_card else surface._liquid_regular_optics
+        )
 
 
 def liquid_surface(ui: Any, content: ft.Control | None = None,
                    *, role: str = "card", **kwargs: Any) -> ft.Container:
-    # 统一创建原生表面并记住普通绘制参数；高级材质只用于固定操作区域，长列表避免逐行实时折射。
     """A native surface with the complete Container/content contract."""
     glass, _, _ = native_controls()
     options = dict(bgcolor=ui.palette.card, border_radius=22,
@@ -169,16 +193,9 @@ def liquid_surface(ui: Any, content: ft.Control | None = None,
                    saturation=1.5, lens_height=24.0, lens_amount=24.0,
                    dispersion=False, transition_copy=False, ink=False)
     options.update(kwargs)
-    regular_paint = (options.get("bgcolor"), options.get("border"))
-    advanced = bool(getattr(ui, "advanced_material_active", False))
-    options["advanced_material"] = advanced
-    options["glass_enabled"] = liquid_glass_allowed(role, advanced)
-    if advanced and not options["glass_enabled"]:
-        options["border"] = None
-        options["bgcolor"] = _content_fill(ui, options["bgcolor"])
     surface = glass(content=content, **options)
     surface._liquid_role = role
-    surface._liquid_regular_paint = regular_paint
+    _configure_surface(ui, surface)
     return surface
 
 
@@ -415,12 +432,13 @@ def mine_page(ui: Any, version: str = "") -> ft.Control:
     footer = ft.Container(alignment=ft.Alignment.CENTER, padding=ft.Padding(0, 8, 0, 0),
         content=ft.Text(f"JIMI · {version}" if version else "JIMI", size=11,
                         color=p.subtext, text_align=ft.TextAlign.CENTER))
+    mine_cards = [profile, *menus, *ui.edition_menu_cards(), ui.plus_menu_card()]
     view = ft.Container(expand=True, bgcolor=_CLEAR,
         padding=ft.Padding(0, 0, 0, ui._primary_navigation_clearance()),
         content=ft.Column(expand=True, spacing=0, controls=[header(ui, "我的"),
             ft.Container(expand=True, padding=ft.Padding(18, 4, 18, 20),
                 content=ft.ListView(expand=True, spacing=11,
-                    controls=[profile, *menus, ui.plus_menu_card(), footer, *ui._mine_footer_links()]))]))
+                    controls=[*mine_cards, footer, *ui._mine_footer_links()]))]))
     return (ui._float_mine_header(view, horizontal_padding=18, bottom_gap=20)
             if getattr(ui, "_header_viewport_ready", False) else view)
 
@@ -472,7 +490,7 @@ def search_box(ui: Any) -> ft.Container:
         content_padding=ft.Padding(14, 12, 14, 12), always_call_on_tap=True,
         on_click=ui.activate_search_input, on_focus=ui.activate_search_input,
         on_blur=lambda _: ui.set_aurora_focus(False), on_tap_outside=ui.dismiss_search_input,
-        on_submit=lambda _: ui.page.run_task(ui.perform_normal_search))
+        on_submit=lambda _: ui.queue_search(ui.perform_normal_search))
     ui.aurora_color_border = ft.Container(left=0, top=0, right=0, bottom=0,
         border_radius=21, gradient=ui.aurora_gradient(ui._aurora_phase), opacity=0.0,
         animate_opacity=ft.Animation(320, ft.AnimationCurve.EASE_OUT_CUBIC),
@@ -537,11 +555,12 @@ def search_page(ui: Any) -> ft.Control:
     ui.search_result_host = ft.Container(expand=True, alignment=ft.Alignment.TOP_CENTER,
         content=ft.ListView(expand=True, spacing=12, padding=ft.Padding(18, 6, 18, 18),
                             controls=[announcement, ui._functions.panel()]))
-    controls = [header(ui, "搜索"), search_box(ui),
+    ui._search_home_list = ui.search_result_host.content
+    controls = [ft.Container(height=0) if getattr(ui, "oxygen_active", False) and ui.feature_enabled("oxygen_assistant") and ui.feature_enabled("ai_search") else header(ui, "搜索"), search_box(ui),
         ft.Container(padding=ft.Padding(18, 0, 18, 12), content=ft.Row(spacing=12, controls=[
-            primary_button(ui, "搜索", lambda _: ui.page.run_task(ui.perform_normal_search),
+            primary_button(ui, "搜索", lambda _: ui.queue_search(ui.perform_normal_search),
                             icon=ft.Icons.SEARCH_ROUNDED, expand=True),
-            primary_button(ui, "基米思考", lambda _: ui.page.run_task(ui.perform_ai_search),
+            primary_button(ui, "基米思考", lambda _: ui.queue_search(ui.perform_ai_search),
                             icon=ft.Icons.AUTO_AWESOME_ROUNDED, expand=True)]))]
     ui._legacy_search_controls = controls
     ui._legacy_search_result_host = ui.search_result_host
@@ -589,7 +608,8 @@ def appearance_page(ui: Any, *, replace: bool = False,
         spacing=0, controls=[header(ui, "外观", back=ui.go_back),
             ft.Container(expand=True, padding=ft.Padding(18, 4, 18, 20),
                 content=ft.ListView(expand=True, spacing=12, controls=[
-                    ui._ui_version_selector(), ui.app_icon_settings_card(), dark_row,
+                    ui._ui_version_selector(), ui.app_icon_settings_card(),
+                    ui._floating_shortcuts.settings_card(), dark_row,
                     colors,
                     ui.wallpaper_settings_card()]))]))
     ui.show_secondary(view, origin=ft.Alignment(-0.68, 0.04), kind="appearance",
@@ -625,6 +645,8 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
     structure stay alive.  Replacement bubbles reuse their original children.
     """
     glass, _, _ = native_controls()
+    # 输入框和结果宿主由 MobileUI 持有引用。替换它们会导致更新只写到脱离页面的旧控件。
+    # 若新增长期保留的结果容器，先核对它是否会被 _message_surface 识别，再决定是否保护。
     protected = {id(value) for name in ("aurora_border", "aurora_color_border",
         "aurora_input", "search_focus_sink", "search_result_host", "_mine_profile_card")
         if (value := getattr(ui, name, None)) is not None}
@@ -654,17 +676,7 @@ def normalize_tree(ui: Any, root: ft.Control) -> ft.Control:
                     setattr(control, name, tuple(walk(child) for child in value))
         if isinstance(control, glass):
             control.dark = bool(ui.dark)
-            advanced = bool(getattr(ui, "advanced_material_active", False))
-            control.advanced_material = advanced
-            role = getattr(control, "_liquid_role", "card")
-            control.glass_enabled = liquid_glass_allowed(role, advanced)
-            if advanced and not control.glass_enabled:
-                if not hasattr(control, "_liquid_regular_paint"):
-                    control._liquid_regular_paint = (control.bgcolor, control.border)
-                control.bgcolor = _content_fill(ui, control._liquid_regular_paint[0])
-                control.border = None
-            elif not advanced and hasattr(control, "_liquid_regular_paint"):
-                control.bgcolor, control.border = control._liquid_regular_paint
+            _configure_surface(ui, control)
             # Legacy card gradients/shadows must not paint a colored opaque
             # panel over the native live backdrop (search glow is protected).
             control.gradient = None
@@ -727,6 +739,8 @@ def track_motion(root: Any, moving: bool) -> None:
         if not isinstance(value, ft.BaseControl) or id(value) in visited:
             return
         visited.add(id(value))
+        # 新增原生透镜类型时，确认它支持 track_transform 再加入这里。还要核对调用方
+        # 是否在动画收尾和中断时都传回 False，避免静止页面一直请求重绘。
         if getattr(value, "_c", "") in {"JimiLiquidGlass", "JimiLiquidTabs", "JimiLiquidContacts"}:
             value.track_transform = bool(moving)
         if is_dataclass(value):

@@ -94,10 +94,15 @@ class LiquidMaterialMotionTests(unittest.TestCase):
     def test_only_spaced_contact_leaf_cards_opt_into_scoped_gpu_source_sharing(self):
         ui = self.make_ui()
         glass_type, _, _ = app.liquid_design.native_controls()
-        for host in (ui.friends_list_host, ui.groups_list_host):
-            surfaces = [c for c in walk(host) if isinstance(c, glass_type)]
-            self.assertEqual(len(surfaces), 1)
-            self.assertTrue(surfaces[0].backdrop_grouped)
+        for host, contacts in ((ui.friends_list_host, ui.friends), (ui.groups_list_host, ui.groups)):
+            rows = host.content.controls
+            has_vault = host is ui.groups_list_host and ui._secure_groups.visible
+            self.assertEqual(len(rows), len(contacts) + int(has_vault))
+            for row in rows[:len(contacts)]:
+                self.assertEqual([c.backdrop_grouped for c in walk(row) if isinstance(c, glass_type)], [True])
+            if has_vault:
+                self.assertTrue(any(isinstance(c, ft.Text) and c.value == "加密群" for c in walk(rows[-1])))
+                self.assertEqual([c.backdrop_grouped for c in walk(rows[-1]) if isinstance(c, glass_type)], [False])
             self.assertEqual(host.content.spacing, 9)
         # A shared source is unsafe for overlapping/nested optical surfaces.
         self.assertFalse(app.liquid_design.card(ui, ft.Text("容器")).backdrop_grouped)

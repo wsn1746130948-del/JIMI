@@ -138,16 +138,19 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
     final enabled = control.getBool('glass_enabled', true)!;
     final acceptsPress = _acceptsPress;
     if (!acceptsPress) _resetPress();
-    if (_advanced) {
+    final advanced = _advanced;
+    if (advanced) {
       _reduceMotion = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
       if (_reduceMotion && _press.isAnimating) _resetPress();
     }
+    // Python 的 jimi_liquid_ui._configure_surface 决定哪些角色使用玻璃。此处即使关闭
+    // 折射也保留可交互的前景，高级材质还能单独提供按压反馈，不能把整张卡直接隐藏。
     final projection = _containerProjection(control, nativeGlass: enabled);
     if (!enabled) {
       if (_advanced && acceptsPress) {
         return LayoutControl(
           control: control,
-          child: _advancedInteraction(
+          child: _surfaceInteraction(
             AnimatedBuilder(
               animation: _press,
               child: RepaintBoundary(
@@ -171,15 +174,18 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
     }
     final radius =
         control.getBorderRadius('border_radius') ?? BorderRadius.circular(28);
-    if (_advanced) {
+    final oxygenCard = control.getBool('oxygen_content_card', false)!;
+    if (advanced || oxygenCard) {
       return LayoutControl(
         control: control,
-        child: _advancedSurface(
+        child: _retainedSurface(
           control,
           projection,
           radius,
           copy,
           acceptsPress,
+          advanced: advanced,
+          oxygenCard: oxygenCard,
         ),
       );
     }
@@ -244,67 +250,91 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
     );
   }
 
-  /// Only the lens compresses; text, icons and their hit areas stay undistorted.
-  /// One retained foreground subtree and paint-time optics avoid rebuilding a
-  /// Flet form on each native pointer frame. Springs take over current velocity.
-  // 高级材质把背景光学层与前景内容分开；可见文字不随玻璃外壳的弹性变形缩放。
-  Widget _advancedSurface(
+  // Flet 配置只在属性变更时解析；手指和页面移动直接刷新光学绘制。
+  // 普通材质整卡放大，高级材质仅压缩镜片，前景和点击区域保持原状。
+  Widget _retainedSurface(
     Control control,
     Control projection,
     BorderRadius radius,
     bool copy,
-    bool acceptsPress,
-  ) {
+    bool acceptsPress, {
+    required bool advanced,
+    required bool oxygenCard,
+  }) {
     final settings = LiquidSettings(
       blurRadius: control.getDouble('blur_radius', 8)!,
       saturation: control.getDouble('saturation', 1.5)!,
       lensHeight: control.getDouble('lens_height', 24)!,
       lensAmount: control.getDouble('lens_amount', 24)!,
+      dispersion: !advanced && control.getBool('dispersion', false)!,
       dark: control.getBool('dark', false)!,
       surfaceColor: control.getColor('bgcolor', context),
     );
-    final shell = LiquidMotionScope(
-      motion: _motion,
-      child: AnimatedBuilder(
-        animation: _press,
-        child: LiquidSurface(
-          advancedMaterial: true,
-          reduceTransparency: control.getBool('reduce_transparency', false)!,
-          transitionCopy: copy,
-          trackTransform: control.getBool('track_transform', false)!,
-          backdropGrouped: control.getBool('backdrop_grouped', false)!,
-          borderRadius: radius,
-          settings: settings,
-          paintSettings: () => settings.withInteraction(
-            _reduceMotion ? 0 : _press.value.clamp(0.0, 1.0),
-            _pointer.value,
+    // 业务控件始终由同一份前景承载，避免为了模拟透镜又复制一套可点击的按钮。
+    // 高级材质只在后层摆放镜片，普通材质把前景放到镜片内部，因此两者的按压缩放范围不同。
+    final foreground = IgnorePointer(
+      ignoring: copy,
+      child: RepaintBoundary(child: ContainerControl(control: projection)),
+    );
+    final trackPress = acceptsPress || !oxygenCard;
+    final lens = LiquidSurface(
+      advancedMaterial: advanced,
+      reduceTransparency: control.getBool('reduce_transparency', false)!,
+      transitionCopy: copy,
+      trackTransform: control.getBool('track_transform', false)!,
+      backdropGrouped: control.getBool('backdrop_grouped', false)!,
+      borderRadius: radius,
+      settings: settings,
+      paintSettings: trackPress
+          ? () => settings.withInteraction(
+              advanced && _reduceMotion ? 0 : _press.value.clamp(0.0, 1.0),
+              _pointer.value,
+            )
+          : null,
+      child: advanced ? const SizedBox.expand() : foreground,
+    );
+    Widget shell = lens;
+    if (trackPress) {
+      // Oxygen 卡片可同时受页面平移与局部按压影响。合并两个监听源，让 LiquidSurface
+      // 按同一帧的位置采样。若内层只订阅手指，页面横滑时镜片可能仍停在前一位置。
+      final pageMotion = oxygenCard ? LiquidMotionScope.maybeOf(context) : null;
+      shell = LiquidMotionScope(
+        motion: pageMotion == null
+            ? _motion
+            : Listenable.merge([pageMotion, _motion]),
+        child: AnimatedBuilder(
+          animation: _press,
+          child: lens,
+          builder: (context, child) => Transform.scale(
+            scale: advanced
+                ? (_reduceMotion ? 1 : 1 - .02 * _press.value.clamp(-.15, 1.0))
+                : 1 + .012 * _press.value.clamp(0.0, 1.0),
+            child: child,
           ),
-          child: const SizedBox.expand(),
         ),
-        builder: (context, child) => Transform.scale(
-          scale: _reduceMotion ? 1 : 1 - .02 * _press.value.clamp(-.15, 1.0),
-          child: child,
-        ),
-      ),
-    );
-    final visual = Stack(
-      clipBehavior: Clip.none,
-      children: [
-        Positioned.fill(child: IgnorePointer(child: shell)),
-        IgnorePointer(
-          ignoring: copy,
-          child: RepaintBoundary(child: ContainerControl(control: projection)),
-        ),
-      ],
-    );
-    return _advancedInteraction(visual, acceptsPress);
+      );
+    }
+    final visual = advanced
+        ? Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned.fill(child: IgnorePointer(child: shell)),
+              foreground,
+            ],
+          )
+        : shell;
+    return _surfaceInteraction(visual, acceptsPress, trackBounds: advanced);
   }
 
   // 原容器继续拥有业务点击；这里仅跟踪视觉反馈并处理取消，不另发重复动作。
-  Widget _advancedInteraction(Widget visual, bool acceptsPress) {
+  Widget _surfaceInteraction(
+    Widget visual,
+    bool acceptsPress, {
+    bool trackBounds = true,
+  }) {
     if (!acceptsPress) return visual;
     return Listener(
-      key: _advancedHitKey,
+      key: trackBounds ? _advancedHitKey : null,
       behavior: HitTestBehavior.translucent,
       onPointerDown: (event) {
         if (_pressedPointer != null) return;
@@ -316,8 +346,11 @@ class _LiquidGlassControlState extends State<LiquidGlassControl>
       },
       onPointerMove: (event) {
         if (_pressedPointer != event.pointer) return;
+        // 先区分列表滚动和按钮内拖动。只有按压还有效时才跟踪高光位置，
+        // 高级材质再根据手指是否跨过边界改变弹簧目标。
         if (_cancelScrolledPress(event)) return;
         _pointer.value = event.localPosition;
+        if (!trackBounds) return;
         final size = _advancedHitKey.currentContext?.size;
         final inside =
             size != null && (Offset.zero & size).contains(event.localPosition);

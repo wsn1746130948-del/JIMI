@@ -18,7 +18,7 @@ from jimi_feature_flags_ui import allowed
 from jimi_functions_client import FunctionLibrary
 from jimi_function_access import FunctionAccess, FunctionAccessError, DATA_METHODS
 from jimi_function_effects import FunctionEffects
-from jimi_functions_protocol import FUNCTION_PERMISSIONS
+from jimi_functions_protocol import FUNCTION_CATALOG_PATH, FUNCTION_PERMISSIONS
 from jimi_ui_tokens import dialog_tokens
 import jimi_compose_ui as compose
 
@@ -182,7 +182,9 @@ class Functions:
         self._busy.add(identifier)
         try:
             arguments = await asyncio.to_thread(library.opening, identifier)
-            if arguments["permissions"] and getattr(ui, "_function_sdk", 0) < 1:
+            if ((arguments["permissions"] and getattr(ui, "_function_sdk", 0) < 1)
+                    or ("personalization.read" in arguments["permissions"]
+                        and not getattr(ui, "_function_personalization_ready", False))):
                 raise ValueError("此功能需要新版权限接口，请安装新版 JIMI")
             page = ui._secondary_stack[-1] if ui._secondary_stack else None
             if (epoch == self._launch_epoch and scope == ui._cache_scope() and not ui._stopped and not ui._full_account_ban
@@ -191,6 +193,8 @@ class Functions:
                 self._end_session()
                 service = ui._motion_service()
                 session = self.access.begin(arguments)
+                # 功能 ID 用于识别产品，摘要锁定这份包，token 只对应这一次打开。
+                # 即使连续打开同一版本，也要让上一窗口的关闭和结果回传只命中旧 token。
                 token = uuid.uuid4().hex
                 active = {"id": token, "session": session, "opening": arguments,
                           "service": service, "task": None}
@@ -203,6 +207,9 @@ class Functions:
                 if not isinstance(result, dict) or result.get("opened") is not True:
                     self._end_session()
                     raise ValueError("功能暂时无法打开，请重试")
+                if scope == ui._cache_scope() and not ui._stopped:
+                    from jimi_personalization import record_text
+                    record_text(ui, "feature", arguments["name"])
                 if result.get("session_id") != token:
                     # 旧原生客户端仍能运行零权限 HTML，但不得假装拥有授权桥。
                     self._end_session()
@@ -391,12 +398,15 @@ class Functions:
                     continue
                 event = pending.popleft()
                 method, params, request_id = event.get("method"), event.get("params", {}), event.get("id")
+                # 每轮处理一个常规请求，其余留到下一轮。等待本地数据期间可能又收到
+                # 新事件，下面二次查询时必须把它们放回 pending，否则网页会等不到应答。
                 if not isinstance(request_id, str) or not request_id:
                     break
                 try:
                     session.check(method, granted)
                     if method in DATA_METHODS:
-                        result = await asyncio.to_thread(session.dispatch, method, params, granted=granted)
+                        if method != "personalization.get":
+                            result = await asyncio.to_thread(session.dispatch, method, params, granted=granted)
                         # 读取可能跨越一次撤销/退出；在回传前重新询问原生授权，禁止迟到信息泄露。
                         fresh = await service.function_events(token)
                         if not fresh.get("active") or self._active is not active:
@@ -406,6 +416,9 @@ class Functions:
                             break
                         pending.extend(incoming)
                         session.check(method, fresh.get("granted", []))
+                        if method == "personalization.get":
+                            # Live preferences and profile dictionaries belong to the UI loop.
+                            result = session.dispatch(method, params, granted=fresh.get("granted", []))
                     else:
                         # 主线程执行经过验证的短小 UI 操作，不允许网页运行任意宿主代码。
                         result = self.effects.dispatch(session, active["opening"], method, params, granted=granted)
@@ -493,6 +506,8 @@ class Functions:
             [ft.TextButton("取消", on_click=lambda _: ui.close_dialog())])
 
     def open_shared(self, identifier):
+        # 卡片只指向功能 ID，接收者打开自己安装的版本。因此隐藏的快捷方式仍可打开，
+        # 卸载后则回到管理页。发送者的本地文件路径、授权和存储不会随卡片迁移。
         if not isinstance(identifier, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", identifier):
             return
         if not allowed(self.ui, "functions"):
@@ -592,7 +607,8 @@ class Functions:
             status.value = "正在获取功能列表…"
             paint()
             try:
-                result = await ui.call_api(ui.api.get, "/api/functions/catalog")
+                path = FUNCTION_CATALOG_PATH if getattr(ui, "_function_personalization_ready", False) else "/api/functions/catalog"
+                result = await ui.call_api(ui.api.get, path)
                 if not current():
                     return
                 await asyncio.to_thread(library.apply_catalog, result.get("catalog"))

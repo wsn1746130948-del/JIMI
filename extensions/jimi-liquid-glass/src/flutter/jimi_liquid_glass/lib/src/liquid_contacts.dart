@@ -89,6 +89,7 @@ class _LiquidContactsControlState extends State<LiquidContactsControl> {
       transitionCopy: widget.control.getBool('transition_copy', false)!,
       trackTransform: widget.control.getBool('track_transform', false)!,
       advancedMaterial: widget.control.getBool('advanced_material', false)!,
+      edgeToEdgePages: widget.control.getBool('edge_to_edge_pages', false)!,
       duration: widget.control.getDuration(
         'animation_duration',
         const Duration(milliseconds: 330),
@@ -116,6 +117,7 @@ class NativeLiquidContacts extends StatefulWidget {
     this.transitionCopy = false,
     this.trackTransform = false,
     this.advancedMaterial = false,
+    this.edgeToEdgePages = false,
     this.duration = const Duration(milliseconds: 330),
     this.header,
     this.scrollBottomPadding = 0,
@@ -127,6 +129,7 @@ class NativeLiquidContacts extends StatefulWidget {
   final int selectedIndex;
   final bool dark, enabled, transitionCopy, trackTransform;
   final bool advancedMaterial;
+  final bool edgeToEdgePages;
   final Color accent;
   final Duration duration;
   @override
@@ -148,7 +151,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
   Duration? _previousFrame;
   bool get _reducedMotion =>
       widget.advancedMaterial &&
-      (MediaQuery.maybeOf(context)?.disableAnimations ?? false);
+      MediaQuery.disableAnimationsOf(context);
   bool get _interactive => widget.enabled && !widget.transitionCopy;
   double get _page => _pages.hasClients && _pages.position.hasContentDimensions
       ? (_pages.page ?? _selected.toDouble()).clamp(0.0, 1.0)
@@ -382,6 +385,9 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
         trackTransform: widget.trackTransform,
         transitionCopy: widget.transitionCopy,
         advancedMaterial: widget.advancedMaterial,
+        highlightBlendMode: widget.edgeToEdgePages
+            ? BlendMode.srcOver
+            : BlendMode.plus,
         onSelect: moveTo,
         onDragStart: _startSegmentDrag,
         onDragProgress: _dragSegment,
@@ -420,7 +426,16 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
             .map(
               (page) => LiquidMotionScope(
                 motion: _surfaceMotion,
-                child: _ContactPage(child: page),
+                child: _ContactPage(
+                  // The inset travels with each page. An inset around PageView
+                  // leaves fixed blank strips while the two pages are moving.
+                  child: widget.edgeToEdgePages && widget.header != null
+                      ? Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: page,
+                        )
+                      : page,
+                ),
               ),
             )
             .toList(),
@@ -431,7 +446,7 @@ class NativeLiquidContactsState extends State<NativeLiquidContacts> {
         header: widget.header!,
         toolbar: segment,
         content: pages,
-        horizontalPadding: 16,
+        horizontalPadding: widget.edgeToEdgePages ? 0 : 16,
         bottomPadding: widget.scrollBottomPadding,
         blurBoundaryInset: 18,
       );
@@ -538,6 +553,7 @@ class NativeLiquidContactSegment extends StatefulWidget {
     this.transitionCopy = false,
     this.trackTransform = false,
     this.advancedMaterial = false,
+    this.highlightBlendMode = BlendMode.plus,
     this.onDragRelease,
     this.onDragCancel,
   });
@@ -549,6 +565,7 @@ class NativeLiquidContactSegment extends StatefulWidget {
   final VoidCallback? onDragCancel;
   final bool dark, enabled, transitionCopy, trackTransform;
   final bool advancedMaterial;
+  final BlendMode highlightBlendMode;
   final Color accent;
   @override
   State<NativeLiquidContactSegment> createState() =>
@@ -569,10 +586,11 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
   );
   final _budget = LiquidMotionBudget();
   double _dragStart = 0, _dragValue = 0, _slot = 1;
+  double _pressSpringTarget = 0;
   bool _dragging = false;
   bool get _reducedMotion =>
       widget.advancedMaterial &&
-      (MediaQuery.maybeOf(context)?.disableAnimations ?? false);
+      MediaQuery.disableAnimationsOf(context);
   List<AnimationController> get _controllers => [_press, _sx, _edge];
   void _sync([AnimationStatus? _]) => _budget.setActive(
     widget.enabled && _controllers.any((controller) => controller.isAnimating),
@@ -580,6 +598,17 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
   @override
   void initState() {
     super.initState();
+    _press.addStatusListener((status) {
+      if (status == AnimationStatus.completed &&
+          !_press.isAnimating &&
+          !_dragging &&
+          _pressSpringTarget == 0 &&
+          _press.value != 0) {
+        // The completed spring can leave a tiny positive tolerance residual.
+        // End at identity only after settling; retain all in-flight optics.
+        _press.value = 0;
+      }
+    });
     for (final controller in _controllers) {
       controller.addStatusListener(_sync);
     }
@@ -602,6 +631,7 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
     double stiffness = 1000,
     double damping = 1,
   }) {
+    if (identical(controller, _press)) _pressSpringTarget = target;
     if (_reducedMotion) {
       controller.value = target;
       return;
@@ -743,6 +773,26 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
       ),
     ),
   );
+
+  LiquidSettings _lensSettings(double progress) => LiquidSettings(
+    blurRadius: 8,
+    saturation: 1.15,
+    lensHeight: 12 * progress,
+    lensAmount: 16 * progress,
+    dispersion: true,
+    dark: widget.dark,
+    highlight: 0.72 * progress,
+    highlightBlendMode: widget.highlightBlendMode,
+    softHighlight: true,
+    press: progress,
+    pointer: Offset(_slot / 2, 20),
+    innerShadow: true,
+    surfaceColor: (widget.dark ? Colors.white : Colors.black).withValues(
+      alpha: .1 * (1 - progress),
+    ),
+    surfaceOverlayColor: Colors.black.withValues(alpha: .03 * progress),
+  );
+
   @override
   Widget build(BuildContext context) {
     final ltr = Directionality.of(context) == TextDirection.ltr;
@@ -751,13 +801,40 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
       widget.dark ? const Color(0xffb5bfce) : const Color(0xff596779),
     );
     final active = _labels(widget.accent);
-    final motion = Listenable.merge([widget.progress, ..._controllers]);
+    // Main-page movement and this selector's own movement both invalidate the
+    // live backdrop coordinates, including when the selector itself is still.
+    final ancestor = LiquidMotionScope.maybeOf(context);
+    final motion = Listenable.merge([
+      if (ancestor != null) ancestor,
+      widget.progress,
+      ..._controllers,
+    ]);
     return SizedBox(
       height: 46,
       child: LayoutBuilder(
         builder: (context, constraints) {
           final width = constraints.maxWidth;
           _slot = math.max((width - 6) / 2, 1);
+          _ContactSegmentGeometry geometry() {
+            final value = widget.progress.value.clamp(0.0, 1.0);
+            final press = math.max(
+              _press.value.clamp(0.0, 1.0),
+              widget.enabled && !widget.transitionCopy && value > 0 && value < 1
+                  ? math.sin(math.pi * value)
+                  : 0.0,
+            );
+            final scale = widget.advancedMaterial
+                ? (_sx.value + _edge.value.abs() * .1).clamp(.97, 1.07)
+                : _sx.value.clamp(.96, 1.09);
+            return _ContactSegmentGeometry(
+              width,
+              _slot,
+              ltr ? value : 1 - value,
+              scale,
+              press,
+            );
+          }
+
           return IgnorePointer(
             ignoring: !widget.enabled,
             child: Listener(
@@ -792,127 +869,63 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                       e.velocity.pixelsPerSecond.dx / _slot * (ltr ? 1 : -1),
                 ),
                 onLongPressCancel: () => _end(canceled: true),
-                child: AnimatedBuilder(
-                  animation: motion,
-                  builder: (context, _) {
-                    final value = widget.progress.value.clamp(0.0, 1.0);
-                    // Swiping the list activates the same lens, without
-                    // scheduling another controller or sending frame events.
-                    final progress = math.max(
-                      _press.value.clamp(0.0, 1.0),
-                      widget.enabled &&
-                              !widget.transitionCopy &&
-                              value > 0 &&
-                              value < 1
-                          ? math.sin(math.pi * value)
-                          : 0.0,
-                    );
-                    final sx = widget.advancedMaterial
-                        ? (_sx.value + _edge.value.abs() * .1).clamp(.97, 1.07)
-                        : _sx.value.clamp(0.96, 1.09);
-                    // 按变形后的可见宽度限制镜片中心，弹簧越界时仍保留轨道内边距。
-                    final visualWidth = math.min(_slot * sx, width - 6);
-                    final centerX =
-                        (3 + _slot / 2 + (ltr ? value : 1 - value) * _slot)
-                            .clamp(
-                              3 + visualWidth / 2,
-                              width - 3 - visualWidth / 2,
-                            );
-                    final rect = Rect.fromCenter(
-                      center: Offset(centerX, 23),
-                      width: visualWidth,
-                      height: 40,
-                    );
-                    return ClipRRect(
+                child: RepaintBoundary(
+                  child: LiquidMotionScope(
+                    motion: motion,
+                    child: ClipRRect(
                       borderRadius: BorderRadius.circular(16),
-                      child: Stack(
+                      child: Flow(
+                        delegate: _ContactSegmentFlow(geometry, motion),
                         children: [
                           // Frosted base: vibrancy and Gaussian blur only, never a liquid lens.
-                          Positioned.fill(
-                            child: LiquidSurface(
-                              key: const ValueKey('contacts-frosted-base'),
-                              trackTransform: widget.trackTransform,
-                              transitionCopy: widget.transitionCopy,
-                              advancedMaterial: widget.advancedMaterial,
-                              borderRadius: BorderRadius.circular(16),
-                              settings: LiquidSettings(
-                                blurRadius: 8,
-                                saturation: 1.15,
-                                lensHeight: 0,
-                                lensAmount: 0,
-                                dark: widget.dark,
-                                highlight: 0.36,
-                                softHighlight: true,
-                                surfaceColor:
-                                    (widget.dark
-                                            ? const Color(0xff212730)
-                                            : const Color(0xfff4f8fd))
-                                        .withValues(
-                                          alpha: widget.dark ? .30 : .28,
-                                        ),
-                              ),
-                              child: const SizedBox.expand(),
+                          LiquidSurface(
+                            key: const ValueKey('contacts-frosted-base'),
+                            trackTransform: widget.trackTransform,
+                            transitionCopy: widget.transitionCopy,
+                            advancedMaterial: widget.advancedMaterial,
+                            borderRadius: BorderRadius.circular(16),
+                            settings: LiquidSettings(
+                              blurRadius: 8,
+                              saturation: 1.15,
+                              lensHeight: 0,
+                              lensAmount: 0,
+                              dark: widget.dark,
+                              highlight: 0.36,
+                              highlightBlendMode: widget.highlightBlendMode,
+                              softHighlight: true,
+                              surfaceColor:
+                                  (widget.dark
+                                          ? const Color(0xff212730)
+                                          : const Color(0xfff4f8fd))
+                                      .withValues(
+                                        alpha: widget.dark ? .30 : .28,
+                                      ),
                             ),
+                            child: const SizedBox.expand(),
                           ),
-                          Positioned(
-                            left: centerX - _slot / 2,
-                            top: 3,
-                            width: _slot,
-                            height: 40,
-                            child: Transform(
-                              transform: Matrix4.diagonal3Values(sx, 1, 1),
-                              alignment: Alignment.center,
-                              child: LiquidSurface(
-                                key: const ValueKey('contacts-liquid-selector'),
-                                trackTransform: widget.trackTransform,
-                                transitionCopy: widget.transitionCopy,
-                                advancedMaterial: widget.advancedMaterial,
-                                borderRadius: BorderRadius.circular(13),
-                                settings: LiquidSettings(
-                                  // The fallback renderer has no exported
-                                  // material texture. Retain frost in this
-                                  // small lens too instead of exposing raw text.
-                                  blurRadius: 8,
-                                  saturation: 1.15,
-                                  lensHeight: 12 * progress,
-                                  lensAmount: 16 * progress,
-                                  dispersion: true,
-                                  dark: widget.dark,
-                                  highlight: 0.72 * progress,
-                                  softHighlight: true,
-                                  press: progress,
-                                  pointer: Offset(_slot / 2, 20),
-                                  innerShadow: true,
-                                  surfaceColor:
-                                      (widget.dark
-                                              ? Colors.white
-                                              : Colors.black)
-                                          .withValues(
-                                            alpha: .1 * (1 - progress),
-                                          ),
-                                  surfaceOverlayColor: Colors.black.withValues(
-                                    alpha: .03 * progress,
-                                  ),
-                                ),
-                                child: const SizedBox.expand(),
-                              ),
-                            ),
+                          LiquidSurface(
+                            key: const ValueKey('contacts-liquid-selector'),
+                            trackTransform: widget.trackTransform,
+                            transitionCopy: widget.transitionCopy,
+                            advancedMaterial: widget.advancedMaterial,
+                            borderRadius: BorderRadius.circular(13),
+                            settings: _lensSettings(geometry().press),
+                            paintSettings: () =>
+                                _lensSettings(geometry().press),
+                            child: const SizedBox.expand(),
                           ),
                           // Foreground is painted after both optical layers.
                           // The expanding lens must never scale or refract text.
-                          Positioned.fill(
-                            child: ExcludeSemantics(child: neutral),
-                          ),
-                          Positioned.fill(
-                            child: ExcludeSemantics(
-                              child: ClipPath(
-                                clipper: _SegmentClipper(rect),
-                                child: active,
-                              ),
+                          ExcludeSemantics(child: neutral),
+                          ExcludeSemantics(
+                            child: ClipPath(
+                              clipper: _SegmentClipper(geometry, motion),
+                              child: active,
                             ),
                           ),
-                          Positioned.fill(
-                            child: Row(
+                          ValueListenableBuilder<double>(
+                            valueListenable: widget.progress,
+                            builder: (context, value, _) => Row(
                               children: List.generate(
                                 2,
                                 (i) => Expanded(
@@ -931,8 +944,8 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
                           ),
                         ],
                       ),
-                    );
-                  },
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -943,13 +956,66 @@ class _NativeLiquidContactSegmentState extends State<NativeLiquidContactSegment>
   }
 }
 
+class _ContactSegmentGeometry {
+  const _ContactSegmentGeometry(
+    this.width,
+    this.slot,
+    this.value,
+    this.scale,
+    this.press,
+  );
+  final double width, slot, value, scale, press;
+  Rect get rect {
+    final visualWidth = math.min(slot * scale, width - 6);
+    final center = (3 + slot / 2 + value * slot).clamp(
+      3 + visualWidth / 2,
+      width - 3 - visualWidth / 2,
+    );
+    return Rect.fromCenter(
+      center: Offset(center, 23),
+      width: visualWidth,
+      height: 40,
+    );
+  }
+}
+
+// The optical layers stay mounted and keep painting live input. Moving the
+// lens changes only its paint transform, without laying out the selector again.
+class _ContactSegmentFlow extends FlowDelegate {
+  _ContactSegmentFlow(this.geometry, Listenable motion)
+    : super(repaint: motion);
+  final ValueGetter<_ContactSegmentGeometry> geometry;
+  @override
+  BoxConstraints getConstraintsForChild(int i, BoxConstraints constraints) =>
+      i == 1
+      ? BoxConstraints.tight(Size(geometry().slot, 40))
+      : BoxConstraints.tight(constraints.biggest);
+  @override
+  void paintChildren(FlowPaintingContext context) {
+    final current = geometry();
+    for (var index = 0; index < context.childCount; index++) {
+      final transform = index == 1
+          ? (Matrix4.translationValues(current.rect.center.dx, 23, 0)
+              ..scaleByDouble(current.scale, 1, 1, 1)
+              ..translateByDouble(-current.slot / 2, -20, 0, 1))
+          : Matrix4.identity();
+      context.paintChild(index, transform: transform);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_ContactSegmentFlow old) => geometry != old.geometry;
+}
+
 class _SegmentClipper extends CustomClipper<Path> {
-  const _SegmentClipper(this.rect);
-  final Rect rect;
+  _SegmentClipper(this.geometry, Listenable motion) : super(reclip: motion);
+  final ValueGetter<_ContactSegmentGeometry> geometry;
   @override
-  Path getClip(Size size) =>
-      Path()
-        ..addRRect(RRect.fromRectAndRadius(rect, const Radius.circular(13)));
+  Path getClip(Size size) => Path()
+    ..addRRect(
+      RRect.fromRectAndRadius(geometry().rect, const Radius.circular(13)),
+    );
   @override
-  bool shouldReclip(_SegmentClipper oldClipper) => rect != oldClipper.rect;
+  bool shouldReclip(_SegmentClipper oldClipper) =>
+      geometry != oldClipper.geometry;
 }

@@ -13,10 +13,12 @@ import tempfile
 import threading
 import time
 import uuid
+import urllib.request
+from urllib.parse import urlsplit
 from datetime import datetime, timezone
 
 from jimi_update_protocol import (
-    CURRENT_CHALLENGE_HEADER, apk_inventory, canonical_json, create_apk_delta,
+    CURRENT_CHALLENGE_HEADER, MAX_APK_SIZE, apk_inventory, canonical_json, create_apk_delta,
     current_proof_payload, key_id, sha256_file, verify_envelope,
 )
 
@@ -112,6 +114,8 @@ class HybridPublisher:
                 "缺少固定更新公钥 jimi_update_trust.json，请使用与手机安装包相同的公钥配置。"
             ) from None
 
+    # 换电脑或替换服务端 EXE 都要沿用手机已经信任的发布身份。入口在服务启动时校验它，
+    # 若已有本地私钥，以本地为准。排查发布失败先核对原数据目录、签名文件和客户端信任配置。
     def prepare_portable_signing_identity(self):
         """Validate the original identity and retain it beside the server EXE.
 
@@ -357,8 +361,12 @@ class HybridPublisher:
             payload = self._read_release(release_id)["payload"]
             if not payload.get("enabled"):
                 return None
+            # 清单同时列出可下载文件的白名单。新增一种分发格式需同步修改这里、发布时生成的字段
+            # 以及 jimi_update_protocol 校验，否则可能出现清单下载成功、其中一个资源却返回 404。
             candidates = ([payload["apk"]] + list(payload.get("deltas", []))
                           + list(payload.get("deltas_v2", [])))
+            if payload.get("apk_gzip"):
+                candidates.append(payload["apk_gzip"])
             if payload.get("hot"):
                 candidates += payload["hot"]["files"]
             expected_url = self._url(release_id, filename)
@@ -443,6 +451,44 @@ class HybridPublisher:
             elif commit_callback is not None:
                 commit_callback(None, None)
 
+    @contextlib.contextmanager
+    def download_apk(self, url):
+        """Stage an administrator's URL for the same signed publication as an upload."""
+        def valid_url(value):
+            parsed = urlsplit(value)
+            return (parsed.scheme in ("http", "https") and parsed.hostname
+                    and not parsed.username and not parsed.password and not any(c.isspace() for c in value))
+        if not isinstance(url, str) or not valid_url(url):
+            raise UpdatePublicationError("请填写有效的 HTTP 或 HTTPS APK 地址。")
+        self.directory.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=".remote-apk-", suffix=".apk", dir=self.directory)
+        path = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                request = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    if not valid_url(response.geturl()) or response.status != 200:
+                        raise UpdatePublicationError("更新地址未返回完整 APK 文件。")
+                    length = response.headers.get("Content-Length")
+                    expected = int(length) if length is not None else None
+                    if expected is not None and not 0 < expected <= MAX_APK_SIZE:
+                        raise UpdatePublicationError("更新文件大小超出限制。")
+                    total, deadline = 0, time.monotonic() + 600
+                    while chunk := response.read(256 * 1024):
+                        total += len(chunk)
+                        if total > MAX_APK_SIZE or time.monotonic() > deadline:
+                            raise UpdatePublicationError("更新下载超出大小或时间限制。")
+                        output.write(chunk)
+                    if not total or expected is not None and total != expected:
+                        raise UpdatePublicationError("更新文件未完整下载，请稍后重试。")
+            yield path
+        except UpdatePublicationError:
+            raise
+        except (OSError, ValueError) as error:
+            raise UpdatePublicationError("无法下载或分析更新地址，请检查文件链接后重试。") from error
+        finally:
+            path.unlink(missing_ok=True)
+
     def publish(self, apk_path, display_version, notes="", allow_hot=True, commit_callback=None):
         # 在隔离暂存目录分析 APK、生成完整快照/差分并签名；只有最终 state 提交后才可对外下载。
         # display_version 仅供展示，兼容性由 native_id 和物理 APK 哈希决定，不按版本文字猜测。
@@ -463,9 +509,23 @@ class HybridPublisher:
                 filename = f"mobile-{release_id}.apk"
                 apk_path = stage / filename
                 shutil.copyfile(source, apk_path)
+                # 一次发布可能包含完整 APK、传输压缩包、热更新文件和基于旧 APK 的差分。它们共享
+                # 同一份 APK 快照。display_version 供人阅读，release_id 区分两次发布，不能只按版本名判重。
                 inventory = apk_inventory(apk_path)
                 apk_item = {name: inventory[name] for name in ("sha256", "size", "bundle_fingerprint")}
                 apk_item["url"] = self._url(release_id, filename)
+                # Compress transport bytes, preserving the exact signed APK after extraction.
+                compressed_path = stage / "install.apk.gz"
+                with apk_path.open("rb") as original, compressed_path.open("wb") as wire:
+                    with gzip.GzipFile(filename="", mode="wb", fileobj=wire, compresslevel=9, mtime=0) as compressed:
+                        shutil.copyfileobj(original, compressed, 256 * 1024)
+                apk_gzip = None
+                if compressed_path.stat().st_size < inventory["size"] * 0.95:
+                    apk_gzip = {"url": self._url(release_id, compressed_path.name),
+                                "sha256": sha256_file(compressed_path), "size": compressed_path.stat().st_size,
+                                "output_sha256": inventory["sha256"], "output_size": inventory["size"]}
+                else:
+                    compressed_path.unlink()
                 hot = None
                 files = inventory.get("files", {})
                 entry = next((name for name in ("jimitalk_phone.py", "jimitalk_phone.pyc")
@@ -489,6 +549,8 @@ class HybridPublisher:
                                           "url": self._url(release_id, wire_name), "encoding": encoding,
                                           "wire_sha256": sha256_file(stage / wire_name), "wire_size": len(wire)})
                     hot = {"id": inventory["bundle_fingerprint"], "entry": entry, "files": hot_files}
+                # allow_hot 同时控制热更新快照和 APK 差分。排查“远控选了差分却总下整包”时，
+                # 从发布表单追到此开关，再看 _base_releases 是否包含用户已安装 APK 的摘要。
                 deltas, deltas_v2 = [], []
                 # The full-APK choice intentionally publishes no automatic hot/patch alternative.
                 if allow_hot:
@@ -506,6 +568,8 @@ class HybridPublisher:
                                 or metadata["to_sha256"] != inventory["sha256"]
                                 or metadata["output_size"] != inventory["size"]):
                             raise UpdatePublicationError("差分验证失败，当前发布未替换。")
+                        # 生成差分不一定节省流量。普通差分小于完整包的九成才保留，后面的增强差分
+                        # 还要比普通差分与完整包中的较小者再省一成。手机最终选择仍取决于本机基包。
                         if metadata["size"] < inventory["size"] * 0.90:
                             deltas.append({name: metadata[name] for name in (
                                 "from_sha256", "to_sha256", "sha256", "size", "output_size"
@@ -536,8 +600,12 @@ class HybridPublisher:
                     "native_id": inventory["native_id"], "apk": apk_item,
                     "hot": hot, "deltas": deltas, "deltas_v2": deltas_v2, "enabled": True,
                 }
+                if apk_gzip:
+                    payload["apk_gzip"] = apk_gzip
                 envelope = self._sign(payload, private_key)
                 _atomic_json(stage / "manifest.json", envelope)
+                # 目录就绪后先交由兼容回调更新旧版清单，再由 _atomic_json 切换当前签名版本。
+                # 若后一步抛出异常，调用前一步返回的撤销函数。排错时需分别检查目录、旧清单和当前指针。
                 os.replace(stage, final_directory)
                 if commit_callback is not None:
                     rollback = commit_callback(envelope, final_directory / filename)
@@ -576,6 +644,8 @@ def install_update_routes(app, publisher):
 
     @app.get("/api/mobile_update/manifest")
     def mobile_update_manifest():
+        # 旧请求直接取清单，新请求通过 nonce 获取当前版本证明。后者即使当前无发布也会返回
+        # 包含空清单的签名结果。不要把该结果和配置损坏导致的临时不可用混为一谈。
         nonce = request.headers.get(CURRENT_CHALLENGE_HEADER)
         if nonce is not None:
             try:

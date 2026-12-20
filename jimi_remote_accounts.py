@@ -34,14 +34,16 @@ ACTION_NAMES = {
     "function.publish": "发布功能", "function.unpublish": "下架功能",
     "feature_flags.save": "修改手机功能开关",
     "feedback.accept": "受理反馈", "feedback.resolve": "解决反馈",
+    "oxygen.hide": "下架 Oxygen 帖子", "oxygen.publish_anime": "发布番剧卡",
     "appeal.approve": "同意申诉并解封", "appeal.reject": "拒绝申诉",
     "user.rename": "修改用户昵称", "user.password": "重置用户密码",
     "user.ban": "封禁用户", "user.unban": "解除封禁", "user.plus": "调整 Plus 权限",
-    "user.delete": "删除用户", "message.delete": "删除消息", "room.clear": "清空聊天记录",
+    "user.delete": "删除用户", "user.portrait": "查看用户画像", "message.delete": "删除消息", "room.clear": "清空聊天记录",
     "group.rename": "修改群名称", "group.disband": "解散群聊", "group.kick": "移除群成员",
     "group.assistant": "修改群助手", "announcement.save": "修改公告",
-    "policy.draft": "保存协议草稿", "policy.publish": "发布协议",
+    "policy.draft": "保存协议草稿", "policy.publish": "发布协议", "policy.import_word": "导入 Word 协议草稿",
     "ai.save": "保存 AI 服务", "ai.delete": "删除 AI 服务", "ai.publish": "发布 AI 服务",
+    "speech.save": "保存语音模型", "speech.select": "切换朗读服务", "speech.delete": "删除语音模型",
     "plus.policy": "修改 Plus 额度", "plus.price": "修改 Plus 价格",
     "plus.code": "更新收款码", "plus.code_delete": "删除收款码",
     "moderation.words": "编辑违禁词", "moderation.save": "修改违禁规则", "moderation.history_delete": "删除违规记录",
@@ -98,6 +100,10 @@ def _device_key(value):
 
 
 class AdminAccounts:
+    # 从服务器管理窗口追踪一次绑定时，按以下顺序阅读。
+    # _RemoteDeviceConsole.binding 发码 → 手机 claim_device → 电脑 approve_device。
+    # 绑定成功后，后续登录只需 challenge 和签名。重启丢失的是进行中的申请和会话，
+    # 已批准的绑定可以从 device_bindings 找回。迁移服务器时需要保留这个库。
     # 一把可重入锁协调内存凭据与 SQLite 事务；数据库外键保证删除账号时同步移除绑定。
     def __init__(self, base_dir):
         self.path = Path(base_dir) / "remote_admin_accounts.sqlite3"
@@ -168,6 +174,8 @@ class AdminAccounts:
         return self._create(username, username, salt, verifier)
 
     def create_device_account(self, nickname):
+        # 界面展示可修改的昵称，内部仍按随机账号名查找。绑定表关联稳定的账号 ID，
+        # 因此改昵称不要求用户重新配对。这里的空字段不提供可登录的初始密码。
         return self._create("rc_" + secrets.token_hex(16), _username(nickname), b"", b"")
 
     @staticmethod
@@ -298,6 +306,8 @@ class AdminAccounts:
             if len(self._pair_requests) >= 256:
                 raise AccountError("配对请求繁忙，请稍后重试。", 429)
             del self._codes[digest]
+            # 三者分工不同。request_id 选中待审记录，poll_token 允许申请手机查询或取消，
+            # comparison_code 给双方肉眼核对。同为六位数的初始配对码到此已经失效。
             request_id, poll_token = secrets.token_hex(16), secrets.token_hex(32)
             comparison = f"{secrets.randbelow(1000000):06d}"
             self._pair_requests[request_id] = {**ticket, "username": row["username"], "device_name": device_name,
@@ -337,6 +347,8 @@ class AdminAccounts:
             db.execute("UPDATE accounts SET last_bound_at=?,generation=generation+1,salt=X'',verifier=X'' WHERE id=?", (time.time(), item["id"]))
             db.commit()
             self._invalidate_device_attempts(item["id"])
+            # 上一行一并拒绝了该账号所有在途申请。只恢复本次已提交成功的申请，
+            # 让它的轮询返回 approved，同时保持其他旧申请失效。
             item["state"] = "approved"
 
     def reject_device(self, request_id):
@@ -456,6 +468,8 @@ class AdminAccounts:
             return result
 
     def _issue_session(self, db, row, now):
+        # 登录事件以新 session_id 为单位。页面刷新或翻页只走 authenticate，
+        # 单独需要追踪的操作在业务层调用 audit_operation，避免每个请求都产生登录记录。
         self._sessions = {k: v for k, v in self._sessions.items() if v["expires_at"] > now}
         if len(self._sessions) >= MAX_SESSIONS:
             raise AccountError("管理会话数量已达上限，请稍后再试。", 429)

@@ -25,6 +25,7 @@ from urllib.parse import urlsplit
 
 from flask import Blueprint, g, jsonify, request
 
+from jimi_interest_catalog import BASE_LABELS, DETAIL_LABELS, DETAIL_PARENTS, GENRE_LABELS
 from jimi_remote_accounts import ACTION_NAMES, AdminAccounts, AccountError
 from jimi_feedback_server import FeedbackError
 
@@ -44,7 +45,34 @@ _SECTION_TITLES = {"announcements": "公告", "policies": "用户协议与隐私
                    "updates": "更新发布", "ai": "AI 服务", "plus": "Plus 状态",
                    "moderation": "违禁词与封禁记录", "videos": "视频与信息库",
                    "feedback": "意见与反馈", "appeals": "封禁申述", "functions": "功能管理",
-                   "feature_flags": "功能开关"}
+                   "feature_flags": "功能开关", "oxygen_posts": "Oxygen 帖子"}
+
+
+def _interest_summary(labels):
+    """Describe only the selected account's synchronized, nonzero public labels."""
+    if not labels:
+        return ""
+    sentences = []
+    for state, lead, limit in (("active", "较稳定的兴趣包括", 3), ("learning", "正在积累的兴趣线索有", 2)):
+        rows = sorted((row for row in labels if row["state"] == state and row["score"] > 0),
+                      key=lambda row: (-row["score"], row["label"]))
+        detailed_parents = {DETAIL_PARENTS[row["label"]] for row in rows if row["label"] in DETAIL_PARENTS}
+        names = []
+        for row in rows:
+            label = row["label"]
+            if label in detailed_parents:
+                continue
+            name = DETAIL_LABELS.get(label) or BASE_LABELS.get(label)
+            if not name:
+                continue
+            if DETAIL_PARENTS.get(label) in {"games", "anime"} and name not in GENRE_LABELS:
+                name = f"《{name}》"
+            names.append(name)
+            if len(names) == limit:
+                break
+        if names:
+            sentences.append(lead + "、".join(names) + "。")
+    return "".join(sentences) or "已同步的兴趣均已归零。"
 
 
 class _InvalidQuery(ValueError):
@@ -155,6 +183,9 @@ def _media(value):
 
 
 class RemoteAdminService:
+    # 此类由 123.py 注入业务存储和回调。查询看下方 routes，写操作看 RemoteActions。
+    # 追踪现用手机绑定请从 device_claim 和 AdminAccounts 开始。这里同时存在旧设备配置
+    # 的维护方法，只读 create_pairing_code 等旧方法容易误判当前手机的登录流程。
     # 配置损坏时仅关闭管理能力，普通聊天仍可继续；内存设置在原子落盘成功后才更新。
     def __init__(self, backend):
         self.backend = backend
@@ -450,7 +481,11 @@ class RemoteAdminService:
             if Path(path).is_file():
                 raise ValueError("Source unavailable")
             return default
-        return _mapping(value) if isinstance(default, dict) else value
+        if isinstance(default, dict) and not isinstance(value, dict):
+            # Write paths share this loader. Treating a valid JSON array/null as
+            # an empty object would let the next edit replace the whole file.
+            raise ValueError("Expected an object in the management data store")
+        return value
 
     def _online(self, identifier, now):
         stamp = _number(self.backend.get("online_users_map", {}).get(identifier))
@@ -480,6 +515,8 @@ class RemoteAdminService:
                         result["chat_db_bytes"] = Path(path).stat().st_size
                 self._status_cache, self._status_until = result, clock + 2
             result = dict(self._status_cache)
+        # 数量可以短暂复用，运行时间、线程和内存则在读时采样。新加实时指标应写入
+        # 这份请求副本。采样放在锁外，避免一次慢采样阻塞并发的总览刷新。
         result["uptime_seconds"] = max(0, int(time.monotonic() - self.started_at))
         result["threads"] = threading.active_count()
         runtime = self.backend.get("server_runtime")
@@ -522,6 +559,12 @@ class RemoteAdminService:
         def target_label(action, raw):
             kind = action.split(".", 1)[0]
             target, _, detail = raw.partition(" / ")
+            if action == "oxygen.publish_anime":
+                return target
+            if kind == "oxygen" and target:
+                rows = self.backend["oxygen_feed"].admin_rows(post=target, limit=1)
+                label = (rows[0]["title"] or rows[0]["text"][:30]) if rows else ""
+                return "Oxygen 帖子 " + (label or target)
             if kind == "user" or action.startswith("moderation.history_"):
                 return account(target) + (f" · 第 {detail} 条违规记录" if detail else "")
             if kind == "group":
@@ -535,6 +578,8 @@ class RemoteAdminService:
             if kind == "feedback":
                 item = self.backend["feedback_service"].admin_target(target)
                 return (account(item["phone"]) + "的反馈") if item else "已移除的反馈"
+            if action == "policy.import_word":
+                return {"agreement": "用户协议草稿", "privacy": "隐私政策草稿"}.get(target, "协议草稿")
             if kind == "appeal":
                 number = names("appeal").get(target)
                 return (account(number) + "的封禁申诉") if number else "历史封禁申诉"
@@ -543,6 +588,10 @@ class RemoteAdminService:
                 return "视频条目 · " + target if target else "视频条目"
             if kind == "ai":
                 return names("ai").get(target) or "AI 服务"
+            if kind == "speech":
+                if not target:
+                    return "停用云端朗读" if action == "speech.select" else "新增语音模型"
+                return names("ai").get(target) or "语音模型"
             if kind == "update":
                 return {"mobile": "手机端", "desktop": "电脑端", "server": "服务端"}.get(target, "更新渠道")
             if kind == "function":
@@ -612,6 +661,28 @@ class RemoteAdminService:
             result["group_count"] = sum(isinstance(g, dict) and identifier in g.get("members", [])
                                         for g in self._read("GROUP_DB").values())
             return {"user": result}
+
+    def portrait(self, identifier, *, actor=None):
+        # identifier 来自所选普通用户，actor 标识查看人。前者先经 UID_DB 映射到
+        # 画像库的主键，后者仅用于审计。即便账号显示名相同也不能按昵称关联。
+        # 只取已同步的结论，管理端无需读取聊天记录来补齐缺失的标签。
+        # Remote calls reach this detail through the authenticated secure channel.
+        # The native console supplies its local operator instead of a remote session.
+        store = self.backend.get("portrait_store")
+        if store is None or self.accounts is None:
+            raise AccountError("画像暂时无法读取，请稍后重试。", 503)
+        with self._db_lock():
+            if identifier not in self._read("USER_DB"):
+                raise _NotFound()
+            uid = self._read("UID_DB").get("accounts", {}).get(identifier)
+            if not isinstance(uid, str) or not uid:
+                raise AccountError("账号识别暂时不可用。", 503)
+            nickname = _text(self._read("PROFILE_DB").get(identifier), 100) or identifier
+            profile = store.admin_view(uid)
+        self.audit_operation("user.portrait", identifier, True, secrets.token_hex(16), actor=actor,
+                             target_label=f"{nickname}（{identifier}）")
+        return {"user": {"phone": identifier, "nickname": nickname}, "portrait": profile,
+                "interest_summary": _interest_summary(profile["labels"])}
 
     @staticmethod
     def _room_title(identifier, profiles, groups):
@@ -704,11 +775,14 @@ class RemoteAdminService:
         if name not in _SECTION_TITLES:
             raise _NotFound()
         cursor = _query_index()
-        if name == "feedback":
-            state = request.args.get("status", "new")
-            if state not in ("new", "pending", "resolved"):
-                raise _InvalidQuery()
-            rows = self.backend["feedback_service"].admin_list(state, cursor, PAGE_SIZE + 1, query=_query_text())
+        if name in ("feedback", "oxygen_posts"):
+            if name == "oxygen_posts":
+                rows = self.backend["oxygen_feed"].admin_rows(cursor, PAGE_SIZE + 1, query=_query_text())
+            else:
+                state = request.args.get("status", "new")
+                if state not in ("new", "pending", "resolved"):
+                    raise _InvalidQuery()
+                rows = self.backend["feedback_service"].admin_list(state, cursor, PAGE_SIZE + 1, query=_query_text())
             more = len(rows) > PAGE_SIZE
             return {"title": _SECTION_TITLES[name], "items": rows[:PAGE_SIZE], "has_more": more,
                     "next_cursor": cursor + PAGE_SIZE if more else None}
@@ -727,6 +801,11 @@ class RemoteAdminService:
         return {"title": _SECTION_TITLES[name], **page}
 
     def review_record(self, section, identifier):
+        if section == "oxygen_posts":
+            rows = self.backend["oxygen_feed"].admin_rows(post=identifier, limit=1)
+            if rows:
+                return rows[0]
+            raise _NotFound()
         if section == "feedback":
             return self.backend["feedback_service"].admin_detail(identifier, photos=False)
         if section == "appeals":
@@ -743,6 +822,11 @@ class RemoteAdminService:
 
     def feedback_diagnostics(self, identifier):
         return {"diagnostics": self.backend["feedback_service"].admin_log(identifier)}
+
+    def speech_catalog(self):
+        # 使用服务端的校验读取，旧宿主只提供对话服务。
+        load = self.backend.get("load_speech_service_store")
+        return load() if callable(load) else {"profiles": [], "active_id": ""}
 
     def _section_records(self, name):
         # 各业务库结构各异，在此统一为只读卡片；不要直接透传整个记录，以免将隐藏配置外泄。
@@ -806,6 +890,12 @@ class RemoteAdminService:
                        "release_id": _text(item.get("release_id")),
                        "published_at": _text(item.get("published_at")), "notes": _text(item.get("notes"), 20000)}
         elif name == "ai":
+            speech = self.speech_catalog()
+            for entry in speech["profiles"]:
+                # 两份配置允许使用相同 ID，通过独立的编辑目标避免串改。
+                yield {"id": "speech:" + entry["id"], "kind": "语音模型",
+                       "name": entry["name"], "model": entry["model"],
+                       "enabled": entry["id"] == speech["active_id"]}
             store = self._read("AI_SERVICES_DB")
             published = _mapping(store.get("published") or {})
             released = published.get("profiles", [published.get("profile")])
@@ -863,10 +953,13 @@ class RemoteAdminService:
             published = _mapping(self._read("POLICY_DB").get("published") or {})
             if not published.get(kind):
                 raise _NotFound()
-            return {"document": {"id": kind, "title": "用户协议" if kind == "agreement" else "隐私政策",
-                                 "content": _text(published.get(kind), 200000),
-                                 "version": _text(published.get("version")),
-                                 "published_at": _text(published.get("published_at"))}}
+            result = {"id": kind, "title": "用户协议" if kind == "agreement" else "隐私政策",
+                      "content": _text(published.get(kind), 200000), "version": _text(published.get("version")),
+                      "published_at": _text(published.get("published_at"))}
+            word = (published.get("word_documents") or {}).get(kind)
+            if isinstance(word, dict):
+                result["word_document"] = {field: word.get(field) for field in ("id", "name", "pages")}
+            return {"document": result}
 
 
 def _error(code, message, status):
@@ -916,6 +1009,18 @@ def install_remote_admin(app, backend):
                 return _error("ADMIN_UNAVAILABLE", "管理数据暂时不可用，请稍后重试", 503)
         return wrapped
 
+    def read_portrait(identifier):
+        reply = service.portrait(identifier)
+        if request.args.get("detail_version") != "1":
+            # Older controllers reject the entire page if a single label is unknown.
+            portrait = reply["portrait"]
+            portrait["labels"] = [row for row in portrait["labels"] if row["label"] in BASE_LABELS]
+            reply.pop("interest_summary")
+        return reply
+
+    # 这些 GET 接口会由 ServerTransport._dispatch 在 Flask 内部派发。扩展详情时优先
+    # 按选中对象另取一条，让目录保持小而有界。同步检查手机 load_detail 的分页参数，
+    # 会话历史用 before / next_before，普通目录用 cursor / next_cursor。
     routes = [("/status", service.server_status), ("/users", service.users),
               ("/users/<identifier>", service.user), ("/rooms", service.rooms),
               ("/rooms/<path:identifier>/messages", service.messages), ("/groups", service.groups),
@@ -924,7 +1029,7 @@ def install_remote_admin(app, backend):
               ("/sections/<section>/<identifier>", service.review_detail),
               ("/sections/feedback/<identifier>/images/<int:position>", service.feedback_image),
               ("/sections/feedback/<identifier>/diagnostics", service.feedback_diagnostics),
-              ("/review-counts", service.review_counts)]
+              ("/review-counts", service.review_counts), ("/users/<identifier>/portrait", read_portrait)]
     for index, (path, callback) in enumerate(routes):
         blueprint.add_url_rule(path, f"read_{index}", endpoint(callback), methods=["GET"])
 

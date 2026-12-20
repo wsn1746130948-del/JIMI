@@ -6,7 +6,7 @@ python build_apk.py --check-only
 ARM64 phone builds are the default; --universal keeps older-device support.
 No APK is built in check-only mode. No signing keys are generated or changed.
 
-离线语音模型（约 25 MB）不提交到仓库：打包前必须按 CHAT_VOICE.md 把它复制到扩展的
+离线语音转文字模型（约 25 MB）不提交到仓库：打包前必须按 CHAT_VOICE.md 把它复制到扩展的
 assets/voice_models/。缺失时默认报错停下；确实要出“需要在线下载模型”的包时加
 --allow-missing-voice-model 继续。
 
@@ -28,6 +28,8 @@ import tomllib
 from urllib.parse import urlsplit
 import zipfile
 
+from jimi_personalization_model import MODEL_ASSET_DIR, MODEL_FILES, verify_model
+from jimi_local_questions import WEIGHTS as QUESTION_WEIGHTS, verify_weights
 from jimi_update_protocol import MAX_FILE_SIZE, android_manifest_fingerprint, apk_inventory
 
 # 维护入口见 docs/BUILD_TEST.md：先用 --check-only 检查，再在用户明确要求打包时传发布参数。
@@ -38,14 +40,18 @@ ROOT = Path(__file__).resolve().parent
 ANDROID_ARCHITECTURES = ("arm64-v8a", "armeabi-v7a", "x86_64")
 DEFAULT_ARCHITECTURES = ("arm64-v8a",)
 EXCLUDE_PATTERNS = (
-    "*.md", "*.spec", "*before*", "jimitalk(refresh)*", "*.log",
+    ".gitattributes",
+    "*.md", "*.spec", "*before*", "jimitalk(refresh)*", "jimi_desktop_*.py", "*.log",
     "*.pem", "*.key", "*.jks", "*.keystore", ".env*",
-    "*.db", "*.sqlite", "*.sqlite3", "*_db.json", "*credentials*",
+    "*.db", "*.sqlite", "*.sqlite3", "secure-groups.sqlite3-*", "*_db.json", "*credentials*",
     "*token*.json", "*cache*.json", "*settings*.json", "*history*.json",
     "*profiles*.json", "*uids*.json", "*.apk", "*.aab", "*.exe", "plus_payment_code.*",
     # 打包机本地的语音模型下载目录：只作为 assets 的来源，绝不能进 app.zip（重复约 50 MB）。
     "sherpa-onnx-*",
 )
+# 此表供构建前检查源文件、构建后检查 assets/app.zip。它验证必需项，实际入包
+# 范围还取决于 packaging_exclusions 和 pyproject.toml。新模块若在某个页面才
+# 延迟导入，漏装时可能直到用户点击才暴露，因此也应列入检查。
 REQUIRED_APP_FILES = (
     "jimitalk_phone.py", "jimi_liquid_ui.py", "jimi_millennium_ui.py",
     "jimi_modern_ui.py", "jimi_ui_picker.py", "jimi_update_boot.py",
@@ -54,9 +60,24 @@ REQUIRED_APP_FILES = (
     "jimi_function_access.py", "jimi_function_effects.py", "jimi_ai_attachments.py",
     "jimi_feature_flags.py", "jimi_feature_flags_ui.py",
     "jimi_chat_composer.py", "jimi_chat_media.py",
+    "jimi_oxygen.py", "jimi_oxygen_feed.py", "jimi_oxygen_search.py",
+    "jimi_personalization.py", "jimi_personalization_model.py", "jimi_personalization_sync.py",
+    "jimi_reco_mobile.py",
+    *(f"jimi_reco/{part}.py" for part in (
+        "__init__", "android", "app_catalog", "bridge", "engine", "ideas", "learning",
+        "native", "offers", "policy", "portrait", "profile", "ranking", "routines",
+        "semantics", "storage", "topics",
+    )),
+    "jimi_interest_catalog.py", "jimi_local_portrait.py", "jimi_assistant_intents.py",
+    "jimi_search_suggestions.py", "jimi_policy_pages.py", "jimi_assistant_voice_prefs.py",
+    "jimi_assistant_speech.py", "jimi_local_questions.py",
+    "jimi_oxygen_anime.py", "jimi_anime_card.py", "jimi_animeko.py", "jimi_animeko_web.py",
+    "assets/oxygen_anime_seed.json",
+    *(f"assets/{MODEL_ASSET_DIR}/{name}" for name in (*MODEL_FILES, "NOTICE.txt")),
+    "jimi_floating_ball.py", "jimi_weather.py",
     "jimi_storage_cleanup.py", "jimi_storage_ui.py", "jimi_server_connection.py",
     "jimi_browser.py", "jimi_compose_ui.py", "jimi_ai.py", "jimi_plus_ui.py", "jimi_group_assistant_ui.py",
-    "jimi_background_messages.py", "jimi_private_chat_ui.py", "jimi_ban_appeals_ui.py", "jimi_feedback_ui.py", "jimi_feedback_log.py",
+    "jimi_background_messages.py", "jimi_private_chat_ui.py", "jimi_secure_groups_ui.py", "jimi_ban_appeals_ui.py", "jimi_feedback_ui.py", "jimi_feedback_log.py",
     "jimi_update_trust.json", "pyproject.toml",
 )
 # 模型本体按 .gitignore 排除在仓库外；只有说明文件是受版本控制的。
@@ -108,6 +129,8 @@ def _serious_python_version(root: Path) -> str | None:
 
 def native_offline_plan(root: Path) -> dict:
     """离线原生构建需要哪些已缓存的归档；返回缺失清单而不是猜测。"""
+    # Android 运行时由锁定的 Flutter 插件选择。桌面解释器能运行构建脚本，
+    # 并不说明目标 ABI 的 Python 归档已经缓存。先从锁文件定位插件，再读其版本表。
     cache = Path(os.environ.get("FLET_CACHE_DIR") or (Path.home() / ".flet" / "cache"))
     version = _serious_python_version(root)
     if version is None:
@@ -154,24 +177,35 @@ def packaging_exclusions(root: Path) -> list[str]:
     # root.iterdir 只处理顶层名称：新 docs/ 等目录须在 TOML 中显式排除，不能指望 *.md 递归匹配。
     # extensions 不进入 app.zip；其 Python/Flutter/Android 部分由 dev_packages 单独作为依赖安装。
     config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
-    excluded = set(config["tool"]["flet"]["app"].get("exclude", []))
+    configured = config["tool"]["flet"]["app"].get("exclude", [])
+    root_patterns = {name for name in configured if "/" not in name and any(c in name for c in "*?[")}
+    excluded = set(configured) - root_patterns
     # CLI --exclude overrides the TOML list. Merge first and expand patterns
     # ourselves; serious_python compares each argument to a literal path.
-    excluded.update({"extensions", "previews", "build", "build_apk.py", "apk_delta_report.py", "assets/app_icons",
-                     "jimi_feature_flags_server.py", "jimi_chat_media_server.py", "mobile_features.json",
-                     "ai_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin",
+    excluded.update({"extensions", "previews", "tools/animeko_full", "tools/animeko_desktop",
+                     "tools/build_jimi_windows.py", "tools/prepare_offline_tts_model.py",
+                     "tools/vendor_qwen_speech.py", "tools/prepare_qwen_shaders.py", "requirements-desktop.txt",
+                     "build", "build_apk.py", "apk_delta_report.py", "assets/app_icons",
+                     "jimi_feature_flags_server.py", "jimi_chat_media_server.py", "mobile_features.json", "jimi_oxygen_server.py", "oxygen",
+                     "ai_services_db.json", "speech_services_db.json", "ai_services", "ai_question_counts", "plus_state", "plus_payment_code.bin",
                      "jimi_group_assistant.py", "jimi_server_runtime.py", "jimi_remote_admin.py",
-                     "jimi_ban_appeals_server.py", "jimi_private_relay.py", "bans_db.json",
+                     "jimi_ban_appeals_server.py", "jimi_private_relay.py", "jimi_secure_groups_server.py", "bans_db.json",
                      "jimi_feedback_server.py", "jimi_feedback_admin.py", "feedback.sqlite3",
                      "feedback.sqlite3-journal", "feedback.sqlite3-shm", "feedback.sqlite3-wal",
                      "feedback-diagnostics.sqlite3", "feedback-diagnostics.sqlite3-journal",
                      "feedback-diagnostics.sqlite3-shm", "feedback-diagnostics.sqlite3-wal",
+                     "jimi_policy_documents.py", "jimi_policy_render.py", "jimi_assistant_speech_server.py",
+                     "tools/policy_doc", "jimi_policy_legacy.py", "jimi_policy_word_charts.py", "jimi_policy_docx_layout.py",
+                     "policy-documents", "LibreOffice",
+                     "jimi_profile_server.py", "portrait.sqlite3", "portrait.sqlite3-journal",
+                     "portrait.sqlite3-shm", "portrait.sqlite3-wal",
                      "jimi_background_inbox.py", "background_messages.sqlite3", "background_messages.sqlite3-journal",
                      "background_messages.sqlite3-wal", "background_messages.sqlite3-shm",
                      "jimi_remote_control.py", "jimi_remote_actions.py", "jimi_remote_accounts.py", "jimi_remote_transport.py",
                      "build_remote_control.py", "remote_admin_settings.json", "remote_admin_accounts.sqlite3", "remote_admin_accounts.sqlite3-journal", "remote-admin-tls.pem", "logs"})
+    patterns = (*EXCLUDE_PATTERNS, *(pattern.lower() for pattern in root_patterns))
     for child in root.iterdir():
-        if any(fnmatch.fnmatchcase(child.name.lower(), pattern) for pattern in EXCLUDE_PATTERNS):
+        if any(fnmatch.fnmatchcase(child.name.lower(), pattern) for pattern in patterns):
             excluded.add(child.name)
     for name in REQUIRED_APP_FILES:
         if name in excluded or not (root / name).is_file():
@@ -217,14 +251,29 @@ def verify_apk_architectures(apk: zipfile.ZipFile, expected: tuple[str, ...]) ->
             raise ValueError(f"APK is missing the Flutter runtime for {arch}")
 
 
+def verify_no_local_tts(archive: zipfile.ZipFile) -> None:
+    """Reject stale native AARs or APKs that still embed Android read-aloud weights or JNI."""
+    for member in archive.infolist():
+        filename = member.filename.rsplit("/", 1)[-1]
+        if ("/qwen3-tts/" in member.filename or filename == "libjimi_qwen_tts.so"
+                or filename.startswith(("voice-q4.gguf", "Qwen3-TTS-"))):
+            raise ValueError(f"Retired offline narration leaked into build: {member.filename}")
+
+
 def verify_apk(path: Path, *, architectures: tuple[str, ...] | None = None) -> dict:
+    # 完整番剧版由 tools/animeko_full/run.py 先导出 Flutter 运行时，再生成宿主。
+    # 它的 verify_full_apk 复用本检查，另查播放器进程、资源和服务。只运行这里的
+    # 常规检查不足以确认番剧模块已集成。修改业务源码后用新工作目录重新暂存，
+    # --resume 复用上次准备的宿主，无法自动带上之后修改的手机 Python 代码。
     # 打包成功不等于可发布：继续检查内嵌源码、原生活动声明与更新清单，避免分发不可启动 APK。
     # 检查顺序先给出泄漏/缺文件的具体原因，最后共用更新协议的 apk_inventory 计算发布清单。
     # 普通 Python/UI 资源与原生运行时指纹分开判断兼容性；校验通过不表示任意 UI 改动都能热更新。
     # Explain leaked build files before the publisher's size-limit exception.
     with zipfile.ZipFile(path) as apk:
+        verify_no_local_tts(apk)
         data = apk.read("assets/app.zip")
         with zipfile.ZipFile(io.BytesIO(data)) as app:
+            verify_no_local_tts(app)
             names = set(app.namelist())
             for member in app.infolist():
                 if member.filename.startswith("assets/app_icons/"):
@@ -232,13 +281,16 @@ def verify_apk(path: Path, *, architectures: tuple[str, ...] | None = None) -> d
                 if (member.filename in {"jimi_feedback_server.py", "jimi_feedback_admin.py", "feedback.sqlite3"}
                         or member.filename.startswith(("feedback.sqlite3-", "feedback-diagnostics.sqlite3"))):
                     raise ValueError(f"Private feedback file leaked into APK: {member.filename}")
+                if member.filename == "jimi_profile_server.py" or member.filename.startswith("portrait.sqlite3"):
+                    raise ValueError(f"Server portrait file leaked into APK: {member.filename}")
                 if (member.filename in {"jimi_ban_appeals_server.py", "bans_db.json"}
                         or member.filename.startswith("bans_db.json.history-backup-")):
                     raise ValueError(f"Server appeal file leaked into APK: {member.filename}")
-                if (member.filename == "ai_services_db.json" or member.filename.startswith("plus_payment_code.")
+                if (member.filename in {"ai_services_db.json", "speech_services_db.json"}
+                        or member.filename.startswith("plus_payment_code.")
                         or member.filename.startswith(("ai_services/", "ai_question_counts/", "plus_state/"))):
                     raise ValueError(f"Private AI configuration leaked into APK: {member.filename}")
-                if member.filename in {"jimi_group_assistant.py", "jimi_private_relay.py"} or member.filename.startswith(("extensions/", "previews/", "tests/")):
+                if member.filename in {"jimi_group_assistant.py", "jimi_private_relay.py"} or member.filename.startswith(("extensions/", "previews/", "tests/", "tools/animeko_full/")):
                     raise ValueError(f"Build/source directory leaked into APK: {member.filename}")
                 if member.file_size > MAX_FILE_SIZE:
                     raise ValueError(
@@ -248,7 +300,10 @@ def verify_apk(path: Path, *, architectures: tuple[str, ...] | None = None) -> d
             for name in REQUIRED_APP_FILES:
                 if name not in names:
                     raise ValueError(f"Required app file missing from APK: {name}")
-        verify_native_browser_manifest(apk.read("AndroidManifest.xml"))
+            verify_model(lambda name: app.open(f"assets/{MODEL_ASSET_DIR}/{name}"))
+        verify_native_browser_manifest(apk.read("AndroidManifest.xml"), expected_package="com.flet.jimi")
+        with apk.open(f"assets/{QUESTION_WEIGHTS}") as weights:
+            verify_weights(weights)
         if architectures is not None:
             verify_apk_architectures(apk, architectures)
     result = apk_inventory(path)
@@ -257,7 +312,7 @@ def verify_apk(path: Path, *, architectures: tuple[str, ...] | None = None) -> d
     return result
 
 
-def verify_native_browser_manifest(data: bytes) -> None:
+def verify_native_browser_manifest(data: bytes, *, expected_package: str | None = None) -> None:
     """Inspect the final compiled manifest, not the plugin's source manifest.
 
     KMP can compile the browser class while omitting an incorrectly mapped
@@ -293,6 +348,8 @@ def verify_native_browser_manifest(data: bytes) -> None:
             if not path:
                 package = next((attr[4][1] for attr in attrs
                                 if attr[:2] == [None, "package"] and attr[4][0] == 3), "")
+                if expected_package is not None and package != expected_package:
+                    raise ValueError(f"An in-place JIMI update must keep the Android application ID {expected_package}")
             if namespace is None and path == [(None, "manifest")] and name == "application":
                 application_enabled = enabled(attrs)
             if (namespace is None and name == "activity"
@@ -335,7 +392,10 @@ def build_command(version: str, build_number: int, excluded: list[str],
 
 def main(argv: list[str] | None = None) -> int:
     # Python 下载与 Gradle 使用相同代理；仅检查模式在创建子进程之前返回，不生成或发布 APK。
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "For an Android build with Animeko's full online and BitTorrent engine, "
+        "use python tools/animeko_full/run.py --help."
+    ))
     parser.add_argument("--version")
     parser.add_argument("--build-number", type=int)
     parser.add_argument("--proxy-port", type=int, default=7897)
@@ -347,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="Reuse cached serious_python archives and skip its GitHub download tasks")
     parser.add_argument("--check-only", action="store_true")
     parser.add_argument("--allow-missing-voice-model", action="store_true",
-                        help="Continue without the bundled offline voice model; the client will download it once")
+                        help="Continue without the bundled dictation model; the client will download it once")
     targets = parser.add_mutually_exclusive_group()
     targets.add_argument("--arch", nargs="+", choices=ANDROID_ARCHITECTURES,
                          help="Android CPU targets; default: project ARM64 phone configuration")
@@ -368,7 +428,7 @@ def main(argv: list[str] | None = None) -> int:
         missing = missing_voice_model(ROOT)
         if missing:
             detail = (
-                "离线语音模型未就绪：" + "、".join(missing)
+                "离线语音转文字模型未就绪：" + "、".join(missing)
                 + f"。请按 CHAT_VOICE.md 把它们复制到 {VOICE_MODEL_DIR.as_posix()}；"
                 + "确实要出需要在线下载模型的包时加 --allow-missing-voice-model。"
             )
@@ -376,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(detail)
             print("Warning:", detail, flush=True)
         else:
-            print("Bundled offline voice model:", ", ".join(VOICE_MODEL_FILES), flush=True)
+            print("Bundled offline speech-to-text model:", ", ".join(VOICE_MODEL_FILES), flush=True)
         native_plan = None
         if args.offline_native:
             native_plan = native_offline_plan(ROOT)
