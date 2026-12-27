@@ -1,0 +1,17 @@
+<resources>
+    <color name="guardSurface">#DCEAF9</color>
+    <bool name="guardLightBars">true</bool>
+    <style name="GuardTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/guardSurface</item>
+        <item name="android:windowSplashScreenBackground">@color/guardSurface</item>
+        <item name="android:windowLightStatusBar">@bool/guardLightBars</item>
+        <item name="android:windowLightNavigationBar">@bool/guardLightBars</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarDividerColor">@android:color/transparent</item>
+        <item name="android:enforceNavigationBarContrast">false</item>
+        <item name="android:enforceStatusBarContrast">false</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>

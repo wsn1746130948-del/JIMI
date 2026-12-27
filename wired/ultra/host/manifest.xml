@@ -1,0 +1,115 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.SET_WALLPAPER" />
+  <uses-permission android:name="dev.wired.guard.permission.PROFILE" />
+  <uses-permission android:name="android.permission.CAMERA" />
+  <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+  <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+  <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+  <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+  <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
+  <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+  <queries>
+    <package android:name="dev.wired.guard" />
+    <package android:name="com.android.settings" />
+    <package android:name="com.android.deskclock" />
+    <intent>
+      <action android:name="android.intent.action.MAIN" />
+      <category android:name="android.intent.category.LAUNCHER" />
+    </intent>
+    <intent>
+      <action android:name="android.intent.action.MAIN" />
+      <category android:name="android.intent.category.HOME" />
+    </intent>
+  </queries>
+  <application>
+    <service android:name="dev.wired.ultra.RigAssistantTile"
+        android:label="Jimi 助手" android:icon="@drawable/rig_qs_assistant"
+        android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+        android:exported="true" android:process=":rig_home">
+      <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+    </service>
+    <service android:name="dev.wired.ultra.RigPowerTile"
+        android:label="性能模式" android:icon="@drawable/rig_qs_power"
+        android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+        android:exported="true" android:process=":rig_home">
+      <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+    </service>
+    <service android:name="dev.wired.ultra.RigPrivacyTile"
+        android:label="隐私保护" android:icon="@drawable/rig_qs_privacy"
+        android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+        android:exported="true" android:process=":rig_home">
+      <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+    </service>
+    <service android:name="dev.wired.ultra.RigDesktopTile"
+        android:label="切换桌面" android:icon="@drawable/rig_qs_desktop"
+        android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+        android:exported="true" android:process=":rig_home">
+      <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+    </service>
+    <service android:name="dev.wired.ultra.RigClientService"
+        android:exported="false" />
+    <activity android:name="dev.wired.ultra.RigHomeActivity"
+        android:label="Jimi" android:process=":rig_home"
+        android:exported="true" android:launchMode="singleTask"
+        android:excludeFromRecents="true"
+        android:taskAffinity="${applicationId}.rig.home"
+        android:theme="@style/RigHomeTheme"
+        android:icon="@drawable/rig_orbit"
+        android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+        android:hardwareAccelerated="true" android:windowSoftInputMode="adjustResize">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.HOME" />
+        <category android:name="android.intent.category.DEFAULT" />
+      </intent-filter>
+      <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/RigHomeTheme"/>
+    </activity>
+    <activity android:name="dev.wired.ultra.RigAssistActivity"
+        android:label="Jimi 助手" android:icon="@drawable/rig_orbit"
+          android:permission="android.permission.STATUS_BAR_SERVICE"
+        android:process=":rig_home" android:exported="true"
+        android:launchMode="singleTask" android:taskAffinity="${applicationId}.rig.assist"
+        android:excludeFromRecents="true" android:theme="@style/RigAssistTheme"
+        android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+        android:hardwareAccelerated="true" android:windowSoftInputMode="adjustResize">
+      <intent-filter>
+        <action android:name="android.intent.action.ASSIST" />
+        <category android:name="android.intent.category.DEFAULT" />
+      </intent-filter>
+      <meta-data android:name="io.flutter.embedding.android.NormalTheme" android:resource="@style/RigAssistTheme"/>
+    </activity>
+    <activity android:name="dev.wired.ultra.RigHomeEntry"
+        android:label="Jimi 桌面" android:icon="@drawable/rig_orbit"
+        android:process=":rig_home" android:exported="true"
+        android:taskAffinity="${applicationId}.rig.home.icon"
+        android:noHistory="true" android:excludeFromRecents="true"
+        android:theme="@android:style/Theme.NoDisplay">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+    <activity android:name="dev.wired.ultra.RigLockActivity"
+        android:label="Jimi" android:process=":rig_home"
+        android:exported="false" android:launchMode="singleTask"
+        android:taskAffinity="${applicationId}.rig.lock"
+        android:theme="@style/RigLockTheme" android:showWhenLocked="true"
+        android:excludeFromRecents="true" android:hardwareAccelerated="true" />
+    <service android:name="dev.wired.ultra.RigScreenService"
+        android:label="@string/rig_screen_label"
+        android:description="@string/rig_screen_description"
+        android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+        android:exported="true" android:process=":rig_home">
+      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+      <meta-data android:name="android.accessibilityservice" android:resource="@xml/rig_screen_service" />
+    </service>
+    <service android:name="dev.wired.ultra.RigGlobalService"
+        android:label="@string/rig_global_label"
+        android:description="@string/rig_global_description"
+        android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+        android:exported="true" android:process=":rig_home">
+      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+      <meta-data android:name="android.accessibilityservice" android:resource="@xml/rig_global_service" />
+    </service>
+  </application>
+</manifest>

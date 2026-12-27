@@ -1,0 +1,26 @@
+<resources>
+  <style name="RigHomeTheme" parent="@android:style/Theme.Material.NoActionBar">
+    <item name="android:windowShowWallpaper">true</item>
+    <item name="android:windowDisablePreview">true</item>
+    <item name="android:windowBackground">@android:color/transparent</item>
+    <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+    <item name="android:navigationBarColor">@android:color/transparent</item>
+    <item name="android:navigationBarDividerColor">@android:color/transparent</item>
+    <item name="android:enforceNavigationBarContrast">false</item>
+    <item name="android:statusBarColor">@android:color/transparent</item>
+    <item name="android:windowActivityTransitions">true</item>
+    <item name="android:colorAccent">#8DEAD6</item>
+    <item name="android:windowNoTitle">true</item>
+  </style>
+  <style name="RigAssistTheme" parent="@style/RigHomeTheme">
+    <item name="android:windowShowWallpaper">false</item>
+    <item name="android:windowIsTranslucent">true</item>
+    <item name="android:backgroundDimEnabled">false</item>
+    <item name="android:windowAnimationStyle">@null</item>
+  </style>
+  <style name="RigLockTheme" parent="@style/RigHomeTheme">
+    <item name="android:windowActivityTransitions">false</item>
+    <item name="android:windowAnimationStyle">@null</item>
+    <item name="android:backgroundDimEnabled">false</item>
+  </style>
+</resources>
