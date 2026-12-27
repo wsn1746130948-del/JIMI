@@ -28,6 +28,7 @@ class MusicSourceInfo {
         lyricsOnly = row['lyricsOnly'] == true, server = row['server'] == true,
         requestsPost = row['requestsPost'] == true, postAllowed = row['postAllowed'] == true,
         ordinary = row['ordinary'] == true, audius = row['audius'] == true, lx = row['lx']==true,
+        lxBuiltin = row['lxBuiltin'] == true, lxOnline = row['lxOnline'] == true,
         bundled = row['bundled'] == true, listed = row['listed'] as int? ?? 0,
         hosts = List<String>.from(row['hosts'] as List), count = row['count'] as int;
   final String id, name;
@@ -35,7 +36,7 @@ class MusicSourceInfo {
   final bool lyricsOnly;
   final bool server;
   final bool requestsPost,postAllowed;
-  final bool bundled, ordinary, audius, lx;
+  final bool bundled, ordinary, audius, lx, lxBuiltin, lxOnline;
   bool eligible(String text, bool general) => !lyricsOnly && text.length <= 120 &&
       (!general || ordinary) && (text.isNotEmpty || (!general && (!script || bundled)));
   final List<String> hosts;
@@ -98,7 +99,7 @@ class MusicSession extends ChangeNotifier with WidgetsBindingObserver {
   final _corrections = <String, int>{};
   Timer? _resolveTimer, _messageTimer;
   int _request = 0, _readers = 0;
-  bool _started = false, _closed = false, _foreground = true;
+  bool _started = false, _closed = false, _foreground = true, _opening = false;
   bool _activated = false;
   bool _tagged = false, _bindingLoaded = false, _instrumental = false;
   LyricQuery? _attempt;
@@ -128,6 +129,7 @@ class MusicSession extends ChangeNotifier with WidgetsBindingObserver {
   Future<bool> Function(MusicSourceInfo source,String site)? confirmSite;
   bool _asking = false;
   String resolving = '';
+  int _playAttempt = 0;
   final _sourceLookups = <String,_SourceLookup>{};
   int sourceGeneration = 0;
   String get origin => currentOpen != null ? (onDevice(currentOpen!) ? '离线' : '在线') :
@@ -185,7 +187,7 @@ class MusicSession extends ChangeNotifier with WidgetsBindingObserver {
       _activated = true;
       if (ready) unawaited(call('activate'));
     }
-    if (!_started) {
+    if (!_started || (_readers == 1 && !ready && !_opening && _owner == this)) {
       unawaited(_open());
     } else if (_readers == 1 && ready) {
       unawaited(call('visible', {'value': _visible}));
@@ -199,18 +201,33 @@ class MusicSession extends ChangeNotifier with WidgetsBindingObserver {
     if (ready) unawaited(call('visible', {'value': false}));
   }
 
+  Future<void> retryOpen() async {
+    if (_closed || _opening || ready || _owner != this || !_visible) return;
+    error = false;
+    _sourceLookups.clear();
+    sourceGeneration++;
+    notifyListeners();
+    await _open();
+  }
+
   Future<void> _open() async {
-    _started = true;
-    _owner = this;
-    WidgetsBinding.instance.addObserver(this);
-    _channel.setMethodCallHandler((call) async {
-      if (call.method == 'musicSite' && call.arguments is Map) return _askMediaSite(call.arguments as Map);
-      if (call.method == 'event' && call.arguments is Map) receive(call.arguments as Map);
-      return null;
-    });
+    if (_opening || _closed) return;
+    _opening = true;
+    if (!_started) {
+      _started = true;
+      _owner = this;
+      WidgetsBinding.instance.addObserver(this);
+      _channel.setMethodCallHandler((call) async {
+        if (call.method == 'musicSite' && call.arguments is Map) return _askMediaSite(call.arguments as Map);
+        if (call.method == 'event' && call.arguments is Map) receive(call.arguments as Map);
+        return null;
+      });
+    }
     final playback = _activated;
-    final success = await call('open', {'scope': scope, 'playback': playback});
-    if (_closed) return;
+    final success = await call('open', {'scope': scope, 'playback': playback})
+        .timeout(const Duration(seconds: 16), onTimeout: () => false);
+    _opening = false;
+    if (_closed || _owner != this) return;
     ready = success == true;
     if (ready && !playback && _activated) unawaited(call('activate'));
     if (ready && !_visible) unawaited(call('visible', {'value': false}));
@@ -252,6 +269,8 @@ class MusicSession extends ChangeNotifier with WidgetsBindingObserver {
         'lxPair' => '请一起选择一个洛雪源 JS 和一份对应歌单，其他文件请单独导入',
         'lxSource' => '这个洛雪源不兼容或没有可用的播放能力',
         'folder' => '文件夹内没有可读取的歌曲，请检查授权和音乐格式',
+        'folderNoMatch' => '所选文件夹中没有匹配的歌曲文件名',
+        'shelfFull' => '本机列表已满，请先移除不需要的歌曲',
         'format' => '请选择兼容的 JS 插件或含 HTTPS 音频地址的歌单',
         'noAudio' => '这份 MusicFree 歌单没有 HTTPS 音频直链。可以选择本机歌曲或导入对应的音乐插件。',
         'provider' => '这个来源暂时无法搜索',
@@ -377,9 +396,13 @@ class MusicSession extends ChangeNotifier with WidgetsBindingObserver {
       case 'progress':
         final old = (playing, duration, busy, error, seekable);
         final oldPosition = position;
+        final sampledAt = event['sampledAtMs'];
         clock.sample(positionMs: (event['position'] as num).toInt(),
             durationMs: (event['duration'] as num).toInt(),
-            running: event['playing'] == true, nowMs: _watch.elapsedMilliseconds,
+            running: event['playing'] == true && event['busy'] != true,
+            nowMs: _watch.elapsedMilliseconds,
+            sampledAtMs: sampledAt is int ? sampledAt : null,
+            receivedAtMs: sampledAt is int ? DateTime.now().millisecondsSinceEpoch : null,
             speed: (event['speed'] as num?)?.toDouble() ?? 1);
         seekable = event['seekable'] == true;
         busy = event['busy'] == true;
@@ -402,6 +425,7 @@ class MusicSession extends ChangeNotifier with WidgetsBindingObserver {
           'limit' => '播放列表最多保留 80 首',
           'scanLimit' => '只导入了部分歌曲，可以选择更小的音乐文件夹',
           'connection' => '请打开 MusicFree 并播放一首歌',
+          'backgroundUnavailable' => '系统未允许后台播放，切回前台可继续',
           'switchedSource' => '已切换到 ${event['source']}',
           'musicUnavailable' => '此曲目的可用来源均播放失败',
           'sourceChanged' => '音乐来源已更改或不可用，请重新导入',
@@ -471,7 +495,8 @@ class MusicSession extends ChangeNotifier with WidgetsBindingObserver {
       final rows = await _channel.invokeMethod<Object?>('providerSearch',{
         'session':id, 'id':source.id,'query':text,'ordinary':ordinary,
         if (audioSources.length > 1 || source.audius || source.lx) 'details':true,
-      });
+      }).timeout(const Duration(seconds: 18),
+        onTimeout: () => throw PlatformException(code:'searchTimeout'));
       if (!current() || rows is! List) return const [];
       final songs = [
         for (final row in rows.whereType<Map>())
@@ -484,7 +509,7 @@ class MusicSession extends ChangeNotifier with WidgetsBindingObserver {
       ];
       // Full-text catalogue search can also match a description or another
       // artist mentioned in it. Keep only hits with the actual query terms.
-      if (!source.audius || text.isEmpty) return songs;
+      if ((!source.audius && !source.lxOnline) || text.isEmpty) return songs;
       return songs.where((song) => MusicNames.matchesLocal(text,song.name,song.artist,song.album)).toList();
     } on PlatformException {
       // Never replace the fast results from other sources with a global
@@ -513,27 +538,38 @@ class MusicSession extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<bool> playSource(LibrarySong song) async {
     if (_closed || song.ref.isEmpty || provider == null || resolving == song.ref) return false;
+    final attempt = ++_playAttempt;
     resolving = song.ref;
     notifyListeners();
     try {
       final ok = await call('providerPlay', {'ref':song.ref,
         if (song.routes.isNotEmpty) 'routes':song.routes,
         if (song.alternatives.isNotEmpty) 'alternatives':song.alternatives}) == true;
-      if (_closed || resolving != song.ref) return false;
-      if (!ok && _foreground) inform('歌曲未能开始播放，请检查来源或网络');
+      if (_closed || attempt != _playAttempt || resolving != song.ref) return false;
+      if (!ok && _foreground && message.isEmpty) inform('歌曲未能开始播放，请检查来源或网络');
       return ok;
     } finally {
-      if (!_closed && resolving == song.ref) {
+      if (!_closed && attempt == _playAttempt && resolving == song.ref) {
         resolving = '';
         notifyListeners();
       }
     }
   }
 
+  void cancelPreparation() {
+    if (_closed || resolving.isEmpty) return;
+    _playAttempt++;
+    resolving = '';
+    unawaited(call('pause'));
+    notifyListeners();
+  }
+
   Future<bool> playOpen(LibrarySong song) async {
     final selected = collection[song.openId];
     if (_closed || selected == null || (song.network && !networkApproved)) return false;
-    if (key == song.openId && !error && !busy) {
+    // A selected row carries its visible queue. Even the current recording
+    // must be re-bound when the user switches to offline-only playback.
+    if (song.order.isEmpty && key == song.openId && !error && !busy) {
       if (!playing) return await call('play') == true;
       return true;
     }
@@ -616,13 +652,17 @@ class MusicSession extends ChangeNotifier with WidgetsBindingObserver {
     if (!_closed && dispatched==false) inform('手机上未找到支持点播的洛雪音乐');
   }
 
-  Future<bool> pick({bool lrc = false, bool pairs = false, bool folder = false}) async {
+  Future<bool> pick({bool lrc = false, bool pairs = false, bool folder = false,
+      String folderQuery = ''}) async {
     if (!ready || picking || (lrc && !hasTrack)) return false;
+    final query = folderQuery.trim();
+    if (query.isNotEmpty && (!folder || lrc || pairs || query.length > 120)) return false;
     picking = true;
     notifyListeners();
     final selected = key;
     try {
-      final answer = await call(lrc ? 'pickLyrics' : folder ? 'pickFolder' : pairs ? 'pickPairs' : 'pick');
+      final answer = await call(lrc ? 'pickLyrics' : folder ? 'pickFolder' : pairs ? 'pickPairs' : 'pick',
+          {if (query.isNotEmpty) 'query': query});
       if (_closed || answer == null) return false;
       if (!lrc) {
         if (answer == false) inform('所选音频未能加入播放列表');

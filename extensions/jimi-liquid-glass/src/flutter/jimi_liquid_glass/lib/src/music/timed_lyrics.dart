@@ -21,6 +21,12 @@ class TimedLyrics {
   static TimedLyrics read(String text, {String? plainText}) {
     final timed = parse(text);
     if (timed.cues.isNotEmpty) return timed;
+    // Some catalogues store a valid LRC in the plain-text column. Accept
+    // explicit time tags, but never invent timestamps for unsynced text.
+    if (plainText != null && plainText != text && plainText.contains('[')) {
+      final fallback = parse(plainText);
+      if (fallback.cues.isNotEmpty) return fallback;
+    }
     final raw = (plainText ?? text).replaceFirst('\uFEFF','').trim();
     if (raw.isEmpty || raw.length > 256*1024 ||
         RegExp(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]').hasMatch(raw) ||
@@ -37,7 +43,7 @@ class TimedLyrics {
   }
 
   static final _stamp = RegExp(r'\[(\d{1,4}):([0-5]?\d)(?:[.:](\d{1,3}))?\]');
-  static final _word = RegExp(r'<\d{1,4}:\d{1,2}(?:[.:]\d{1,3})?>');
+  static final _word = RegExp(r'<(?:\d{1,4}:\d{1,2}(?:[.:]\d{1,3})?|\d{1,8},\d{1,8})>');
   static final _offset = RegExp(r'\[offset:\s*([+-]?\d{1,7})\s*\]', caseSensitive: false);
 
   static TimedLyrics parse(String source) {
@@ -86,6 +92,21 @@ class TimedLyrics {
     }
     return lo - 1;
   }
+
+  /// Start moving the *viewport* a little before a cue. The next row is in
+  /// position at the timestamp, even when frames are missed. Never change
+  /// the lyric clock, the seek targets or the duration of an instrumental gap.
+  static const rollMs = 180;
+  double rollAt(int index, int positionMs, {int delayMs = 0}) {
+    if (index < 0 || index + 1 >= cues.length) return 0;
+    final next = cues[index + 1].atMs;
+    final window = ((next - cues[index].atMs) * .45).clamp(1.0, rollMs.toDouble());
+    final left = next + delayMs - positionMs;
+    if (left >= window) return 0;
+    if (left <= 0) return 1;
+    final t = 1 - left / window;
+    return t * t * (3 - 2 * t);
+  }
 }
 
 /// Media3 supplies periodic snapshots plus events for discontinuities, stalls
@@ -98,10 +119,15 @@ class MusicClock {
   bool running = false;
 
   void sample({required int positionMs, required int durationMs,
-      required bool running, required int nowMs, double speed = 1}) {
-    _position = positionMs;
-    _anchor = nowMs;
+      required bool running, required int nowMs, double speed = 1,
+      int? sampledAtMs, int? receivedAtMs}) {
+    // Use wall time only to estimate the channel transit. Keep interpolation
+    // monotonic, and ignore old packets, clock jumps and pre-timestamp hosts.
+    final lag = running && sampledAtMs != null && sampledAtMs > 0 && receivedAtMs != null
+        ? receivedAtMs - sampledAtMs : 0;
     _speed = speed.isFinite ? speed.clamp(0.0, 4.0) : 1;
+    _position = positionMs + (lag >= 0 && lag <= 500 ? (lag * _speed).round() : 0);
+    _anchor = nowMs;
     this.durationMs = durationMs < 0 ? 0 : durationMs;
     this.running = running;
   }

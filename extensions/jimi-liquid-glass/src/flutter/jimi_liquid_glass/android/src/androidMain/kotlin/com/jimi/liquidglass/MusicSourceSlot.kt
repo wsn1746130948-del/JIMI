@@ -46,6 +46,8 @@ internal class MusicSourceSlot(var access: MusicAccess) {
     private fun accept(rows: List<JSONObject>, details: Boolean, releases:OpenMusic?=null): List<Map<String,Any>> {
         val received = mutableListOf<MusicRecording>()
         for (row in rows.take(MusicDocuments.LIMIT)) {
+            if (provider.lxOnline && !provider.publicLxDelivery(
+                    MusicSourceHttp.mediaUrl(row.optString("url"))?.host.orEmpty())) continue
             if (!MusicRecording.eligible(row) || MusicSourceHttp.mediaUrl(row.optString("url")) == null ||
                 (provider.script != null && row.toString().length > 13000)) continue
             val song = MusicRecording(provider,row)
@@ -77,6 +79,31 @@ internal class MusicSourceSlot(var access: MusicAccess) {
         stop()
         val serial = ticket
         when {
+            source.lxOnline -> {
+                if (q.isBlank()) {
+                    result.success(emptyList<Any>())
+                    return
+                }
+                val http = MusicSourceHttp(setOf(LxPublicSearch.HOST))
+                lookup = http
+                worker.execute {
+                    val batch = if (ticket != serial) null else runCatching {
+                        LxPublicSearch.search(http, q)
+                    }.getOrNull()
+                    main.post {
+                        if (serial != ticket || lookup !== http) {
+                            result.success(emptyList<Any>())
+                            return@post
+                        }
+                        lookup = null
+                        when {
+                            batch == null -> result.error("lxOnline", "音乐目录暂不可用", null)
+                            batch.length() == 0 -> result.success(emptyList<Any>())
+                            else -> searchLx(context, source, batch, serial, result, details, releases)
+                        }
+                    }
+                }
+            }
             source.lx -> {
                 val list = source.lxSource
                 if (q.isBlank() || list==null) {
@@ -149,7 +176,11 @@ internal class MusicSourceSlot(var access: MusicAccess) {
             }
             search=null
             val data=reply.optJSONArray("data")
-            if (data==null) result.error("lxSource","洛雪来源未能返回可用录音",null)
+            if (data==null && source.lxOnline && reply.optString("error")=="plugin") {
+                // No full recording was offered. Leave other catalogues visible.
+                result.success(emptyList<Any>())
+            }
+            else if (data==null) result.error("lxSource","洛雪来源未能返回可用录音",null)
             else result.success(accept(LxMusicSource.resolved(items,data),details,releases))
         }
         search=job
@@ -162,6 +193,8 @@ internal class MusicSourceSlot(var access: MusicAccess) {
                 settings.has("library") -> MusicProvider.library(store.restoreLibrary(settings))
                 settings.optString("preset") == "duru" -> MusicProvider.duru(context)
                 settings.optString("preset") == "audius" -> MusicProvider.audius()
+                settings.optString("preset") == "lx_online" -> MusicProvider.onlineLx(context)
+                settings.optString("preset") == "lx_builtin" -> store.restoreBuiltin(settings)
                 else -> {
                     val uri = Uri.parse(settings.getString("uri"))
                     require(MusicDocuments.validUri(uri))
@@ -169,7 +202,7 @@ internal class MusicSourceSlot(var access: MusicAccess) {
                 }
             }
             if (source.server == null) check(settings.getString("digest") == source.digest)
-            if (source.lx) source.pair(LxMusicSource.restore(settings,store.lxIndex))
+            if (source.lx && !source.lxBuiltin) source.pair(LxMusicSource.restore(settings,store.lxIndex))
             source.approvePost(settings.optBoolean("post"))
             val ordinary = !source.lyricsOnly && settings.optBoolean("ordinary")
             return MusicSourceSlot(MusicAccess(source,ordinary))
@@ -182,6 +215,7 @@ internal class MusicSourceSlot(var access: MusicAccess) {
             return listOf(next) + list.filterNot { old ->
                 val source = old.provider
                 source.digest == value.digest || (source.uri != null && source.uri == value.uri) ||
+                    (source.lxBuiltin && value.lxBuiltin && source.lxSource?.document == value.lxSource?.document) ||
                     (source.server != null && value.server != null) || (source.lyricsOnly && value.lyricsOnly)
             }
         }

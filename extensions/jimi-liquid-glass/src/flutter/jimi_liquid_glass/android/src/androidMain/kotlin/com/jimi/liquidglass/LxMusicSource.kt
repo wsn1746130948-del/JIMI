@@ -15,6 +15,7 @@ import java.util.LinkedHashSet
 internal class LxMusicSource(
     val document: Uri, val digest: String, val count: Int, private val index: LxIndex,
     private val available: Set<String> = identifiers,
+    private val builtin: Boolean = false,
 ) {
     var platforms: Set<String> = emptySet()
         private set
@@ -43,7 +44,7 @@ internal class LxMusicSource(
         val list=index.open(document,digest)
         val rows=JSONArray()
         var bytes=0
-        for (row in list.matches(text,6,platforms)) {
+        for (row in list.matches(text,6,platforms,builtin=builtin)) {
             val cost = row.toString().length+1
             if (cost>7600 || bytes+cost>18000) continue
             rows.put(row)
@@ -65,8 +66,8 @@ internal class LxMusicSource(
             val uri=Uri.parse(settings.getString("lxList"))
             val digest=settings.getString("lxHash")
             val count=settings.getInt("lxCount")
-            require(MusicDocuments.validUri(uri) && MusicDocuments.validKey(digest) && count>0)
-            return LxMusicSource(uri,digest,count,index).also {
+            require(MusicDocuments.validUri(uri) && MusicDocuments.validKey(digest) && count in 1..5000)
+            return LxMusicSource(uri,digest,count,index,builtin=settings.optString("preset")=="lx_builtin").also {
                 require(it.restrictTo(settings.getJSONArray("lxPlatforms")))
             }
         }

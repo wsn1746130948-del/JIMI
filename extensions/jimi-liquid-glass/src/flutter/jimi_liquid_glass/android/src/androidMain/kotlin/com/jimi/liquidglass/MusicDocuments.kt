@@ -26,7 +26,7 @@ import java.text.Normalizer
 /** Only the user selection. Directory scans group siblings before pairing. */
 internal data class MusicSelection(
     val tracks: List<MusicFile>, val lyrics: Map<String, Uri> = emptyMap(),
-    val truncated: Boolean = false,
+    val truncated: Boolean = false, val noFilenameMatch: Boolean = false,
 ) {
     companion object {
         private val audio = setOf("mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "oga", "webm")
@@ -229,18 +229,52 @@ internal class MusicDocuments(private val context: Context, private val scope: S
 
     // In particular two untitled M3U lists must not both appear as "我的歌单".
     // Read the picker display name only, never derive a label from the URI.
+    private fun sourceLabel(name: String?) = name?.substringBeforeLast('.')?.trim()?.takeIf { label ->
+        label.isNotEmpty() && label.none { it.isISOControl() || it in "\\/:?#=" }
+    }?.take(44)
+
     fun selectedSource(uri: Uri): MusicProvider {
         val text = sourceText(uri)
-        val label = displayName(uri)?.substringBeforeLast('.')?.trim()?.takeIf { name ->
-            name.isNotEmpty() && name.none { it.isISOControl() || it in "\\/:?#=" }
-        }?.take(44)
-        return MusicProvider.parse(uri,text,label)
+        return MusicProvider.parse(uri,text,sourceLabel(displayName(uri)))
+    }
+
+    internal class UnsupportedList : IllegalArgumentException()
+    internal class BadList : IllegalArgumentException()
+
+    fun restoreBuiltin(settings: JSONObject): MusicProvider {
+        val list = LxMusicSource.restore(settings,lxIndex)
+        return MusicProvider.builtinLx(context,list,sourceLabel(displayName(list.document)))
+    }
+
+    // A playlist alone may opt into the embedded adapter only through an
+    // explicit file picker. Never treat arbitrary JSON or JS as a preset.
+    private fun singleProvider(uri: Uri): MusicProvider {
+        val name = displayName(uri)
+        val extension = name?.substringAfterLast('.', "")?.lowercase()
+        if (extension != "lxmc" && extension != "json") return selectedSource(uri)
+        val list = try { lxIndex.open(uri) } catch (_: Exception) {
+            if (extension == "lxmc") throw BadList()
+            return selectedSource(uri)
+        }
+        if (extension == "json" && !list.typedExport) {
+            lxIndex.clear()
+            return selectedSource(uri)
+        }
+        val counts = list.builtinCounts(MusicProvider.builtinSites.keys)
+        if (counts.isEmpty()) {
+            lxIndex.clear()
+            throw UnsupportedList()
+        }
+        val source = LxMusicSource(uri,list.digest,counts.values.sum(),lxIndex,
+            available=counts.keys,builtin=true)
+        check(source.restrictTo(JSONArray(counts.keys.toList())))
+        return MusicProvider.builtinLx(context,source,sourceLabel(name))
     }
 
     // Allow one gesture in the Android picker for a JS + LX playlist pair.
     // Never use selection order to decide which document is executable.
     fun selectedProvider(selected:List<Uri>): MusicProvider {
-        if (selected.size==1) return selectedSource(selected.single())
+        if (selected.size==1) return singleProvider(selected.single())
         require(selected.size==2 && selected.distinct().size==2)
         val names=selected.associateWith { displayName(it)?.substringAfterLast('.')?.lowercase() }
         val js=names.filterValues { it=="js" }.keys.single()
@@ -265,6 +299,13 @@ internal class MusicDocuments(private val context: Context, private val scope: S
         val state = sourceBook()
         return sourceRows(state) to (state?.optBoolean("presetsConfigured") != true)
     }
+
+    // Users with a previous public catalogue get this new preset once. An
+    // explicitly empty, local-only or manually edited current book stays so.
+    fun upgradeLxSearch(rows: List<JSONObject>) =
+        rows.any { it.optString("preset") == "audius" } &&
+        rows.none { it.optString("preset") == "lx_online" } &&
+        sourceBook()?.optBoolean("lxSearchConfigured") != true
 
     fun restoreLibrary(settings: JSONObject) =
         LibraryVault(scope).open(settings.getString("library"))
@@ -296,11 +337,13 @@ internal class MusicDocuments(private val context: Context, private val scope: S
             when {
                 source.audius -> row.put("preset","audius").put("digest",source.digest)
                 source.bundled -> row.put("preset","duru").put("digest",source.digest)
+                source.lxOnline -> row.put("preset","lx_online").put("digest",source.digest)
+                source.lxBuiltin -> row.put("preset","lx_builtin").put("digest",source.digest)
                 source.server != null -> row.put("library",source.server.seal(LibraryVault(scope)))
                 else -> row.put("uri",checkNotNull(source.uri).toString()).put("digest",source.digest)
                     .put("post",source.requestsPost && access.post)
             }
-            if (source.lx) checkNotNull(source.lxSource).save(row)
+            if (source.lx && !source.lxOnline) checkNotNull(source.lxSource).save(row)
             row
         }
         val incoming = sources.flatMap { listOfNotNull(it.provider.uri,it.provider.lxSource?.document) }.toSet()
@@ -315,7 +358,7 @@ internal class MusicDocuments(private val context: Context, private val scope: S
                 }
                 else -> {
                     val page = rows.singleOrNull() ?: JSONObject().put("sources",JSONArray(rows))
-                    if (presetsConfigured) page.put("presetsConfigured",true)
+                    if (presetsConfigured) page.put("presetsConfigured",true).put("lxSearchConfigured",true)
                     write("source.json",page.toString())
                 }
             }

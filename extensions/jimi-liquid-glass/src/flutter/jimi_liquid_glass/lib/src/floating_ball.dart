@@ -9,6 +9,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'music/music_navigation.dart';
+
 /// This zero-size Flet host owns exactly one root overlay. Keeping it outside
 /// the scene stack avoids relaying frames or rebuilding the current page while
 /// a finger tracks the radial menu.
@@ -34,7 +36,10 @@ class _FloatingBallControlState extends State<FloatingBallControl> {
       _native.setMethodCallHandler((call) async {
         if (call.method != 'action' || !mounted || !widget.control.getBool('enabled', false)!) return;
         final action = call.arguments;
-        if (action is String) widget.control.triggerEvent('action', {'action': action});
+        if (action is String) {
+          MusicNavigation.of(context).leaveForShortcut();
+          widget.control.triggerEvent('action', {'action': action});
+        }
       });
     }
   }
@@ -151,6 +156,7 @@ class _FloatingBallPanelState extends State<FloatingBallPanel>
   bool _opened = false;
   int? _hovered;
   int? _pointer;
+  MusicNavigation? _music;
 
   @override
   void initState() {
@@ -172,6 +178,12 @@ class _FloatingBallPanelState extends State<FloatingBallPanel>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final music = MusicNavigation.of(context);
+    if (music != _music) {
+      _music?.ball(this, false);
+      _music = music;
+      music.ball(this, true);
+    }
     final keyboardVisible = MediaQuery.viewInsetsOf(context).bottom > 0;
     if (keyboardVisible == _keyboardVisible) return;
     _keyboardVisible = keyboardVisible;
@@ -259,14 +271,19 @@ class _FloatingBallPanelState extends State<FloatingBallPanel>
     _close();
     if (index == null) return;
     final action = index == 0 ? 'manage' : widget.targets[index - 1]['id'];
-    if (action != null) widget.onAction(action);
+    if (action != null) _dispatch(action);
+  }
+
+  void _dispatch(String action) {
+    _music?.leaveForShortcut();
+    widget.onAction(action);
   }
 
   void _returnHome() {
     if (_opened) return;
     _wake();
     _scheduleIdleFade();
-    widget.onAction('return_home');
+    _dispatch('return_home');
   }
 
   void _clearPointer(PointerEvent event) {
@@ -374,18 +391,23 @@ class _FloatingBallPanelState extends State<FloatingBallPanel>
       return const SizedBox.shrink();
     }
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
-    return LayoutBuilder(
-      builder: (context, box) => TweenAnimationBuilder<double>(
-        tween: Tween<double>(
-          end: widget.bottomOffset.clamp(12, 200).toDouble(),
+    final safe = MediaQuery.paddingOf(context);
+    final music = _music!;
+    return ListenableBuilder(listenable: music, child: _buildMainBall(), builder: (_, child) {
+      if (music.hasSheet) return const SizedBox.shrink();
+      return LayoutBuilder(
+        builder: (context, box) => TweenAnimationBuilder<double>(
+          tween: Tween<double>(
+            end: music.clearance(box.biggest, safe, widget.bottomOffset.clamp(12, 200).toDouble()),
+          ),
+          duration: reduceMotion ? Duration.zero : _repositionDuration,
+          curve: Curves.easeOutCubic,
+          child: child,
+          builder: (context, bottomOffset, mainBall) =>
+              _buildPanel(context, box, bottomOffset, mainBall!),
         ),
-        duration: reduceMotion ? Duration.zero : _repositionDuration,
-        curve: Curves.easeOutCubic,
-        child: _buildMainBall(),
-        builder: (context, bottomOffset, mainBall) =>
-            _buildPanel(context, box, bottomOffset, mainBall!),
-      ),
-    );
+      );
+    });
   }
 
   Widget _buildPanel(
@@ -531,6 +553,7 @@ class _FloatingBallPanelState extends State<FloatingBallPanel>
 
   @override
   void dispose() {
+    _music?.ball(this, false);
     WidgetsBinding.instance.removeObserver(this);
     _idleTimer?.cancel();
     _motion.dispose();

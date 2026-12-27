@@ -9,6 +9,7 @@ import 'package:flutter/services.dart' show SystemUiOverlayStyle;
 import 'glass_light.dart';
 import 'glass_lyrics.dart';
 import 'music_session.dart';
+import 'music_navigation.dart';
 import 'open_sleeve.dart';
 import 'transport.dart';
 
@@ -116,9 +117,18 @@ class _MusicDeckState extends State<MusicDeck> with TickerProviderStateMixin {
   Widget _transport(int direction, double extent) => TransportButton(
     key: ValueKey(direction), direction: direction, extent: extent,
     stage: widget.fullscreen,
-    motion: motion, playing: music.playing, busy: music.busy && direction == 0,
+    motion: motion, playing: music.playing || music.resolving.isNotEmpty,
+    busy: (music.busy || music.resolving.isNotEmpty) && direction == 0,
     action: () {
+      if (direction == 0 && music.resolving.isNotEmpty) {
+        music.cancelPreparation();
+        return;
+      }
       if (!music.hasTrack) {
+        if (music.error && !music.ready) {
+          unawaited(music.retryOpen());
+          return;
+        }
         widget.library();
         return;
       }
@@ -130,7 +140,8 @@ class _MusicDeckState extends State<MusicDeck> with TickerProviderStateMixin {
 
   String get _title => music.hasTrack ? music.title
       : music.external ? 'MusicFree' : '添加音乐';
-  String get _artist => music.error && music.currentOpen != null ? '加载失败，点此选择离线音乐'
+  String get _artist => music.error && !music.ready ? '播放器未连接，点播放重试'
+      : music.error && music.currentOpen != null ? '加载失败，点此选择离线音乐'
       : music.error ? '播放失败，点此重新选歌'
       : !widget.fullscreen && music.currentOpen != null ? music.currentOpen!.original
       : music.artist.isNotEmpty ? music.artist
@@ -263,15 +274,16 @@ class _MusicDeckState extends State<MusicDeck> with TickerProviderStateMixin {
         RepaintBoundary(child: CustomPaint(painter: widget.fullscreen
             ? _AlbumGlass(motion) : GlassBackdrop(motion))),
         if (widget.fullscreen)
-          SafeArea(child: LayoutBuilder(builder: (_, constraints) => _swipe(constraints, _NowPlaying(
+          SafeArea(child: Padding(padding: EdgeInsets.only(bottom: MusicPlayerInsets.of(context)),
+            child: LayoutBuilder(builder: (_, constraints) => _swipe(constraints, _NowPlaying(
               deck: widget, motion: motion, travel: move.view, reading: reading,
-              title: _title, artist: _artist, cover: _art(360), transport: _transport))))
+              title: _title, artist: _artist, cover: _art(360), transport: _transport)))))
         else LayoutBuilder(builder: (_, constraints) => _swipe(constraints, _compact(constraints.maxWidth))),
-        if (music.message.isNotEmpty)
+        if (music.message.isNotEmpty || music.resolving.isNotEmpty)
           IgnorePointer(child: Center(child: Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             decoration: BoxDecoration(color: const Color(0xdb171c34), borderRadius: BorderRadius.circular(24)),
-            child: Text(music.message, textAlign: TextAlign.center,
+            child: Text(music.message.isNotEmpty ? music.message : '正在准备播放…', textAlign: TextAlign.center,
               style: const TextStyle(color: Colors.white, fontSize: 14)),
           ))),
       ]));

@@ -77,13 +77,15 @@ class _ConnectLibraryState extends State<_ConnectLibrary> {
   );
 }
 
-Future<void> importMusicSource(BuildContext context, MusicSession music,{bool duru=false,bool audius=false}) async {
+Future<void> importMusicSource(BuildContext context, MusicSession music,
+    {bool duru=false,bool audius=false,bool lxOnline=false}) async {
   if (music.closed.value || !music.ready || music.picking) return;
   FocusScope.of(context).unfocus();
-  final row = await music.call(audius ? 'pickAudius' : duru ? 'pickDuru' : 'pickProvider');
+  final row = await music.call(lxOnline ? 'pickLxOnline' :
+      audius ? 'pickAudius' : duru ? 'pickDuru' : 'pickProvider');
   if (row is! Map || !context.mounted || music.closed.value) return;
   var item = MusicSourceInfo(row);
-  if (item.lx && item.count==0) {
+  if (item.lx && !item.lxOnline && item.count==0) {
     // Neither file is an audio catalogue by itself. Match only the selected
     // export; the script is inspected after the final explicit confirmation.
     final choose=await _confirm(context,music,'选择洛雪歌单',
@@ -107,6 +109,8 @@ Future<void> importMusicSource(BuildContext context, MusicSession music,{bool du
   final detail = item.audius ? '音乐页将读取 Audius 公开周榜并提交搜歌关键词。播放时会访问平台为本曲提供的 HTTPS 音频与封面节点，可能使用移动流量。不需要填写 JIMI 密码。'
       : item.bundled ? '26 首 DURU-AI 发布的 CC0 配乐。歌名在本机搜索，选歌后从 GitHub 联网播放。'
       : item.lyricsOnly ? '这是歌词插件。启用自动匹配后，它可用歌名、歌手和时长向下列站点查询歌词，不提供音频。'
+      : item.lxOnline ? '音乐页按歌名或歌手查询酷狗公开目录，洛雪适配器只显示返回完整播放地址的候选。'
+      : item.lxBuiltin ? '已识别洛雪歌单。内置适配器会在本机查找歌曲，用匹配的曲目编号向对应平台查询可用录音。无需导入脚本。'
       : item.lx ? '歌单中有 ${item.count} 条曲目。仅在本机查找，匹配到的歌名、歌手、编号和版本信息会交给这个脚本，它可以访问下列站点。实际播放取决于你的曲库权限。'
       : item.script ? '只导入你信任的插件。插件会收到音乐页的搜索词，可向下列站点查询歌曲、封面、歌词和播放地址。'
       : item.listed > 0 ? '歌单共 ${item.listed} 项，可导入 ${item.count} 首含 HTTPS 地址的歌曲。'
@@ -127,7 +131,7 @@ Future<void> importMusicSource(BuildContext context, MusicSession music,{bool du
   music.inform('正在检查音乐来源…');
   final ok = await music.call('providerChange', {'id':item.id,'ordinary':false,'post':post});
   if (music.closed.value) return;
-  if (ok == true && (item.audius || item.bundled) && context.mounted && ModalRoute.of(context)?.isCurrent == true) {
+  if (ok == true && (item.audius || item.bundled || item.lxOnline) && context.mounted && ModalRoute.of(context)?.isCurrent == true) {
     music.inform('');
     Navigator.pop(context);
   } else {
@@ -154,6 +158,7 @@ class MusicSources extends StatelessWidget {
     if (allow && !await _confirm(context, music, '普通搜索也查询这个来源？',
         source.audius ? '在 Oxygen 提交的普通搜索词将发送给 Audius 查找歌曲。不会发送聊天或 AI 对话。'
           : source.server ? '在 Oxygen 提交的普通搜索词会发送到个人曲库 ${source.hosts.join("、")}。不发送聊天和 AI 对话。'
+          : source.lxOnline ? '普通搜索词会发送到酷狗公开目录查找歌曲，不会发送聊天或 AI 对话。'
           : source.lx ? '仅在本机歌单中匹配普通搜索词。匹配到的曲目信息可由「${source.name}」发送给已确认的站点，不包含聊天和 AI 对话。'
           : source.script && !source.bundled ? '在 Oxygen 提交的普通搜索词会交给「${source.name}」。插件可将关键词发送给已确认的站点。不会发送聊天和 AI 对话。'
           : '在 Oxygen 提交的普通搜索词会在手机上匹配这份歌单，播放时才连接音频站点。', '允许')) return;
@@ -165,7 +170,8 @@ class MusicSources extends StatelessWidget {
     final style = Theme.of(context);
     final first = item == music.primaryMusic;
     final kind = item.audius ? '公开曲库' : item.server ? '个人曲库' : item.lyricsOnly ? '歌词插件'
-        : item.bundled ? '内置配乐' : item.lx ? '洛雪音源 · ${item.count} 条' : item.script ? '音乐插件' : '${item.count} 首';
+        : item.bundled ? '内置配乐' : item.lxOnline ? '在线搜歌' :
+          item.lx ? '洛雪音源 · ${item.count} 条' : item.script ? '音乐插件' : '${item.count} 首';
     return Padding(key:ValueKey(item.id),padding:const EdgeInsets.only(bottom:10),
       child:Material(color:style.colorScheme.surfaceContainer,
         borderRadius:BorderRadius.circular(18),clipBehavior:Clip.antiAlias,
@@ -216,6 +222,11 @@ class MusicSources extends StatelessWidget {
               child:Text('同一录音优先使用首选来源，播放失败时自动切换。',style:theme.textTheme.bodySmall)),
           for (final item in music.sources) _sourceCard(context,item),
         ],
+        if (!music.sources.any((s)=>s.lxOnline))
+          ListTile(contentPadding:EdgeInsets.zero,leading:const Icon(Icons.music_note_rounded),
+            title:const Text('洛雪 · 酷狗'),subtitle:const Text('恢复内置在线搜歌'),
+            trailing:const Icon(Icons.add_circle_outline_rounded),
+            onTap:()=>importMusicSource(context,music,lxOnline:true)),
         if (!music.sources.any((s)=>s.audius))
           ListTile(contentPadding:EdgeInsets.zero,leading:const Icon(Icons.public_rounded),
             title:const Text('Audius 在线音乐'),
@@ -252,7 +263,7 @@ class MusicSources extends StatelessWidget {
             if (ok && context.mounted && ModalRoute.of(context)?.isCurrent == true) Navigator.pop(context);
           }),
         const Divider(height: 24),
-        Text('支持 M3U、JSON、MusicFree 歌单和插件。洛雪可一起选择自定义源 JS 和导出的 .lxmc 歌单。',
+        Text('可直接选择洛雪 .lxmc 或 JSON 歌单。也支持 M3U、MusicFree 和自选插件。',
             style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant, height: 1.5)),
         const SizedBox(height: 16),
         FilledButton.icon(onPressed: () => importMusicSource(context, music),

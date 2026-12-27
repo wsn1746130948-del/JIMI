@@ -1,5 +1,16 @@
 # 版本记录 / Changelog
 
+## Android 3.2.0 · 30202
+
+- 在 Oxygen 的「生活 → 搜歌」里直接按曲名或歌手搜索。内置洛雪适配器可以查询酷狗公开目录，也支持从兼容的洛雪歌单读取曲目标识。实际播放取决于平台提供的录音和访问权限。
+- 全屏播放器从音乐卡片展开。悬浮球会给播放控件留出空间，切换页面时收起播放器。歌词可以上下拖动和点按定位。
+- 播放中可切到后台或锁屏，使用系统媒体控件切歌、暂停和恢复。从最近任务划掉应用、退出账号或关闭音乐时停止播放。
+- 内置六首可离线播放的录音，其中三首中文历史录音附带同步歌词。增加本地内嵌歌词格式支持。
+
+构建此版本需要重新生成 Flutter 扩展和完整 Android 宿主。[构建与验证](docs/BUILD_TEST.md)列出了依赖和检查方法。
+
+Oxygen adds built-in song discovery, background media controls and scrollable lyrics. Six recordings are available offline. See [music credits and licensing](extensions/jimi-liquid-glass/ATTRIBUTION.md).
+
 ## 首次源码发布 / Initial source snapshot
 
 此记录按源码入口标示版本，不代表已发布相应二进制文件。四个程序使用各自的版本号。

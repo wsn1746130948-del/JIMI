@@ -73,6 +73,106 @@ class LxMusicSourceTest {
         return p
     }
 
+    private val exported = """{"type":"playListPart_v2","data":{"list":[
+        {"source":"tx","name":"练习曲","singer":"小组","meta":{"songId":"demo_123"}},
+        {"source":"kg","name":"无散列","singer":"小组","meta":{"songId":"demo_456"}},
+        {"source":"wy","name":"无适配器","singer":"小组","meta":{"songId":"demo_789"}},
+        {"source":"mg","name":"试听","singer":"小组","meta":{"songId":"demo_321","isTrial":true}},
+        {"source":"local","name":"本地","singer":"小组","meta":{"songId":"/device/private/file.mp3"}}
+    ]}}"""
+
+    @Test fun explicitSingleExportUsesOnlyItsSupportedPlatformsAndRequiresApprovalForPlaybackHosts() {
+        val files=documents()
+        java.util.zip.GZIPOutputStream(files.files.getValue(list).outputStream()).bufferedWriter().use { it.write(exported) }
+        val account=MusicDocuments(app,MusicDocuments.key("builtin"))
+        val source=account.selectedProvider(listOf(list))
+        assertNull(account.sourceSettings())
+        assertTrue(app.contentResolver.persistedUriPermissions.none { it.uri==list })
+        assertTrue(source.lxBuiltin && source.lx && !source.bundled)
+        assertEquals(true,source.summary()["lxBuiltin"])
+        assertFalse(source.requestsPost)
+        assertEquals(setOf("u.y.qq.com"),source.hosts)
+        val entries=checkNotNull(source.lxSource)
+        assertEquals(1,entries.count)
+        assertEquals(setOf("tx"),entries.platforms)
+        val selected=entries.matches("小组")
+        assertEquals(1,selected.length())
+        assertFalse(selected.toString().contains("private"))
+        assertEquals("练习曲",selected.getJSONObject(0).getJSONObject("musicInfo").getString("name"))
+        val row=JSONObject().put("id",1).put("title","测试")
+        assertTrue(runCatching { source.file(row,"https://cdn.example.invalid/file.mp3") }.isFailure)
+        source.allowAudio("cdn.example.invalid")
+        assertNotNull(source.file(row,"https://cdn.example.invalid/file.mp3"))
+        assertTrue(runCatching { source.file(row,"http://cdn.example.invalid/file.mp3") }.isFailure)
+        assertFalse("cdn.example.invalid" in source.hosts)
+        account.saveSources(listOf(MusicAccess(source)),true)
+        val stored=checkNotNull(account.sourceSettings())
+        assertEquals("lx_builtin",stored.getString("preset"))
+        assertFalse(stored.has("uri") || stored.has("post"))
+        assertFalse(stored.toString().contains("cdn.example.invalid") || stored.toString().contains("练习曲"))
+        assertNull(MusicDocuments(app,MusicDocuments.key("independent")).sourceSettings())
+        account.lxIndex.clear()
+        val restored=MusicSourceSlot.restore(app,account,stored)
+        assertFalse(restored.access.ordinary)
+        assertFalse(restored.provider.postAllowed)
+        assertEquals(source.digest,restored.id)
+        assertEquals(setOf("u.y.qq.com"),restored.provider.mediaHosts)
+        val tampered=JSONObject(stored.toString()).put("lxPlatforms",JSONArray().put("tx").put("mg"))
+        assertTrue(runCatching{ MusicSourceSlot.restore(app,account,tampered) }.isFailure)
+        files.files.getValue(list).writeText(exported.replace("练习曲","新录音"))
+        assertTrue(runCatching{ restored.provider.lxSource!!.matches("新录音") }.isFailure)
+        val changed=account.selectedProvider(listOf(list))
+        assertNotEquals(source.digest,changed.digest)
+        assertEquals(1,MusicSourceSlot.withSource(listOf(restored.access),MusicAccess(changed)).size)
+        account.saveSources(emptyList(),true)
+        assertTrue(app.contentResolver.persistedUriPermissions.none { it.uri==list })
+    }
+
+    @Test fun independentExportsCoexistWithUserScriptsAndRemovalDropsOnlyTheRightGrant() {
+        val files=documents()
+        val account=MusicDocuments(app,MusicDocuments.key("separate-lists"))
+        val json=Uri.parse("content://lx-fixture.documents/second.json")
+        files.files.getValue(list).writeText(exported)
+        files.files[json]=File(app.cacheDir,"second.json").apply { writeText(exported) }
+        val a=account.selectedProvider(listOf(list))
+        val b=account.selectedProvider(listOf(json))
+        assertNotEquals(a.digest,b.digest)
+        val custom=account.selectedProvider(listOf(js,list))
+        assertTrue(custom.lx && !custom.lxBuiltin)
+        assertTrue(custom.lxSource!!.restrictTo(JSONArray().put("local")))
+        var slots=listOf(MusicAccess(custom))
+        for(source in listOf(a,b))slots=MusicSourceSlot.withSource(slots,MusicAccess(source))
+        assertEquals(3,slots.size)
+        account.saveSources(slots,true)
+        assertEquals(slots.map { it.provider.digest },
+            account.sourceList().map { MusicSourceSlot.restore(app,account,it).id })
+        account.saveSources(slots.drop(1),true)
+        val kept=app.contentResolver.persistedUriPermissions.map { it.uri }
+        assertTrue(list in kept && js in kept && json !in kept)
+        account.saveSources(emptyList(),true)
+        assertTrue(app.contentResolver.persistedUriPermissions.none { it.uri in setOf(list,js,json) })
+    }
+
+    @Test fun ordinaryJsonKeepsItsDirectSourceAndUnsupportedDocumentsNeverEnableTheAdapter() {
+        val files=documents()
+        val account=MusicDocuments(app,MusicDocuments.key("plain-source"))
+        val json=Uri.parse("content://lx-fixture.documents/ordinary.json")
+        val file=File(app.cacheDir,"ordinary.json")
+        files.files[json]=file
+        file.writeText("""{"title":"测试音乐","url":"https://audio.example.invalid/local.mp3"}""")
+        val direct=account.selectedProvider(listOf(json))
+        assertFalse(direct.lx)
+        assertEquals(1,direct.tracks.size)
+        file.writeText("""{"list":[{"source":"mg","songmid":"demo","name":"未标明的格式"}]}""")
+        assertTrue(runCatching { account.selectedProvider(listOf(json)) }.isFailure)
+        assertTrue(runCatching { account.selectedProvider(listOf(list)) }
+            .exceptionOrNull() is MusicDocuments.UnsupportedList)
+        files.files.getValue(list).writeText("""{"type":"allData_v2","data":{"list":[]}}""")
+        assertTrue(runCatching { account.selectedProvider(listOf(list)) }
+            .exceptionOrNull() is MusicDocuments.BadList)
+        assertNull(account.sourceSettings())
+    }
+
     @Test fun twoDocumentPairSurvivesRestartAndOnlyOneIndexIsKeptInMemory() {
         val files=documents()
         val account=MusicDocuments(app,MusicDocuments.key("one"))

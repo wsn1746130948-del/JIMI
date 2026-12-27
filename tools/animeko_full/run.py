@@ -14,7 +14,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
 from build_apk import verify_apk
 from jimi_update_protocol import android_manifest_fingerprint
-from tools.animeko_full.prepare import validate_runtime
+from tools.animeko_full.prepare import MUSIC_PERMISSIONS, MUSIC_SERVICE, validate_music_assets, validate_runtime
 
 ARM = "arm64-v8a"
 TAG = "v6.4.1"
@@ -54,6 +54,7 @@ def gradle_env(env, jdk):
 def verify_full_apk(apk):
     verify_apk(apk, architectures=(ARM,))
     with ZipFile(apk) as archive:
+        validate_music_assets(archive)
         if not archive.getinfo("assets/flutter_assets/NOTICES.Z").file_size:
             raise ValueError("Missing Flutter license notices")
         license_text = archive.read("assets/licenses/Animeko-AGPL-3.0.txt")
@@ -68,10 +69,19 @@ def verify_full_apk(apk):
     if not manifest.startswith(prefix):
         raise ValueError("Invalid compiled manifest")
     components = {}
+    permissions = set()
     for event in json.loads(manifest[len(prefix):]):
-        if event[0] == 0x102 and event[2] in ("activity", "activity-alias", "service", "provider"):
+        if event[0] == 0x102 and event[2] in ("activity", "activity-alias", "service", "provider", "uses-permission"):
             attrs = {a[1]: a[4][1] for a in event[3] if a[0] == "http://schemas.android.com/apk/res/android"}
+            if event[2] == "uses-permission":
+                permissions.add(attrs.get("name"))
+                continue
             components[attrs.get("name")] = attrs
+    media = components.get(MUSIC_SERVICE, {})
+    # FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK is 0x02 in compiled Android XML.
+    if (not MUSIC_PERMISSIONS <= permissions or media.get("exported") != 0 or "process" in media
+            or media.get("foregroundServiceType") != 2 or not media.get("stopWithTask")):
+        raise ValueError("Missing or exposed JIMI background music service in the final APK")
     alias = components.get("com.jimi.oxygen.animeko.FullAnimekoActivity", {})
     direct = components.get("com.jimi.liquidglass.AnimePlayerActivity", {})
     if direct.get("exported") != 0 or "process" in direct or "targetActivity" in direct:

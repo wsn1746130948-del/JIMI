@@ -16,6 +16,43 @@ import prepare
 
 
 class FullHostTests(unittest.TestCase):
+    def test_music_assets_match_and_reject_stale_adapter_or_missing_audio(self):
+        from zipfile import ZipFile
+        folder = ROOT / "extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass/android/src/main/assets/jimi_music"
+        with io.BytesIO() as data, ZipFile(data, "w") as archive:
+            for f in folder.iterdir():
+                if f.is_file():
+                    archive.writestr("assets/jimi_music/" + f.name, f.read_bytes())
+            prepare.validate_music_assets(archive)
+            for name in ("lx_builtin.js", "archive-7.mp3", "archive-36.lrc"):
+                key = "assets/jimi_music/" + name
+                with patch.object(archive, "namelist", return_value=[p for p in archive.namelist() if p != key]):
+                    with self.assertRaisesRegex(ValueError, name):
+                        prepare.validate_music_assets(archive)
+            with patch.object(archive, "read", return_value=b"stale"):
+                with self.assertRaisesRegex(ValueError, "stale JIMI music"):
+                    prepare.validate_music_assets(archive)
+
+    def test_music_service_requires_media_permissions_and_private_process(self):
+        from xml.etree import ElementTree as ET
+        path = ROOT / "extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass/android/src/main/AndroidManifest.xml"
+        namespace = "{http://schemas.android.com/apk/res/android}"
+        prepare.validate_music_service(ET.parse(path).getroot())
+        for field, value in (("exported", "true"), ("process", ":other"),
+                             ("foregroundServiceType", "dataSync"), ("stopWithTask", "false")):
+            manifest = ET.parse(path).getroot()
+            service = next(e for e in manifest.findall("application/service")
+                           if e.get(namespace + "name") == prepare.MUSIC_SERVICE)
+            service.set(namespace + field, value)
+            with self.assertRaisesRegex(ValueError, "playback service"):
+                prepare.validate_music_service(manifest)
+        for permission in prepare.MUSIC_PERMISSIONS:
+            manifest = ET.parse(path).getroot()
+            manifest.remove(next(e for e in manifest.findall("uses-permission")
+                                 if e.get(namespace + "name") == permission))
+            with self.assertRaisesRegex(ValueError, "playback service"):
+                prepare.validate_music_service(manifest)
+
     def test_current_mobile_plugin_keeps_recognition_and_recommendations_without_local_narration(self):
         sources = prepare.plugin_sources(ROOT / "extensions/jimi-update-native/src/flutter/jimi_update_native")
         self.assertIn("android/src/main/assets/models/minimind2/Q4-MiniMind2.gguf", sources)

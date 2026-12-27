@@ -165,6 +165,43 @@
         if (/\.(?:html?|m3u8?|mpd|pls|jpg|jpeg|webp|png|gif|lrc|txt|json|xml)$/i.test(url.split(/[?#]/)[0])) return null;
         return url;
     }
+    // MusicFree 1.0.1+ may return only lines, with either a string or
+    // timed text fragments in original. Adapt this song's existing reply
+    // locally. Never follow the deprecated lrc URL or issue another request.
+    function lyricPayload(value) {
+        if (restricted(value)) return '';
+        const safe = s => typeof s === 'string' && s.length < 75000 && s.trim() &&
+            !/\x00|^\s*(?:<!doctype|<html|(?:https?|file|content):\/\/)/i.test(s) ? s : '';
+        function timeline(field) {
+            if (!Array.isArray(value.lines) || value.lines.length > 5000) return '';
+            const out = [];
+            let size = 0;
+            for (const row of value.lines) {
+                if (restricted(row) || !Number.isFinite(row.start) ||
+                    row.start < 0 || row.start >= 86400000) continue;
+                let text = row[field];
+                if (Array.isArray(text)) {
+                    if (text.length > 300 || text.some(part => !part ||
+                        typeof part.text !== 'string' || part.text.length > 2000)) continue;
+                    text = text.map(part => part.text).join('');
+                }
+                // Text fragments cannot supply a second timestamp, an offset
+                // directive, or a second line pretending to be a cue.
+                if (!safe(text) || text.length > 2000 ||
+                    /[\r\n]|\[\s*(?:offset|\d{1,4}):/i.test(text)) continue;
+                const ms = Math.floor(row.start);
+                const stamp = '[' + String(Math.floor(ms/60000)).padStart(2,'0') + ':' +
+                    String(Math.floor(ms/1000)%60).padStart(2,'0') + '.' +
+                    String(ms%1000).padStart(3,'0') + ']';
+                size += stamp.length + text.length + 1;
+                if (size > 75000) return '';
+                out.push(stamp + text);
+            }
+            return out.join('\n');
+        }
+        return timeline('original') || safe(value.rawLrc) ||
+            timeline('translation') || safe(value.translation) || '';
+    }
     async function run() {
         // Source is a separate function argument. Never interpolate names,
         // lyrics, queries or JSON into executable source.
@@ -185,13 +222,13 @@
             const found = await plugin.search(input.title + ' ' + input.artist, 1, 'lyric');
             const rows = found && Array.isArray(found.data) ? found.data : [];
             const best = rows.slice(0, 32).filter(row =>
-              row && normalized(row.title) === normalized(input.title) &&
+              !restricted(row) && normalized(row.title) === normalized(input.title) &&
               normalized(row.artist) === normalized(input.artist) &&
               Math.abs(Number(row.duration) - input.seconds) <= 2
             ).sort((a,b) => Math.abs(a.duration-input.seconds) - Math.abs(b.duration-input.seconds))[0];
             if (!best) return {lrc:''};
             const match = await plugin.getLyric({...best, platform:plugin.platform});
-            return {lrc: match && typeof match.rawLrc === 'string' ? match.rawLrc.slice(0,75000) : ''};
+            return {lrc: lyricPayload(match)};
         }
         if (input.op === 'search') {
             const found = await plugin.search(input.query, 1, 'music');
@@ -233,10 +270,9 @@
             return url ? {url} : {error:'unavailable'};
         }
         if (input.op === 'lyrics') {
-            if (typeof plugin.getLyric !== 'function') return {lrc:''};
+            if (restricted(input.item) || typeof plugin.getLyric !== 'function') return {lrc:''};
             const value = await plugin.getLyric(input.item);
-            const lrc = value && typeof value.rawLrc === 'string' ? value.rawLrc : '';
-            return {lrc: lrc.length < 75000 ? lrc : ''};
+            return {lrc: lyricPayload(value)};
         }
         return {error:'command'};
     }

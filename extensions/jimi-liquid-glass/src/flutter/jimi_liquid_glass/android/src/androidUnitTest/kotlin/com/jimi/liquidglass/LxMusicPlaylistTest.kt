@@ -26,6 +26,46 @@ class LxMusicPlaylistTest {
     private fun part(vararg songs:JSONObject) = JSONObject().put("type","playListPart_v2")
         .put("data",group(*songs)).toString()
     private fun read(data:String)=LxPlaylist.read(data.byteInputStream())
+
+    @Test fun creditsAndAlbumMatchWithoutChangingTheApprovedItemOrSourceFilter() {
+        val sheet = read(part(
+            track("one", "小站", "录音员、甲", source="kw"),
+            track("two", "小站", "录音员、乙", source="tx")
+        ))
+        for (q in listOf("录音员《小站》", "小站 六月", "六月－小站")) {
+            val result = sheet.matches(q, 1, setOf("tx")).single().getJSONObject("musicInfo")
+            assertEquals("two", result.getString("songmid"))
+            assertEquals("录音员、乙", result.getString("singer"))
+        }
+        assertTrue(sheet.matches("小站 七月").isEmpty())
+        assertTrue(sheet.matches("《》").isEmpty())
+    }
+    @Test fun builtinQualityFilterRunsBeforeCountingAndLimitingWithoutChangingScriptResults() {
+        val premium = Array(6) { n ->
+            track("high$n", source="tx").apply {
+                getJSONObject("meta").put("qualitys", JSONArray().put(JSONObject().put("type","320k")))
+            }
+        }
+        val restricted = track("lossless", source="kg").apply {
+            getJSONObject("meta").put("hash","generic")
+                .put("_qualitys",JSONObject().put("flac",JSONObject().put("hash","lossless")))
+        }
+        val standard = track("valid", source="kg").apply {
+            getJSONObject("meta").put("_qualitys",JSONObject()
+                .put("320k",JSONObject().put("hash","high"))
+                .put("128k",JSONObject().put("hash","standard")))
+        }
+        val sheet = read(part(*premium, restricted, standard, track("unknown", source="mg")))
+        val sites = setOf("tx","kg","mg")
+        assertEquals(mapOf("kg" to 1,"mg" to 1), sheet.builtinCounts(sites))
+        val builtIn = sheet.matches("小站",6,sites,builtin=true)
+        assertEquals(listOf("valid","unknown"), builtIn.map { it.getJSONObject("musicInfo").getString("songmid") })
+        val custom = sheet.matches("小站",9,sites)
+        assertEquals(9,custom.size)
+        assertTrue(custom.first().getJSONObject("musicInfo").getJSONObject("_types").has("320k"))
+        assertTrue(custom[6].getJSONObject("musicInfo").getJSONObject("_types").has("flac"))
+    }
+
     private fun gzip(data:String,paddingBlocks:Int=0):ByteArray {
         val bytes=ByteArrayOutputStream()
         GZIPOutputStream(bytes).use { zip ->

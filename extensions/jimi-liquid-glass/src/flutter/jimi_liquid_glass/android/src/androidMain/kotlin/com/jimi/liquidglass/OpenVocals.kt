@@ -25,6 +25,9 @@ internal class OpenVocal private constructor(
         private val name = Regex("(archive-[0-9]+|fma-[0-9a-f]{16})\\.mp3")
 
         fun read(context: Context): List<OpenSong> {
+            // The public-domain historical recordings have matching local LRCs.
+            // Use the APK audio directly when present, even in airplane mode.
+            val assets = context.assets.list("jimi_music").orEmpty().toSet()
             val root = context.assets.open("jimi_music/open-vocals.json").bufferedReader().use { JSONObject(it.readText()) }
             require(root.getInt("version") == 1 && root.getString("license") == "CC0-1.0")
             val rows = root.getJSONArray("tracks")
@@ -62,7 +65,7 @@ internal class OpenVocal private constructor(
                 require(MusicDocuments.validKey(row.getString("sha")) && row.getLong("ms") in 1000L..900000L)
                 require(listOf(row.getString("title"), vocal.album, vocal.artist).all { it.isNotBlank() && it.length<=180 })
                 OpenSong(file,row.getString("title"),vocal.artist,group,genre,row.getLong("ms"),
-                    0,bytes,bytes,row.getString("sha"),false,vocal)
+                    0,bytes,bytes,row.getString("sha"),genre=="opera" && file in assets,vocal)
             }
         }
     }

@@ -9,7 +9,8 @@
 | 番剧桥接 | [桌面桥接源码](tools/animeko_desktop/JimiDesktopEpisodeBridge.kt) 带 AGPL 标记。见 [Animeko 上游](https://github.com/open-ani/animeko/blob/0aec07af6b4e04ff2a500170ea93368a7ee7ac25/LICENSE.txt) 和 [GNU AGPL v3 全文](LICENSES/AGPL-3.0.txt)。构建脚本生成的桥接文件和外部检出版本也应按各自的标注核对 |
 | 字体和城市数据 | [字体 OFL](assets/fonts/OFL.txt) 和 [ChinaGeoJson 数据的 MIT 声明](jimi_desktop_weather_regions.py) |
 | 模型和推理引擎 | [兴趣模型说明](assets/models/interest-model2vec/NOTICE.txt)、[MiniMind2 说明](extensions/jimi-update-native/src/flutter/jimi_update_native/android/src/main/assets/models/minimind2/NOTICE.txt)、[安全模型](extensions/jimi-update-native/src/flutter/jimi_update_native/android/src/main/assets/secure_group_models/)、[原生依赖许可](extensions/jimi-update-native/src/flutter/jimi_update_native/android/src/main/assets/third_party/) 和 [语音模型说明](extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/README.txt)。模型权重由部署者另行准备 |
-| 音乐 | [内置示例及来源记录](extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass/android/src/main/assets/jimi_music/) 内含 OpenLoFi 的 CC0 声明、曲目清单和时间轴。外接曲库、用户脚本与在线录音按各自授权使用 |
+| 音乐 | [音频来源及许可](extensions/jimi-liquid-glass/ATTRIBUTION.md)列明六首内置 CC0 录音及时间轴的来源。外接曲库、用户脚本与在线录音按各自授权使用 |
+| 洛雪适配 | [内置适配器](extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass/android/src/main/assets/jimi_music/lx_builtin.js)保留 [lyswhut/lx-music-source](https://github.com/lyswhut/lx-music-source) 的 MIT 许可和署名 |
 | 文档处理 | [Word 文档工具说明](tools/policy_doc/NOTICE.txt) |
 | Wired 玻璃效果 | [engine_motion 的来源与移植说明](wired/engine/packages/engine_motion/NOTICE) 和 [Apache 2.0](wired/engine/packages/engine_motion/LICENSE) |
 | Wired 示例 | [图片来源](wired/engine/docs/图片来源.md)中的 Unsplash 相册与 NASA / Bill Anders 地出照片各自保留原有权利。示例机器人由程序构造，Ultra 另有[本机几何测试图生成器](wired/ultra/ARTWORK.md) |

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import 'music_session.dart';
+import 'music_navigation.dart';
 
 /// Keep the same native player across all five tabs. A new account, a switch to
 /// Hydrogen, or disabling Music destroys the owner, including any open routes.
@@ -56,9 +57,10 @@ class _MusicHostState extends State<MusicHost> {
 /// A modal is inserted in the Navigator's overlay, not under the Oxygen tab.
 /// Remove just that route if its account or feature disappears underneath it.
 class MusicRouteGuard extends StatefulWidget {
-  const MusicRouteGuard({super.key, required this.session, required this.child});
+  const MusicRouteGuard({super.key, required this.session, required this.child, this.player = false});
   final MusicSession session;
   final Widget child;
+  final bool player;
 
   @override
   State<MusicRouteGuard> createState() => _MusicRouteGuardState();
@@ -66,6 +68,7 @@ class MusicRouteGuard extends StatefulWidget {
 
 class _MusicRouteGuardState extends State<MusicRouteGuard> {
   ModalRoute<Object?>? _route;
+  MusicNavigation? _nav;
   bool _closing = false;
 
   @override
@@ -80,7 +83,12 @@ class _MusicRouteGuardState extends State<MusicRouteGuard> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _route = ModalRoute.of(context);
+    final next = ModalRoute.of(context);
+    final nav = MusicNavigation.of(context);
+    if (next != _route || nav != _nav) _nav?.unregister(_route);
+    _route = next;
+    _nav = nav;
+    if (next != null) nav.register(next, player: widget.player);
     if (widget.session.closed.value) _close();
   }
 
@@ -94,10 +102,17 @@ class _MusicRouteGuardState extends State<MusicRouteGuard> {
   }
 
   @override
-  Widget build(BuildContext context) => _closing ? const SizedBox.shrink() : widget.child;
+  Widget build(BuildContext context) {
+    if (_closing) return const SizedBox.shrink();
+    if (!widget.player) return widget.child;
+    return ListenableBuilder(listenable: _nav!, child: widget.child,
+      builder: (_, child) => MusicPlayerInsets(
+        bottom: _nav!.hasBall ? 54 : 0, child: child!));
+  }
 
   @override
   void dispose() {
+    _nav?.unregister(_route);
     widget.session.closed.removeListener(_close);
     widget.session.detach();
     super.dispose();

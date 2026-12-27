@@ -17,8 +17,11 @@ internal class MusicProvider private constructor(
     val uri: Uri?, val name: String, val script: String?, val hosts: Set<String>,
     val digest: String, val tracks: List<JSONObject>, val server: MusicLibraryServer? = null,
     val bundled: Boolean = false, val listed: Int = 0, val audius: Boolean = false,
-    val lx: Boolean = false,
+    val lx: Boolean = false, val lxOnline: Boolean = false,
 ) {
+    // Imported JS always has its own document URI. Only a fixed adapter
+    // shipped in this APK can service an online directory or a playlist alone.
+    val lxBuiltin get() = lx && uri == null
     var lxSource: LxMusicSource? = null
         private set
     fun pair(source:LxMusicSource) {
@@ -29,6 +32,10 @@ internal class MusicProvider private constructor(
     // continues to receive only 'hosts', even after a playback grant.
     private val additional = linkedSetOf<String>()
     val mediaHosts get() = hosts + additional
+    // The native public index can only nominate the provider's own HTTPS CDN.
+    // An imported playlist or JS cannot inherit its approval by using the same name.
+    fun publicLxDelivery(host: String): Boolean = lxOnline &&
+        host.endsWith(".kugou.com") && host !in hosts && host != LxPublicSearch.HOST
     fun allowAudio(host: String) {
         require(server == null && !bundled && MusicSourceHttp.publicName(host) && additional.size < 24)
         additional.add(host)
@@ -38,7 +45,7 @@ internal class MusicProvider private constructor(
     // runtime value in the sandbox before saving the new source.
     val lyricsOnly = !lx && script != null && Regex("""['"]?supportedSearchType['"]?\s*:\s*\[\s*['"]lyric['"]\s*,?\s*]""")
         .containsMatchIn(script)
-    val requestsPost = script != null && Regex("""(?:\.\s*post\s*\(|['"]?method['"]?\s*:\s*['"]post['"])""",
+    val requestsPost = !lxBuiltin && script != null && Regex("""(?:\.\s*post\s*\(|['"]?method['"]?\s*:\s*['"]post['"])""",
         RegexOption.IGNORE_CASE).containsMatchIn(script)
     var postAllowed = false
         private set
@@ -54,25 +61,62 @@ internal class MusicProvider private constructor(
     }
 
     fun playlistMatches(query:String): List<JSONObject> {
-        val terms=query.trim().split(Regex("\\s+"))
+        if (query.isBlank()) return tracks
+        val lookup = MusicPlaylistQuery(query)
         return tracks.filter { row ->
-            val title = row.optString("title") + " " + row.optString("artist")
+            val title = MusicPlaylistQuery.fold(row.optString("title"))
+            val artist = MusicPlaylistQuery.fold(row.optString("artist"))
+            if (lookup.pair(title, artist)) return@filter true
             val tags = if (!bundled) "" else {
                 val id=row.getString("id")
                 val group=if ("zoneout" in id) "放空时刻 舒缓 睡眠 放松" else "像素与节拍 像素 游戏"
                 " $id " + id.replace('-',' ') + " $group 音乐 纯音乐"
             }
-            terms.all { (title+tags).contains(it,ignoreCase=true) }
+            // A symbol-only title is searchable literally. Never let an empty
+            // normalized query match the entire playlist or search URL fields.
+            if (lookup.words.isEmpty()) return@filter listOf("title","artist","album")
+                .any { row.optString(it).contains(query.trim()) }
+            val album = MusicPlaylistQuery.fold(row.optString("album"))
+            val aliases = MusicPlaylistQuery.fold(tags)
+            lookup.words.all { it in title || it in artist || it in album || it in aliases }
         }
     }
     fun approvePost(value: Boolean) { postAllowed = requestsPost && value }
     fun summary() = mapOf("id" to digest, "name" to name, "script" to (script != null), "server" to (server != null),
         "requestsPost" to requestsPost, "postAllowed" to postAllowed, "bundled" to bundled,
-        "hosts" to hosts.sorted(), "count" to (lxSource?.count ?: tracks.size),
-        "lyricsOnly" to lyricsOnly,"listed" to listed, "lx" to lx,
-        "audius" to audius)
+        "hosts" to (if (lxOnline) (hosts + LxPublicSearch.HOST) else hosts).sorted(),
+        "count" to (lxSource?.count ?: tracks.size),
+        "lyricsOnly" to lyricsOnly,"listed" to listed, "lx" to lx, "lxBuiltin" to lxBuiltin,
+        "audius" to audius, "lxOnline" to lxOnline)
 
     companion object {
+        internal val builtinSites = mapOf(
+            "kg" to "wwwapi.kugou.com", "tx" to "u.y.qq.com", "mg" to "app.c.nf.migu.cn"
+        )
+
+        val onlineLxId = MusicDocuments.key("jimi/lx/public/kg/1")
+        fun onlineLx(context: Context): MusicProvider {
+            val adapter = context.assets.open("jimi_music/lx_builtin.js").bufferedReader().use { it.readText() }
+            require(LxMusicSource.recognizes(adapter))
+            return MusicProvider(null, "洛雪 · 酷狗", adapter, setOf(builtinSites.getValue("kg")),
+                onlineLxId, emptyList(), lx = true, lxOnline = true)
+        }
+
+        fun builtinLx(context: Context, playlist: LxMusicSource, label: String?): MusicProvider {
+            val platforms = playlist.platforms.sorted()
+            require(platforms.isNotEmpty() && platforms.all { it in builtinSites })
+            val sites = platforms.mapTo(linkedSetOf()) { builtinSites.getValue(it) }
+            val script = context.assets.open("jimi_music/lx_builtin.js").bufferedReader().use { it.readText() }
+            require(script.length in 1..MusicDocuments.MAX_SCRIPT_CHARS && LxMusicSource.recognizes(script))
+            // Reapproval is required if the APK adapter, document, approved
+            // platforms or file digest changed. A copied list stays independent.
+            val id = MusicDocuments.key(listOf("lx_builtin/1", MusicDocuments.key(script),
+                MusicDocuments.key(playlist.document.toString()), playlist.digest,
+                playlist.count.toString(), platforms.joinToString(",")).joinToString("\n"))
+            val name = "内置洛雪 · " + (label?.take(32) ?: "歌单 " + id.take(6))
+            return MusicProvider(null,name,script,sites,id,emptyList(),lx=true).also { it.pair(playlist) }
+        }
+
         fun audius() = MusicProvider(null,"Audius",null,setOf(MusicPublicCatalog.HOST),
             MusicPublicCatalog.key,emptyList(),audius=true)
         // Fixed code embedded in the application. An imported file can
@@ -205,6 +249,12 @@ internal class MusicProvider private constructor(
 
     fun file(row: JSONObject, url: String = row.optString("url")): MusicFile {
         val allowed = mediaHosts.toMutableSet()
+        if (lxOnline) {
+            val target = requireNotNull(MusicSourceHttp.mediaUrl(url))
+            require(publicLxDelivery(target.host))
+            allowed.clear()
+            allowed.add(target.host)
+        }
         val mirrors = mutableListOf<String>()
         val art = row.optString("artwork")
         if (audius) {
@@ -228,7 +278,7 @@ internal class MusicProvider private constructor(
             art.takeIf { MusicSourceHttp.approved(it, if (audius) allowed else hosts) != null }.orEmpty(),
             server, if (server != null) row.getString("id") else "",instrumental=bundled,
             providerId=digest, deliveryHosts=allowed,mirrors=mirrors,album=row.optString("album").take(180),
-            seconds=row.optInt("duration",0).coerceIn(0,86400),preset=bundled || audius)
+            seconds=row.optInt("duration",0).coerceIn(0,86400),preset=bundled || audius || lxOnline)
     }
 }
 
@@ -262,15 +312,18 @@ internal class MusicProviderHost(
                 runCatching { MusicSourceSlot.restore(context,store,it) }.getOrNull()
             }.distinctBy { it.id }.toMutableList()
             val damaged = rows.size != sources.size
-            // Never reorder a user's chosen source or ask them to import the
-            // two catalogues that ship with the app. No network I/O here.
+            // Never reorder a user's chosen source. Presets make no network
+            // requests until a dedicated music search or an explicit opt-in.
+            fun append(source: MusicProvider, localOnly: Boolean) {
+                if (sources.size < MusicDocuments.MAX_SOURCES && sources.none { it.id == source.digest })
+                    sources.add(MusicSourceSlot(MusicAccess(source,ordinary=localOnly)))
+            }
             if (initialize) {
-                fun append(source: MusicProvider, localOnly: Boolean) {
-                    if (sources.size < MusicDocuments.MAX_SOURCES && sources.none { it.id == source.digest })
-                        sources.add(MusicSourceSlot(MusicAccess(source,ordinary=localOnly)))
-                }
                 append(MusicProvider.audius(),false)
                 runCatching { MusicProvider.duru(context) }.getOrNull()?.let { append(it,true) }
+            }
+            if (initialize || store.upgradeLxSearch(rows)) {
+                runCatching { MusicProvider.onlineLx(context) }.getOrNull()?.let { append(it,false) }
             }
             main.post {
                 restoring = false
@@ -287,7 +340,7 @@ internal class MusicProviderHost(
         return value.summary()
     }
 
-    fun pendingLx(id:String) = pending?.takeIf { !closed && it.lx && it.digest==id && it.lxSource==null }
+    fun pendingLx(id:String) = pending?.takeIf { !closed && it.lx && !it.lxBuiltin && it.digest==id && it.lxSource==null }
 
     fun pairLx(source:MusicProvider, list:LxMusicSource):Map<String,Any>? {
         if (pendingLx(source.digest)!==source) return null
@@ -295,9 +348,13 @@ internal class MusicProviderHost(
         return source.summary()
     }
 
-    fun pickDuru(result: MethodChannel.Result) {
+    fun pickDuru(result: MethodChannel.Result) = pickPreset(result, lx = false)
+
+    fun pickPreset(result: MethodChannel.Result, lx: Boolean) {
         io.execute {
-            val item = runCatching { MusicProvider.duru(context) }.getOrNull()
+            val item = runCatching {
+                if (lx) MusicProvider.onlineLx(context) else MusicProvider.duru(context)
+            }.getOrNull()
             main.post {
                 if (closed || item == null) result.success(null)
                 else result.success(stage(item))
@@ -412,7 +469,7 @@ internal class MusicProviderHost(
             return
         }
         val next = MusicSourceSlot.withSource(accesses,access)
-        if (source.script == null) {
+        if (source.script == null || source.lxOnline) {
             commit(next,result)
             return
         }
@@ -452,7 +509,7 @@ internal class MusicProviderHost(
         // Keep only the active queue's handles, not previous searches.
         slots.values.forEach { it.clear() }
         stopLyrics()
-        playback.cancel(keepQueue=true)
+        playback.background()
     }
     fun close() {
         closed = true

@@ -30,9 +30,20 @@ abstract final class LyricCredits {
     if(names.length<2 || names.first.isEmpty) return null;
     return _spellings[MusicNames.key(names.first)];
   }
+
+  /// Search the other official spelling for a sole artist as well. These
+  /// are the same explicit credits already accepted by the match gate;
+  /// never invent an ambiguous romanisation for an unknown Chinese name.
+  static String? alternateSpelling(String artist) {
+    final key = MusicNames.key(artist);
+    return _alternate[key] ?? _spellings[key];
+  }
+
   static const _spellings = <String,String>{
     '周杰伦':'Jay Chou','陈奕迅':'Eason Chan','林俊杰':'JJ Lin','陶喆':'David Tao',
     '王菲':'Faye Wong','温岚':'Landy Wen','汪苏泷':'Silence Wang','蔡依林':'Jolin Tsai',
+    '孙燕姿':'Stefanie Sun','李荣浩':'Ronghao Li','许巍':'Xu Wei','谭咏麟':'Alan Tam',
+    '告五人':'Accusefive','梁心颐':'Lara Liang','杨瑞代':'Gary Yang',
   };
 
   // A subtitle can only expand a single's short title if BOTH releases

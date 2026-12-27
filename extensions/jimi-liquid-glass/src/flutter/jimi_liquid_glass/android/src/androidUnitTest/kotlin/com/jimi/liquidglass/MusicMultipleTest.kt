@@ -94,6 +94,47 @@ class MusicMultipleTest {
         return row["ref"] as String
     }
 
+    @Test fun backgroundPreservesAlreadyHandedOffStreamAndItsStartupConfirmation() {
+        val lead = add(fixture("lead"))
+        val backup = add(fixture("backup"))
+        player.immediate = false
+        playback.start(lead, listOf(backup), reply)
+        slots.values.forEach { it.clear() }
+        playback.background()
+        assertTrue(reply.events.isEmpty())
+        player.onStreamFailure?.invoke(lead, 42L, null)
+        assertEquals(backup to 42L, player.selected.last())
+        player.onStreamPlaying?.invoke(backup)
+        assertEquals(listOf(true), reply.events)
+        playback.cancel()
+    }
+
+    @Test fun compactPlaylistQueriesKeepTheOriginalRefAndOnlyVisibleAudio() {
+        val p = MusicProvider.parse(Uri.parse("content://playlist/names"), """
+            [{"title":"夜 航","artist":"录音员","album":"第１集","duration":210,"url":"https://one.example.invalid/a"},
+             {"title":"夜 航","artist":"小样","album":"第２集","duration":213,"url":"https://one.example.invalid/b"},
+             {"title":"夜 航","artist":"录音员","isPreview":true,"url":"https://one.example.invalid/c"}]
+        """.trimIndent())
+        val slot = MusicSourceSlot(MusicAccess(p))
+        slots[p.digest] = slot
+        val ref = p.reference(p.tracks.first())
+        for (q in listOf("录音员夜航", "夜航录音员", "《夜航》·录音员", "第1集 夜航")) {
+            val result = Reply()
+            slot.matches(context, io, q, false, result, true)
+            val rows = result.events.single() as List<*>
+            assertEquals(q, 1, rows.size)
+            assertEquals(q, ref, (rows.single() as Map<*, *>)["ref"])
+        }
+        assertEquals(2, p.playlistMatches("").size)
+        assertTrue(p.playlistMatches("录音员 第2集").isEmpty())
+        assertTrue(p.playlistMatches("《》").isEmpty())
+        assertTrue(p.playlistMatches("one.example.invalid").isEmpty())
+        playback.start(ref, emptyList(), reply)
+        assertEquals(listOf(true), reply.events)
+        assertEquals(listOf("夜 航"), player.order.map { it.title })
+        assertEquals("https://one.example.invalid/a", player.order.single().uri.toString())
+    }
+
     @Test fun nextFromSingleSearchResultNeverAddsUnrelatedPlaylistItems() {
         val p=MusicProvider.parse(Uri.parse("content://example.invalid/focused.m3u"),
             "#EXTM3U\n#EXTINF:183,测试员 - 清晨\nhttps://song.example.invalid/a.mp3\n"+
@@ -285,14 +326,27 @@ class MusicMultipleTest {
         var host=open()
         try {
             val rows=(messages.last()["sources"] as List<*>).map { it as Map<*,*> }
-            assertEquals(2,rows.size)
+            assertEquals(3,rows.size)
             assertEquals(true,rows[0]["audius"])
             assertEquals(false,rows[0]["ordinary"])
             assertEquals(true,rows[1]["bundled"])
+            assertEquals(true,rows[2]["lxOnline"])
+            assertEquals(false,rows[2]["ordinary"])
+            assertEquals(false,rows[2]["requestsPost"])
+            host.matches(rows[2]["id"] as String,"私人查询",true,reply,true)
+            assertEquals(emptyList<Any>(),reply.events.last())
+            host.matches(rows[2]["id"] as String,"",false,reply,true)
+            assertEquals(emptyList<Any>(),reply.events.last())
             host.matches(rows[1]["id"] as String,"星系",true,reply,true)
             assertEquals("星系相遇",((reply.events.last() as List<*>).single() as Map<*,*>)["title"])
             host.matches(rows[0]["id"] as String,"私人查询",true,reply,true)
             assertEquals(emptyList<Any>(),reply.events.last())
+            host.remove(rows[2]["id"] as String,reply)
+            shadowOf(Looper.getMainLooper()).idle()
+            host.close()
+            host=open()
+            val original=(messages.last()["sources"] as List<*>).map { it as Map<*,*> }
+            assertEquals(rows.take(2),original)
             host.remove(rows[0]["id"] as String,reply)
             shadowOf(Looper.getMainLooper()).idle()
             host.close()
@@ -309,6 +363,31 @@ class MusicMultipleTest {
             assertTrue(messages.none { it["kind"]=="provider" && (it["sources"] as List<*>).isNotEmpty() })
             assertTrue(MusicDocuments(context,MusicDocuments.key("another-scope")).initialSources().second)
         } finally {host.close();output.close()}
+    }
+
+    @Test fun onlineLxIsAccountScopedAndRestoresWithoutPlaylistOrAnyScriptGrant() {
+        val source = MusicProvider.onlineLx(context)
+        val root = store
+        assertEquals(setOf("wwwapi.kugou.com"), source.hosts)
+        assertTrue(source.lxOnline)
+        assertNull(source.uri)
+        assertNull(source.lxSource)
+        root.saveSources(listOf(MusicAccess(source)), presetsConfigured = true)
+        val saved = root.sourceList().single()
+        assertEquals("lx_online", saved.getString("preset"))
+        assertFalse(saved.has("uri") || saved.has("lxList") || saved.has("library"))
+        val restored = MusicSourceSlot.restore(context,root,saved)
+        assertEquals(source.digest,restored.id)
+        assertFalse(restored.access.ordinary)
+        assertFalse(restored.provider.postAllowed)
+        val row=JSONObject().put("title","测试").put("id","opaque")
+        val good=source.file(row,"https://media.kugou.com/demo.mp3")
+        assertEquals(setOf("media.kugou.com"),good.deliveryHosts)
+        for (bad in listOf("http://media.kugou.com/demo.mp3","https://notkugou.com/demo.mp3",
+                "https://cdn.kugou.com.example.invalid/track","https://songsearch.kugou.com/demo")) {
+            assertTrue(runCatching { source.file(row,bad) }.isFailure)
+        }
+        assertTrue(MusicDocuments(context,MusicDocuments.key("new-account")).sourceList().isEmpty())
     }
 
     @Test fun podcastWebPageAndImageLinksAreNotSongs() {
@@ -338,8 +417,8 @@ class MusicMultipleTest {
             host.restore()
             shadowOf(Looper.getMainLooper()).idle()
             val sourceList=(messages.last()["sources"] as List<*>).map { it as Map<*,*> }
-            assertEquals(listOf(p.digest,online.digest),sourceList.map { it["id"] })
-            assertEquals(listOf(true,false),sourceList.map { it["ordinary"] })
+            assertEquals(listOf(p.digest,online.digest,MusicProvider.onlineLxId),sourceList.map { it["id"] })
+            assertEquals(listOf(true,false,false),sourceList.map { it["ordinary"] })
             assertTrue(messages.any {it["reason"]=="sourceChanged"})
             // No network call when an unapproved provider is queried by general search.
             host.matches(online.digest,"夏天",true,reply)
@@ -347,6 +426,9 @@ class MusicMultipleTest {
             host.prefer(online.digest,reply)
             shadowOf(Looper.getMainLooper()).idle()
             assertEquals("audius",root.sourceList().first().getString("preset"))
+            host.remove(MusicProvider.onlineLxId,reply)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(listOf("audius","duru"),root.sourceList().map { it.getString("preset") })
             host.remove(online.digest,reply)
             shadowOf(Looper.getMainLooper()).idle()
             assertEquals("duru",root.sourceSettings()!!.getString("preset"))
