@@ -1,0 +1,12 @@
+Hydrogen bottom navigation material
+Copyright 2025 Kyant. Distributed under the Apache License 2.0 (see LICENSE).
+Upstream AndroidLiquidGlass https://github.com/Kyant0/AndroidLiquidGlass
+Revision 65ab177e90e5c1d8c62e70cf7755841982da65f6
+
+JIMI translated the lens and highlight shaders to Flutter GLSL and adapted
+LiquidBottomTabs to Dart. This port uses JIMI's liquid.frag, highlight.frag,
+liquid_surface.dart and liquid_tabs.dart from jimi-liquid-glass.
+
+wired changes include a shared filtered GlassScene texture, local-coordinate
+refraction and dispersion, a clipped active glyph map and bounded geometry for
+three to five tabs. The included Apache license covers the derived portions.

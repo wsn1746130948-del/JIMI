@@ -8,9 +8,9 @@ dependencies:
   flutter:
     sdk: flutter
   engine_core:
-    path: ../../../Wired引擎/wired_v0.13.0/packages/engine_core
+    path: ../../wired/engine/packages/engine_core
   engine_motion:
-    path: ../../../Wired引擎/wired_v0.13.0/packages/engine_motion
+    path: ../../wired/engine/packages/engine_motion
   jimi_liquid_glass:
     path: ../jimi-liquid-glass/src/flutter/jimi_liquid_glass
 dev_dependencies:

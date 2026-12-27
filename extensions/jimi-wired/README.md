@@ -1,6 +1,6 @@
 # JIMI 和 wired 的 Flutter 开发接入
 
-这个本地包把 wired 的页面转场接到 JIMI 的玻璃材质刷新接口。它直接依赖相邻的 `jimi-liquid-glass` 原始 Flutter 扩展和 `D:\Wired引擎\wired_v0.13.0\packages` 下的两个 Dart 包。两个仓库应位于同一父目录，移动时保持 `ai code` 和 `Wired引擎` 的相对位置。升级引擎时核对 [pubspec.yaml](pubspec.yaml) 的两个路径。
+这个开发包把 Wired 的页面转场进度传给 JIMI 的玻璃材质刷新接口。它通过仓库内的相对路径引用 [engine_core](../../wired/engine/packages/engine_core)、[engine_motion](../../wired/engine/packages/engine_motion) 和 [jimi-liquid-glass](../jimi-liquid-glass)。克隆 JIMI 一次即可运行示例。依赖声明见 [pubspec.yaml](pubspec.yaml)。
 
 ## 运行
 

@@ -1,0 +1,12 @@
+name: engine_cache
+description: Account-scoped memory and optional file caches for replaceable resources.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: '>=3.6.0 <4.0.0'
+dependencies:
+  engine_core:
+    path: ../engine_core
+  crypto: ^3.0.7
+dev_dependencies:
+  test: ^1.25.0

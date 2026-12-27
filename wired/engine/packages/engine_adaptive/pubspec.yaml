@@ -1,0 +1,14 @@
+name: engine_adaptive
+description: Runtime frame budgets and memory pressure for wired with an optional Flutter observer.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: '>=3.7.0 <4.0.0'
+dependencies:
+  engine_core:
+    path: ../engine_core
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter

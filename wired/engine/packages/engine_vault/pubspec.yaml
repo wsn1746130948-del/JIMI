@@ -1,0 +1,11 @@
+name: engine_vault
+description: Account-scoped secure storage contract and lifecycle for engine_core.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: '>=3.7.0 <4.0.0'
+dependencies:
+  engine_core:
+    path: ../engine_core
+dev_dependencies:
+  test: ^1.25.0

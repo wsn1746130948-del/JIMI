@@ -1,0 +1,15 @@
+name: wired_custom_host
+description: Flutter-owned coffee calculator using only the wired core.
+publish_to: none
+environment:
+  sdk: '>=3.6.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  engine_core:
+    path: ../packages/engine_core
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true

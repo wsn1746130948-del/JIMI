@@ -1,0 +1,11 @@
+name: engine_performance
+description: Host-driven character behavior and damped secondary motion for wired.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: '>=3.6.0 <4.0.0'
+dependencies:
+  engine_core:
+    path: ../engine_core
+dev_dependencies:
+  test: ^1.25.0

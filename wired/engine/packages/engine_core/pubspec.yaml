@@ -1,0 +1,10 @@
+name: engine_core
+description: Independent Dart module lifecycle and typed service registry.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: '>=3.6.0 <4.0.0'
+dependencies:
+  pub_semver: ^2.1.4
+dev_dependencies:
+  test: ^1.25.0

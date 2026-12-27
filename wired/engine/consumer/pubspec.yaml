@@ -1,0 +1,16 @@
+name: glass_consumer
+description: Independent Flutter consumer of the wired shared glass controls.
+publish_to: none
+version: 0.3.0
+environment:
+  sdk: '>=3.7.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  engine_motion:
+    path: ../packages/engine_motion
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true

@@ -1,0 +1,19 @@
+name: engine_character
+description: Composable character performance, gesture and rendering for wired.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: '>=3.7.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  engine_core:
+    path: ../engine_core
+  engine_3d:
+    path: ../engine_3d
+  engine_performance:
+    path: ../engine_performance
+  vector_math: ^2.2.0
+dev_dependencies:
+  flutter_test:
+    sdk: flutter

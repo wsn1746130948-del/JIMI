@@ -1,0 +1,21 @@
+name: engine_database
+description: Scoped versioned SQLite records for wired, with a native Android adapter.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: '>=3.7.0 <4.0.0'
+  flutter: '>=3.29.0'
+dependencies:
+  engine_core:
+    path: ../engine_core
+  flutter:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: dev.wired.database
+        pluginClass: WiredDatabasePlugin

@@ -1,0 +1,20 @@
+name: engine_resources
+version: 0.1.0
+description: Optional coordination of scoped cache, request scheduling and adaptive budgets.
+publish_to: none
+environment:
+  sdk: '>=3.7.0 <4.0.0'
+dependencies:
+  engine_core:
+    path: ../engine_core
+  engine_network:
+    path: ../engine_network
+  engine_scheduler:
+    path: ../engine_scheduler
+  engine_cache:
+    path: ../engine_cache
+  engine_adaptive:
+    path: ../engine_adaptive
+dev_dependencies:
+  flutter_test:
+    sdk: flutter

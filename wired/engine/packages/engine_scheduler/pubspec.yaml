@@ -1,0 +1,12 @@
+name: engine_scheduler
+description: Bounded priority work and cooperative cancellation for wired hosts.
+version: 0.1.0
+publish_to: none
+environment:
+  sdk: '>=3.6.0 <4.0.0'
+dependencies:
+  engine_core:
+    path: ../engine_core
+dev_dependencies:
+  test: ^1.25.0
+  fake_async: ^1.3.3

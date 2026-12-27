@@ -1,0 +1,24 @@
+name: engine_motion
+description: Reversible shared-element transitions and interactive glass for Flutter hosts.
+version: 0.8.0
+publish_to: none
+environment:
+  sdk: '>=3.6.0 <4.0.0'
+  flutter: '>=3.44.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  engine_core:
+    path: ../engine_core
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  assets:
+    - doc/manual/
+  shaders:
+    - shaders/glass_lens.frag
+    - shaders/liquid_glass.frag
+    - shaders/glass_control.frag
+    - shaders/hydrogen_tabs.frag
+    - shaders/glass_fusion.frag

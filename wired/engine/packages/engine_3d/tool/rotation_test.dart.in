@@ -1,0 +1,125 @@
+// The runner stages this test in build/<temp>/ with an independent copy of
+// the reference library. Both renderers borrow one image and the same mesh.
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:engine_3d/engine_3d.dart';
+import 'package:engine_core/engine_core.dart';
+import 'package:flutter/foundation.dart' show listEquals;
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import '../../../../example/lib/portrait_mesh.dart';
+import 'before/engine_3d.dart' as old;
+
+const _size = Size(520, 890);
+const _frames = 72;
+
+Future<Uint8List> _pixels(ui.Picture picture) async {
+  final image =
+      await picture.toImage(_size.width.toInt(), _size.height.toInt());
+  try {
+    final data = await image.toByteData(format: ui.ImageByteFormat.rawRgba);
+    return Uint8List.sublistView(data!);
+  } finally {
+    image.dispose();
+  }
+}
+
+void main() {
+  test('rotate two versions, alternate order, compare sampled RGBA', () async {
+    final current = EngineCore()..register(ModelModule());
+    final previous = EngineCore()..register(old.ModelModule());
+    await current.start();
+    await previous.start();
+    addTearDown(current.stop);
+    addTearDown(previous.stop);
+    final renderer = current.service<ModelRenderer>() as PreparedModelRenderer;
+    final reference =
+        previous.service<old.ModelRenderer>() as old.PreparedModelRenderer;
+    final codec = await ui.instantiateImageCodec(
+      await File('../../example/assets/model/portrait.jpg').readAsBytes(),
+    );
+    final image = (await codec.getNextFrame()).image;
+    codec.dispose();
+    addTearDown(image.dispose);
+    final wire = Platform.environment['WIRE'] == '1';
+    for (final (name, source) in [
+      ('smile', portraitMesh),
+      ('serious', seriousPortraitMesh),
+    ]) {
+      final mesh = Mesh(
+        vertices: source.vertices,
+        triangles: source.triangles,
+        texCoords: source.texCoords,
+        texture: image,
+        lighting: MeshLighting.portrait,
+        focus: const Vec3(0, 5.50, .12),
+        radius: 1.92,
+        groundY: source.groundY,
+      );
+      final orig = old.Mesh(
+        vertices: mesh.vertices.map((v) => old.Vec3(v.x, v.y, v.z)),
+        triangles:
+            mesh.triangles.map((f) => old.Triangle(f.a, f.b, f.c, f.color)),
+        texCoords: mesh.texCoords!.map((v) => old.Vec2(v.x, v.y)),
+        texture: image,
+        lighting: old.MeshLighting.portrait,
+        focus: old.Vec3(mesh.focus.x, mesh.focus.y, mesh.focus.z),
+        radius: mesh.radius,
+        groundY: mesh.groundY,
+      );
+      await renderer.prepare(mesh);
+      await reference.prepare(orig);
+      final results = [<int>[], <int>[]];
+      int matches = 0;
+      for (var i = -24; i < _frames; i++) {
+        final yaw = 2 * math.pi * i / _frames;
+        final pitch = .27 * math.sin(4 * math.pi * i / _frames);
+        final camera = ModelController(yaw: yaw, pitch: pitch, zoom: 2.22);
+        final oldCamera =
+            old.ModelController(yaw: yaw, pitch: pitch, zoom: 2.22);
+        Uint8List? first;
+        for (final k in i.isOdd ? const [0, 1] : const [1, 0]) {
+          final rec = ui.PictureRecorder();
+          final canvas = Canvas(rec);
+          final timer = Stopwatch()..start();
+          if (k == 0) {
+            reference.paint(canvas, _size, orig, oldCamera, wireframe: wire);
+          } else {
+            renderer.paint(canvas, _size, mesh, camera, wireframe: wire);
+          }
+          final picture = rec.endRecording();
+          timer.stop();
+          if (i >= 0) results[k].add(timer.elapsedMicroseconds);
+          try {
+            if (i >= 0 && i % 6 == 0) {
+              final bytes = await _pixels(picture);
+              if (first != null) {
+                expect(listEquals(bytes, first), isTrue,
+                    reason: '$name frame $i');
+                matches++;
+              }
+              first = bytes;
+            }
+          } finally {
+            picture.dispose();
+          }
+        }
+        oldCamera.dispose();
+        camera.dispose();
+      }
+      debugPrint(
+          '$name wire=$wire faces=${mesh.triangles.length} vertices=${mesh.vertices.length} RGBA matched=$matches');
+      expect(matches, _frames ~/ 6);
+      for (final (k, times) in results.indexed) {
+        times.sort();
+        int quantile(int p) => times[(times.length * p / 100).ceil() - 1];
+        debugPrint(
+            '${k == 0 ? "before" : "after"} n=${times.length} p50=${quantile(50)} us p95=${quantile(95)} us');
+      }
+    }
+  }, timeout: const Timeout(Duration(minutes: 4)));
+}

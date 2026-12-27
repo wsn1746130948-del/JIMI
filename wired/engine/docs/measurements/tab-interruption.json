@@ -1,0 +1,297 @@
+{
+  "scope": "Offline component measurement. Static page children. No user files, network, device FPS or elapsed time measurements.",
+  "clock": "Simulated frame deltas, 390x844 logical pixels, DPR 1. Five warmed page slots. Programmatic changes at ~83 ms intervals.",
+  "metrics": {
+    "maxActive": "Maximum simultaneous TickerMode-enabled child pages",
+    "pulses": "Aggregate enabled LiquidMotionScope listener notifications, one listener per page.",
+    "bodyBuilds": "Simple PageBody.build calls after warmup.",
+    "firstOpenTickAfterReverse": "Simulated 16667 microsecond steps from second intent until tap gate opened. 600 ms sample at step 36.",
+    "gate": "PrimaryNavigationGate with synthetic taps. endOfFrame uses MotionHost.onTransitionEnd; onSettledOnly intentionally reproduces the unsuitable mapping."
+  },
+  "before": [
+    {
+      "hz": 60,
+      "wired": true,
+      "first": 1,
+      "single": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 2,
+        "pulses": 56,
+        "bodyBuilds": 0,
+        "committed": [
+          4
+        ],
+        "flowOutcomes": [
+          "4:settled"
+        ]
+      },
+      "reverse": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 2,
+        "pulses": 20,
+        "bodyBuilds": 0,
+        "committed": [],
+        "flowOutcomes": [
+          "4:superseded",
+          "0:settled"
+        ]
+      },
+      "different": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 5,
+        "pulses": 200,
+        "bodyBuilds": 0,
+        "committed": [
+          2
+        ],
+        "flowOutcomes": [
+          "4:superseded",
+          "1:superseded",
+          "3:superseded",
+          "2:settled"
+        ]
+      },
+      "burst": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 5,
+        "pulses": 125,
+        "bodyBuilds": 0,
+        "committed": [],
+        "flowOutcomes": [
+          "4:superseded",
+          "1:superseded",
+          "3:superseded",
+          "2:superseded",
+          "0:settled"
+        ]
+      }
+    },
+    {
+      "hz": 120,
+      "wired": true,
+      "first": 1,
+      "single": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 2,
+        "pulses": 108,
+        "bodyBuilds": 0,
+        "committed": [
+          4
+        ],
+        "flowOutcomes": [
+          "4:settled"
+        ]
+      },
+      "reverse": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 2,
+        "pulses": 32,
+        "bodyBuilds": 0,
+        "committed": [],
+        "flowOutcomes": [
+          "4:superseded",
+          "0:settled"
+        ]
+      },
+      "different": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 5,
+        "pulses": 375,
+        "bodyBuilds": 0,
+        "committed": [
+          2
+        ],
+        "flowOutcomes": [
+          "4:superseded",
+          "1:superseded",
+          "3:superseded",
+          "2:settled"
+        ]
+      },
+      "burst": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 5,
+        "pulses": 220,
+        "bodyBuilds": 0,
+        "committed": [],
+        "flowOutcomes": [
+          "4:superseded",
+          "1:superseded",
+          "3:superseded",
+          "2:superseded",
+          "0:settled"
+        ]
+      }
+    }
+  ],
+  "after": [
+    {
+      "hz": 60,
+      "wired": true,
+      "first": 1,
+      "single": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 2,
+        "pulses": 56,
+        "bodyBuilds": 0,
+        "committed": [
+          4
+        ],
+        "flowOutcomes": [
+          "4:settled"
+        ]
+      },
+      "reverse": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 2,
+        "pulses": 20,
+        "bodyBuilds": 0,
+        "committed": [],
+        "flowOutcomes": [
+          "4:superseded",
+          "0:settled"
+        ]
+      },
+      "different": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 2,
+        "pulses": 98,
+        "bodyBuilds": 0,
+        "committed": [
+          2
+        ],
+        "flowOutcomes": [
+          "4:superseded",
+          "1:superseded",
+          "3:superseded",
+          "2:settled"
+        ]
+      },
+      "burst": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 2,
+        "pulses": 68,
+        "bodyBuilds": 0,
+        "committed": [],
+        "flowOutcomes": [
+          "4:superseded",
+          "1:superseded",
+          "3:superseded",
+          "2:superseded",
+          "0:settled"
+        ]
+      }
+    },
+    {
+      "hz": 120,
+      "wired": true,
+      "first": 1,
+      "single": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 2,
+        "pulses": 108,
+        "bodyBuilds": 0,
+        "committed": [
+          4
+        ],
+        "flowOutcomes": [
+          "4:settled"
+        ]
+      },
+      "reverse": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 2,
+        "pulses": 32,
+        "bodyBuilds": 0,
+        "committed": [],
+        "flowOutcomes": [
+          "4:superseded",
+          "0:settled"
+        ]
+      },
+      "different": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 2,
+        "pulses": 180,
+        "bodyBuilds": 0,
+        "committed": [
+          2
+        ],
+        "flowOutcomes": [
+          "4:superseded",
+          "1:superseded",
+          "3:superseded",
+          "2:settled"
+        ]
+      },
+      "burst": {
+        "mounted": 5,
+        "alive": 5,
+        "maxActive": 2,
+        "pulses": 118,
+        "bodyBuilds": 0,
+        "committed": [],
+        "flowOutcomes": [
+          "4:superseded",
+          "1:superseded",
+          "3:superseded",
+          "2:superseded",
+          "0:settled"
+        ]
+      }
+    }
+  ],
+  "gate": [
+    {
+      "variant": "original",
+      "firstOpenTickAfterReverse": 28,
+      "finished": [
+        0
+      ],
+      "acceptedAt600ms": 1,
+      "acceptedAt1250ms": 1
+    },
+    {
+      "variant": "onSettledOnly",
+      "firstOpenTickAfterReverse": 72,
+      "finished": [],
+      "acceptedAt600ms": 0,
+      "acceptedAt1250ms": 1
+    },
+    {
+      "variant": "latestOutcome",
+      "firstOpenTickAfterReverse": 3,
+      "finished": [
+        0
+      ],
+      "acceptedAt600ms": 1,
+      "acceptedAt1250ms": 1
+    },
+    {
+      "variant": "endOfFrame",
+      "firstOpenTickAfterReverse": 3,
+      "finished": [
+        0
+      ],
+      "acceptedAt600ms": 1,
+      "acceptedAt1250ms": 1
+    }
+  ],
+  "referenceSameAsOptOut": true,
+  "postRunsMatch": true
+}

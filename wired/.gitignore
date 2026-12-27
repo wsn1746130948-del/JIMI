@@ -1,0 +1,24 @@
+# Local development output and device-only material
+.checks/
+.dart_tool/
+build/
+.flutter-plugins*
+.gradle/
+local.properties
+GeneratedPluginRegistrant.*
+__pycache__/
+*.apk
+*.aab
+*.keystore
+*.jks
+*.p12
+*.secret
+key.properties
+.local/
+*.orig
+/evidence/
+/engine/evidence/
+/engine/example/assets/model/portrait.jpg
+/ultra/assets/*.png
+# Package locks are part of the tested example environments.
+!**/pubspec.lock
