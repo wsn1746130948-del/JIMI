@@ -1,8 +1,10 @@
 # JIMI
 
-[简体中文](README.md) · [Architecture](docs/ARCHITECTURE.md) · [Source map](docs/SOURCE_GUIDE.md) · [Changes](CHANGELOG.md)
+[简体中文](README.md) · [Architecture](docs/ARCHITECTURE.md) · [Source map](docs/SOURCE_GUIDE.md) · [Changes](CHANGELOG.md) · [Development history](docs/HISTORY.md)
 
-JIMI combines messaging, group conversations, search, optional AI assistance, and saved items in a self-hosted system. Its Android client offers two modes. Hydrogen focuses on chat and search. Oxygen adds a feed, weather and music.
+JIMI is a self-hosted messenger for Android and Windows. People can chat one-to-one or in groups, search for content, and ask the optional AI assistant questions. Administrators run the server on Windows and pair an Android device to manage accounts, respond to feedback, and turn features on or off.
+
+The Android client has two modes. **Hydrogen** keeps chat, search, and personal settings in the navigation bar. **Oxygen** adds a feed with photos and videos, weather, and music. Switching modes keeps the same account and local data.
 
 | Component | Source | Stack |
 | --- | --- | --- |

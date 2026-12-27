@@ -1,10 +1,10 @@
 # JIMI
 
-[English](README.en.md) · [开发指南](docs/LOCAL_DEVELOPMENT.md) · [构建与测试](docs/BUILD_TEST.md) · [版本记录](CHANGELOG.md)
+[English](README.en.md) · [开发指南](docs/LOCAL_DEVELOPMENT.md) · [构建与测试](docs/BUILD_TEST.md) · [版本记录](CHANGELOG.md) · [开源前的开发记录](docs/HISTORY.md)
 
-JIMI 是一套面向 Android 和 Windows 的即时通信工具。你可以在同一个账号下使用私聊、群聊、联网搜索、AI 对话和收藏，也可以自行部署服务端并从手机管理。
+JIMI 是一套可自行部署的即时通信软件。用户可以在 Android 和 Windows 上私聊、加入群聊、搜索内容，也可以向 AI 助手小基米提问。管理员在 Windows 上运行服务端，配对安卓管理端后，就能在手机上处理反馈、管理账号和调整功能开关。
 
-安卓客户端提供 Hydrogen 和 Oxygen 两种模式。Hydrogen 保留聊天、搜索和个人设置。Oxygen 另有生活、信息流和音乐入口。两种模式共用账号和本机数据。
+安卓客户端有两种模式。**Hydrogen** 保留聊天、搜索和个人设置三个入口。切换到 **Oxygen** 后，还可以浏览图文和视频、查看天气、听音乐。两种模式共用账号和本机数据。
 
 ## 从哪里开始
 
