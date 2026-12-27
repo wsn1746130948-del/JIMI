@@ -105,13 +105,13 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(build_apk.main(["--check-only", "--allow-missing-voice-model"]), 0)
 
     def test_expands_patterns_and_keeps_plugin_sources_out_of_app_zip(self):
-        for name in ("extensions", "previews"):
+        for name in ("extensions", "previews", "wired"):
             (self.root / name).mkdir(exist_ok=True)
         for name in ("jimitalk(refresh).before-test.py", "signing.pem", "serve plus.spec", ".env.local",
                      "windows_module_demo.py"):
             (self.root / name).touch()
         excluded = build_apk.packaging_exclusions(self.root)
-        for name in ("extensions", "previews", "signing.pem", ".env.local", "serve plus.spec", "windows_module_demo.py",
+        for name in ("extensions", "previews", "wired", "signing.pem", ".env.local", "serve plus.spec", "windows_module_demo.py",
                      "jimitalk(refresh).before-test.py", ".git", "tests", "jimi_server_runtime.py", "logs"):
             self.assertIn(name, excluded)
         self.assertNotIn("jimi_update_trust.json", excluded)

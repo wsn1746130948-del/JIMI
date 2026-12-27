@@ -2,6 +2,12 @@
 
 本页面向下一位维护者。入口和参数以仓库当前源码为依据；命令中的待确认发布值不是可直接沿用的发行配置。只做注释、文档或本地 UI 验证时，不生成、安装、发布 APK，不启动生产服务，也不调用真实账号、聊天服务器或付费 AI。
 
+## Wired 的独立测试
+
+从仓库根目录运行 `pwsh -File wired/check.ps1` 检查本机有缓存的 JIMI 转场示例。首次解析依赖可加 `-Online`，完整引擎检查另加 `-Full`。Ultra 的几何测试图须先在本机生成。详见[分项目检查](../wired/README.md)和 [Ultra 构建边界](../wired/ultra/README.md)。
+
+普通 Android 客户端的 `app.zip` 在 [pyproject.toml](../pyproject.toml) 和 [build_apk.py](../build_apk.py) 中都排除了 `wired/`。保持该目录独立，防止把桌面实验、测试工具和本机试用资源带入常规发行包。
+
 ## 1. 开始工作与解释器
 
 普通 APK 与完整宿主共用 `build_apk.verify_apk`，从编译后的 manifest 校验应用 ID 为 `com.flet.jimi`。应用内交给系统安装前，原生更新桥还会核对包名和签名兼容性。发布时沿用原签名身份，以便 Android 将新版本覆盖到原应用并保留登录期和加密群密钥。

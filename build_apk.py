@@ -188,7 +188,7 @@ def packaging_exclusions(root: Path) -> list[str]:
     excluded = set(configured) - root_patterns
     # CLI --exclude overrides the TOML list. Merge first and expand patterns
     # ourselves; serious_python compares each argument to a literal path.
-    excluded.update({"extensions", "previews", "tools/animeko_full", "tools/animeko_desktop",
+    excluded.update({"extensions", "previews", "wired", "tools/animeko_full", "tools/animeko_desktop",
                      "tools/build_jimi_windows.py", "tools/prepare_offline_tts_model.py",
                      "tools/vendor_qwen_speech.py", "tools/prepare_qwen_shaders.py", "requirements-desktop.txt",
                      "build", "build_apk.py", "apk_delta_report.py", "assets/app_icons",

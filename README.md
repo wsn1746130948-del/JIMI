@@ -17,6 +17,15 @@ JIMI 是一套面向 Android 和 Windows 的即时通信工具。你可以在同
 
 先阅读[架构图和数据流](docs/ARCHITECTURE.md)。如果准备修改某项功能，可以直接查[源码索引](docs/SOURCE_GUIDE.md)。[服务端与管理端说明](docs/SERVER_REMOTE.md)解释了账号、权限和存储位置。
 
+## Wired 系列
+
+JIMI 仓库同时维护两个可单独测试的项目。
+
+- **[Wired 引擎](wired/engine/)** 提供 20 个 Dart 和 Flutter 包。可以从转场、玻璃控件和 3D 交互开始，也可以只用缓存、调度或媒体播放模块。[JIMI 转场示例](extensions/jimi-wired/)展示了如何让动画和玻璃效果跟随同一个进度。
+- **[Wired Ultra](wired/ultra/)** 是 JIMI 的 Android 桌面实验。它把设备助手、消息入口和快捷设置带到主屏。公开版可以离线运行桌面测试，完整安装包仍需匹配的 30123 宿主。
+
+[项目入口、版本和提交记录](wired/README.md)
+
 ## 先在本机验证
 
 在 Windows PowerShell 进入仓库根目录，使用 Python 3.12 和 Node.js 运行一组无需登录的测试。

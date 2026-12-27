@@ -2,6 +2,10 @@
 
 先读 [根目录说明](../README.md) 和 [仓库约束](../CONTRIBUTING.md)。需要沿一个操作从界面追到存储或原生实现时，使用[按任务读源码](SOURCE_GUIDE.md)。以下描述仓库中可定位的实现，实际部署情况另行确认。
 
+## Wired 源码位置
+
+[Wired 引擎](../wired/engine/)和 [Wired Ultra](../wired/ultra/)归属 JIMI，分别有独立的依赖清单、示例和检查方法。引擎包含可组合的 Dart 与 Flutter 包。[开发适配器](../extensions/jimi-wired/)和 Ultra 都通过相对路径引用核心与动效包。发布普通手机版不会启动 Ultra 或改变系统桌面。
+
 ## 1. 系统关系
 
 ```mermaid

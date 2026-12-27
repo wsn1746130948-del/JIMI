@@ -11,5 +11,8 @@
 | 模型和推理引擎 | [兴趣模型说明](assets/models/interest-model2vec/NOTICE.txt)、[MiniMind2 说明](extensions/jimi-update-native/src/flutter/jimi_update_native/android/src/main/assets/models/minimind2/NOTICE.txt)、[安全模型](extensions/jimi-update-native/src/flutter/jimi_update_native/android/src/main/assets/secure_group_models/)、[原生依赖许可](extensions/jimi-update-native/src/flutter/jimi_update_native/android/src/main/assets/third_party/) 和 [语音模型说明](extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/README.txt)。模型权重由部署者另行准备 |
 | 音乐 | [内置示例及来源记录](extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass/android/src/main/assets/jimi_music/) 内含 OpenLoFi 的 CC0 声明、曲目清单和时间轴。外接曲库、用户脚本与在线录音按各自授权使用 |
 | 文档处理 | [Word 文档工具说明](tools/policy_doc/NOTICE.txt) |
+| Wired 玻璃效果 | [engine_motion 的来源与移植说明](wired/engine/packages/engine_motion/NOTICE) 和 [Apache 2.0](wired/engine/packages/engine_motion/LICENSE) |
+| Wired 示例 | [图片来源](wired/engine/docs/图片来源.md)中的 Unsplash 相册与 NASA / Bill Anders 地出照片各自保留原有权利。示例机器人由程序构造，Ultra 另有[本机几何测试图生成器](wired/ultra/ARTWORK.md) |
+| Gradle Wrapper | 两个 Android 示例保留了 Gradle Wrapper 脚本、校验过的引导 JAR 及发行包校验值。参见 [Gradle 版本校验表](https://gradle.org/release-checksums/) 和 [Apache 2.0](wired/engine/packages/engine_motion/LICENSE) |
 
 Third-party code, data, fonts and samples keep their respective licenses. Check the notices with the exact versions and components you distribute, including generated integrations. Model weights, third-party source plugins and commercial music catalogs are not part of this snapshot.

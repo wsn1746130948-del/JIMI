@@ -35,7 +35,7 @@ module = "jimitalk_phone"
 # and checks the output with the same inventory reader as the update publisher.
 exclude = [
     ".git", ".gitignore", ".idea", ".venv", "venv", ".flet", "__pycache__",
-    "build", "build_templates", "dist", "extensions", "previews", "tests", "docs", "tools/animeko_full",
+    "build", "build_templates", "dist", "extensions", "previews", "wired", "tests", "docs", "tools/animeko_full",
     "tools/animeko_desktop", "tools/build_jimi_windows.py", "tools/prepare_offline_tts_model.py", "tools/vendor_qwen_speech.py", "tools/prepare_qwen_shaders.py", "requirements-desktop.txt",
     # Launcher/splash use Android resources; these unreferenced originals stay in source only.
     "tools/policy_doc", "jimi_policy_legacy.py", "jimi_policy_word_charts.py", "jimi_policy_docx_layout.py", "jimi_policy_documents.py", "jimi_policy_render.py",

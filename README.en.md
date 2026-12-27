@@ -11,6 +11,13 @@ JIMI combines messaging, group conversations, search, optional AI assistance, an
 | Windows server | [123.py](123.py) | Flask, CustomTkinter |
 | Android administration | [jimi_remote_control.py](jimi_remote_control.py) | Flet and paired devices |
 
+## Wired projects
+
+- **[Wired Engine](wired/engine/)** provides 20 Dart and Flutter packages for motion, rendering, scheduling, media and storage. The [JIMI adapter](extensions/jimi-wired/) shows how a page transition and glass effects can share the same animation progress.
+- **[Wired Ultra](wired/ultra/)** is an experimental Android home screen for JIMI with an assistant, messaging shortcuts and device controls. Its UI tests run independently. Packaging the combined app requires the matching 30123 host.
+
+See the [project guide and development history](wired/README.md).
+
 ## Try the offline tests
 
 From the repository root on Windows, use Python 3.12 and Node.js.
