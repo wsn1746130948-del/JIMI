@@ -41,4 +41,8 @@ node --test tests/music_lx_host.test.cjs tests/music_provider_host.test.cjs test
 
 [贡献指南](CONTRIBUTING.md) · [安全与隐私](SECURITY.md) · [第三方组件与许可范围](THIRD_PARTY.md)
 
-自有代码暂未授予公开再分发许可。仓库内已有单独许可的文件继续适用各自条款。
+## 开源许可
+
+本仓库中的 JIMI 自有源代码采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（`AGPL-3.0-only`）。第三方代码、字体、数据和音频示例等材料保留各自的许可和署名，详见[第三方说明](THIRD_PARTY.md)。
+
+如果你修改了受本许可约束的程序并通过网络向用户提供交互服务，请按[第 13 条](LICENSE)在显著位置向这些用户提供免费获取该版本对应源码的方式。

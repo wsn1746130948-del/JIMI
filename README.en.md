@@ -33,4 +33,8 @@ The music feature accepts local files, connected personal libraries and compatib
 
 ## Maintenance and licensing
 
-See [contributing](CONTRIBUTING.md), [security](SECURITY.md), and [third-party notices](THIRD_PARTY.md). No public redistribution license has been granted for project-owned code. Files with their own licenses retain those terms.
+See [contributing](CONTRIBUTING.md) and [security](SECURITY.md).
+
+JIMI's own source code in this repository is licensed under the [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`). Third-party code, fonts, data and audio samples retain their respective licenses and credits. See the [third-party notices](THIRD_PARTY.md).
+
+If you modify a covered program and let users interact with that version over a network, prominently offer those users access to its corresponding source code at no charge, as described in [section 13](LICENSE).
