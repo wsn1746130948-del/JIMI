@@ -222,20 +222,20 @@ try {
 
 ### Oxygen 音乐的隔离检查
 
-洛雪兼容层必须随安卓扩展打包 `android/src/main/assets/jimi_music/lx_host.js`。在仓库根目录运行 `node --test tests/music_lx_host.test.cjs tests/music_provider_host.test.cjs tests/musicfree_lyrics.test.cjs`。Android 测试过滤 `--tests '*Music*Test*'` 会同时覆盖 `LxMusicPlaylistTest`、`LxMusicSourceTest` 和 `MusicMultipleTest`。Flutter 音乐测试额外包含 `test/music_query_test.dart`。验证歌单压缩完整性、授权隔离、手动重搜、来源拒绝、错误重试、首播确认和重复切歌时过期响应失效。真机另测文件选择器双选及分步导入、重启后保留授权、脚本服务隔离、切歌、退后台和已安装安卓 LX 的点播。仅使用测试录音和获准接入的个人库，不把目录条目、Intent 投递或模拟回调计为完整播放。
+洛雪兼容层必须随安卓扩展打包 `android/src/main/assets/jimi_music/lx_host.js` 和同目录的 `lx_builtin.js`（含上游 MIT 声明）。在仓库根目录运行 `node --test tests/music_lx_host.test.cjs tests/music_provider_host.test.cjs tests/musicfree_lyrics.test.cjs`。Android 测试过滤 `--tests '*Music*Test*'` 会同时覆盖 `LxMusicPlaylistTest`、`LxMusicSourceTest` 和 `MusicMultipleTest`。Flutter 音乐测试额外包含 `test/music_query_test.dart`。验证歌单压缩完整性、授权隔离、手动重搜、来源拒绝、错误重试、首播确认和重复切歌时过期响应失效。真机另测文件选择器双选及分步导入、重启后保留授权、脚本服务隔离、切歌、退后台和已安装安卓 LX 的点播。仅使用测试录音和获准接入的个人库，不把目录条目、Intent 投递或模拟回调计为完整播放。
 
-安卓资源检查还需确认 `android/src/main/assets/jimi_music/` 的 `open-vocals.json` 和三个同名录音的时间轴 `archive-7.lrc`、`archive-36.lrc`、`archive-42.lrc` 随包分发。此处只新增索引和时间轴，严禁把试听目录、测试软件或语音识别权重混入安装包。人声测试使用真实资源文件，在扩展 Flutter 根目录运行时可直接读取。
+安卓音乐资源新增 3 份带同名歌词的 CC0 历史录音。核对 `open-vocals.json` 中的 `archive-7`、`archive-36` 和 `archive-42`，MP3 与 LRC 都需要随包交付。原生 `OpenMusicTest` 在无网络的数据源上逐首检查全部 6 份内置音频的长度、SHA-256 与定位。不得将其他测试曲、外部插件、账户数据或调试脚本混入安装包。
 
 原生测试筛选 `--tests '*Music*Test*'` 包含 `MusicFolderTest`、`OpenMusicTest` 和 `LifeMusicTest`。用合成目录测试父级授权、跨账号释放和重复文件名。用隔离 WebView 检查站内播放器的初始地址、拒绝跨站和销毁。另在手机上测试打开文档树、撤销访问、站内实际播放和系统点播接收端。只有完整读取、正常解码和实际音频输出才能证明相应播放环节成功。
 
 - Python 从 `test_weather_life`、`test_oxygen_shell`、`test_feature_flags_mobile`、`test_feature_flags_server`、`test_remote_actions` 和 `test_remote_controls_ui` 开始，复核天气、结果列表、父级开关和远控提交。
-- Flutter 在上面指向扩展源码的依赖宿主运行 `test/music_timing_test.dart`、`test/music_session_test.dart` 与 `test/music_player_test.dart` 的绝对路径。一起跑导航、液态玻璃时要开启 Impeller。不要把缺少包名前缀着色器的扩展目录当成宿主。
+- Flutter 音乐控件用例要能从当前目录读取 `android/src/main/assets/jimi_music/open-vocals.json`。在 `extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass` 解析依赖后运行 `flutter test --enable-impeller --no-pub test/music_player_test.dart test/music_query_test.dart test/music_catalog_test.dart test/music_session_test.dart test/music_timing_test.dart test/music_lyrics_scroll_test.dart test/music_discovery_test.dart test/music_shortcuts_test.dart test/floating_ball_test.dart`。导航与悬浮球也可以在上面的依赖宿主用绝对路径单独复查。
 - 此 Windows 环境的 `oxygen_dock_test.dart` 在首项几何测试之后可能卡住。可在同一依赖宿主分两次传入 `--name '^dock layers reuse geometry'` 和 `--name '^(?!dock layers reuse geometry)'`，分别运行该文件的 1 项和 7 项测试。两组都要通过。
 - Gradle 用同一个 `verify_compose.init.gradle`，可指定 `:jimi_liquid_glass:testReleaseUnitTest --tests '*Music*'`。安卓测试用合成数据核对书签、隔离授权、歌词配对、来源解析、播放队列和异常响应。另用实际内置的 3 首 CC0 音频检查完整读取、定位和 SHA-256。首次需要从 Maven Central 解析 QuickJS wrapper 3.2.3 与 OkHttp 4.12.0。
-- 扩展 wheel 与安卓 `mergeReleaseAssets` 下的 `jimi_music/` 要同时包含 `provider_host.js`、`jimi-duru.js`、`DURU-CC0.m3u`、`open-lofi.json`、`OpenLoFi-CC0.txt`、`last-train-home.mp3`、`paper-lantern-rain.mp3` 和 `saxophone-in-the-rain.mp3`。3 首原文件共 9,763,722 字节。更新旧宿主要刷新扩展和安卓依赖。不要把整份归档、测试用曲或外部插件打入包。
+- `tools/animeko_full/prepare.py::validate_music_assets` 在导出的 AAR 和最终 APK 中逐字节核对音乐资源，覆盖适配器、清单、内置录音与时间轴。`validate_music_service` 核对前台服务类型、同进程、非导出和随任务停止策略。完整宿主在成品验证阶段复查编译后的权限和组件。更新这些内容后需要重新准备原生宿主和 Flutter 扩展，不能沿用旧版的 `--resume`。
 - Flutter 测试可设置环境变量 `JIMI_OPEN_MUSIC` 为上述目录中 `open-lofi.json` 的绝对路径，用完整目录替代四首测试元数据。真机另测飞行模式首播、首次在线选曲、缓存复播、GitHub 网络不通时改选离线曲、DURU 搜索与拖动、已授权来源替换、多选歌曲和同名 LRC。全程使用公开 CC0 文件或自有音频。
 - 在仓库根目录用 `node --test tests/musicfree_lyrics.test.cjs tests/music_provider_host.test.cjs` 测试歌词插件与 JS 接口，网络使用替身。JVM 无法执行安卓 ARM64 JNI 库，Node 和 Robolectric 通过不代表已实测手机上的进程隔离、脚本执行与网络解码。
-- 真机再验文件提供方选曲、蓝牙与耳机断开、MusicFree 连接及音频焦点、重开后书签、歌词快进和服务端关闭开关。新增原生能力须完整更新手机程序，单替换 Python 文件无法启用。
+- 真机再验文件提供方选曲、蓝牙与耳机断开、MusicFree 连接及音频焦点、重开后书签、歌词快进和服务端关闭开关。新增原生能力须完整更新手机程序，单替换 Python 文件无法启用。 另测卡片展开与回收、全屏播放途中悬浮球跳转、锁屏、Home、耳机和通知媒体键。确认暂停、划掉任务及退出账号清理播放服务，拒绝设备权限时不阻塞本机公开录音。
 
 #### 多音源与连续播放回归
 

@@ -80,7 +80,12 @@ class OpenMusicTest {
         assertEquals(10,lofi.map { it.group }.toSet().size)
         assertEquals(179,library.byKey.size)
         assertEquals(179,library.tracks.map { it.hash }.toSet().size)
-        assertEquals(3,library.installed.size)
+        assertEquals(3,library.installed.count { it.vocal == null })
+        val historical = library.installed.filter { it.vocal != null }
+        assertEquals(setOf("archive-7.mp3","archive-36.mp3","archive-42.mp3"),
+            historical.map { it.filename }.toSet())
+        assertTrue(historical.all { it.vocal!!.lyrics.isNotBlank() })
+        assertEquals(6,library.installed.size)
         val ranges = lofi.sortedBy { it.start }
         for ((a,b) in ranges.zipWithNext()) assertTrue(a.start+a.packed <= b.start)
         for (song in library.installed) {
@@ -105,7 +110,7 @@ class OpenMusicTest {
         }
     }
 
-    @Test fun freshAccountStartsPausedWithThreeSongsAndKeepsLocalItemsSeparate() {
+    @Test fun freshAccountStartsPausedWithOfflineSongsAndKeepsLocalItemsSeparate() {
         val library=OpenMusic.load(context)
         val messages=mutableListOf<Map<String,Any?>>()
         val player=LifeMusicPlayer(context,store,Executor { it.run() }) { messages.add(it) }
@@ -115,6 +120,9 @@ class OpenMusicTest {
             assertEquals(166,rows.count { (it as Map<*,*>)["singer"]=="" })
             assertEquals(13,rows.count { (it as Map<*,*>)["singer"]!="" })
             assertEquals(179,rows.size)
+            val initial = messages.last { it["kind"] == "progress" }
+            val stamp = initial["sampledAtMs"] as? Long
+            assertTrue(stamp != null && stamp in 1L..System.currentTimeMillis())
             val first=library.installed.first()
             assertEquals(first.key,player.trackId)
             assertEquals(false,messages.last {it["kind"]=="progress"}["playing"])
@@ -156,8 +164,26 @@ class OpenMusicTest {
         } finally { p.close() }
     }
 
+    @Test fun selectingThePlayingRecordingCanNarrowTheOfflineQueue() {
+        val library = OpenMusic.load(context)
+        val player = LifeMusicPlayer(context, store, Executor { it.run() }) {}
+        try {
+            player.open(MusicShelf(), true, library)
+            val first = library.installed.first().key
+            val third = library.installed[2].key
+            assertEquals(first, player.trackId)
+            player.selectOpen(first, listOf(first, third), false)
+            player.transport("next")
+            assertEquals(third, player.trackId)
+            player.transport("previous")
+            assertEquals(first, player.trackId)
+        } finally {
+            player.close()
+        }
+    }
+
     @Test fun partialReadsValidateRangeHashAndPreventArchiveOrCrossHostFallback() {
-        val sample=OpenMusic.load(context).installed.last()
+        val sample=OpenMusic.load(context).installed.last { it.vocal == null }
         val bytes=context.assets.open("jimi_music/"+sample.filename).use { it.readBytes() }
         val coded=ByteArrayOutputStream()
         val compressor=Deflater(6,true)

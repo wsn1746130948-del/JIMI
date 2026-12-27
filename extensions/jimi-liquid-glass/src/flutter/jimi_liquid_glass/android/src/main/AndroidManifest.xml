@@ -4,6 +4,9 @@
 -->
 
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <queries>
         <package android:name="me.him188.ani" />
         <package android:name="fun.upup.musicfree" />
@@ -13,6 +16,11 @@
         </intent>
     </queries>
     <application>
+        <!-- Same process as the active music player. No external service entry,
+             persistent restart, boot listener, or access to the script service. -->
+        <service android:name="com.jimi.liquidglass.MusicPlaybackService"
+            android:exported="false" android:foregroundServiceType="mediaPlayback"
+            android:stopWithTask="true" />
         <service android:name="com.jimi.liquidglass.MusicScriptService"
             android:exported="false" android:isolatedProcess="true"
             android:process=":jimi_music_plugin" android:stopWithTask="true" />

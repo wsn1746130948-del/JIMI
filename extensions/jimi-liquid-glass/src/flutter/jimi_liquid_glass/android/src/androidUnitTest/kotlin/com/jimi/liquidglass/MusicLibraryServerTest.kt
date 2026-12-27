@@ -27,6 +27,38 @@ import javax.crypto.KeyGenerator
 class MusicLibraryServerTest {
     private val sample = "synthetic%+value"
     private val server = MusicLibraryServer.from("https://collection.example.invalid/media/rest/",sample)
+
+    @Test fun olderServerCanProvideMatchingLyricsWithoutChangingOriginOrIgnoringDenial() {
+        var firstCode = 404
+        var returnedTitle = "测试 & 录音"
+        var fallbackCalls = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            assertEquals(server.host, req.url.host)
+            assertEquals(sample, req.url.queryParameter("apiKey"))
+            val legacy = req.url.pathSegments.last() == "getLyrics"
+            val lyrics = JSONObject().put("title",returnedTitle).put("artist","合成测试")
+                .put("value","[00:01.00]测试用例")
+            if (legacy) {
+                fallbackCalls++
+                assertEquals("测试 & 录音",req.url.queryParameter("title"))
+                assertEquals("合成测试",req.url.queryParameter("artist"))
+            }
+            val reply = JSONObject().put("subsonic-response",JSONObject()
+                .put("status","ok").put("lyrics",lyrics))
+            Response.Builder().protocol(Protocol.HTTP_1_1).request(req).message("fixture")
+                .code(if (legacy) 200 else firstCode)
+                .body(reply.toString().toResponseBody("application/json".toMediaType())).build()
+        }.build()
+        fun load() = server.lyrics(MusicSourceHttp(server.hosts, server, client),
+            "recording-id","测试 & 录音","合成测试")
+        assertEquals("[00:01.00]测试用例",load())
+        returnedTitle += " (Live)"
+        assertEquals("",load())
+        firstCode = 403
+        assertTrue(runCatching { load() }.exceptionOrNull() is IOException)
+        assertEquals(2,fallbackCalls)
+    }
     private val reply = """{"subsonic-response":{"status":"ok","searchResult3":{"song":[
         {"id":"a&b","title":"测试片段","artist":"测试员","coverArt":"art/1","duration":1},
         {"id":"a&b","title":"重复值"},{"id":"b","title":"视频","isVideo":true},{"title":"坏数据"}]}}}"""

@@ -31,7 +31,7 @@ internal class MusicLibraryServer private constructor(
     private val prefix = root.encodedPath.trimEnd('/') + "/rest/"
 
     companion object {
-        private val methods = setOf("ping", "search3", "stream", "getCoverArt", "getLyricsBySongId")
+        private val methods = setOf("ping", "search3", "stream", "getCoverArt", "getLyricsBySongId", "getLyrics")
         fun from(address: String, apiKey: String, id: String = MusicDocuments.key(UUID.randomUUID().toString())): MusicLibraryServer {
             val key = apiKey.trim()
             require(key.length in 1..1024 && key.none { it.isISOControl() } && MusicDocuments.validKey(id))
@@ -79,7 +79,8 @@ internal class MusicLibraryServer private constructor(
         val builder = root.newBuilder().encodedPath(prefix + method)
             .addQueryParameter("v","1.16.1").addQueryParameter("c","JIMI").addQueryParameter("f","json")
         for ((name,value) in terms) {
-            require(name in setOf("id","size","query","songCount","artistCount","albumCount"))
+            require(name in setOf("id","size","query","songCount","artistCount","albumCount") ||
+                method == "getLyrics" && name in setOf("title", "artist"))
             builder.addQueryParameter(name,value)
         }
         return builder.build().toString()
@@ -136,8 +137,30 @@ internal class MusicLibraryServer private constructor(
         }
     }
 
-    fun lyrics(http: MusicSourceHttp, song: String): String =
-        parseLyrics(request(http.read(url("getLyricsBySongId","id" to song))))
+    fun lyrics(http: MusicSourceHttp, song: String, title: String = "", artist: String = ""): String {
+        // Some servers only implement the older getLyrics endpoint. Reuse
+        // credentials and credits from that exact server, never local tags or
+        // another provider. Authentication failures must not trigger a retry.
+        val indexed = try {
+            val body = http.read(url("getLyricsBySongId", "id" to song))
+            val response = JSONObject(body).getJSONObject("subsonic-response")
+            if (response.optString("status") == "failed" &&
+                response.optJSONObject("error")?.optInt("code") == 70) ""
+            else parseLyrics(request(body))
+        } catch (e: MusicResponseError) {
+            if (e.status != 404 && e.status != 501) throw e
+            ""
+        }
+        if (indexed.isNotBlank() || title.isBlank() || artist.isBlank()) return indexed
+        val reply = request(http.read(url("getLyrics", "title" to title, "artist" to artist)))
+            .optJSONObject("lyrics") ?: return ""
+        // Legacy replies have no stable song identifier. Reject other
+        // editions or an uncredited match rather than attach the wrong text.
+        fun same(field: String, expected: String) =
+            (reply.opt(field) as? String)?.trim()?.equals(expected.trim(), ignoreCase = true) == true
+        if (!same("title", title) || !same("artist", artist)) return ""
+        return (reply.opt("value") as? String)?.takeIf { it.length in 1..50000 && '\u0000' !in it }.orEmpty()
+    }
 
     fun seal(vault: LibraryVault) = vault.seal(
         JSONObject().put("endpoint",root.toString()).put("token",secret).put("id",id).toString())

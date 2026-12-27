@@ -29,6 +29,12 @@ from tools.animeko_full.runtime_overlay import prepare_host
 
 REVISION = "0aec07af6b4e04ff2a500170ea93368a7ee7ac25"
 LEGACY_PLAYER = "com/jimi/liquidglass/AnimePlayerActivity"
+MUSIC_SERVICE = "com.jimi.liquidglass.MusicPlaybackService"
+MUSIC_PERMISSIONS = {
+    "android.permission.FOREGROUND_SERVICE",
+    "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
+    "android.permission.WAKE_LOCK",
+}
 LEGACY_MEDIA = {"org.openani.mediamp:mediamp-api-android:0.1.2", "org.openani.mediamp:mediamp-exoplayer:0.1.2"}
 OLD_KOTLIN_EXTENSIONS = "org.jetbrains.kotlin:kotlin-android-extensions-runtime:1.9.22"
 # These Java-only MLS artifacts are explicitly requested as @jar by the phone
@@ -102,6 +108,39 @@ def plugin_sources(source):
     return expected
 
 
+def validate_music_assets(archive):
+    """Reject a cached plugin or APK missing the offline music or source adapters."""
+    folder = ROOT / "extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass/android/src/main/assets/jimi_music"
+    required = {"lx_host.js", "lx_builtin.js", "provider_host.js", "jimi-duru.js", "DURU-CC0.m3u"}
+    for catalog in ("open-lofi.json", "open-vocals.json"):
+        required.add(catalog)
+        for row in json.loads((folder / catalog).read_text("utf-8"))["tracks"]:
+            if row.get("asset") or row.get("genre") == "opera":
+                required.add(row["file"])
+            if row.get("genre") == "opera":
+                required.add(Path(row["file"]).stem + ".lrc")
+    for name in sorted(required):
+        member = "assets/jimi_music/" + name
+        if Path(name).name != name or member not in archive.namelist() or (
+                archive.read(member) != (folder / name).read_bytes()):
+            raise ValueError(f"Missing or stale JIMI music resource: {name}")
+
+
+def validate_music_service(manifest):
+    """The Flutter AAR supplies a private same-process Android media service."""
+    namespace = "{http://schemas.android.com/apk/res/android}"
+    permissions = {node.get(namespace + "name") for node in manifest.findall("uses-permission")}
+    services = [node for node in manifest.findall("application/service")
+                if node.get(namespace + "name") == MUSIC_SERVICE]
+    if not MUSIC_PERMISSIONS <= permissions or len(services) != 1:
+        raise ValueError("Missing JIMI media playback service or permissions")
+    service = services[0]
+    if (service.get(namespace + "exported") != "false" or service.get(namespace + "process") or
+            service.get(namespace + "foregroundServiceType") != "mediaPlayback" or
+            service.get(namespace + "stopWithTask") != "true"):
+        raise ValueError("Unexpected JIMI media playback service configuration")
+
+
 def validate_runtime(directory):
     metadata = json.loads((directory / "runtime.json").read_text("utf-8"))
     names = set(metadata["local"])
@@ -139,7 +178,11 @@ def validate_runtime(directory):
                 if not source.is_relative_to(ROOT) or not source.is_file() or payload.read(member) != source.read_bytes():
                     raise ValueError(f"Flet app.zip is stale at {name}. Refresh stage_flutter and export.")
     with ZipFile(directory / "jimi_liquid_glass.aar") as plugin:
+        validate_music_service(ET.fromstring(plugin.read("AndroidManifest.xml")))
+        validate_music_assets(plugin)
         with ZipFile(io.BytesIO(plugin.read("classes.jar"))) as classes:
+            if MUSIC_SERVICE.replace(".", "/") + ".class" not in classes.namelist():
+                raise ValueError("Missing JIMI media playback service class")
             bridge = classes.read("com/jimi/liquidglass/FullAnimeko.class")
             dispatch = classes.read("com/jimi/liquidglass/JimiLiquidGlassPlugin.class")
             if b"com.jimi.oxygen.animeko.FullAnimekoActivity" not in bridge or b"openFullAnimeko" not in dispatch:

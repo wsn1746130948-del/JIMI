@@ -38,7 +38,7 @@ class LifeMusicBridge(private val context: Context, messenger: BinaryMessenger) 
     private data class Selection(val code: Int, val owner: Long,
                                  val key: String?, val result: MethodChannel.Result, val source: Boolean,
                                  val pairs: Boolean, val folder: Boolean,
-                                 val lx: MusicProvider? = null)
+                                 val lx: MusicProvider? = null, val query: String? = null)
 
     init { channel.setMethodCallHandler(this) }
 
@@ -105,6 +105,7 @@ class LifeMusicBridge(private val context: Context, messenger: BinaryMessenger) 
                 }
                 val active = LifeMusicPlayer(context, documents, io, broadcast)
                 player = active
+                active.onSystemTransport = { sources?.interruptPlayback(keepQueue = true) }
                 try {
                     active.open(saved, playback, music)
                     if (handoff) broadcast(mapOf("kind" to "phonePlayer"))
@@ -184,11 +185,16 @@ class LifeMusicBridge(private val context: Context, messenger: BinaryMessenger) 
                 }
                 "pick", "pickLyrics", "pickProvider", "pickPairs", "pickFolder" -> {
                     val key = if (call.method == "pickLyrics") active.trackId else null
-                    pick(key, result, call.method == "pickProvider",call.method == "pickPairs",call.method=="pickFolder")
+                    val folder = call.method == "pickFolder"
+                    val query = if (folder) call.argument<String>("query") else null
+                    require(query == null || (query.isNotBlank() && query.length <= 120 && query.none(Char::isISOControl)))
+                    pick(key, result, source=call.method == "pickProvider", pairs=call.method == "pickPairs",
+                        folder=folder, query=query)
                     return
                 }
                 "forgetCandidate" -> providers.cancelPending()
                 "pickDuru" -> { providers.pickDuru(result); return }
+                "pickLxOnline" -> { providers.pickPreset(result, lx = true); return }
                 "pickAudius" -> { result.success(providers.stage(MusicProvider.audius())); return }
                 "providerRemove" -> { providers.remove(call.argument<String>("id").orEmpty(),result); return }
                 "providerPrefer" -> { providers.prefer(call.argument<String>("id").orEmpty(),result); return }
@@ -274,7 +280,7 @@ class LifeMusicBridge(private val context: Context, messenger: BinaryMessenger) 
     }
 
     private fun pick(key: String?, result: MethodChannel.Result, source: Boolean, pairs: Boolean,
-                     folder: Boolean, lx: MusicProvider? = null) {
+                     folder: Boolean, lx: MusicProvider? = null, query: String? = null) {
         val activity = checkNotNull(binding?.activity)
         check(!activity.isFinishing && pending == null && folderScan==null)
         require(key == null || MusicDocuments.validKey(key))
@@ -292,7 +298,9 @@ class LifeMusicBridge(private val context: Context, messenger: BinaryMessenger) 
         }
         nextCode = if (nextCode >= 0x56ff) 0x5680 else nextCode + 1
         activity.startActivityForResult(intent, nextCode)
-        pending = Selection(nextCode, session, key, result, source,pairs,folder,lx)
+        // Keep the optional query in this account's pending operation only.
+        // It does not go into the Android intent or the folder's provider.
+        pending = Selection(nextCode, session, key, result, source,pairs,folder,lx,query=query)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
@@ -325,6 +333,10 @@ class LifeMusicBridge(private val context: Context, messenger: BinaryMessenger) 
                 main.post {
                     val provider = parsed.getOrNull()
                     if (docs !== store) request.result.success(null)
+                    else if (parsed.exceptionOrNull() is MusicDocuments.UnsupportedList)
+                        request.result.error("lxSource","歌单没有内置适配器可识别的曲目",null)
+                    else if (parsed.exceptionOrNull() is MusicDocuments.BadList)
+                        request.result.error("lxList","无法读取洛雪歌单",null)
                     else if (parsed.exceptionOrNull() is MusicFreeSheets.MissingAudio)
                         request.result.error("noAudio","歌单中没有可用的直连音频",null)
                     else if (provider==null && selected.size>1)
@@ -338,7 +350,7 @@ class LifeMusicBridge(private val context: Context, messenger: BinaryMessenger) 
             val content = runCatching {
                 when {
                     key != null -> null to store.readLyrics(selected.first())
-                    scan != null -> MusicFolder.scan(context.contentResolver,selected.first(),scan) to null
+                    scan != null -> MusicFolder.scan(context.contentResolver,selected.first(),scan,query=request.query) to null
                     request.pairs -> store.selectedPairs(selected) to null
                     else -> MusicSelection(store.selectedAudio(selected)) to null
                 }
@@ -349,10 +361,14 @@ class LifeMusicBridge(private val context: Context, messenger: BinaryMessenger) 
                 when {
                     scan?.isCanceled==true -> request.result.success(null)
                     store !== docs || active == null || (key != null && key != active.trackId) -> request.result.success(null)
+                    scan != null && content?.first?.noFilenameMatch == true ->
+                        request.result.error("folderNoMatch", "没有匹配的音频文件名", null)
                     scan!=null && (content==null || content.first?.tracks.isNullOrEmpty()) ->
                         request.result.error("folder", "文件夹内没有可读取的歌曲", null)
                     content == null -> request.result.error("read", "所选文件不可用或过大", null)
                     key != null -> request.result.success(content.second)
+                    request.query != null && content.first?.tracks?.firstOrNull()?.let(active::shelfFullFor) == true ->
+                        request.result.error("shelfFull", "本机播放列表已满", null)
                     else -> {
                         val added = runCatching {
                             val batch = checkNotNull(content.first)

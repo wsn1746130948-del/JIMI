@@ -20,7 +20,7 @@ import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.extractor.metadata.id3.BinaryFrame
 import androidx.media3.extractor.metadata.vorbis.VorbisComment
-import java.nio.charset.Charset
+import java.lang.ref.WeakReference
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -49,6 +49,36 @@ internal class LifeMusicPlayer(
     private var active = true
     private var activated = false
     private var visible = true
+    private var inBackground = false
+    private var handingOverStream = false
+    private var nowTitle = ""
+    private var nowArtist = ""
+    var onSystemTransport: (() -> Unit)? = null
+    private val playback = createPlaybackLease()
+
+    private fun createPlaybackLease(): MusicPlaybackLease {
+        // The app-scoped service must not retain the bridge's Flutter engine,
+        // picker or Activity while a page or configuration is being replaced.
+        val owner = WeakReference(this)
+        return MusicPlaybackLease(context,
+            { command, position -> owner.get()?.systemCommand(command, position) },
+            { owner.get()?.backgroundRejected() })
+    }
+
+    private fun systemCommand(command: String, position: Long) {
+        if (!active || local == null) return
+        if (command != "seek" && command != "play") onSystemTransport?.invoke()
+        transport(command, position)
+    }
+
+    private fun backgroundRejected() {
+        if (!active) return
+        notice("backgroundUnavailable")
+        main.post {
+            if (active && inBackground && !playback.foreground) local?.pause()
+        }
+    }
+
     private var lastMeta: Any? = null
     private var artRevision = 0
     private var lyricRevision = 0
@@ -111,8 +141,8 @@ internal class LifeMusicPlayer(
     private fun resumeShelf() {
         val music = catalog
         if (music != null && (shelf.openKey.isNotEmpty() || shelf.files.isEmpty())) {
-            // Cold start never attaches an Internet loader. Three entire
-            // tracks ship in assets, including on a completely offline device.
+            // Cold start keeps both the bundled instrumentals and the three
+            // historical vocal recordings available without Internet access.
             val available = music.offlineTracks()
             val start = available.firstOrNull { it.key == shelf.openKey } ?: music.installed.first()
             val restored = if (start.key == shelf.openKey) shelf.openPosition.coerceIn(0,start.durationMs-1) else 0L
@@ -130,12 +160,19 @@ internal class LifeMusicPlayer(
         val group = requested.distinct().map { requireNotNull(music.byKey[it]) }.ifEmpty { listOf(chosen) }
         require(group.contains(chosen))
         val index = group.indexOf(chosen)
+        // Re-selecting the playing item can narrow the queue (for example
+        // after selecting "offline"). Keep the playhead, never the old queue.
+        val same = local?.takeIf {
+            it.currentMediaItem?.mediaId == key && it.playerError == null && it.playbackState != Player.STATE_ENDED
+        }
+        val resume = same?.currentPosition?.coerceIn(0, chosen.durationMs - 1) ?: 0L
         if (local != null && openNetwork == network && openQueue.isNotEmpty() &&
             group.size == openQueue.size && group.indices.all { group[it].key == openQueue[it].id }) {
             local?.let {
-                it.seekTo(index,0)
+                if (it !== same) it.seekTo(index,0)
                 if (it.playbackState == Player.STATE_IDLE) it.prepare()
                 it.play()
+                syncPlaybackService(it)
             }
             refreshLocal()
             return
@@ -145,7 +182,7 @@ internal class LifeMusicPlayer(
         activated = true
         openQueue = group.map(OpenSong::item)
         openNetwork = network
-        shelf = shelf.copy(external=false,openKey=key,openPosition=0)
+        shelf = shelf.copy(external=false,openKey=key,openPosition=resume)
         library()
         persist()
         loadLocal(true)
@@ -174,6 +211,7 @@ internal class LifeMusicPlayer(
 
     fun visibility(value: Boolean) {
         visible = value
+        if (value) inBackground = false
         if (!activated) return
         if (!value) {
             main.removeCallbacks(tick)
@@ -186,9 +224,11 @@ internal class LifeMusicPlayer(
     }
 
     fun background() {
+        inBackground = true
         if (!activated) return
-        // The external player's own lifecycle and audio focus remain its own.
-        local?.pause()
+        // A user-started stream belongs to the process's playback service,
+        // not the visibility of the card. Never start an FGS from onPause.
+        if (!playback.foreground) local?.pause()
         checkpoint()
         persist()
     }
@@ -251,6 +291,12 @@ internal class LifeMusicPlayer(
         player.repeatMode = if (shelf.mode == "one") Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_ALL
     }
 
+    // A duplicate can still be selected at capacity. Transient streams do not
+    // use local document slots, and failed searches must not evict anything.
+    fun shelfFullFor(first: MusicFile): Boolean =
+        shelf.files.count { !it.stream } >= MusicDocuments.LIMIT &&
+            shelf.files.none { !it.stream && it.uri == first.uri }
+
     fun add(items: List<MusicFile>, sidecars: Map<String,Uri> = emptyMap(), truncated: Boolean = false): Boolean {
         if (items.isEmpty()) return false
         val all = (shelf.files.filterNot { it.stream } + items).distinctBy { it.uri }
@@ -297,10 +343,19 @@ internal class LifeMusicPlayer(
             MusicSourceHttp.approved(file.uri.toString(),file.deliveryHosts) != null)
         val queue = shelf.files.toMutableList()
         queue[index] = file
-        stopEngines()
-        shelf = shelf.copy(files=queue)
-        select(index,positionMs)
-        return true
+        // An approved replica may replace a failed stream while the device
+        // is locked. Retain foreground ownership until the new decoder has
+        // taken over; starting a second FGS from the background is restricted.
+        handingOverStream = playback.foreground
+        try {
+            stopEngines()
+            shelf = shelf.copy(files=queue)
+            select(index,positionMs)
+            return true
+        } finally {
+            handingOverStream = false
+            if (local?.playWhenReady != true) playback.close()
+        }
     }
 
     fun dropStreams(providerId: String) {
@@ -381,6 +436,7 @@ internal class LifeMusicPlayer(
             if (current.playbackState == Player.STATE_IDLE) current.prepare()
             current.play()
             refreshLocal()
+            syncPlaybackService(current)
             return
         }
         stopEngines()
@@ -412,6 +468,8 @@ internal class LifeMusicPlayer(
         }
         val player = ExoPlayer.Builder(context).build()
         local = player
+        // Media3 itself releases this wake lock on pause, end or release.
+        player.setWakeMode(C.WAKE_MODE_LOCAL)
         player.setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
         player.setHandleAudioBecomingNoisy(true)
@@ -443,6 +501,7 @@ internal class LifeMusicPlayer(
         refreshLocal()
         player.prepare()
         player.playWhenReady = play
+        syncPlaybackService(player)
     }
 
     override fun onPlayerError(error: PlaybackException) {
@@ -488,7 +547,25 @@ internal class LifeMusicPlayer(
             checkpoint()
             persist()
         }
+        if (player.playerError != null && current?.stream == true && player.playWhenReady &&
+            playback.foreground) {
+            // onPlayerError already queued a possible immediate replacement.
+            // Do not keep a failed stream alive while waiting on a new dialog.
+            main.post { if (player === local && player.playerError != null) playback.close() }
+        } else if (player.playerError != null || player.playbackState == Player.STATE_ENDED) {
+            playback.close()
+        } else syncPlaybackService(player)
         progress()
+    }
+
+    // Media3 batches onEvents until the next looper pass. A quick HOME tap
+    // must not race the initial request to promote a foreground playback.
+    private fun syncPlaybackService(player: Player) {
+        if (!active || player !== local || handingOverStream && !player.playWhenReady) return
+        val requested = player.playWhenReady && player.playerError == null &&
+            player.playbackState in Player.STATE_BUFFERING..Player.STATE_READY
+        playback.update(nowTitle, nowArtist, player.duration.coerceAtLeast(0),
+            player.currentPosition, player.isCurrentMediaItemSeekable, requested, player.isPlaying)
     }
 
     private fun refreshLocal() {
@@ -521,7 +598,8 @@ internal class LifeMusicPlayer(
         val changed = item.id != trackId
         setTrack(item.id, title.ifBlank { item.name }, artist,
             meta.albumTitle?.toString().orEmpty().ifBlank { item.album }, meta, meta.artworkData, null, title.isNotBlank(),
-            publicTrack=item.providerId==MusicPublicCatalog.key,seconds=item.seconds)
+            publicTrack=item.providerId==MusicPublicCatalog.key || item.providerId==MusicProvider.onlineLxId,
+            seconds=item.seconds)
         if (changed && item.text.isNotEmpty())
             send(mapOf("kind" to "embedded", "key" to item.id, "lrc" to item.text))
         if (changed && item.server != null && item.songId.isNotEmpty()) {
@@ -529,7 +607,7 @@ internal class LifeMusicPlayer(
             val http = MusicSourceHttp(server.hosts,server)
             libraryLyricHttp = http
             libraryLyricJob = lyricWorker.submit {
-                val lrc = runCatching { server.lyrics(http,item.songId) }.getOrNull()
+                val lrc = runCatching { server.lyrics(http,item.songId,item.title,item.artist) }.getOrNull()
                 main.post {
                     if (active && libraryLyricHttp === http && item.id == trackId && !lrc.isNullOrBlank())
                         send(mapOf("kind" to "embedded","key" to item.id,"lrc" to lrc))
@@ -586,6 +664,8 @@ internal class LifeMusicPlayer(
         if (changed) stopLibraryLyrics()
         if (changed || raw != null || image != null) stopArtwork()
         trackId = id
+        nowTitle = title.take(180)
+        nowArtist = artist.take(180)
         lastMeta = metadata
         val revision = ++artRevision
         send(mapOf("kind" to "track", "key" to id, "title" to title.take(180), "artist" to artist.take(180),
@@ -633,6 +713,13 @@ internal class LifeMusicPlayer(
                 player.play()
             }
             "pause" -> player.pause()
+            "stop" -> {
+                player.pause()
+                checkpoint()
+                persist()
+                player.stop()
+                playback.close()
+            }
             "seek" -> if (player.isCurrentMediaItemSeekable) player.seekTo(position.coerceAtLeast(0))
             "previous", "next" -> {
                 val step = if (command == "previous") -1 else 1
@@ -645,6 +732,7 @@ internal class LifeMusicPlayer(
                 refreshLocal()
             }
         }
+        syncPlaybackService(player)
         progress()
     }
 
@@ -655,7 +743,12 @@ internal class LifeMusicPlayer(
         val r = remote
         val playing = r?.playing ?: (p?.isPlaying == true)
         val busy = if (r != null) !r.connected || r.buffering else p?.playbackState == Player.STATE_BUFFERING
-        send(mapOf("kind" to "progress", "key" to trackId, "position" to (r?.position ?: p?.currentPosition ?: 0L),
+        val position = r?.position ?: p?.currentPosition ?: 0L
+        // Flutter may receive this snapshot a few frames later. Mark the
+        // sample here, not at dispatch/receipt, so it can compensate once.
+        val sampledAtMs = System.currentTimeMillis()
+        send(mapOf("kind" to "progress", "key" to trackId, "position" to position,
+            "sampledAtMs" to sampledAtMs,
             "duration" to (r?.duration ?: p?.duration ?: 0L).coerceAtLeast(0),
             "speed" to (r?.speed?.toDouble() ?: 1.0), "playing" to playing, "busy" to busy,
             "error" to (r?.error ?: (p?.playerError != null)),
@@ -678,6 +771,7 @@ internal class LifeMusicPlayer(
     }
 
     private fun stopEngines() {
+        if (!handingOverStream) playback.close()
         stopArtwork()
         stopLibraryLyrics()
         main.removeCallbacks(tick)
@@ -693,6 +787,7 @@ internal class LifeMusicPlayer(
     fun close() {
         if (!active) return
         active = false
+        onSystemTransport = null
         onStreamFailure = null
         onStreamPlaying = null
         checkpoint()
@@ -702,27 +797,23 @@ internal class LifeMusicPlayer(
         lyricWorker.shutdownNow()
     }
 
-    // Containers sometimes carry LRC in a lyrics tag. Plain USLT text is
-    // validated again in Dart, never distributed across guessed timestamps.
+    // A container can carry both plain and timed tags. A leading USLT must
+    // not hide the SYLT or LRC field that follows it on this recording.
     private fun embeddedLyrics(tracks: Tracks): String? {
+        var plain: String? = null
         for (group in tracks.groups) for (i in 0 until group.length) {
             if (!group.isTrackSelected(i)) continue
             val metadata = group.getTrackFormat(i).metadata ?: continue
             for (j in 0 until metadata.length()) {
-                val entry = metadata[j]
-                if (entry is VorbisComment && entry.key.equals("LYRICS", true))
-                    return entry.value.take(MusicDocuments.MAX_LRC)
-                if (entry is BinaryFrame && entry.id == "USLT" && entry.data.size in 5..MusicDocuments.MAX_LRC) {
-                    val encoding: Charset = when (entry.data[0].toInt()) {
-                        0 -> Charsets.ISO_8859_1
-                        1 -> Charsets.UTF_16
-                        2 -> Charsets.UTF_16BE
-                        else -> Charsets.UTF_8
-                    }
-                    return String(entry.data, 4, entry.data.size - 4, encoding).substringAfter('\u0000').trimEnd('\u0000')
-                }
+                val value = when (val entry = metadata[j]) {
+                    is VorbisComment -> EmbeddedLyrics.comment(entry.key, entry.value)
+                    is BinaryFrame -> EmbeddedLyrics.id3(entry.id, entry.data)
+                    else -> null
+                } ?: continue
+                if (EmbeddedLyrics.timed(value)) return value
+                if (plain == null) plain = value
             }
         }
-        return null
+        return plain
     }
 }

@@ -17,7 +17,15 @@ abstract final class MusicNames {
   static String displayKey(String value) => simplifiedKey(_width(value).trim());
 
   // Require a delimited command, not a normal query mentioning music.
-  static final _command = RegExp(r'^(?:搜歌|搜音乐|点歌|歌曲搜索)(?:[\s:：]+|(?=[《「“]))(.+)$');
+  static final _command = RegExp(r'^(?:搜歌|搜音乐|点歌|歌曲搜索|点播歌曲)(?:[\s:：]+|(?=[《「“]))(.+)$');
+  // Only the music editor strips a request prefix. A sentence in ordinary
+  // search never opts the user into an external music catalogue.
+  static final _listen = RegExp(r'^(?:(?:我)?想听|来一首|播放一首|帮我播放|播放(?=[\s:：《「“]))[\s:：]*(.+)$');
+  static String musicWords(String text) {
+    final input = text.trim();
+    final phrase = _listen.firstMatch(input)?.group(1);
+    return songCommand(input) ?? searchWords(phrase ?? input);
+  }
   static String? songCommand(String text) {
     final body=_command.firstMatch(text.trim())?.group(1);
     if (body==null) return null;

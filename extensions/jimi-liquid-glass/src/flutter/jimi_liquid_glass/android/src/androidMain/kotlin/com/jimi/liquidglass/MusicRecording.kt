@@ -2,7 +2,29 @@ package com.jimi.liquidglass
 
 import org.json.JSONObject
 import java.text.Normalizer
+import java.util.Locale
 import kotlin.math.abs
+
+/** Search keys only. Never use these for recording identity, stream URLs or
+ * lyrics. A query may join credits and title directly or separate the two
+ * with punctuation. A multiword query must still match every term. */
+internal class MusicPlaylistQuery(text: String) {
+    companion object {
+        private val separators = Regex("""[\s\u200b\ufeff,;、:|/\\·._—–\-「」『』“”《》【】()\[\]!?。"'’‘]+""")
+
+        fun fold(value: String) = Normalizer.normalize(value, Normalizer.Form.NFKC)
+            .lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
+    }
+
+    val words = Normalizer.normalize(text, Normalizer.Form.NFKC)
+        .split(separators).map(::fold).filter(String::isNotEmpty)
+    val key = words.joinToString("")
+
+    fun pair(title: String, artist: String): Boolean =
+        title.isNotEmpty() && artist.isNotEmpty() && key.length == title.length + artist.length &&
+            ((key.startsWith(title) && key.endsWith(artist)) ||
+                (key.startsWith(artist) && key.endsWith(title)))
+}
 
 /** A search ticket belongs to exactly one approved source. Neither a URL
  * nor a caller-provided fingerprint can choose a different recording. */

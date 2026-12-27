@@ -84,8 +84,17 @@ The three historical recordings are [1905](https://archive.org/details/SunJuxian
 against those exact editions. The ten HoliznaCC0 tracks each have an individual
 Free Music Archive credit and a verified file from
 [SoundSafari's pinned archive](https://github.com/SoundSafari/CC0-1.0-Music/tree/655388f987eacf6d08d73080fcc3e727f267bfde).
-Only the index and the three historical LRC files ship. [nullrights](https://nullrights.com/about)
+The three historical recordings ship with their matching LRC files. Only
+catalogue metadata for the ten HoliznaCC0 tracks is included.
+[nullrights](https://nullrights.com/about)
 is a separate, user-opened website. Its catalogue is not bundled.
+
+The embedded [LX adapter](src/flutter/jimi_liquid_glass/android/src/main/assets/jimi_music/lx_builtin.js)
+is adapted from [lyswhut/lx-music-source 1.1.2](https://github.com/lyswhut/lx-music-source/tree/55eb9881dad6ca895505352f3a0a7d1dfa3444e0).
+Its MIT license and copyright notice are included in the script. JIMI uses
+anonymous HTTPS lookups for supported recording identifiers. The native
+Kugou catalogue search is separate from the resolver. The license for the
+adapter does not grant rights to recordings or lyrics returned by a service.
 
 The optional track and timing service is [LRCLIB](https://lrclib.net/docs).
 Music search and version comparison use a compact single-character subset of

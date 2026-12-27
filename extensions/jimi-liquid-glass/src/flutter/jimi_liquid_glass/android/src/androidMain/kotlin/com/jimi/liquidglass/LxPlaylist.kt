@@ -17,7 +17,6 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.charset.CodingErrorAction
 import java.text.Normalizer
-import java.util.Locale
 
 /**
  * Only a user-selected LX playlist, never an application backup or executable source.
@@ -28,9 +27,13 @@ import java.util.Locale
 internal class LxPlaylist private constructor(
     val digest: String,
     private val songs: List<Entry>,
+    val typedExport: Boolean,
 ) {
     val size get() = songs.size
     val availableSources = songs.mapTo(linkedSetOf()) { it.source }
+    fun builtinCounts(platforms: Set<String>): Map<String, Int> = songs.asSequence()
+        .filter { it.source in platforms && it.builtinReady }
+        .groupingBy { it.source }.eachCount()
 
     companion object {
         private const val MAX_RAW = 4L * 1024 * 1024
@@ -41,7 +44,6 @@ internal class LxPlaylist private constructor(
         private val identifier = Regex("[a-zA-Z0-9_-]{1,128}")
         private val sizeLabel = Regex("""\d{1,8}(?:\.\d{1,4})?\s*(?:[kmg]i?b?|b)?""", RegexOption.IGNORE_CASE)
         private val interval = Regex("""(?:[0-9]{1,3}|[0-9]{1,2}:[0-5][0-9]):[0-5][0-9]""")
-        private val spaces = Regex("""\s+""")
         private val unsafe = Regex(
             """[\\<>]|://|(?:https?|content|file|javascript|data|intent):|%(?:2f|5c|3a)|(?:^|[\s(])(?:www\.|[a-z]:/|(?:\.\.?)?/\S)|\b(?:cookie|authorization|token|api[_-]?key|password|bearer)\s*[:= ]|[\p{Cc}\p{Cf}]""",
             RegexOption.IGNORE_CASE
@@ -50,9 +52,6 @@ internal class LxPlaylist private constructor(
             """\b(?:live|cover|remix|karaoke|instrumental|demo|acoustic|remaster(?:ed)?|sped up|slowed)\b|现场|現場|翻唱|演唱[会會]|伴奏|清唱|重制|重製|纯音乐|純音樂|钢琴版|鋼琴版""",
             RegexOption.IGNORE_CASE
         )
-
-        private fun fold(value: String) = Normalizer.normalize(value,Normalizer.Form.NFKC)
-            .lowercase(Locale.ROOT).filter { it.isLetterOrDigit() }
 
         // Count the original bytes before decoding so the persisted identity
         // changes even when only gzip metadata changes. GzipSource verifies CRC
@@ -66,15 +65,16 @@ internal class LxPlaylist private constructor(
                     val decoder = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
                         .onUnmappableCharacter(CodingErrorAction.REPORT)
                     val data = Bounded(source,MAX_JSON)
-                    val songs = JsonReader(CheckedText(InputStreamReader(data.buffer().inputStream(),decoder))).use { reader ->
-                        val result = Parser(reader).parse()
+                    val (songs,typed) = JsonReader(CheckedText(InputStreamReader(data.buffer().inputStream(),decoder))).use { reader ->
+                        val parser = Parser(reader)
+                        val result = parser.parse()
                         // JsonReader treats EOFException after a valid root as a normal
                         // EOF, even when it came from a truncated gzip trailer. Only
                         // accept a clean end after GzipSource verified both CRC and size.
                         require(reader.peek()==JsonToken.END_DOCUMENT && data.complete && result.isNotEmpty())
-                        result
+                        result to parser.typedExport
                     }
-                    return LxPlaylist(hash.hash.hex(),songs)
+                    return LxPlaylist(hash.hash.hex(),songs,typed)
                 }
             } catch (_: Exception) {
                 // Android JSON errors can include values and private path fragments.
@@ -85,25 +85,28 @@ internal class LxPlaylist private constructor(
 
     /** Filter source grants before selecting the best rows. Export order is
      * the tiebreaker. A match never mutates the retained metadata. */
-    fun matches(query: String, limit: Int = 8, sources: Set<String>? = null): List<JSONObject> {
+    fun matches(query: String, limit: Int = 8, sources: Set<String>? = null,
+                builtin: Boolean = false): List<JSONObject> {
         if (limit<=0 || query.length !in 1..120 || sources?.isEmpty()==true) return emptyList()
-        val words = query.trim().split(spaces).map(::fold).filter(String::isNotEmpty)
+        val lookup = MusicPlaylistQuery(query)
+        val words = lookup.words
         if (words.isEmpty()) return emptyList()
-        val key = words.joinToString("")
+        val key = lookup.key
         val special = version.containsMatchIn(query)
         val count = minOf(40,limit)
         val bins = Array(8) { ArrayList<Entry>() }
         for (item in songs) {
             if (sources!=null && item.source !in sources) continue
-            val exactPair = key.length==item.titleKey.length+item.artistKey.length &&
-                ((key.startsWith(item.titleKey) && key.endsWith(item.artistKey)) ||
-                    (key.startsWith(item.artistKey) && key.endsWith(item.titleKey)))
+            if (builtin && !item.builtinReady) continue
             val rank = when {
-                item.titleKey==key || exactPair -> 0
+                item.titleKey==key || lookup.pair(item.titleKey,item.artistKey) -> 0
                 item.artistKey==key -> 1
                 words.all { it in item.titleKey || it in item.artistKey } -> 2
                 key.startsWith(item.artistKey) && item.artistKey.isNotEmpty() &&
                     item.titleKey.startsWith(key.removePrefix(item.artistKey)) -> 3
+                item.albumKey.isNotEmpty() && words.all {
+                    it in item.titleKey || it in item.artistKey || it in item.albumKey
+                } -> 3
                 else -> continue
             }
             val bucket = bins[rank+if (!special && item.alternate) 4 else 0]
@@ -157,8 +160,18 @@ internal class LxPlaylist private constructor(
         val source:String, val name:String, val singer:String, val songmid:Any,
         val duration:String?, val album:String, val ids:Map<String,Any>, val formats:List<Quality>,
     ) {
-        val titleKey=fold(name)
-        val artistKey=fold(singer)
+        val titleKey=MusicPlaylistQuery.fold(name)
+        val artistKey=MusicPlaylistQuery.fold(singer)
+        val albumKey=MusicPlaylistQuery.fold(album)
+        // The embedded adapter advertises only 128k. The sandbox accepts an
+        // unspecified quality, but rejects any explicit list without 128k.
+        // Filter before counting or taking six results, never for user JS.
+        val builtinReady: Boolean
+            get() {
+                val standard = formats.firstOrNull { it.type == "128k" }
+                if (formats.isNotEmpty() && standard == null) return false
+                return source != "kg" || ids["hash"] != null || standard?.hash != null
+            }
         val alternate=version.containsMatchIn(name) || version.containsMatchIn(album)
 
         fun export(): JSONObject {
@@ -180,6 +193,8 @@ internal class LxPlaylist private constructor(
 
     private class Parser(private val input: JsonReader) {
         private val entries=linkedSetOf<Entry>()
+        var typedExport = false
+            private set
         private var total=0
 
         fun parse(): List<Entry> {
@@ -209,6 +224,7 @@ internal class LxPlaylist private constructor(
                 single==false -> type=="playList_v2" || type=="playList"
                 else -> false
             })
+            typedExport = !plain
             return entries.toList()
         }
 
@@ -321,7 +337,7 @@ internal class LxPlaylist private constructor(
             fields(false)
             val platform=source ?: return null
             val title=name ?: return null
-            if (blocked || platform !in sources || fold(title).isEmpty()) return null
+            if (blocked || platform !in sources || MusicPlaylistQuery.fold(title).isEmpty()) return null
             if (platform=="local") return Entry(platform,title,singer,"local-$total",duration,album,emptyMap(),emptyList())
             val songmid=codes["songmid"] ?: return null
             val safeIds=codes.filterKeys { it=="albumId" || when(platform) {

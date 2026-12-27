@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'music_deck.dart';
 import 'music_host.dart';
 import 'music_library.dart';
+import 'music_navigation.dart';
 import 'music_session.dart';
 
 /// The Python row only supplies the account scope and the committed search
@@ -39,6 +40,7 @@ class LifeMusicView extends StatefulWidget {
 
 class _LifeMusicViewState extends State<LifeMusicView> {
   bool _attached = false, _expanded = false;
+  final _deckKey = GlobalKey(debugLabel: 'life-music-origin');
   MusicSession get music => widget.music;
 
   @override
@@ -63,34 +65,48 @@ class _LifeMusicViewState extends State<LifeMusicView> {
   }
 
   Future<void> _play(LibrarySong song) async {
-    if (await _startSong(music, song) && mounted) _full(context, music.reading);
+    final nav = MusicNavigation.of(context);
+    final request = nav.generation;
+    if (await _startSong(music, song) && mounted && _attached &&
+        request == nav.generation) _full(context, music.reading);
   }
 
   Future<void> _showLibrary(BuildContext anchor, {bool focus = false, String query = ''}) async {
+    final nav = MusicNavigation.of(anchor);
+    final request = nav.generation;
     final started = await _pickSong(anchor, music, focus: focus, query: query);
-    if (started && mounted && widget.query.isNotEmpty) _full(context, music.reading);
+    if (started && mounted && _attached && request == nav.generation &&
+        widget.query.isNotEmpty) _full(context, music.reading);
   }
 
   Future<void> _full(BuildContext anchor, bool reading) async {
     if (_expanded || music.closed.value) return;
     final theme = Theme.of(anchor);
     final owner = music;
+    final navigator = Navigator.of(anchor, rootNavigator: true);
+    final overlay = navigator.overlay!.context.findRenderObject();
+    final box = _deckKey.currentContext?.findRenderObject();
+    final reduce = MediaQuery.disableAnimationsOf(anchor);
+    Rect? origin;
+    if (box is RenderBox && box.attached && box.hasSize &&
+        overlay is RenderBox && overlay.attached && overlay.hasSize) {
+      final rect = box.localToGlobal(Offset.zero, ancestor: overlay) & box.size;
+      if (rect.isFinite && !rect.isEmpty && rect.overlaps(Offset.zero & overlay.size)) {
+        origin = rect;
+      }
+    }
     _expanded = true;
     owner.reading = reading;
     try {
-      await Navigator.of(anchor, rootNavigator: true).push<void>(PageRouteBuilder<void>(
-        transitionDuration: const Duration(milliseconds: 310),
-        reverseTransitionDuration: const Duration(milliseconds: 240),
-        pageBuilder: (_, _, _) => MusicRouteGuard(session: owner, child: Theme(data: theme,
+      await navigator.push<void>(PageRouteBuilder<void>(
+        transitionDuration: reduce ? Duration.zero : const Duration(milliseconds: 410),
+        reverseTransitionDuration: reduce ? Duration.zero : const Duration(milliseconds: 310),
+        pageBuilder: (_, _, _) => MusicRouteGuard(session: owner, player: true, child: Theme(data: theme,
           child: Material(color: const Color(0xff111326),
             child: Builder(builder: (context) => _deck(context, owner, full: true,
                 expand: (_) => Navigator.of(context).pop()))))),
-        transitionsBuilder: (_, animation, _, child) {
-          final eased = animation.drive(CurveTween(curve: Curves.easeOutCubic));
-          return FadeTransition(opacity: eased, child: SlideTransition(
-            position: Tween(begin: const Offset(0, .085), end: Offset.zero).animate(eased),
-            child: child));
-        },
+        transitionsBuilder: (_, animation, _, child) => reduce ? child :
+            _PlayerExpansion(animation: animation, origin: origin, child: child),
       ));
     } finally {
       _expanded = false;
@@ -116,9 +132,10 @@ class _LifeMusicViewState extends State<LifeMusicView> {
     return LayoutBuilder(builder: (context, constraints) {
       final limit = (constraints.maxHeight - 56) * 1.623;
       final width = math.min(560.0, math.min(constraints.maxWidth, math.max(0.0, limit)));
-      return Align(alignment: Alignment.topCenter, heightFactor: 1, child: SizedBox(
+      return Align(alignment: Alignment.topCenter, heightFactor: 1, child: MusicCardBoundary(child: SizedBox(
         width: width, child: Column(mainAxisSize: MainAxisSize.min, children: [
-          _deck(context, music, expand: (reading) => _full(context, reading)),
+          KeyedSubtree(key: _deckKey,
+            child: _deck(context, music, expand: (reading) => _full(context, reading))),
           const SizedBox(height: 4),
           Material(type: MaterialType.transparency, child: Row(children: [
             button(Icons.search_rounded, '搜歌', () => _showLibrary(context, focus: true)),
@@ -126,7 +143,7 @@ class _LifeMusicViewState extends State<LifeMusicView> {
             button(Icons.open_in_full_rounded, '全屏', () => _full(context, music.reading)),
           ])),
         ]),
-      ));
+      )));
     });
   }
 
@@ -139,6 +156,47 @@ class _LifeMusicViewState extends State<LifeMusicView> {
         seedColor: theme.colorScheme.primary, brightness: brightness)),
         child: Builder(builder: _content));
   }
+}
+
+/// Clip a single full-size player to the actual on-screen card. Keeping the
+/// child at its final dimensions avoids reflowing lyrics and swapping layouts
+/// for every intermediate width. No screenshot or second audio session.
+class _PlayerExpansion extends StatelessWidget {
+  const _PlayerExpansion({required this.animation, required this.origin, required this.child});
+  final Animation<double> animation;
+  final Rect? origin;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(builder: (_, constraints) {
+    final size = constraints.biggest;
+    final screen = Offset.zero & size;
+    final start = origin ?? Rect.fromLTWH(16, size.height * .72,
+        math.max(1, size.width - 32), size.height * .28);
+    return AnimatedBuilder(
+      animation: animation,
+      child: RepaintBoundary(child: child),
+      builder: (_, content) {
+        final t = const Cubic(.22, .78, .18, 1).transform(animation.value);
+        final rect = Rect.lerp(start, screen, t)!;
+        final radius = start.width * .067 * (1 - t);
+        return Stack(fit: StackFit.expand, children: [
+          Positioned.fromRect(rect: rect, child: ClipRRect(
+            key: const ValueKey('music-expansion-window'),
+            borderRadius: BorderRadius.circular(radius),
+            child: OverflowBox(
+              minWidth: size.width, maxWidth: size.width,
+              minHeight: size.height, maxHeight: size.height,
+              child: Transform.scale(
+                scale: math.max(rect.width / size.width, rect.height / size.height),
+                child: Opacity(opacity: (t * 2.1).clamp(0.0, 1.0), child: content),
+              ),
+            ),
+          )),
+        ]);
+      },
+    );
+  });
 }
 
 // A search may finish refreshing while a route opened from its first rows is

@@ -210,11 +210,14 @@ class LyricCatalog {
     final fields = {'track_name': query.title.trim(), 'artist_name': query.artist.trim()};
     TimedLyrics plain = TimedLyrics.empty;
     final visited = <int>{};
+    final searches = <Uri>{};
     final candidates = <int,({double rank,bool synced})>{};
     var detailsFetched = 0;
     Future<void> checkIndex(Map<String,String> terms) async {
       if (revision != _revision) return;
-      final hits = await get(Uri.https('lrclib.net', '/api/v2/search', terms));
+      final uri = Uri.https('lrclib.net', '/api/v2/search', terms);
+      if (!searches.add(uri)) return;
+      final hits = await get(uri);
       if (revision != _revision || hits is! List) return;
       for (final row in hits.take(20)) {
         if (row is! Map || row['instrumental'] == true) continue;
@@ -292,14 +295,21 @@ class LyricCatalog {
           if (timed!=null) return timed;
         }
       }
-      final lead=LyricCredits.leadSpelling(query.artist);
+      // A catalogue may put a Chinese recording under its international
+      // artist credit only. Re-query the same authorised index, keeping the
+      // complete singer list, edition and duration checks on both responses.
+      final lead=LyricCredits.alternateSpelling(query.artist) ??
+          LyricCredits.leadSpelling(query.artist);
       if (lead!=null && detailsFetched<3 && revision==_revision &&
           title.isNotEmpty && elapsed.elapsedMilliseconds<9000) {
         await checkIndex({'track_name':title,'artist_name':lead});
-        final duet=await details(timed:true);
-        if (duet!=null) return duet;
+        final alias=await details(timed:true);
+        if (alias!=null) return alias;
       }
-      if (!plain.hasText) await details(timed:false);
+      if (!plain.hasText) {
+        final mislabeled = await details(timed:false);
+        if (mislabeled != null) return mislabeled;
+      }
       if (revision == _revision && !plain.hasText && failed!=null) throw failed!;
       return revision == _revision ? plain : TimedLyrics.empty;
     } on Exception {

@@ -201,6 +201,16 @@ class LifeMusicTest {
         assertEquals(MusicShelf(online = true), first.load())
     }
 
+    @Test fun fullShelfAcceptsAnExistingMatchButNeverEvictsAnUnrelatedTrack() {
+        val player = LifeMusicPlayer(context, first, Executor { it.run() }) {}
+        val local = List(MusicDocuments.LIMIT) { MusicFile(Uri.parse("content://test/$it"), "曲目$it") }
+        try {
+            player.open(MusicShelf(local), playback = false)
+            assertFalse(player.shelfFullFor(local.last()))
+            assertTrue(player.shelfFullFor(MusicFile(Uri.parse("content://test/new"), "新曲")))
+        } finally { player.close() }
+    }
+
     @Test fun searchCanReadAnIndexWithoutConnectingOrStartingPlayback() {
         val events = mutableListOf<Map<String, Any?>>()
         val player = LifeMusicPlayer(context, first, Executor { it.run() }) { events.add(it) }

@@ -83,6 +83,16 @@ internal class MusicSourcePlayback(
         lyric = null
     }
 
+    fun background() {
+        // A URI already handed to Media3 may still be buffering when HOME
+        // is pressed. Preserve its start confirmation, timeout and alternates.
+        // An unapproved site or an unresolved plugin cannot start a new song
+        // after leaving the app.
+        if (requesting || resolver != null || plan?.current?.ref != player.trackId) {
+            cancel(keepQueue = true)
+        } else stopLyrics()
+    }
+
     fun cancel(keepQueue: Boolean = false) {
         clearWaiting()
         plan = null
@@ -214,7 +224,8 @@ internal class MusicSourcePlayback(
         val provider = song.source
         val slot = slots[provider.digest]?.takeIf { it.provider === provider } ?: return attemptNext(selected)
         val target = MusicSourceHttp.mediaUrl(url) ?: return attemptNext(selected)
-        if (!provider.audius && target.host !in provider.mediaHosts) {
+        if (provider.lxOnline && !provider.publicLxDelivery(target.host)) return attemptNext(selected)
+        if (!provider.audius && !provider.lxOnline && target.host !in provider.mediaHosts) {
             approve(selected,target.host) { ready(selected,url) }
             return
         }
@@ -234,7 +245,9 @@ internal class MusicSourcePlayback(
                             // Never queue an unapproved host, an expired address,
                             // or an unrelated item from the previous search.
                             val other=candidate.freshAddress() ?: return@mapNotNull null
-                            if (MusicSourceHttp.approved(other,provider.mediaHosts)==null) null
+                            if (provider.lxOnline && !provider.publicLxDelivery(
+                                    MusicSourceHttp.mediaUrl(other)?.host.orEmpty())) null
+                            else if (!provider.lxOnline && MusicSourceHttp.approved(other,provider.mediaHosts)==null) null
                             else provider.file(candidate.row,other)
                         }
                     }

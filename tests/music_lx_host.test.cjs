@@ -6,6 +6,8 @@ const fs = require('node:fs');
 
 const host = fs.readFileSync(path.join(__dirname,
     '../extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass/android/src/main/assets/jimi_music/lx_host.js'),'utf8');
+const builtin = fs.readFileSync(path.join(__dirname,
+    '../extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass/android/src/main/assets/jimi_music/lx_builtin.js'),'utf8');
 // Synthetic user-provided scripts and metadata only. No external dependencies,
 // real source URLs, network requests or downloaded JavaScript.
 const sources = {
@@ -33,6 +35,45 @@ async function run(input, code, respond=()=>null) {
     return {reply:JSON.parse(sandbox.__answer),calls};
 }
 const playable='return "https://cdn.example.invalid/"+source+"/"+info.type+"/"+info.musicInfo.songmid+".mp3";';
+
+test('built-in LX adapter registers without a network or account and sends only recording IDs',async()=>{
+    const check=await run({op:'inspect'},builtin);
+    assert.deepEqual(check.calls,[]);
+    assert.deepEqual(check.reply.platforms.sort(),['kg','mg','tx']);
+    const kg=item('kg','fixture-id'), tx=item('tx','fixture-mid'), mg=item('mg',5931);
+    kg.musicInfo.hash='fixtureHash';
+    kg.musicInfo.albumId='testAlbum';
+    tx.musicInfo.strMediaMid='file-mid';
+    const {calls,reply}=await run({op:'search',items:[kg,tx,mg]},builtin, address=>{
+        const site=new URL(address);
+        assert.equal(site.protocol,'https:');
+        if(site.hostname==='wwwapi.kugou.com') return JSON.stringify({status:1,data:{
+            hash:'fixtureHash',privilege:0,play_url:'https://cdn.example.invalid/demo.ogg'}});
+        if(site.hostname==='u.y.qq.com') return JSON.stringify({code:0,req_0:{code:0,data:{
+            midurlinfo:[{result:0,songmid:'fixture-mid',purl:'file.ogg'}],sip:['https://cdn.example.invalid/']}}});
+        if(site.hostname==='app.c.nf.migu.cn') return JSON.stringify({code:'000000',
+            data:{url:'//cdn.example.invalid/mobile.ogg?sig=demo',songId:5931}});
+        throw new Error('unexpected host');
+    });
+    assert.deepEqual(reply.data,[{index:0,url:'https://cdn.example.invalid/demo.ogg'},
+        {index:1,url:'https://cdn.example.invalid/file.ogg'},
+        {index:2,url:'https://cdn.example.invalid/mobile.ogg?sig=demo'}]);
+    assert.equal(calls.length,3);
+    for (const args of calls) {
+        assert.equal(args.length,1);
+        assert.doesNotMatch(decodeURIComponent(args[0]),/试音|示例歌手|cookie|token/i);
+    }
+});
+
+test('built-in LX adapter rejects trials, unavailable or mismatched recordings and unsafe targets', async()=>{
+    for (const data of [{isTrial:true},{is_available:false},{needPay:true},{songId:'other'},
+            {url:'http://cdn.example.invalid/song.mp3'},{url:'https://localhost/exploit'},
+            {url:'https://cdn.example.invalid/info.html'}]) {
+        const out=await run({op:'resolve',item:item('mg',431)},builtin,
+            ()=>JSON.stringify({code:'000000',data:{url:'https://cdn.example.invalid/song.ogg',...data}}));
+        assert.equal(out.reply.url, undefined);
+    }
+});
 
 test('legacy songid is derived only from an approved platform identifier',async()=>{
     const code=script([
@@ -206,6 +247,19 @@ test('no gated, preview, file, web page or non-HTTPS results survive',async()=>{
         'https://cdn.example.invalid/token.json','https://cdn.example.invalid/a#hidden']) {
         assert.deepEqual((await run({op:'resolve',item:item()},script('return '+JSON.stringify(url)))).reply,{error:'plugin'});
     }
+});
+
+test('LX prefers timed original rows, then original text, then local translations',async()=>{
+    const local={op:'lyrics',item:item('local')};
+    const timed=script('return {lyric:"text",lxlyric:"[00:01]<0,32>样<32,15>本"}');
+    assert.deepEqual(await run(local,timed),{reply:{lrc:'[00:01]样本'},calls:[]});
+    const translated=script('return {lyric:" ",tlyric:"[00:01]译文"}');
+    assert.deepEqual(await run(local,translated),{reply:{lrc:'[00:01]译文'},calls:[]});
+    assert.deepEqual(await run({...local,item:item()},translated),{reply:{lrc:''},calls:[]});
+    assert.deepEqual(await run(local,script('return {lyric:"原文",tlyric:"译文"}')),
+        {reply:{lrc:'原文'},calls:[]});
+    assert.deepEqual(await run(local,script('return {lyric:"file:///private/song.lrc"}')),
+        {reply:{lrc:''},calls:[]});
 });
 
 test('local lyrics use line timestamps without exposing local file paths',async()=>{

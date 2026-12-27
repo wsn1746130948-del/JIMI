@@ -31,6 +31,8 @@ class MusicFolderTest {
         val visited=mutableListOf<String>()
         val data=mutableMapOf<String,File>()
         val opened=mutableListOf<String>()
+        var searchFixture = false
+        var empty = false
         override fun openAssetFile(uri: Uri,mode:String): AssetFileDescriptor {
             check(mode=="r")
             val id=DocumentsContract.getDocumentId(uri)
@@ -50,6 +52,20 @@ class MusicFolderTest {
                 Document.COLUMN_MIME_TYPE,Document.COLUMN_FLAGS,Document.COLUMN_SIZE))
             fun entry(id:String,name:String,type:String="audio/mpeg",flags:Int=0,size:Long=123L) {
                 result.addRow(arrayOf<Any>(id,name,type,flags,size))
+            }
+            if (empty) return result
+            if (searchFixture) {
+                if (folder == "root") {
+                    for (i in 1..120) entry("other-$i","无关曲目$i.mp3")
+                    for (i in 1..90) entry("similar-$i","夜航（现场版$i）.flac")
+                    entry("late","子目录",Document.MIME_TYPE_DIR)
+                } else {
+                    entry("match","02. 录音员 - 夜 航.mp3")
+                    entry("bound","02. 录音员 - 夜 航.LRC","text/plain")
+                    entry("next","03. 录音员 - 白昼.wav")
+                    entry("other-lyric","03. 录音员 - 白昼.lrc","text/plain")
+                }
+                return result
             }
             if(large) {
                 for(i in 1..120)entry("music-$i","第${i}首.mp3")
@@ -93,6 +109,46 @@ class MusicFolderTest {
         })
         ShadowContentResolver.registerProviderInternal(checkNotNull(tree.authority),storage)
         return storage
+    }
+
+    @Test fun keywordSearchRanksExactLateMatchBeforeLimitingAndNeverOpensMedia() {
+        val stub = documents().apply { searchFixture = true }
+        fun find(query: String) = MusicFolder.scan(app.contentResolver, tree, CancellationSignal(), query=query)
+        val rows = find("夜航")
+        assertEquals(80, rows.tracks.size)
+        assertTrue(rows.truncated)
+        assertEquals(listOf("root","late"),stub.visited)
+        assertEquals("match", DocumentsContract.getDocumentId(rows.tracks.first().uri))
+        assertTrue(rows.tracks.all { "夜" in it.name && it.fromFolder })
+        assertEquals("bound",DocumentsContract.getDocumentId(rows.lyrics.getValue(rows.tracks.first().id)))
+        assertEquals(1,rows.lyrics.size)
+        for (q in listOf("夜航录音员","录音员《夜航》","夜航　录音员")) {
+            val exact = find(q)
+            assertFalse(exact.truncated)
+            assertEquals(rows.tracks.first(),exact.tracks.single())
+            assertEquals(rows.lyrics,exact.lyrics)
+        }
+        assertTrue(stub.opened.isEmpty())
+    }
+
+    @Test fun missedNamesAreDifferentFromEmptyTreesAndCannotImportOtherTracks() {
+        val stub = documents()
+        fun find(query: String) = MusicFolder.scan(app.contentResolver, tree, CancellationSignal(), query=query)
+        for (q in listOf("录音","未知 版本","《》","录像")) {
+            val result = find(q)
+            assertTrue(result.noFilenameMatch)
+            assertTrue(result.tracks.isEmpty() && result.lyrics.isEmpty())
+        }
+        assertTrue(find("多个版本").lyrics.isEmpty())
+        assertEquals(2,find("同名").tracks.size)
+        stub.empty = true
+        assertFalse(find("未知").noFilenameMatch)
+        assertTrue(runCatching { find(" ") }.isFailure)
+        assertTrue(runCatching { find("a".repeat(121)) }.isFailure)
+        val cancelled = CancellationSignal().apply { cancel() }
+        assertTrue(runCatching { MusicFolder.scan(app.contentResolver, tree, cancelled, query="同名") }
+            .exceptionOrNull() is OperationCanceledException)
+        assertTrue(stub.opened.isEmpty())
     }
     @Test fun readsOnlyApprovedNamesAndPairsOnlyWithinTheSameDirectory() {
         val stub=documents()

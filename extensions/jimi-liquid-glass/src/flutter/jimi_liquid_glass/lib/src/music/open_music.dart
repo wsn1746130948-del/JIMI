@@ -16,8 +16,8 @@ class OpenTrack {
       text.trim().split(RegExp(r'\s+')).every((term) => _search.contains(MusicNames.key(term)));
 
   static const _keywords = {
-    'opera':'中文 京剧 老唱片 人声',
-    'indie-vocal':'英语 英文 独立民谣 歌曲 folk',
+    'opera':'中文 中文歌 华语 华语歌 京剧 戏曲 老唱片 人声 有歌词 同步歌词',
+    'indie-vocal':'英语 英文 英文歌 英语歌 独立民谣 歌曲 folk',
     'chillhop':'放松 舒缓 休闲',
     'jazzhop':'爵士乐 咖啡 萨克斯',
     'ambient-lofi':'安静 空灵 睡眠',

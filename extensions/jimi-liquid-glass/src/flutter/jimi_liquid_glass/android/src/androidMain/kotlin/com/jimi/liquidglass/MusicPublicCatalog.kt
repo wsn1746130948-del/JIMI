@@ -1,7 +1,10 @@
 package com.jimi.liquidglass
 
+import android.os.Build
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
+import java.io.IOException
+import java.text.Normalizer
 
 /** Native access to the public Audius catalogue. The app never imports
  * community scripts for this provider. Only the catalogue at the fixed
@@ -15,15 +18,65 @@ internal object MusicPublicCatalog {
     private val trackId = Regex("[a-zA-Z0-9_-]{1,80}")
     private val artworkSizes = listOf("480x480","150x150","1000x1000")
 
-    fun search(http: MusicSourceHttp, query: String): List<JSONObject> {
+    private fun page(http: MusicSourceHttp, query: String): List<JSONObject> {
         val path = if (query.isBlank()) "trending" else "search"
         val address = "https://api.audius.co/v1/tracks/$path".toHttpUrl().newBuilder()
             .addQueryParameter("app_name","JIMI")
             .addQueryParameter("limit",PAGE.toString())
         if (query.isBlank()) address.addQueryParameter("time","week")
         else address.addQueryParameter("query",query)
-        val rows = parse(http.publicCatalogue(address.build().toString()))
-        if (query.isBlank()) return rows
+        return parse(http.publicCatalogue(address.build().toString()))
+    }
+
+    // The catalogue can match one field but miss a combined song + artist
+    // search. Only the same native source may receive a second keyword. Dart
+    // still checks every result against the full original query and edition.
+    private fun fallback(query: String, rows: List<JSONObject>): String? {
+        val text = Normalizer.normalize(query, Normalizer.Form.NFKC)
+        val lookup = MusicPlaylistQuery(text)
+        val words = lookup.words
+        if (words.size !in 1..2 || words.any { it.length < 2 }) return null
+        val han = text.any { it in '\u3400'..'\u9fff' }
+        if (!han && text == query) return null
+        val fields = rows.map { row ->
+            listOf("title", "artist", "album").map { MusicPlaylistQuery.fold(row.optString(it)) }
+        }
+        if (fields.any { row -> words.all { word -> row.any { word in it } } }) return null
+        // Prefer the title if the first page already identified the artist.
+        val term = if (words.size == 2 && han) {
+            val artist = words.firstOrNull { word -> fields.any { it[1] == word } }
+            words.firstOrNull { it != artist } ?: return null
+        } else text
+        val retry = if (han && Build.VERSION.SDK_INT >= 29) {
+            runCatching {
+                val simple = android.icu.text.Transliterator.getInstance("Traditional-Simplified")
+                    .transliterate(term)
+                // Try the opposite script only for a single, otherwise unchanged title.
+                if (words.size == 1 && simple == term && term == query &&
+                    term.none { it in '\u3040'..'\u30ff' })
+                    android.icu.text.Transliterator.getInstance("Simplified-Traditional").transliterate(term)
+                else simple
+            }.getOrDefault(term)
+        } else term
+        return retry.takeIf { it != query && it.length in 2..120 }
+    }
+
+    fun search(http: MusicSourceHttp, query: String): List<JSONObject> {
+        val first = page(http, query)
+        if (query.isBlank()) return first
+        val keyword = fallback(query, first)
+        val rows = if (keyword == null) first else {
+            val extra = try {
+                page(http, keyword)
+            } catch (_: IOException) {
+                emptyList()
+            } catch (_: org.json.JSONException) {
+                emptyList()
+            }
+            // Keep the full second page even if all forty original rows were
+            // weak matches. The slot accepts at most eighty approved handles.
+            (first + extra).distinctBy { it.getString("id") }.take(MusicDocuments.LIMIT)
+        }
         // Prefer established uploads within the same relevance class. The
         // presentation layer still ranks exact titles ahead of loose matches.
         return rows.sortedWith(compareByDescending<JSONObject> { it.optBoolean("verified") }

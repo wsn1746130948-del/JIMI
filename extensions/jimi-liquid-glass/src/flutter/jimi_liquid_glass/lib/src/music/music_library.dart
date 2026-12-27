@@ -55,7 +55,7 @@ Future<void> _launch(BuildContext context, MusicSession music) async {
 class MusicMatches extends StatefulWidget {
   const MusicMatches({super.key, required this.music, required this.query, required this.play,
     this.compact = false, this.empty, this.more, this.submit = 0, this.addFiles,
-    this.favorites = false, this.group = ''});
+    this.favorites = false, this.group = '', this.searchFolder, this.manageSources, this.offline});
   final MusicSession music;
   final String query;
   final ValueChanged<LibrarySong> play;
@@ -64,6 +64,8 @@ class MusicMatches extends StatefulWidget {
   final Widget? empty;
   final VoidCallback? more;
   final VoidCallback? addFiles;
+  final VoidCallback? manageSources, offline;
+  final ValueChanged<String>? searchFolder;
   final int submit;
 
   @override
@@ -84,6 +86,9 @@ class _MusicMatchesState extends State<MusicMatches> {
   List<LibrarySong> _local=const [];
   List<OpenTrack> _free=const [], _pinned=const [], _rest=const [];
   Timer? _providerTimer;
+  String get _terms => widget.compact
+      ? MusicNames.songCommand(widget.query) ?? MusicNames.searchWords(widget.query)
+      : MusicNames.musicWords(widget.query);
   @override
   void initState() {
     super.initState();
@@ -116,10 +121,11 @@ class _MusicMatchesState extends State<MusicMatches> {
     final desired = (music.sourceGeneration,widget.group,widget.query.trim(),widget.compact,widget.favorites,widget.submit);
     if (_sourceQuery == desired) return;
     final command = MusicNames.songCommand(widget.query);
-    final term = command ?? MusicNames.searchWords(widget.query);
+    final term = _terms;
     // Explicit "搜歌 …" addresses the built-in catalogue. Imported plugins
     // and private libraries still require ordinary-search consent.
-    bool general(MusicSourceInfo s) => widget.compact && !(command!=null && (s.audius || s.bundled));
+    bool general(MusicSourceInfo s) => widget.compact &&
+        !(command!=null && (s.audius || s.bundled || s.lxOnline));
     final available = music.audioSources.where((s) => !widget.favorites &&
         widget.group.isEmpty && (term.isNotEmpty || widget.query.trim().isEmpty) &&
         s.eligible(term,general(s))).toList();
@@ -209,17 +215,17 @@ class _MusicMatchesState extends State<MusicMatches> {
         (widget.group.isEmpty || widget.group == item.group || widget.group == '人声' && item.vocal ||
           widget.group == '离线可听' && music.onDevice(item)) &&
         (item.matches(query) || item.vocal && lookup.matches(item.title,item.singer,item.album))).toList();
-    // Put a catalogue recording matched by name ahead of loose public hits.
-    // A late network response must not push verified vocals out of the first
-    // three rows of the compact search panel.
-    _pinned = query.isNotEmpty ? _free.where((t)=>t.vocal).toList() : const [];
-    _rest = _pinned.isEmpty ? _free : _free.where((t)=>!t.vocal).toList();
+    // A late network response must not displace an immediately playable file
+    // or an exact vocal match in the first three compact results.
+    bool top(OpenTrack t) => music.onDevice(t) || (query.isNotEmpty && t.vocal);
+    _pinned = _free.where(top).toList();
+    _rest = _pinned.isEmpty ? _free : _free.where((t)=>!top(t)).toList();
   }
 
   @override
   Widget build(BuildContext context) {
     final music = widget.music;
-    final query = MusicNames.songCommand(widget.query) ?? MusicNames.searchWords(widget.query);
+    final query = _terms;
     if (widget.query.trim().isNotEmpty && query.isEmpty) {
       return widget.empty ?? const SizedBox.shrink();
     }
@@ -237,24 +243,47 @@ class _MusicMatchesState extends State<MusicMatches> {
             onPressed:()=>music.lxPlayer ? music.playOnLx(query) : music.playOnPhone(query),
             label:Text(music.lxPlayer ? '在洛雪音乐中点播' : '用手机音乐应用点播')) : null;
     if (total == 0) {
-      if (widget.compact) return (!music.ready && !music.error) || _sourceWaiting
-          ? const SizedBox.shrink() : widget.empty ?? const SizedBox.shrink();
-      final hint = _sourceFailed ? (_lxError ?? '音乐连接失败，请检查网络后重试')
-          : query.isNotEmpty ? '没有找到可播放的歌曲'
-          : widget.favorites ? '还没有喜欢的歌曲' : '还没有可播放的歌曲';
+      if (widget.compact) {
+        if ((!music.ready && !music.error) || _sourceWaiting) return const SizedBox.shrink();
+        if (MusicNames.songCommand(widget.query) != null && widget.more != null) {
+          return TextButton.icon(onPressed: widget.more, icon: const Icon(Icons.music_note_rounded),
+              label: const Text('在音乐中搜索'));
+        }
+        return widget.empty ?? const SizedBox.shrink();
+      }
+      if (!music.ready && music.error) {
+        return Center(child: TextButton.icon(onPressed: music.retryOpen,
+            icon: const Icon(Icons.refresh), label: const Text('重新连接播放器')));
+      }
+      final waiting = _sourceWaiting || !music.ready;
+      final hint = _sourceFailed ? (_lxError ?? '部分曲库未能连接，暂时没有匹配的歌曲')
+          : widget.favorites ? '还没有喜欢的歌曲'
+          : query.isNotEmpty ? '现有曲库里没有匹配的可播放录音'
+          : '还没有可播放的歌曲';
       return Center(child:SingleChildScrollView(padding:const EdgeInsets.all(12),
-        child:_sourceWaiting || !music.ready && !music.error
-          ? const SizedBox.square(dimension:24,child:CircularProgressIndicator(strokeWidth:2))
-          : Column(mainAxisSize:MainAxisSize.min,children:[
-              Text(hint,textAlign:TextAlign.center),
-              if (phonePlay!=null) phonePlay,
-              if (_sourceFailed) TextButton(onPressed:()=>setState((){
+        child:Column(mainAxisSize:MainAxisSize.min,children:[
+              if (waiting) const SizedBox.square(dimension:24,child:CircularProgressIndicator(strokeWidth:2))
+              else Text(hint,textAlign:TextAlign.center),
+              if (music.ready && !widget.favorites && widget.group.isEmpty) ...[
+                if (query.isNotEmpty && widget.searchFolder != null)
+                  TextButton.icon(icon:const Icon(Icons.folder_open_rounded),
+                    onPressed:music.picking ? null : ()=>widget.searchFolder!(query),
+                    label:const Text('在文件夹中查找并播放')),
+                if (phonePlay!=null) phonePlay,
+                Wrap(alignment:WrapAlignment.center,children:[
+                  if (widget.addFiles != null)
+                    TextButton(onPressed:music.picking ? null : widget.addFiles,child:const Text('添加本机歌曲')),
+                  if (widget.offline != null && music.collection.values.any(music.onDevice))
+                    TextButton(onPressed:widget.offline,child:const Text('离线可听')),
+                  if (widget.manageSources != null)
+                    TextButton(onPressed:widget.manageSources,child:const Text('音乐来源')),
+                ]),
+              ],
+              if (_sourceFailed && !waiting) TextButton(onPressed:()=>setState((){
                 _forceRetry=true;
                 _sourceQuery=null;
                 _scheduleSource();
               }),child:const Text('重试')),
-              if (!_sourceFailed && widget.addFiles != null && !widget.favorites)
-                TextButton(onPressed:widget.addFiles,child:const Text('添加本机歌曲')),
             ])));
     }
     final theme = Theme.of(context);
@@ -388,6 +417,21 @@ class _MusicLibraryState extends State<MusicLibrary> {
     if (mounted && added) Navigator.pop(context);
   }
 
+  Future<void> _searchFolder(String query) async {
+    if (!music.ready || music.picking || query.isEmpty) return;
+    _inputFocus.unfocus();
+    final added = await music.pick(folder:true, folderQuery:query);
+    if (mounted && added && ModalRoute.of(context)?.isCurrent == true) {
+      Navigator.pop(context);
+    }
+  }
+
+  void _offline() {
+    _inputFocus.unfocus();
+    _field.clear();
+    setState(() => _group = '离线可听');
+  }
+
   void _sources() {
     _inputFocus.unfocus();
     musicSheet<void>(context,music,MusicSources(music:music));
@@ -464,7 +508,8 @@ class _MusicLibraryState extends State<MusicLibrary> {
                   )),
               ]))),
             Expanded(child:MusicMatches(music:music,query:_query,favorites:widget.favorites,group:group,
-              submit:_attempt,addFiles:_add,play:(song)=>Navigator.pop(context,song))),
+              submit:_attempt, addFiles:_add, searchFolder:_searchFolder,
+              manageSources:_sources, offline:_offline, play:(song)=>Navigator.pop(context,song))),
             if (!small && music.message.isNotEmpty)
               Padding(padding:const EdgeInsets.symmetric(horizontal:16,vertical:6),
                 child:Text(music.message,maxLines:2,overflow:TextOverflow.ellipsis,textAlign:TextAlign.center)),

@@ -232,9 +232,17 @@
             const data=await listener.call(globalThis.lx,{source:item.source,action:lyrics?'lyric':'musicUrl',info});
             if (blocked(data)) return null;
             if (lyrics) {
-                const line=typeof data==='string' ? data : data.lyric || data.lxlyric;
-                if (typeof line!=='string' || line.length>75000 || /[\x00]|^\s*(?:<!doctype|<html)/i.test(line)) return null;
-                return line.replace(/<\d{1,8},\d{1,8}>/g,'');
+                // Only local sources that declared the lyric action get here.
+                // Prefer a real timed original over an untimed copy. Keep
+                // translations as a last resort, never as extra lyric rows.
+                const cleanLine = text => typeof text === 'string' && text.length<=75000 &&
+                    !/\x00|^\s*(?:<!doctype|<html|(?:https?|file|content):\/\/)/i.test(text)
+                    ? text.replace(/<\d{1,8},\d{1,8}>/g,'').trim() : '';
+                const original=cleanLine(typeof data==='string' ? data : data.lyric) || cleanLine(data.lryic);
+                const word=cleanLine(data.lxlyric);
+                const timed=/\[\d{1,4}:[0-5]?\d(?:[.:]\d{1,3})?\]/;
+                if (!timed.test(original) && timed.test(word)) return word;
+                return original || word || cleanLine(data.tlyric) || cleanLine(data.tlryic) || null;
             }
             const url=typeof data==='string'?data:data.url;
             return valid(url,true) ? url : null;

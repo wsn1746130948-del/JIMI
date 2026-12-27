@@ -234,6 +234,36 @@ test('bad rows are discarded and the host response stays bounded', async () => {
     assert.ok(data.every(row=>row.title==='模拟'));
 });
 
+test('MusicFree structured lines work by selected recording ID without extra requests', async () => {
+    const code = `module.exports={platform:'fixture',search:async()=>({data:[]}),
+        getLyric:async item=>item.id!==52 ? null : {lines:[
+            {start:40,original:[{text:'测试'},{text:' A'}],translation:'other'},
+            {start:61123,original:'测试乙'}, {start:-1,original:'bad'},
+            {start:65000,original:'[00:00]injection'}, {start:68000,original:[null]}
+        ],rawLrc:'plain'}};`
+    let requests=0;
+    const item={op:'lyrics',item:{id:52}};
+    const result=await run(item,code,()=>{requests++;return null;});
+    assert.deepEqual(result,{lrc:'[00:00.040]测试 A\n[01:01.123]测试乙'});
+    assert.equal(requests,0);
+    assert.deepEqual(await run({...item,item:{id:53}},code),{lrc:''});
+    assert.deepEqual(await run({...item,item:{id:52,isTrial:true}},code),{lrc:''});
+});
+
+test('only missing originals use a translation, and lyric URLs never initiate fetches',async()=>{
+    const row={title:'样本',artist:'合成',duration:12,id:33};
+    const input={op:'match',title:row.title,artist:row.artist,seconds:row.duration};
+    const script=data=>'module.exports={platform:"fixture",search:async()=>({data:['+
+        JSON.stringify(row)+']}),getLyric:async()=>('+JSON.stringify(data)+')}';
+    assert.deepEqual(await run(input,script({translation:'译文'})),{lrc:'译文'});
+    assert.deepEqual(await run(input,script({rawLrc:'原文',translation:'译文'})),{lrc:'原文'});
+    assert.deepEqual(await run(input,script({lines:[{start:12,original:'原文'}]})),
+        {lrc:'[00:00.012]原文'});
+    assert.deepEqual(await run(input,script({lrc:'https://fixture.invalid/1.lrc',
+        rawLrc:'https://fixture.invalid/2.lrc'})),{lrc:''});
+    assert.deepEqual(await run({...input,seconds:15},script({translation:'译文'})),{lrc:''});
+});
+
 test('the companion lyric plugin also runs inside the embedded provider host', async () => {
     const code = fs.readFileSync(path.join(__dirname,'../tools/musicfree/jimi-lyrics.js'),'utf8');
     const meta = await run({op:'inspect'},code);

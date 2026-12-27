@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 /** Never include a stream path, query string or token in an approval request. */
 internal class MusicSiteRequired(val site: String) : IOException("需要确认音频站点")
+internal class MusicResponseError(val status: Int) : IOException("音乐来源请求失败")
 
 /** No ambient authentication, cookies, app headers or arbitrary proxy
  * destinations. Redirects are permitted only for reviewed audio hosts.
@@ -166,7 +167,7 @@ internal class MusicSourceHttp(private val hosts: Set<String>,
         if (allowRedirect && response.isRedirect) return response
         if (!response.isSuccessful || (offset != null && offset > 0L && response.code != 206)) {
             response.close()
-            throw IOException("音乐来源请求失败")
+            throw MusicResponseError(response.code)
         }
         return response
     }
@@ -179,8 +180,19 @@ internal class MusicSourceHttp(private val hosts: Set<String>,
         val target = requireNotNull(approved(url,setOf(MusicPublicCatalog.HOST)))
         require(server==null && target.host in hosts &&
             target.encodedPath in setOf("/v1/tracks/search","/v1/tracks/trending"))
-        val request = Request.Builder().url(target).get().header("User-Agent","JIMI-Music/1").build()
+        val request = Request.Builder().url(target).get().header("User-Agent","JIMI-Music/1")
+            .header("Accept","application/json").build()
         return readText(execute(request,null,catalogue=true), limit=768*1024)
+    }
+
+    /** Only native code may query this credential-free catalogue. JavaScript
+     * receives the matched identifiers, never this client or the search text. */
+    fun lxCatalogue(address: String): String {
+        val target = requireNotNull(approved(address, setOf(LxPublicSearch.HOST)))
+        require(server == null && target.host in hosts && target.encodedPath == "/song_search_v2")
+        val query = Request.Builder().url(target).get()
+            .header("User-Agent","JIMI-Music/1").header("Accept","application/json").build()
+        return readText(execute(query, null, catalogue = true), limit = 768 * 1024)
     }
 
     private fun readText(input: Response, limit: Int = 230000): String = input.use { response ->
