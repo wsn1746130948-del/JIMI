@@ -1,0 +1,587 @@
+JIMI 功能开发文档
+适用于“设置中选择下载，搜索页公告下方展示”的功能库
+核对日期：2026-11-16；对应当前 JIMI 2.0.0 源码、功能 SDK v1。
+本文件是功能包作者规范；主工程的入口、跨语言关系和测试方法见 README.md 与 docs/。
+
+一、当前支持什么
+
+功能包由 HTML、CSS、JavaScript、图片和字体组成，打包成 ZIP 后发布到 JIMI 服务端。
+用户从“我的 → 功能管理”下载需要的功能，下载完成后会出现在搜索页公告下面的“功能”内容框中。
+已下载功能可以离线打开。长按图标进入整理状态，可以拖动排序、点击减号从首页移除，然后点击“完成”。
+
+当前功能在独立的全屏安卓 WebView 中运行。HTML、CSS 和 JavaScript 可以处理计算、倒计时、交互展示、本地包内 JSON 数据等任务。
+右上角有宿主提供的圆形分享按钮，点击返回 JIMI 选择好友或群聊。只有用户确认目标后才发送功能卡片，网页不能读取联系人或自行发送消息。接收方点击后打开已安装功能；未安装时进入功能管理，从当前服务端的签名目录下载，不接受分享卡片里的任意安装地址。
+左上角返回、右上角分享与省略号权限按钮均由宿主绘制，图标居中，不需要功能作者自己制作或覆盖。
+权限申请和权限管理窗口沿用主程序弹窗的配色、圆角、字号与操作按钮样式，随打开时的 JIMI 外观变化；功能网页不能修改这些授权控件。
+SDK v1 通过 window.JIMI.request 提供有限的宿主接口：当前账号基本资料、本机普通聊天/搜索/AI 记录、AI 次数额度、外观、部分动效、应用内装饰/桌宠及独立存储。
+每项权限必须先在功能包清单中声明，再由用户在首次实际使用该项权限时单独同意；发布者签名不代表用户授权。关闭功能后读取授权失效。
+没有密码、登录令牌、AI API Key、密聊记录/密聊图片/私钥、任意本地文件或数据库接口，也没有相册、相机、麦克风或定位接口。
+运行器会拦截包外网络访问。请把脚本、样式、图片和字体一起放入 ZIP，不要引用 CDN、远程接口或外部网站。
+熄屏或短暂切到后台不会关闭当前功能页面，回到 JIMI 仍在原页面；点左上角返回、右上角退出、分享后由系统回收或账号切换才结束。重新打开会重新创建页面，临时输入、JavaScript 变量和权限确认状态随之重新初始化。
+已同意并应用的界面效果可保留到本次 JIMI 关闭、用户恢复、对应功能卸载或切换账号；这不保留数据读取权限。不是跨应用悬浮窗，也不能任意替换 JIMI 的所有原生界面。
+
+二、功能包目录
+
+正确示例
+
+quick-calc.zip
+  function.json
+  index.html
+  app.js
+  style.css            可选
+  images/icon.png      可选
+
+function.json 必须直接位于 ZIP 根目录。不要把 quick-calc 文件夹本身再套一层打包。
+entry 和 icon 相对于 ZIP 根目录填写。HTML 里的资源路径相对于该 HTML 文件填写。
+例如入口是 pages/index.html，引用根目录 assets/app.js 时，HTML 中应写 ../assets/app.js。
+
+包内文件名及目录名仅使用英文字母、数字、下划线、短横线、点和正斜杠 /。
+包内不支持中文文件名、空格、反斜杠、绝对路径、. 或 .. 路径段，以及 Windows 保留名 CON、NUL、COM1 等。
+文件及目录都不能以点开头，例如 .env、.hidden、.assets、.well-known。不要把开发工具生成的隐藏文件放入 ZIP。
+不同文件名不能仅有大小写区别。单个路径最多 160 个字符。
+可以使用中文功能名称、介绍和页面文字，所有文本文件使用 UTF-8。
+
+三、function.json
+
+{
+  "id": "quick-calc",
+  "name": "随手计算",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "icon": "images/icon.png",
+  "description": "两个数字的加减乘除。",
+  "sdk_version": 1,
+  "permissions": []
+}
+
+字段说明
+
+id
+  必填。小写英文字母开头，只能包含小写英文字母、数字、短横线，总长度 1 至 48。
+  同一个功能后续更新保持相同 id。换 id 会被视为另一个独立功能。
+
+name
+  必填。非空，最多 40 个字符。建议短一些，方便首页图标下方显示。
+
+version
+  必填。格式如 1.0.0、1.2.3，也支持 1.0.0-beta.1。
+  三段数字各最多 6 位。预发布后缀最多 32 位，支持英文字母、数字、点和短横线。
+  更新时建议递增版本号。同 id 重新发布后，最新发布的内容替换服务端目录里的旧内容。
+  客户端通过签名和包的 SHA-256 判断内容是否变化。相同版本号但包内容不同，也可能显示可更新。
+
+entry
+  必填。包内真实存在的 .html 或 .htm 文件。
+
+icon
+  包内可选。旧包省略或填空字符串时使用默认功能图标。
+  自定义图标必须在包内真实存在，可使用 .png、.jpg、.jpeg、.webp、.gif。
+  建议使用 256×256 的正方形图片，控制体积。SVG 可以作为页面资源，不能作为首页图标。
+  现在通过电脑服务端或安卓远程控制端发布时，还需单独选择一张功能封面图。
+  服务端会自动将封面加入 ZIP，并更新 icon 指向封面，不需要开发者手动改包。
+  原包中的页面资源不会被覆盖。手机下载后使用包内封面作为搜索页入口图片，可离线显示。
+  搜索页和功能管理页都把封面铺满一个 50×50、圆角 15 的方框并居中裁切，不拉伸也不留白；
+  所以实际展示尺寸与封面原始像素无关。非正方形封面会被裁掉四边，请优先使用正方形封面。
+
+description
+  可选。最多 300 个字符，用于功能管理页介绍用途。
+
+sdk_version
+  当前只支持整数 1。不要写字符串 "1"、小数或布尔值。旧包省略时按 1 处理。
+  不支持的 SDK 版本会被拒绝。需要新增原生能力时，先升级 JIMI，再发布依赖新能力的功能。
+
+permissions
+  字符串数组，只填写实际需要的权限，不可重复。旧包省略时等同于 []，保持零权限。
+  允许的名称及对应接口见第十节。未知名称会被拒绝，不能自行发明通配符或 "all"。
+  清单和权限声明会随包签名校验；网页运行时不能扩大权限，修改清单必须重新发布。
+  用户安装功能不会自动授权。某权限首次被调用时弹出 JIMI 原生确认框；拒绝后功能应继续保留不依赖该权限的部分。
+
+除上述字段外，增加自定义字段不会获得新的权限或原生能力。
+
+四、大小与文件限制
+
+每个 ZIP 大于 0 字节，最大 16 MiB，即 16,777,216 字节。
+ZIP 展开后的资源总大小最大 32 MiB。
+单个文件最大 8 MiB。
+最多 500 个 ZIP 条目，目录条目也计入数量。
+function.json 最大 64 KiB。
+服务端目录最多发布 100 个功能。
+单独上传的封面支持 PNG、JPG/JPEG、WebP、GIF，最大 8 MiB、1600 万像素。
+建议使用正方形封面。服务端会自动按比例缩小到最长边不超过 512 像素，转为 PNG 并去除图片元数据；动图只取第一帧。
+处理后的封面会计入最终签名 ZIP 的体积、展开大小和文件数量限制，请为封面留出空间。
+
+允许的资源扩展名
+  .html .htm .css .js .json .txt
+  .png .jpg .jpeg .webp .gif .svg .ico
+  .woff .woff2 .ttf .otf
+
+使用标准 ZIP 存储或 DEFLATE 压缩。密码加密 ZIP、符号链接、可执行程序、Python 源码、APK、DLL 等均不能作为功能资源。
+服务端发布前和手机下载后都会校验资源。客户端也会验证签名、文件大小及 SHA-256。
+签名私钥只留在服务端，开发者不需要把私钥或 API 密钥打进功能 ZIP。
+
+五、可直接运行的示例
+
+下面完整的 PowerShell 脚本会创建 D:\JIMI功能开发\quick-calc，并生成一个可以直接发布的 ZIP。
+脚本用无 BOM 的 UTF-8 写入文件。包内图标省略，发布时再选择封面图即可。
+
+在 Windows PowerShell 中执行以下代码
+
+$featureRoot = 'D:\JIMI功能开发\quick-calc'
+$featureZip = 'D:\JIMI功能开发\quick-calc-1.0.0.zip'
+$featureUtf8 = [System.Text.UTF8Encoding]::new($false)
+New-Item -ItemType Directory -Path $featureRoot -Force | Out-Null
+
+[System.IO.File]::WriteAllText((Join-Path $featureRoot 'function.json'), @'
+{
+  "id": "quick-calc",
+  "name": "随手计算",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "description": "离线完成两个数字的加减乘除。"
+}
+'@, $featureUtf8)
+
+[System.IO.File]::WriteAllText((Join-Path $featureRoot 'index.html'), @'
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>随手计算</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px 18px; font-family: system-ui,sans-serif; background: #f1f5fb; color: #1d2939; }
+    main { max-width: 460px; margin: 0 auto; padding: 24px; background: white; border-radius: 24px; }
+    h1 { margin: 0 0 24px; font-size: 26px; }
+    label { display: block; margin-top: 16px; }
+    input, select, button { width: 100%; margin-top: 8px; padding: 14px; border-radius: 14px; border: 1px solid #d5deeb; font: inherit; }
+    button { margin-top: 24px; background: #2563eb; color: white; border: 0; }
+    output { display: block; min-height: 70px; margin-top: 22px; font-size: 24px; overflow-wrap: anywhere; }
+  </style>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>随手计算</h1>
+    <label>第一个数字<input id="left" type="number" step="any" inputmode="decimal"></label>
+    <label>计算方式<select id="operation"><option value="+">加</option><option value="-">减</option><option value="*">乘</option><option value="/">除</option></select></label>
+    <label>第二个数字<input id="right" type="number" step="any" inputmode="decimal"></label>
+    <button id="calculate" type="button">计算</button>
+    <output id="result" aria-live="polite">输入两个数字开始计算</output>
+  </main>
+</body>
+</html>
+'@, $featureUtf8)
+
+[System.IO.File]::WriteAllText((Join-Path $featureRoot 'app.js'), @'
+"use strict";
+document.getElementById("calculate").addEventListener("click", () => {
+  const left = document.getElementById("left").value.trim();
+  const right = document.getElementById("right").value.trim();
+  const result = document.getElementById("result");
+  const a = Number(left);
+  const b = Number(right);
+  if (!left || !right || !Number.isFinite(a) || !Number.isFinite(b)) {
+    result.textContent = "请输入两个有效数字";
+    return;
+  }
+  const op = document.getElementById("operation").value;
+  if (op === "/" && b === 0) {
+    result.textContent = "除数不能为零";
+    return;
+  }
+  const value = op === "+" ? a + b : op === "-" ? a - b : op === "*" ? a * b : a / b;
+  result.textContent = Number.isFinite(value) ? String(Number(value.toPrecision(12))) : "结果超出范围";
+});
+'@, $featureUtf8)
+
+$featureFiles = @(
+  (Join-Path $featureRoot 'function.json'),
+  (Join-Path $featureRoot 'index.html'),
+  (Join-Path $featureRoot 'app.js')
+)
+Compress-Archive -LiteralPath $featureFiles -DestinationPath $featureZip -CompressionLevel Optimal -Force
+Write-Output $featureZip
+
+打开生成的 ZIP，第一层应直接看到 function.json、index.html 和 app.js。
+本示例的内联 CSS 与外部 app.js 都能在当前运行器中使用。
+
+六、开发与检查
+
+可以先用电脑浏览器打开 index.html，检查布局和计算结果。
+最后要在 JIMI 安卓端再测试一次。浏览器允许的功能不一定在 JIMI 运行器中开放。
+
+如果开发环境已放在 D:\ai code，可以使用与服务端相同的校验器检查 ZIP
+
+cd 'D:\ai code'
+py -3.12 -c "from jimi_functions_protocol import inspect_package; print(inspect_package(r'D:\JIMI功能开发\quick-calc-1.0.0.zip'))"
+
+检查应包含以下操作
+  输入为空、正常小数、负数、除零。
+  手机输入法显示和收起，内容是否仍可操作。
+  关闭网络后重新打开已安装功能。
+  离开功能页、重新打开，确认不依赖上一次保留的 JavaScript 变量。
+  图标文件缺失、名称很长、深色模式、窄屏与较大系统字体。
+  每项权限分别同意、拒绝和撤销，拒绝后页面仍可关闭且不会反复强迫询问。
+  关闭/重开功能、切账号、更新包后不能沿用上次的数据授权，也不能显示前一账号的数据。
+  历史记录为空、分页结束、读取失败，不能把空数据伪装成完整记录。
+  显示桌宠/装饰后可以关闭、恢复，切账号及卸载后不会残留。
+
+七、发布、更新与下架
+
+电脑本地服务端
+  打开“内容与发布”分类中的“功能管理”。
+  点击“上传 / 更新功能”，先选择准备好的 ZIP，再选择功能封面图。
+  取消任意一步不会发布；图片无效时原来发布的版本保持可用。
+  发布后会加入服务端签名功能目录，封面与功能包一起校验签名。
+  可以生成自带的离线示例包，先验证上传与手机下载的流程。
+  已发布项目可以选择后下架。
+
+安卓远程控制端
+  使用已绑定的管理员进入“更多 → 功能管理”查看目录。
+  在“管理操作”中选择“上传并发布功能”，选择不超过 16 MiB 的 ZIP 和不超过 8 MiB 的封面图，然后确认。
+  两个文件通过现有的加密远程管理通道上传。签名和封面处理在 VPS 服务端完成。
+  下架时选择对应功能，再执行“下架功能”。
+  远程操作沿用管理员权限和审计机制。
+
+首次发布需要服务端已有与手机安装包匹配的 jimi_update_trust.json 和 update-signing-private.pem。
+沿用现有更新系统的签名密钥。不要为了发布功能另生成一套密钥覆盖旧密钥。
+手机不会接收签名私钥。移动服务器时，把原服务端数据文件夹及密钥一并迁移。
+
+后续更新
+  保持 id 不变，修改资源和版本号，重新生成 ZIP，选择封面后再发布。
+  只更换封面时也可使用同一份 ZIP 重新发布，客户端会根据包内容变化显示“可更新”。
+  用户刷新“功能管理”后会看到可更新内容，点击“更新”才下载新的 ZIP。
+  当前更新单位是整个功能 ZIP，不会重新下载 JIMI APK，也不是 ZIP 内单文件差量更新。
+  新包校验并安装成功后替换该功能的旧资源。下载失败时保留原来已安装的版本。
+  如果增加当前客户端没有的原生能力，需要升级 JIMI 客户端，再发布依赖该能力的功能。
+  功能管理页可通过 /api/functions/cover/<包的SHA-256> 预览封面，不必先下载整个功能。
+  封面预览随原服务端 functions/covers 目录保存，更新或下架会清理对应的旧封面。
+
+下架
+  下架后新用户不能再从目录下载该功能。
+  已经下载的功能仍可以在手机本地打开。下架不会远程删除用户手机里的已安装功能。
+
+八、缓存、移除和卸载
+
+首页图标顺序和已安装资源按当前服务端与用户账号分别保存。
+“从首页移除”只隐藏入口，资源仍保留，用户可在功能管理中重新添加。
+“卸载”删除该功能的本地资源和入口，并清理它的授权和界面效果。
+当前功能运行器关闭 DOM Storage 和 Web SQL，不能使用 localStorage、sessionStorage 来保存数据。
+页面还使用不授予同源权限的沙盒，不能依靠 IndexedDB 保存功能数据；每次打开的独立来源也会变化。
+需要跨次保留少量设置时，声明 storage.read/storage.write，并通过第十二节的独立存储接口操作。未经授权的页面输入不会自动保存。
+独立存储按账号、服务端、功能 id 和包 SHA-256 隔离；包更新后不会自动继承旧包数据。每个分区最多 32 个键，总计 64 KiB。
+下载的包资源属于已安装功能内容，不是普通图片缓存；要释放这部分空间，使用功能管理里的“卸载”。
+
+九、运行限制
+
+所有网页资源使用包内相对路径。运行器使用每次打开时新建的独立内部来源，网址不需要也不应写进功能代码。
+允许包内 JavaScript 和内联 script，允许包内 CSS 和内联 style。
+禁止 eval、new Function 和远程脚本。不要使用依赖 eval 的开发版打包输出，选择适合生产环境的静态构建。
+fetch 只能访问当前功能包内的资源，例如 fetch("data.json")。不能调用远程 API。
+不能嵌入 iframe，不能创建 Web Worker 或 Service Worker，不能导航到外部网站或触发文件下载。
+图片可以使用包内资源或 data URL。字体需要放在包内。不会接受网页的定位、相机、麦克风等权限申请。
+不应使用 Cookie 或浏览器存储来维持登录。功能只能使用下文列出的授权接口，不能调用任意 JIMI 内部接口或服务器接口。
+页面颜色和内容由功能作者定义。可通过 ui.appearance.get 在用户同意后读取有限的外观信息，再自行应用到 HTML。
+首页外层的功能卡片和排序界面由 JIMI 提供，功能作者无需实现首页拖拽。
+
+协议、签名和发布由 JIMI 统一处理。功能作者负责功能内容、界面和静态资源。
+
+十、SDK 调用和授权
+
+SDK 由 JIMI 宿主提供，不需要下载脚本或引用 CDN。为了保证业务脚本执行前已经创建 window.JIMI，建议在业务脚本之前加入：
+
+<script src="/__jimi__/sdk.js"></script>
+
+这是运行器保留的包内宿主地址，不是互联网请求，也不需要在 ZIP 中创建这个文件。其他资源仍使用正常的包内相对路径。
+运行器也会在页面完成加载时补注入 SDK，但这个兜底晚于页面自己的脚本，不可假设业务脚本启动时已经存在 JIMI。
+一旦 window.JIMI 存在，request 会自动等待宿主端口就绪；也可以监听 window 的 jimiready 事件。
+若只依赖自动注入，需同时检查 window.JIMI 已存在与监听 jimiready，避免错过已经触发的事件。
+普通电脑浏览器没有宿主 SDK，只能预览网页自身布局与逻辑；保留缺少 SDK 时的提示，不要伪造授权或真实数据。
+
+const profile = await window.JIMI.request("account.get", {});
+console.log(profile.nickname);
+
+request(method, params) 返回 Promise，成功值就是接口结果。params 必须是 JSON 对象，省略时按 {} 处理。
+不要传函数、DOM、循环引用、undefined 属性或超大对象。不要构造或调用原生桥内部对象。
+失败时 Promise 抛出 Error，其 message 可显示给用户，code 可用于分支处理。任何读取都应使用 try/catch。
+
+授权流程
+  1. 清单声明该权限，并通过签名校验。
+  2. 用户按下功能自己的按钮，页面首次请求该权限下的接口。
+  3. JIMI 显示原生确认框，说明功能名称和读取/修改的类别；用户选择“允许本次”或“不允许”。
+  4. 同一窗口已经允许的同一权限无需重复确认；不同权限分别确认，不能一次同意账号后顺带读聊天。
+  5. 关闭功能、切换账号或会话失效后，读取授权全部失效。下一次打开再次按需确认。
+  6. 功能窗口右上角的权限按钮可逐项撤销，或重新允许被拒绝的权限进入“使用时询问”。后者不是自动授权。
+
+功能管理中的“权限”可查看声明和撤销/恢复相关效果；顶部“恢复功能界面效果”可移除功能留下的界面改动。
+不允许遮盖 JIMI 提供的关闭/权限按钮。不要模拟宿主权限弹窗，也不要将用户在网页中的“同意”当作宿主授权。
+用户拒绝某项权限时，不要循环调用。给出可选的重试按钮，并说明可从权限按钮修改设置。
+只在用户需要时请求数据；不要打开功能就批量请求所有权限。
+
+权限与方法对照（大小写敏感）
+  account.read          account.get
+  personalization.read  personalization.get
+  search.history.read   search.history.list
+  chat.history.read     chat.conversations.list / chat.messages.list
+  ai.history.read       ai.history.list
+  ai.usage.read         ai.usage.get
+  ui.appearance.read    ui.appearance.get
+  ui.appearance.write   ui.appearance.set / ui.appearance.reset
+  ui.motion.write       ui.motion.set / ui.motion.reset
+  ui.decorate           ui.decorate.set / ui.decorate.clear
+  pet.show              pet.show / pet.hide
+  storage.read          storage.get
+  storage.write         storage.set / storage.remove
+
+以下两个宿主辅助方法不读取用户数据，不需要权限：
+  capabilities，参数 {}：返回 {sdk_version, permissions, methods, scopes}。
+    permissions 是包已声明的权限，不代表用户已允许；methods 是本包可请求的方法名称。
+    当前 scopes 为 {"ui.motion":["shared_press","shared_overlay"],"pet":"jimi_app_only"}，
+    表示共享按压/装饰动效和应用内桌宠的范围，不代表可以修改全部页面或系统动画。
+  runtime.close，参数 {}：关闭当前功能。调用后页面立即销毁，不要依赖回调继续保存数据。
+
+调用限制
+  最多 8 个未完成调用，每秒最多 16 次请求，单次请求不超过 16 KiB。
+  宿主等待授权/处理的时限约 90 秒，网页侧约 95 秒结束等待。超时应让用户主动重试。
+  不要使用 requestAnimationFrame 或高频定时器轮询宿主。分页读取由“加载更多”触发，界面效果一次配置即可。
+  数据返回最多约 192 KiB；遇到记录过大时减少 limit。返回条数可能小于请求数，以 next_offset 判断是否结束。
+  常见错误包括 permission_undeclared、permission_denied、permission_revoked、busy、timeout、closed，
+  以及宿主数据层的 PERMISSION_DENIED、SESSION_REVOKED、INVALID_ARGUMENTS、DATA_UNAVAILABLE、RESPONSE_TOO_LARGE。
+  原生和数据层错误码大小写可能不同；若做统一提示，可用 String(error.code || "").toLowerCase() 比较，未知错误仍显示 message。
+
+十一、账号、历史与额度接口
+
+需要按用户兴趣排列内容时，在 function.json 的 permissions 中声明 "personalization.read"。
+当前用户主动点击“按兴趣推荐”等入口后再调用：
+
+  const { interests } = await window.JIMI.request("personalization.get", {});
+  // 示例：[{"category":"anime","label":"科幻番剧"},{"category":"music","label":"音乐"}]
+
+该方法只接受空对象，当前小功能首次读取时由 JIMI 单独询问。返回值的 interests 数组包含最多 8 个公开目录标签，
+按推荐优先级排列。category 是 anime、games、music、video、tech、food、sports、travel 或 study；
+label 是 JIMI 目录中的显示文字。用户尚无可用标签或关闭相关推荐时返回空数组。
+接口不会启动画像收集。它不提供分数、聊天或搜索原文、应用列表和使用明细、位置、风险提醒或后台分析报告。
+拒绝或返回空数组时继续展示普通内容。授权只在本次打开期间有效。Android 用户可以在窗口右上角撤销，
+Windows 用户可以点击功能窗口中的“撤回推荐数据授权”。请仅在当前页面使用返回的标签，避免写入功能存储。
+声明此权限的功能包需要支持该接口的新版 JIMI 宿主和发布端；旧版客户端仍能获取兼容的其他功能。
+
+所有数据只来自当前登录账号及其当前服务端的本机记录，不会绕过服务端权限，也不会替你从服务器拉取全部历史。
+普通聊天、搜索记录、AI 历史权限互不代替。密聊及其图片、私钥、索引、元数据不在这些接口中。
+不要在功能独立存储里复制整份聊天/账号记录；只在当前页面内按需展示，并随关闭丢弃页面状态。
+
+分页接口统一接受 {offset: 0, limit: 10}，offset 为 0 至 1000000 的整数，limit 为 1 至 50 的整数。
+返回 {items: [...], next_offset: 数字或null}。next_offset=null 表示当前本机数据已到末尾；不能据此断言服务器没有更早的记录。
+下一页应使用返回的 next_offset，不要假设每次必定返回 limit 条。
+
+account.get
+  参数：{}
+  返回：{account, nickname, uid}，三项均为字符串。没有密码、会话令牌、手机号以外的未列出资料或头像文件路径。
+
+search.history.list
+  参数：{offset, limit}
+  items：{id, query, created_at, type:"search"}。
+  query 最长 4096 字符。仅提供当前本机保留历史范围内的搜索条目。
+
+chat.conversations.list
+  参数：{offset, limit}
+  items：{id, kind:"friend"或"group", title}。
+  id 是当前功能会话使用的不可读句柄，不是联系人账号或数据库路径。先读此列表，再选择某项取消息。
+  不要自己拼造 conversation_id，也不要把句柄跨次保存。
+
+chat.messages.list
+  参数：{conversation_id: 上一步某条id, offset:0, limit:10}
+  items：{id, sender, sender_name, type, text, time, truncated}。
+  仅返回本机缓存的普通聊天记录，顺序沿用缓存顺序。text/system 类型可返回正文，最长 8192 字符。
+  truncated=true 表示正文被截短。图片/音频/视频等只返回消息类型等非资源字段，text 为空，不提供媒体路径或下载地址。
+  已撤回内容不返回旧正文。没有改写消息、发消息、删聊天、读取其他账号和密聊的接口。
+
+ai.history.list
+  参数：{offset, limit}
+  items：{id, query, created_at, type:"ai", message_count}。
+  这是本机成功 AI 对话历史的摘要，不是逐条完整 AI 对话、供应商日志、Token 账单或所有调用记录。
+
+ai.usage.get
+  参数：{}
+  返回：{limited, is_plus, needs_sync, used, remaining, total, reset_at, expires_at}。
+  前三项为布尔值，其余为有效数字或 null；时间值沿用宿主额度状态，不要把空值当作 0 或已过期。
+  这是当前模型对应的本地次数额度快照，不是 Token 消耗统计。needs_sync=true 时不能宣称已经与服务器同步。
+  没有扣除/修改额度、开通 Plus、调用付费模型或读取 API Key 的接口。
+
+十二、外观、动效、装饰、桌宠和独立存储
+
+除 get 外，下列修改方法成功返回 {ok:true}。各方法只接受文档所列参数；没有列出的控件属性不是可用 API。
+界面效果通过 JIMI 的受控挂接点执行，不能把任意脚本注入宿主、重写所有动画或替换账号/网络/安全流程。
+允许的效果在退出功能后仍可显示；到本次 JIMI 关闭、切账号、卸载、手动恢复或撤销对应权限时恢复。
+不要在页面 pagehide 中异步调用 reset 作为唯一清理手段；销毁后请求无法完成，宿主负责撤销与恢复。
+
+ui.appearance.get
+  参数：{}
+  返回：{style, dark, accent, components}。style 为宿主当前风格标识，dark 为布尔值，accent 为强调色。
+  components 描述当前受支持的组件覆盖值；没有覆盖时可为空。不要依赖未列出的宿主私有属性。
+
+ui.appearance.set
+  参数示例：{"accent":"#3979D4","components":{"card":{"bgcolor":"#EFF5FF","border_radius":24}}}
+  accent 和 components 可选。颜色必须为 #RRGGBB。
+  components 只支持 card、icon_button、primary_button；每项只支持 bgcolor 与 border_radius（0 至 64）。
+  修改的是共享组件公开的外观参数，并非所有原生控件都会被覆盖。不能改变其他账号的数据或持久修改用户自己的外观选择。
+ui.appearance.reset
+  参数：{}。撤销本功能的外观覆盖，恢复用户原有外观。
+
+ui.motion.set
+  参数：{"duration_ms":240,"curve":"easeOutCubic"}。
+  duration_ms 为 80 至 600；curve 为 easeOutCubic、easeOutQuart、linear 三选一。
+  当前作用范围是共享按钮按压/装饰动画，不是所有页面转场、原生液态玻璃弹簧或系统动画。
+ui.motion.reset
+  参数：{}。恢复本功能修改的共享动效参数。
+
+ui.decorate.set
+  参数示例：{"asset":"images/flower.png","slot":"top_right","width":64,"height":64,"opacity":0.8}。
+  asset 为当前已校验功能包中的图片相对路径，不能是网址或绝对路径。
+  slot 为 top_left、top_right、bottom_left、bottom_right 四选一。
+  width/height 范围 24 至 128，opacity 范围 0.1 至 1。显示单张装饰图片，不拦截底下按钮的点击。
+  width/height 默认 64，opacity 默认 1。图片支持 PNG/JPG/WebP/GIF，单资源不超过 2 MiB，所有帧累计不超过 400 万像素及 240 帧。
+ui.decorate.clear
+  参数：{}。清除本功能的装饰。
+
+pet.show
+  参数示例：{"asset":"images/pet.png","width":80,"height":80}。
+  width/height 范围 32 至 128。图片必须来自当前功能包。
+  width/height 默认 64；图片类型、2 MiB 大小、累计帧像素和帧数限制与装饰相同。
+  这是 JIMI 应用内部可拖动、可关闭的宠物。不是安卓系统桌面宠物，不会盖到其他 App 上，不索取系统悬浮窗权限。
+pet.hide
+  参数：{}。隐藏本功能的宠物。
+
+storage.get
+  参数：{"key":"preferences"}。返回 {value: 保存的JSON值}，不存在时 value 为 null。
+storage.set
+  参数：{"key":"preferences","value":{"compact":true}}。
+  value 必须可表示为 JSON，单值编码不超过 32 KiB。key 为 1 至 64 个可见字符；每个隔离分区最多 32 个键，总数据不超过 64 KiB。
+storage.remove
+  参数：{"key":"preferences"}。删除对应键。
+  读和写是两项不同权限。存储不接受本机路径；与其他功能、账号、服务端及另一份包内容隔离。
+  切换包版本/封面导致 SHA-256 改变时，本包不会读取旧包的独立数据。不提供隐式跨版本迁移接口。
+  当前卸载会恢复界面效果，但这部分有容量上限的小型独立设置可能保留；不要把卸载等同于安全擦除全部历史设置。
+
+十三、可复制的授权接口示例
+
+本例不访问网络，不读取聊天，不自动请求权限。点击按钮后才请求对应权限；数据展示使用 textContent，避免记录中的文字被当成 HTML 执行。
+在新文件夹中建立下面两个 UTF-8 文件，并把文件直接压成 ZIP。与第五节一样，示例省略可选 icon；发布时必须另选一张有效封面，服务端会自动加入。
+
+function.json
+{
+  "id": "permission-demo",
+  "name": "授权接口示例",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "description": "按需查看本机资料和历史，体验并恢复界面配色。",
+  "sdk_version": 1,
+  "permissions": ["account.read", "search.history.read", "ui.appearance.write"]
+}
+
+index.html
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>授权接口示例</title>
+  <script src="/__jimi__/sdk.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 76px 20px 36px; font: 17px/1.6 system-ui,sans-serif; background: #f4f6fa; color: #192536; }
+    main { max-width: 560px; margin: auto; }
+    h1 { font-size: 27px; }
+    button { display: block; width: 100%; margin: 12px 0; border: 0; border-radius: 18px; padding: 16px; font: inherit; background: #e1eafa; color: #1e4b87; }
+    button:disabled { opacity: 0.55; }
+    pre { min-height: 80px; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 18px; padding: 18px; background: white; font: inherit; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>资料与外观</h1>
+    <p>按下对应按钮，再决定是否允许这项权限。</p>
+    <button id="account" type="button">查看我的基本资料</button>
+    <button id="history" type="button">查看最近的本机搜索记录</button>
+    <button id="accent" type="button">试用蓝色界面</button>
+    <button id="restore" type="button">恢复原来的界面</button>
+    <pre id="output" aria-live="polite">尚未读取数据。</pre>
+  </main>
+  <script>
+    "use strict";
+    const output = document.getElementById("output");
+    let working = false;
+    async function invoke(method, params) {
+      if (working) return;
+      if (!window.JIMI || typeof window.JIMI.request !== "function") {
+        output.textContent = "这里只能预览布局，请在支持 SDK v1 的 JIMI 内打开功能。";
+        return;
+      }
+      working = true;
+      const buttons = Array.from(document.querySelectorAll("button"));
+      buttons.forEach(button => { button.disabled = true; });
+      output.textContent = "等待确认或处理…";
+      try {
+        const result = await window.JIMI.request(method, params);
+        output.textContent = JSON.stringify(result, null, 2);
+      } catch (error) {
+        output.textContent = error && error.message ? error.message : "暂时无法完成，可稍后重试。";
+      } finally {
+        working = false;
+        buttons.forEach(button => { button.disabled = false; });
+      }
+    }
+    document.getElementById("account").onclick = () => invoke("account.get", {});
+    document.getElementById("history").onclick = () => invoke("search.history.list", {offset:0, limit:10});
+    document.getElementById("accent").onclick = () => invoke("ui.appearance.set", {accent:"#3979D4"});
+    document.getElementById("restore").onclick = () => invoke("ui.appearance.reset", {});
+  </script>
+</body>
+</html>
+
+示例检查
+  首次点击“查看我的基本资料”应只询问账号权限，拒绝后不显示账号。
+  点击搜索记录按钮应独立询问搜索记录权限，不能沿用账号授权。
+  页面不把资料写入独立存储；关闭重开后要再次确认。
+  试用外观后退出功能可查看变化，再进入并点击恢复，或从功能管理恢复。
+  普通电脑浏览器应只显示预览提示，不能假装返回真实账号或授权成功。
+
+十四、目前未开放与后续扩展原则
+
+当前不能任意修改 JIMI 的全部 UI/动画，也不能运行 Python/Java/Kotlin 插件。
+没有直接调用 AI、Token/额度写入、消息发送、支付、任意文件读写、联网、系统桌面悬浮、通知监听或后台常驻的功能权限。
+需要这些能力时，必须先在宿主实现有限的方法、输入校验、独立权限确认和退出清理，再升级 SDK/客户端；不能仅在清单中加一个名称就获得能力。
+不要在包内放 API Key、登录密码、私钥或管理员口令。功能签名密钥仍只留服务端，HTML 作者不需要接触。
+
+十五、优先复用 JIMI 素材与动画（开发者和 AI 必读）
+
+开发新功能时，优先使用 JIMI 已有的素材库、配色、圆角与动画效果，避免为相同图标或交互重新绘制一套。
+先检查 D:\ai code 的对应源码，以下路径均相对该工程根目录：
+  assets/                 已有图标、字体、背景及皮肤资源；只取确实需要的小文件。
+  jimi_ui_tokens.py       四种外观的调色板、主程序与原生功能窗口共用的弹窗视觉参数。
+  jimi_ui_components.py   主程序按钮、卡片、标题等共享组件和按压反馈。
+  jimi_ui_picker.py       主程序选择面板的布局与动效实现参考。
+  jimi_function_effects.py 与本文件第十二节：功能 SDK 真正开放的外观/动效挂接点。
+  extensions/jimi-liquid-glass/src/flutter/jimi_liquid_glass/lib/src/
+    主程序玻璃、弹窗和动效的原始实现；用于宿主开发和视觉参考。
+
+区分“复用宿主控件”与“功能页面素材”：
+  返回、分享、权限入口和权限弹窗直接使用宿主已经提供的版本，不要在 HTML 中再画一份。
+  功能 HTML 的字体、图片和图标，优先从现有资源中挑选允许复用的文件，随功能包一起按相对路径引用。
+  保留相应许可证（例如 assets/fonts/OFL.txt）。不要将整套背景、视频或支持库打进一个简单功能包。
+  当前没有可直接从 HTML 访问主程序 assets 的公共网址，也没有任意 Flet/Kotlin 控件调用接口。
+  不要写 file:///D:/ai code/...、绝对磁盘路径、越界 ../ 路径或虚构的 JIMI.assets/JIMI.animate 接口。
+  如果要让多个功能直接共享宿主素材，需要先正式增加受限资源接口；当前不能假装已支持。
+
+动效复用方法：
+  需要修改宿主共享按压/装饰动画时，声明 ui.motion.write，并在用户同意后调用 ui.motion.set；范围见 scopes。
+  HTML 内部的弹出、收回、按压和拖动，参考对应主程序组件的时长、曲线和起止位置，用 CSS transform/opacity 实现。
+  动画只移动必要的图层，避免每帧重新布局、重绘整个页面、反复向 SDK 发请求。
+  支持 prefers-reduced-motion；不要把网页自己的勾选当作宿主权限同意。
+  真正的原生液态玻璃折射不能只复制一张图或加普通模糊就声称完全复刻，也不能直接在 HTML 导入 Dart/Kotlin。
+
+交付前检查：
+  四种外观、深浅模式、窄屏和大字体；顶部宿主圆按钮及摄像头安全区不可遮挡重要内容。
+  每项权限的同意、拒绝、撤销、超时与关闭重开；无权限部分应继续可用。
+  分享应由宿主按钮触发且经用户选择目标；网页不能绕过确认自行发送。
+  SDK 方法与功能 ZIP 格式本次未升级，已有包无需重制。
+  权限弹窗及圆按钮修复属于 Android 原生宿主变更，需要新版 APK；单独重新发布 HTML 功能包不能修复旧 APK。

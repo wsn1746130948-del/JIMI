@@ -1,0 +1,9 @@
+PyInstaller==6.22.3
+PySide6==6.11.2
+flet==0.86.5
+requests
+Pillow
+pystray
+opencv-python
+cryptography
+pyOpenSSL==26.4.0

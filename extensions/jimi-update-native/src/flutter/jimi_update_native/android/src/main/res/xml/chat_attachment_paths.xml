@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  普通聊天附件的外部查看目录白名单；只共享暂存副本，不共享账号数据目录。
+  访问还需调用方授予临时 URI 权限；密聊附件不应写进这个普通缓存目录。
+-->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="chat_attachments" path="jimi_chat_attachments/" />
+</paths>

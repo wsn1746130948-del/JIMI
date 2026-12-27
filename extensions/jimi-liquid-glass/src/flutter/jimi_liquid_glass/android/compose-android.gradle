@@ -1,0 +1,89 @@
+// Compose 与上游 Backdrop 的构建配置；本文件集中拥有 Kotlin Multiplatform 插件，避免入口重复应用 Kotlin Android。
+// commonMain 使用保留的上游代码，androidMain 接 Android 实现；Android 清单与资源目录需显式接入。
+// 单元测试的仓库和代理只影响本机测试依赖，不是程序访问服务端的地址。
+
+// Applied by build.gradle. The entry-script boundary prevents Flutter's Kotlin
+// Android auto-migration from treating this KMP library as a Kotlin Android one.
+apply plugin: "com.android.library"
+apply plugin: "org.jetbrains.kotlin.multiplatform"
+apply plugin: "org.jetbrains.kotlin.plugin.compose"
+
+kotlin {
+    androidTarget()
+    jvmToolchain(17)
+    compilerOptions {
+        freeCompilerArgs.add("-Xcontext-parameters")
+        optIn.add("kotlin.time.ExperimentalTime")
+    }
+    sourceSets {
+        commonMain {
+            kotlin.srcDirs("upstream/backdrop/src/commonMain/kotlin",
+                "upstream/app/src/commonMain/kotlin")
+            dependencies {
+                implementation "org.jetbrains.compose.foundation:foundation:1.9.0"
+                implementation "org.jetbrains.compose.material:material-ripple:1.9.0"
+                implementation "io.github.kyant0:shapes:1.2.0"
+            }
+        }
+        androidMain {
+            kotlin.srcDir("upstream/backdrop/src/androidMain/kotlin")
+            dependencies {
+                // Animeko's Android playback engine. This line of MediaMP supports
+                // our Kotlin 2.2 / compileSdk 36 shell without upgrading its UI.
+                implementation "org.openani.mediamp:mediamp-exoplayer:0.1.2"
+                implementation "androidx.media3:media3-ui:1.5.1"
+                implementation "androidx.media3:media3-exoplayer:1.5.1"
+                implementation "androidx.media3:media3-exoplayer-hls:1.5.1"
+                // A fresh QuickJS context in a separate isolated service runs
+                // the music plugin. General JIMI WebViews never host its code.
+                implementation "wang.harlon.quickjs:wrapper-android:3.2.3"
+                implementation "com.squareup.okhttp3:okhttp:4.12.0"
+                implementation "androidx.compose.material3:material3:1.4.0"
+                implementation "androidx.lifecycle:lifecycle-runtime-compose:2.9.4"
+                implementation "androidx.lifecycle:lifecycle-viewmodel:2.9.4"
+                implementation "androidx.savedstate:savedstate:1.3.3"
+                implementation "io.coil-kt.coil3:coil-compose:3.3.0"
+            }
+        }
+        androidUnitTest {
+            dependencies {
+                implementation "junit:junit:4.13.2"
+                implementation "org.robolectric:robolectric:4.16.1"
+            }
+        }
+    }
+}
+
+android {
+    namespace = "com.jimi.liquidglass"
+    compileSdk = flutter.compileSdkVersion
+    // KMP's Android layout defaults to src/androidMain. This plugin keeps the
+    // Flutter manifest/resources in src/main, so wire them explicitly: Kotlin
+    // classes alone compile successfully even when their Activity declaration
+    // (and theme) never reaches the installed application's merged manifest.
+    sourceSets {
+        main {
+            manifest.srcFile("src/main/AndroidManifest.xml")
+            res.srcDirs("src/main/res")
+            assets.srcDirs("src/main/assets")
+        }
+    }
+    defaultConfig { minSdk = 24 }
+    buildFeatures { compose = true }
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            // Test SDK artifacts only; never install anything on a phone.
+            systemProperty "robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2"
+            systemProperty "maven.repo.local", rootProject.layout.buildDirectory.dir("robolectric-maven").get().asFile.absolutePath
+            if (System.getProperty("https.proxyHost")) {
+                systemProperty "robolectric.dependency.proxy.host", System.getProperty("https.proxyHost")
+                systemProperty "robolectric.dependency.proxy.port", System.getProperty("https.proxyPort", "443")
+            }
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}

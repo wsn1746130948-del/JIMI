@@ -1,0 +1,37 @@
+<!--
+  独立浏览器和离线功能页面的原生入口；只允许应用内部打开。
+  窗口主题、键盘尺寸策略和配置变更由 Activity 配合处理，不能只改清单解决所有页面闪烁。
+-->
+
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <package android:name="me.him188.ani" />
+        <package android:name="fun.upup.musicfree" />
+        <package android:name="cn.toside.music.mobile" />
+        <intent>
+            <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+        </intent>
+    </queries>
+    <application>
+        <service android:name="com.jimi.liquidglass.MusicScriptService"
+            android:exported="false" android:isolatedProcess="true"
+            android:process=":jimi_music_plugin" android:stopWithTask="true" />
+        <provider android:name="com.jimi.liquidglass.FloatingBallProvider"
+            android:authorities="${applicationId}.floating-ball"
+            android:exported="false" android:process=":jimi_animeko" />
+        <activity android:name="com.jimi.liquidglass.AnimePlayerActivity"
+            android:exported="false" android:theme="@style/JimiNativeBrowserTheme"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode" />
+        <activity android:name="com.jimi.liquidglass.NativeFunctionActivity"
+            android:exported="false" android:theme="@style/JimiNativeBrowserTheme"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+            android:windowSoftInputMode="adjustResize" />
+        <activity android:name="com.jimi.liquidglass.NativeBrowserActivity"
+            android:exported="false"
+            android:launchMode="standard"
+            android:theme="@style/JimiNativeBrowserTheme"
+            android:enableOnBackInvokedCallback="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode" />
+    </application>
+</manifest>

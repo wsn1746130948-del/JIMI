@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  系统窗口与启动主题；不同 Android 版本和深浅模式会从对应资源目录选择同名配置。
+  修改背景或启动图标时应同步检查相邻版本目录，避免系统启动层与应用首帧出现色差。
+-->
+<resources>
+    <color name="jimi_launcher_background">#222222</color>
+</resources>

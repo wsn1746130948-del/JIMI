@@ -1,0 +1,4 @@
+# These two pinned upstream model files are verified byte-for-byte at build time.
+assets/models/interest-model2vec/model.safetensors -text
+assets/models/interest-model2vec/tokenizer.json -text
+extensions/jimi-update-native/src/flutter/jimi_update_native/android/src/main/assets/models/minimind2/Q4-MiniMind2.gguf -text

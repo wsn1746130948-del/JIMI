@@ -1,0 +1,17 @@
+JIMI bundled Android secure-group vision models
+
+Original, unmodified OpenCV Zoo models, revision 48b10fa505aeb51fbd127fc60a5c660040e823b7
+https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models
+
+face_detection_yunet/face_detection_yunet_2023mar.onnx (YuNet, MIT)
+SHA-256 8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4
+face_recognition_sface/face_recognition_sface_2021dec_int8.onnx (SFace, Apache 2.0)
+SHA-256 2b0e941e6f16cc048c20aee0c8e31f569118f65d702914540f7bfdc14048d78a
+object_detection_nanodet/object_detection_nanodet_2022nov.onnx (NanoDet, Apache 2.0)
+SHA-256 4b82da9944b88577175ee23a459dce2e26e6e4be573def65b1055dc2d9720186
+
+MiniFASNetV2, Silent-Face-Anti-Spoofing (Minivision), ONNX conversion by yakhyo.
+https://github.com/minivision-ai/Silent-Face-Anti-Spoofing
+https://github.com/yakhyo/face-anti-spoofing/releases/download/weights/MiniFASNetV2.onnx
+SHA-256 b32929adc2d9c34b9486f8c4c7bc97c1b69bc0ea9befefc380e4faae4e463907
+Apache 2.0. The license files accompany these assets. JIMI runs all inference locally.

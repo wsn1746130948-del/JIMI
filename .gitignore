@@ -1,0 +1,111 @@
+# Generated environments and build outputs
+.venv/
+venv/
+.idea/
+.flet/
+/.workbuddy/memory/
+# Android native build intermediates, including machine-specific CMake paths.
+.cxx/
+build/
+dist/
+# The buildless browser preview's dist directory is authored source, not output.
+!previews/jimi-ios-ui/dist/
+!previews/jimi-ios-ui/dist/**
+__pycache__/
+*.py[cod]
+*.log
+logs/
+*.apk
+*.aab
+*.exe
+**/.dart_tool/
+**/pubspec.lock
+**/*.egg-info/
+**/.pytest_cache/
+
+# Private/runtime data; do not publish these files
+.env
+.env.*
+*.db
+*.sqlite
+*.sqlite3
+*_db.json
+mobile_features.json
+# Downloaded AI credentials belong to app data, never project source.
+ai_services/
+ai_question_counts/
+plus_state/
+plus_payment_code.*
+*credentials*
+*token*.json
+# These are source, a synthetic test and a pinned model vocabulary.
+!/jimi_desktop_credentials.py
+!/tests/test_desktop_credentials.py
+!/assets/models/interest-model2vec/tokenizer.json
+*cache*.json
+*settings*.json
+*history*.json
+*profiles*.json
+*uids*.json
+remote_admin_accounts.sqlite3-*
+background_messages.sqlite3-*
+secure-groups.sqlite3-*
+feedback.sqlite3-*
+feedback-diagnostics.sqlite3-*
+portrait.sqlite3-*
+# Update releases, wire caches and private signing material are runtime data.
+updates/
+/oxygen/
+/policy-documents/
+/LibreOffice/
+jimi_updates/
+update-signing-public.json
+*.pem
+*.key
+*.jks
+*.keystore
+
+# Historical copies and chat exports are not program source
+*.before-*.py
+*before*.py
+旧会话恢复记录.md
+
+# 离线语音模型约 25 MB，不进仓库：打包前按 CHAT_VOICE.md 复制到扩展 assets。
+# 只保留说明文件，模型本体和原始下载目录都由打包机本地提供。
+extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/*.onnx
+extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/*.txt
+!extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/README.txt
+# The publisher's Qwen TTS weights can be reproduced with tools/prepare_offline_tts_model.py.
+extensions/jimi-update-native/src/flutter/jimi_update_native/android/src/main/assets/models/qwen3-tts/voice-q4.gguf.[0-3]
+sherpa-onnx-*/
+
+# 该目录下只允许说明文件与模型本体，其他文件不随包分发
+extensions/jimi-update-native/src/flutter/jimi_update_native/assets/voice_models/*.bz2
+
+# Exclude local deployment material and design assets.
+.codex-attachments/
+.workbuddy/
+*.secrets
+*.sqlite3-*
+*.db-*
+*.backup
+*.tmp
+*.pfx
+*.p12
+*.der
+*.session
+*.log.*
+*.tar.gz
+*.safetensors
+*.onnx
+*.gguf
+*.gguf.*
+/assets/models/interest-model2vec/tokenizer.json
+/assets/intro/
+/assets/app_icons/
+/assets/backgrounds/
+**/drawable-nodpi/jimi_cat_launcher_art.png
+/jimi_update_trust.json
+/remote_admin_settings.json
+/userdata/
+/previews/

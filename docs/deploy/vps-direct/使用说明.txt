@@ -1,0 +1,12 @@
+Windows VPS 加密群与云端朗读 HTTPS 直连
+
+1. 把本包文件解压到 VPS 上原有 server plus.exe 所在目录。新版 server plus.exe 单独交付。保留原数据库、签名密钥、证书和更新目录。升级时先正常关闭旧服务端，再把新版 EXE 放回原处。
+2. 使用平时运行服务端的 Windows 账户，右键「启用加密群直连.cmd」，选择以管理员身份运行。首次安装、尚无 HTTPS 服务时，请先临时直接打开新版 server plus.exe，等它启动后再运行安装脚本。已有原版 HTTPS 服务时可直接升级。
+3. 关闭临时启动的服务端，双击「启动服务端.cmd」。以后也用这个入口。启动器只向本次启动的服务端传递本机代理密钥。仅双击 EXE 时，原有普通功能可用，但缺少该密钥的服务端会拒绝加密群和云端朗读代理请求。
+4. VPS 的入站安全组应允许 TCP 80、443。普通 ping 只能验证网络。要验证加密群，请在最新版 JIMI 进入群聊列表底部的「加密群」完成验证。
+
+安装器会保留原 Caddyfile，用单独的 Caddyfile.secure-groups 注册同一个 Windows 服务，继续使用原证书和账号。升级期间 Caddy 会短暂重启。已有自定义代理或改过服务命令时，安装器会提示手动接入，避免覆盖现有配置。
+
+自定义 HTTPS 部署：只在同机受信任 HTTPS 站点的 /api/secure-groups/* 和 /api/oxygen/assistant/speech/clip 路由，覆盖 X-Forwarded-Proto 为 https、X-Real-IP 为实际客户端 IP、X-Jimi-Tls-Proxy 为随机密钥，然后代理到 127.0.0.1:5000。服务端进程需设置同一 JIMI_VAULT_TLS_PROXY_TOKEN。普通路径移除 X-Jimi-Tls-Proxy。不能相信公网传入的同名头。
+
+凭据保存在 %ProgramFiles%\JIMI Public HTTPS\VaultIdentity\proxy.env，权限限定管理员、系统、Caddy 的 LocalService 和安装账户。重复运行会复用原凭据。不上交这份文件，不把它发给手机。更换 VPS 可以重新运行本工具为新机器生成凭据，原有聊天服务器数据和应用更新签名密钥仍按项目迁移说明保留。

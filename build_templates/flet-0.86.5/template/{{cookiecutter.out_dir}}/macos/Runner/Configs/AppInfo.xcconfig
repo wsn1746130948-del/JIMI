@@ -1,0 +1,17 @@
+// Apple 平台构建配置模板：按 Debug/Release 引入生成配置及公共规则，路径由相对目录解析。
+// 项目标识与产物信息在生成时替换；不要把机器私有签名信息写入共享模板。
+
+// Application-level settings for the Runner target.
+//
+// This may be replaced with something auto-generated from metadata (e.g., pubspec.yaml) in the
+// future. If not, the values below would default to using the project name when this becomes a
+// 'flutter create' template.
+
+// The application's bundle name on disk.
+PRODUCT_NAME = {{ cookiecutter.artifact_name }}
+
+// The application's bundle identifier
+PRODUCT_BUNDLE_IDENTIFIER = {{ cookiecutter.bundle_id }}
+
+// The copyright displayed in application information
+PRODUCT_COPYRIGHT = {{ cookiecutter.copyright }}. All rights reserved.

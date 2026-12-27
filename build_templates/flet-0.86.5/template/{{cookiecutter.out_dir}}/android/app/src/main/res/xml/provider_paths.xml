@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Flet 通用文件共享目录；当前配置覆盖外部存储、缓存和 files 的完整子树，范围较宽。
+  Provider 本身不导出，但业务调用授予 URI 权限前仍须限制具体文件；不能把此配置当作私有目录隔离。
+  普通聊天附件另用 chat_attachment_paths，系统更新另在原生代码校验路径；本轮仅说明现状，不改兼容范围。
+-->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <external-path
+        name="external_files"
+        path="." />
+    <cache-path
+        name="cache"
+        path="." />
+    <files-path
+        name="files"
+        path="." />
+</paths>

@@ -1,0 +1,21 @@
+// Android 构建配置：声明本模块插件与编译目标；应用和库的配置分层保留。
+// 依赖、资源合并和测试设置在构建时生效，不属于运行时业务开关。
+
+group = "com.jimi.liquidglass"
+version = "1.0"
+
+buildscript {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+    dependencies {
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.2.20"
+        classpath "org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.2.20"
+    }
+}
+
+// Flutter 3.44 scans this entry script before evaluating plugin projects and
+// injects Kotlin Android into inline Android-library declarations. That conflicts
+// with Kotlin Multiplatform (duplicate generatePgpKeys and Kotlin extensions).
+// Keep the complete KMP/Android configuration in an applied script, so its single
+// Kotlin plugin owns both commonMain and androidMain. Do not add Kotlin Android
+// here, strip upstream expect/actual sources, or patch the installed Flutter SDK.
+apply from: "compose-android.gradle"

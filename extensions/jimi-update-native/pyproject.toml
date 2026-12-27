@@ -1,0 +1,60 @@
+# 本地扩展的 Python 包清单，同时携带 Flutter/Android 源码供 Flet 构建使用。
+# package-data 决定哪些文件进入构建依赖；新增原生资源要同步登记，缓存、构建产物和用户数据不能混入。
+
+[project]
+name = "jimi-update-native"
+version = "0.1.0"
+description = "Private-file Android self-update service for JIMI"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["flet==0.86.5"]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+# Only the assets listed below are distributed, even with a previous egg-info manifest.
+include-package-data = false
+
+[tool.distutils.build]
+# Older in-place builds left the offline speech weights in build/lib. Setuptools
+# otherwise copies that entire directory into a wheel on the next pip install.
+build-lib = "build/mobile-plugin"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["jimi_update_native", "flutter.jimi_update_native"]
+
+[tool.setuptools.package-data]
+"flutter.jimi_update_native" = [
+    "pubspec.yaml",
+    "lib/**/*.dart",
+    # This is the speech-to-text model used for dictation and voice messages.
+    "assets/voice_models/*",
+    "android/build.gradle",
+    "android/src/main/AndroidManifest.xml",
+    "android/src/main/assets/secure_group_models/*",
+    "android/src/main/assets/models/minimind2/*",
+    "android/src/main/assets/third_party/llama-android-LICENSE.txt",
+    "android/src/main/cpp/CMakeLists.txt",
+    "android/src/main/cpp/*.cpp",
+    "android/src/main/cpp/llama-b9878/*",
+    "android/src/main/java/**/*.java",
+    "android/src/main/res/**/*",
+    "test/**/*.dart",
+    "test/java/*.java",
+    "test/launcher-stubs/**/*.java",
+]
+
+[tool.setuptools.exclude-package-data]
+"flutter.jimi_update_native" = [
+    "android/src/main/assets/models/qwen3-tts/*",
+    "android/src/main/assets/third_party/qwen-*.txt",
+    "android/src/main/cpp/qwen/*",
+    "android/src/main/java/com/jimi/updatenative/LocalAssistantSpeech.java",
+    "android/src/main/java/com/jimi/updatenative/SpeechBackendSpeed.java",
+    "android/src/main/java/com/jimi/updatenative/SpeechCpuThreads.java",
+    "android/src/main/java/com/jimi/updatenative/SpeechPcmStream.java",
+    "android/src/main/java/com/jimi/updatenative/SpeechTextCoverage.java",
+]

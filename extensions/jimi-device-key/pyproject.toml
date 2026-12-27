@@ -1,0 +1,23 @@
+# 本地扩展的 Python 包清单，同时携带 Flutter/Android 源码供 Flet 构建使用。
+# package-data 决定哪些文件进入构建依赖；新增原生资源要同步登记，缓存、构建产物和用户数据不能混入。
+
+[project]
+name = "jimi-device-key"
+version = "0.1.0"
+description = "Android device identity for the JIMI administrator controller"
+requires-python = ">=3.12"
+dependencies = ["flet==0.86.5"]
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["jimi_device_key", "flutter.jimi_device_key"]
+
+[tool.setuptools.package-data]
+"flutter.jimi_device_key" = ["pubspec.yaml", "lib/*.dart", "android/build.gradle", "android/src/main/AndroidManifest.xml", "android/src/main/java/**/*.java"]

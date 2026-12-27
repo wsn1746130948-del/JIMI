@@ -1,0 +1,46 @@
+# 本地扩展的 Python 包清单，同时携带 Flutter/Android 源码供 Flet 构建使用。
+# package-data 决定哪些文件进入构建依赖；新增原生资源要同步登记，缓存、构建产物和用户数据不能混入。
+
+[project]
+name = "jimi-liquid-glass"
+version = "0.1.0"
+description = "JIMI native Compose Backdrop renderer with Flutter compatibility controls"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["flet==0.86.5"]
+license = "Apache-2.0"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["jimi_liquid_glass", "flutter.jimi_liquid_glass"]
+
+[tool.setuptools.package-data]
+# Ship renderer sources and shader assets, never Flutter build/test caches.
+"flutter.jimi_liquid_glass" = [
+    "pubspec.yaml",
+    "LICENSE",
+    "lib/**/*.dart",
+    "shaders/*.frag",
+    "android/build.gradle",
+    "android/compose-android.gradle",
+    "android/src/main/AndroidManifest.xml",
+    "android/src/main/assets/jimi_music/*",
+    "android/src/main/res/**/*.xml",
+    "android/src/main/java/**/*.java",
+    "android/src/androidMain/kotlin/**/*.kt",
+    "android/upstream/**/*.kt",
+    "android/upstream/PROVENANCE.json",
+    "test/**/*.dart",
+    "test/java/*.java",
+]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["build/*", "build/**/*", ".dart_tool/*", ".dart_tool/**/*"]
+
+[tool.setuptools]
+include-package-data = false
+license-files = ["LICENSE", "ATTRIBUTION.md"]

@@ -1,0 +1,19 @@
+<!--
+  密聊原生页面主题与输入框样式；关闭预览和撤销历史有助于减少敏感内容残留。
+  禁止截屏和会话退出清理仍由 Activity/会话代码执行，主题本身不提供加密。
+-->
+
+<resources>
+    <style name="JimiPrivateChatTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:editTextStyle">@style/JimiPrivateDraft</item>
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowBackground">#F4F7FA</item>
+        <item name="android:colorAccent">#205F80</item>
+        <item name="android:statusBarColor">#F4F7FA</item>
+        <item name="android:navigationBarColor">#162630</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+    <style name="JimiPrivateDraft" parent="@android:style/Widget.Material.Light.EditText">
+        <item name="android:allowUndo">false</item>
+    </style>
+</resources>

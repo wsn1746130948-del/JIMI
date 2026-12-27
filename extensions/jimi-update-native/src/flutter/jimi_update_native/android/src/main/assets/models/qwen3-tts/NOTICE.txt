@@ -1,0 +1,15 @@
+JIMI uses Qwen3-TTS-12Hz-0.6B-CustomVoice by the Qwen Team.
+The upstream model and its GGUF conversion are distributed under Apache-2.0.
+See the accompanying LICENSE.txt.
+
+Upstream weights:
+https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice/tree/85e237c12c027371202489a0ec509ded67b5e4b5
+
+GGUF conversion by sakasegawa:
+https://huggingface.co/sakasegawa/Qwen3-TTS-12Hz-0.6B-CustomVoice-GGUF/tree/fd9df9364613a92a86b4137074bc281204823033
+Original file: Qwen3-TTS-12Hz-0.6B-CustomVoice-Q4_K.gguf
+Original size: 760680704 bytes
+SHA-256: 67cbe04239d079d3e3649a054258b8cf1553a99a03cc5b38d57350c6905e4cbd
+
+JIMI splits this file into voice-q4.gguf.0 through voice-q4.gguf.3 for APK
+packaging. Joining the four parts in numeric order reproduces the original.

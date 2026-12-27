@@ -1,0 +1,5 @@
+MiniMind2 Q4, by jingyaogong and MiniMind contributors.
+Model source https://huggingface.co/jingyaogong/MiniMind2-gguf/blob/97d25a81aa75a75c74f13ef419307afc63c9e7e9/Q4-MiniMind2.gguf
+Source project https://github.com/jingyaogong/minimind
+Unmodified GGUF. Weight repository license: Apache-2.0. See LICENSE.txt.
+SHA-256 e0e4592d6015327dbf1a71b8572284becd59e03344a3a4bc1365932ad7efa22e

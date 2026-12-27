@@ -1,0 +1,6 @@
+The JIMI legacy Word reader includes code from b2xtranslator.
+Upstream: https://github.com/EvolutionJobs/b2xtranslator
+Revision: 90d05a6589706cf177a245fcb74e9cba4b6264ae
+License: BSD-3-Clause, reproduced in LICENSE.txt.
+Changes for JIMI: Windows .NET Framework build, noninteractive entry point and
+conversion of embedded OLE objects to their stored static previews only.

@@ -1,0 +1,28 @@
+{
+	admin off
+	default_sni 192.0.2.10
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://192.0.2.10 {
+	tls {
+		issuer acme https://acme-v02.api.letsencrypt.org/directory {
+			profile shortlived
+		}
+	}
+	@protected path /api/secure-groups/* /api/oxygen/assistant/speech/clip
+	handle @protected {
+		reverse_proxy 127.0.0.1:5000 {
+			header_up X-Jimi-Tls-Proxy {env.JIMI_VAULT_TLS_PROXY_TOKEN}
+			header_up X-Forwarded-Proto https
+			header_up X-Real-IP {remote_host}
+		}
+	}
+	handle {
+		reverse_proxy 127.0.0.1:5000 {
+			header_up -X-Jimi-Tls-Proxy
+		}
+	}
+}

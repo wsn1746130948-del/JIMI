@@ -1,0 +1,20 @@
+name: jimi_wired
+description: Local Flutter adapter for wired transitions and JIMI glass surfaces.
+publish_to: none
+environment:
+  sdk: '>=3.12.0 <4.0.0'
+  flutter: '>=3.44.8'
+dependencies:
+  flutter:
+    sdk: flutter
+  engine_core:
+    path: ../../../Wired引擎/wired_v0.13.0/packages/engine_core
+  engine_motion:
+    path: ../../../Wired引擎/wired_v0.13.0/packages/engine_motion
+  jimi_liquid_glass:
+    path: ../jimi-liquid-glass/src/flutter/jimi_liquid_glass
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true
